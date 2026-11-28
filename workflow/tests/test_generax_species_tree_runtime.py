@@ -184,6 +184,27 @@ prepare_species_tree_pruned
     assert (pruned.read_bytes(), manifest.read_bytes(), pruned.stat().st_mtime_ns, manifest.stat().st_mtime_ns) == cache
 
 
+
+def test_prepared_plot_tree_never_needs_the_shared_cache(tmp_path):
+    script, source, pruned = pruning_harness(tmp_path)
+    script.write_text(script.read_text().removesuffix("prepare_species_tree_pruned\n") + """
+frozen_plot_runtime="$2"
+species_tree_pruned="${frozen_plot_runtime}/dated_species_tree.pruned.nwk"
+gg_shared_lock_acquire() { return 71; }
+gg_find_fasta_files() { return 72; }
+prepare_species_tree_pruned
+""")
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    source.unlink()
+    result = run("bash", script, "stop", prepared)
+    assert result.returncode == 2 and "Prepared species tree is missing" in result.stderr
+    (prepared / "dated_species_tree.pruned.nwk").write_text(ANNOTATED)
+    result = run("bash", script, "stop", prepared)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not pruned.exists()
+
+
 def test_parameter_copy_only_locks_distinct_files(tmp_path):
     text = CORE.read_text()
     begin = text.index("# Copy parameter files and codes")

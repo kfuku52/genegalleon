@@ -766,6 +766,14 @@ translate_orthogroup_cds_to_protein_fasta() {
 }
 
 prepare_species_tree_pruned() (
+  if [[ -n "${frozen_plot_runtime:-}" ]]; then
+    if [[ ! -f "${species_tree_pruned}" || ! -s "${species_tree_pruned}" ]]; then
+      echo "Prepared species tree is missing: ${species_tree_pruned}" >&2
+      return 2
+    fi
+    return 0
+  fi
+
   local task_local="Species tree pruning"
   local species_sequence_dir="${dir_sp_cds}"
   if [[ ! -s "${species_tree}" ]]; then
@@ -1252,6 +1260,15 @@ case "${gene_evolution_plot_frozen_summary}" in
     ;;
   *) echo "gene_evolution_plot_frozen_summary must be 0 or 1." >&2; exit 3 ;;
 esac
+frozen_plot_runtime=${GG_FROZEN_PLOT_RUNTIME:-}
+if [[ -n "${frozen_plot_runtime}" ]]; then
+  if [[ "${gene_evolution_plot_frozen_summary}" != 1 ||
+        "${frozen_plot_runtime}" != /* ||
+        ! "${frozen_plot_runtime##*/}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "GG_FROZEN_PLOT_RUNTIME requires frozen-summary plotting and an absolute, content-addressed runtime." >&2
+    exit 3
+  fi
+fi
 gene_evolution_statistics_only=${gene_evolution_statistics_only:-0}
 statistics_reuse_generax=0
 case "${gene_evolution_statistics_only}" in
@@ -1808,6 +1825,9 @@ else
 fi
 species_tree_generax="${file_og_parameters_dir}/${species_tree_basename}.generax.nwk" # generated later
 species_tree_pruned="${file_og_parameters_dir}/${species_tree_basename}.pruned.nwk"
+if [[ -n "${frozen_plot_runtime}" ]]; then
+  species_tree_pruned="${frozen_plot_runtime}/${species_tree_basename}.pruned.nwk"
+fi
 ensure_dir "${file_og_parameters_dir}"
 if [[ -n "${radte_species_intervals_tsv}" && "${radte_species_intervals_tsv}" != /* ]]; then
   radte_species_intervals_tsv="${gg_workspace_dir}/${radte_species_intervals_tsv}"
@@ -7115,6 +7135,11 @@ tree_plot_provenance_args=(
   --parameter "promoter_motif_axis_unit=kb"
   --parameter "species_label_parser=${species_label_parser}"
 )
+tree_plot_r_library=""
+if [[ -n "${frozen_plot_runtime}" ]]; then
+  tree_plot_r_library="${frozen_plot_runtime}/library"
+  tree_plot_provenance_args+=(--parameter "prepared_plot_runtime=${frozen_plot_runtime##*/}")
+fi
 tree_plot_input_files=(
   "${file_og_stat_branch}"
   "${file_og_stat_tree}"
@@ -7297,7 +7322,7 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   python "${gg_support_dir}/gene_tree_plot_config.py" \
     --output "${file_og_tree_plot_args}" --family-root "${dir_output_active}" \
     --species-parser "${species_label_parser}" -- "${tree_plot_render_args[@]}"
-  if GG_TREE_PLOT_CHECK_GGIMAGE=1 TREEVIS_SPECIES_PARSER="${species_label_parser}" \
+  if GG_TREEVIS_LIBRARY="${tree_plot_r_library}" GG_TREE_PLOT_CHECK_GGIMAGE=1 TREEVIS_SPECIES_PARSER="${species_label_parser}" \
   Rscript "${gg_support_dir}/stat_branch2tree_plot.r" "${tree_plot_render_args[@]}"; then
 
     if [[ -e "df_fimo.tsv" ]]; then
@@ -7323,11 +7348,10 @@ fi
 
 # Copy parameter files and codes to ${file_og_parameters_dir} for record
 mkdir -p "${file_og_parameters_dir}"
-file_params=(
-  "${file_sp_trait}"
-  "${species_tree}"
-  "${species_tree_pruned}"
-)
+file_params=("${file_sp_trait}")
+if [[ -z "${frozen_plot_runtime:-}" ]]; then
+  file_params+=("${species_tree}" "${species_tree_pruned}")
+fi
 for file_from in "${file_params[@]}"; do
   file_to="${file_og_parameters_dir}/$(basename "${file_from}")"
   if [[ ! -e "${file_from}" || "${file_from}" -ef "${file_to}" ]]; then

@@ -27,7 +27,9 @@ suppressWarnings(suppressPackageStartupMessages(library(grid, quietly = TRUE)))
 suppressWarnings(suppressPackageStartupMessages(library(viridis, quietly = TRUE)))
 suppressWarnings(suppressPackageStartupMessages(library(xml2, quietly = TRUE)))
 suppressWarnings(suppressPackageStartupMessages(library(rkftools, quietly = TRUE)))
-suppressWarnings(suppressPackageStartupMessages(library(genegalleon.treevis)))
+treevis_library = Sys.getenv('GG_TREEVIS_LIBRARY')
+suppressWarnings(suppressPackageStartupMessages(library(genegalleon.treevis,
+  lib.loc = if (nzchar(treevis_library)) treevis_library else NULL)))
 options(stringsAsFactors = FALSE)
 plot_input_cache = new.env(parent=emptyenv())
 plot_input_signature = function(path) file.info(path)[, c('size', 'mtime', 'ctime'), drop=FALSE]
