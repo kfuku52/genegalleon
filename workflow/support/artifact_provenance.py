@@ -1431,8 +1431,6 @@ def frozen_family_summary_current(args: argparse.Namespace) -> int:
                                        producer_archive=archive)
         if status != "current":
             return stale_policy_result(args, f"frozen family statistics: {status}: {label}", reusable=False)
-        store._close_snapshot_zip_readers()
-        memo.validate()
     print(f"Frozen family statistics verified; historical producer retained: {args.manifest}")
     return CURRENT
 

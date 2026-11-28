@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -1310,6 +1311,12 @@ def test_frozen_family_audit_rechecks_only_selected_sources_after_publication(tm
         return "after" if changed else original(store)
 
     original_audit = provenance.audit_manifest
+    original_open = provenance.open_reference
+    content_reads = Counter()
+
+    def counted_open(reference, *args, **kwargs):
+        content_reads[reference["label"]] += 1
+        return original_open(reference, *args, **kwargs)
 
     def audit(*args, **kwargs):
         nonlocal changed
@@ -1323,10 +1330,13 @@ def test_frozen_family_audit_rechecks_only_selected_sources_after_publication(tm
 
     monkeypatch.setattr(provenance.GeneFamilyOutputStore, "_read_index_epoch", publish_after_initial_read)
     monkeypatch.setattr(provenance, "audit_manifest", audit)
+    monkeypatch.setattr(provenance, "open_reference", counted_open)
     frozen = ["needs-run", *args, "--frozen-family-summary", "--legacy-policy", "stop", "--stale-policy", "stop"]
     result = provenance.dispatch(frozen)
     assert (result == provenance.CURRENT) is (not change_selected)
     assert changed
+    if not change_selected:
+        assert content_reads == {"input": 2, "stat_branch": 2, "stat_tree": 2}
 
 
 @pytest.mark.parametrize("legacy", [False, True])
