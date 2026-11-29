@@ -978,6 +978,9 @@ run_gene_family_database_for_source() {
     --workers "${GG_TASK_CPUS:-1}"
     --check-csubst-branches
   )
+  if [[ -n "${orthogroup_summary_selection}" ]]; then
+    provenance_audit_args+=(--archive-verification "${orthogroup_summary_archive_verification:-tracked}")
+  fi
   if [[ "${gene_family_source}" == "query2family" ]]; then
     provenance_audit_args+=(--query-dir "${dir_query_gene}")
   fi

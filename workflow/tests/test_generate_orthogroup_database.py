@@ -1,6 +1,7 @@
 import argparse
 import csv
 import gc
+import json
 import math
 import sqlite3
 import subprocess
@@ -1476,7 +1477,9 @@ def test_selected_catalog_scopes_audit_and_database_without_removing_old_results
             '--input','alignment='+str(source),'--output','branch='+str(branch),'--output','tree='+str(tree)]) == 0
     sources['HOG0000'].write_text('>old\nCHANGED\n')
     if layout == 'zip':
-        archive_completed_outputs(root, 'orthogroup', {'OG0001', 'HOG0000'}, orthogroup_id_from_name)
+        archived = archive_completed_outputs(root, 'orthogroup', {'OG0001', 'HOG0000'},
+                                             orthogroup_id_from_name, include_incomplete=True)
+        assert archived
     preserved = {str(path): path.read_bytes() for path in root.rglob('*')
                  if path.is_file() and (path.suffix == '.zip' or 'HOG0000' in path.name)}
     catalog = tmp_path / 'selected.tsv'
@@ -1492,6 +1495,14 @@ def test_selected_catalog_scopes_audit_and_database_without_removing_old_results
               '--input-gene-family-store','families='+str(root),'--output','database='+str(database),
               '--input','family_catalog='+str(catalog),'--parameter','family_scope=selected_orthogroups_v1']
     assert pipeline.run(audit, db, record) == 0
+    strict_report = report.read_bytes()
+    strict = json.loads(report.with_suffix('.tsv.result.json').read_text())
+    assert pipeline.run([*audit, '--archive-verification', 'tracked'], db, record) == 0
+    tracked = json.loads(report.with_suffix('.tsv.result.json').read_text())
+    assert report.read_bytes() == strict_report
+    assert tracked['inventory_sha256'] == strict['inventory_sha256']
+    if layout == 'zip':
+        assert tracked['metrics']['digest_bytes_read'] < strict['metrics']['digest_bytes_read']
     with sqlite3.connect(database) as connection:
         for table, in connection.execute("SELECT name FROM sqlite_master WHERE type='table'"):
             columns = {row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')}

@@ -1984,7 +1984,8 @@ def branch_identity_rows(
 def audit(args: argparse.Namespace) -> int:
     workers = getattr(args, "workers", 1)
     interval = getattr(args, "progress_interval", 10)
-    memo = AuditDigests(spill_guards=True, spill_digests=True)
+    memo = AuditDigests(spill_guards=True, spill_digests=True,
+                        trust_published_zip=getattr(args, "archive_verification", "sha256") == "tracked")
     source_sha256 = source_identity(SCRIPT_DIR)
     previous_cache = digest_cache()
     previous_path = previous_cache.database if previous_cache is not None else None
@@ -2282,6 +2283,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require a manifest for every family represented in the logical subdirectory",
     )
     audit_parser.add_argument("--check-csubst-branches", action="store_true")
+    audit_parser.add_argument("--archive-verification", choices=("sha256", "tracked"), default="sha256",
+                              help="Reuse member digests only for a verified, unchanged publisher ZIP")
     audit_parser.add_argument("--workers", type=int, choices=range(1, 65),
                               default=max(1, min(4, int(os.environ.get("GG_TASK_CPUS", "1")))))
     audit_parser.add_argument("--progress-interval", type=float, default=10,

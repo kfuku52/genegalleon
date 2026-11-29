@@ -192,7 +192,8 @@ def run(audit_argv, database_argv, record_argv):
         try:
             store, catalog_guards = catalog_store(root, record, audit.mode)
             with store.read_snapshot(), observe_files(), provenance.digest_observation(
-                    workers=audit.workers, progress=progress, spill_guards=True) as memo:
+                    workers=audit.workers, progress=progress, spill_guards=True,
+                    trust_published_zip=audit.archive_verification == 'tracked') as memo:
                 inputs = dict(provenance.parse_unique_pairs(record.input, '--input'))
                 archive_path = inputs.get('producer_input_archive')
                 producer_archive = None

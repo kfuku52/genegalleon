@@ -266,6 +266,12 @@ source identities before returning. Legacy ZIP indexes and a changed physical
 ZIP take the full content-read path. `--archive-verification sha256` requests
 full content reads and remains the standalone default.
 
+A scoped orthogroup summary uses tracked archive verification. It reuses only
+publisher-verified member digests for the same physical ZIP, retains its archive
+snapshot and terminal artifact checks, and fully reads raw or untracked data.
+Set `orthogroup_summary_archive_verification=sha256` to re-read all ZIP members
+in the summary audit.
+
 An external job controller can reserve exact, publisher-verified members with
 `reserve-archive-versions --consumer ID --versions-jsonl FILE --max-bytes N`.
 Each JSONL record contains `logical_path`, `generation` and `sha256` from the
