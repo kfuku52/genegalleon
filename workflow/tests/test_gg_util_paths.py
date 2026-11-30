@@ -899,6 +899,7 @@ def test_ensure_uniprot_sprot_metadata_tsv_builds_runtime_meta_from_runtime_dat(
         'mkdir -p "$(dirname "${runtime_prefix}")" "$(dirname "${workspace_dir}/downloads/locks/.x")"; '
         "printf 'ID   TEST1_HUMAN              Reviewed;         100 AA.\\nAC   P12345;\\nOS   Homo sapiens (Human).\\nOX   NCBI_TaxID=9606;\\n//\\n' "
         '| gzip -c > "${runtime_dat}"; '
+        'gzip() { touch standalone-gzip-called; command gzip "$@"; }; '
         'meta_path=$(ensure_uniprot_sprot_metadata_tsv "${workspace_dir}" "${runtime_prefix}"); '
         'printf "meta=%s\\n" "${meta_path}"; '
         'test -s "${meta_path}"; printf "size=%s\\n" "$?"; '
@@ -909,6 +910,7 @@ def test_ensure_uniprot_sprot_metadata_tsv_builds_runtime_meta_from_runtime_dat(
 
     completed = run_bash(command, cwd=tmp_path)
     assert completed.returncode == 0, completed.stderr
+    assert not (tmp_path / "standalone-gzip-called").exists()
     lines = completed.stdout.strip().splitlines()
     assert lines[0] == f"meta={runtime_prefix}.meta.tsv.gz"
     assert lines[1] == "size=0"
@@ -952,9 +954,9 @@ def test_uniprot_metadata_replaces_a_truncated_runtime_dat_cache(tmp_path):
         f"workspace_dir={shlex.quote(str(workspace_dir))}; "
         f"runtime_prefix={shlex.quote(str(runtime_prefix))}; "
         f"runtime_dat={shlex.quote(str(runtime_dat))}; "
-        "_download_uniprot_sprot_dat_to_file() { "
+        "curl() { "
         "printf 'ID   REPLACED_HUMAN           Reviewed;         100 AA.\\nAC   R12345;\\n//\\n' "
-        '| gzip -c > "$1"; }; '
+        '| gzip -c > "${!#}"; }; '
         'meta_path=$(ensure_uniprot_sprot_metadata_tsv "${workspace_dir}" "${runtime_prefix}"); '
         'gzip -t "${runtime_dat}"; '
         "python -c \"import gzip,sys; t=gzip.open(sys.argv[1],'rt',encoding='utf-8').read(); "
@@ -967,30 +969,36 @@ def test_uniprot_metadata_replaces_a_truncated_runtime_dat_cache(tmp_path):
     assert completed.stdout.strip() == "has_replacement=1"
 
 
-def test_uniprot_dat_download_rejects_corrupt_gzip_without_replacing_output(tmp_path):
-    output = tmp_path / "uniprot_sprot.dat.gz"
-    output.write_bytes(b"known-good-placeholder")
-    command = (
+def test_uniprot_dat_download_rejects_truncated_gzip_without_publishing(tmp_path):
+    cached = tmp_path / "runtime.dat.gz"
+    cached.write_bytes(b"previous cache")
+    download = tmp_path / "download.gz"
+    download.write_bytes(gzip.compress(b"ID   TEST1_HUMAN\nAC   P12345;\n//\n")[:-4])
+    completed = run_bash(
         f"source {shlex.quote(str(GG_UTIL_PATH))}; "
-        f"output={shlex.quote(str(output))}; "
-        "curl() { "
-        "local previous='' argument output_path=''; "
-        'for argument in "$@"; do '
-        'if [[ "${previous}" == -o ]]; then output_path=${argument}; fi; '
-        "previous=${argument}; "
-        "done; "
-        "printf 'not-gzip' > \"${output_path}\"; "
-        "}; "
-        'if _download_uniprot_sprot_dat_to_file "${output}"; then exit 91; fi; '
-        'printf "content=%s\\n" "$(cat "${output}")"; '
-        'find "$(dirname "${output}")" -maxdepth 1 -name "tmp.uniprot_sprot_dat.*" -print'
+        'curl() { cp download.gz "${!#}"; }; '
+        '_prepare_uniprot_sprot_meta_to_file meta.tsv.gz system runtime',
+        cwd=tmp_path,
     )
+    assert completed.returncode != 0
+    assert cached.read_bytes() == b"previous cache"
+    assert set(tmp_path.iterdir()) == {cached, download}
 
-    completed = run_bash(command, cwd=tmp_path)
 
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.strip() == "content=known-good-placeholder"
-    assert "failed gzip validation" in completed.stderr
+def test_uniprot_metadata_preserves_parse_error_for_intact_gzip(tmp_path):
+    cached = tmp_path / "runtime.dat.gz"
+    cached.write_bytes(gzip.compress(b"ID   TEST1_HUMAN\nAC   P12345;\nDR   GO; invalid\n//\n"))
+    (tmp_path / "system.dat.gz").write_bytes(gzip.compress(b"ID   TEST2_HUMAN\nAC   Q12345;\n//\n"))
+    completed = run_bash(
+        f"source {shlex.quote(str(GG_UTIL_PATH))}; "
+        'curl() { touch unexpected-download; return 1; }; '
+        '_prepare_uniprot_sprot_meta_to_file meta.tsv.gz system runtime',
+        cwd=tmp_path,
+    )
+    assert completed.returncode != 0
+    assert "Malformed UniProt GO" in completed.stderr
+    assert not (tmp_path / "meta.tsv.gz").exists()
+    assert not (tmp_path / "unexpected-download").exists()
 
 
 def test_gg_array_download_once_accepts_nonempty_ready_marker(tmp_path):
@@ -1999,49 +2007,6 @@ def test_workspace_layout_no_longer_honors_legacy_override(tmp_path):
     assert (project_dir / "input").is_dir()
     assert (project_dir / "output").is_dir()
     assert (project_dir / "downloads").is_dir()
-
-
-def test_ensure_pfam_le_db_uses_new_workspace_layout_without_migrating_legacy_dir(tmp_path):
-    project_dir = tmp_path / "project"
-    legacy_dir = project_dir / "downloads" / "Pfam_LE"
-    new_dir = project_dir / "downloads" / "pfam" / "Pfam_LE"
-    legacy_dir.mkdir(parents=True)
-    new_dir.mkdir(parents=True)
-    (legacy_dir / "Pfam.pal").write_text("dummy\n")
-    (new_dir / "Pfam.pal").write_text("dummy\n")
-
-    command = f"source {shlex.quote(str(GG_UTIL_PATH))}; ensure_pfam_le_db {shlex.quote(str(project_dir))}"
-    completed = run_bash(command, cwd=tmp_path)
-
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.strip() == str(new_dir)
-    assert (new_dir / "Pfam.pal").is_file()
-    assert legacy_dir.is_dir()
-
-
-def test_ensure_pfam_le_db_backfills_nonempty_ready_marker(tmp_path):
-    project_dir = tmp_path / "project"
-    new_dir = project_dir / "downloads" / "pfam" / "Pfam_LE"
-    ready_file = new_dir / ".pfam_le.ready"
-    new_dir.mkdir(parents=True)
-    (new_dir / "Pfam.pal").write_text("dummy\n")
-
-    command = (
-        f"source {shlex.quote(str(GG_UTIL_PATH))}; "
-        f"runtime_dir=$(ensure_pfam_le_db {shlex.quote(str(project_dir))}); "
-        "status=$?; "
-        'printf "%s\\n%s\\n" "$status" "$runtime_dir"; '
-        f"wc -c < {shlex.quote(str(ready_file))}; "
-        f"cat {shlex.quote(str(ready_file))}"
-    )
-    completed = run_bash(command, cwd=tmp_path)
-
-    assert completed.returncode == 0, completed.stderr
-    lines = completed.stdout.strip().splitlines()
-    assert lines[0] == "0"
-    assert lines[1] == str(new_dir)
-    assert int(lines[2]) > 0
-    assert lines[3] == "ready"
 
 
 def test_mv_out_accepts_pipe_input(tmp_path):
@@ -3170,3 +3135,37 @@ def test_runtime_mtime_cache_disagreement_restarts_complete_observation(tmp_path
         assert 'restarting complete verification' not in result.stderr
     if expected:
         assert result.stdout.strip() == str(release / 'workflow')
+
+@pytest.mark.skipif(sys.platform != "linux", reason="node cache filesystem probe uses Linux stat")
+def test_explicit_node_runtime_cache_freezes_the_verified_copy(tmp_path):
+    release = tmp_path / "release"
+    snapshot = _write_runtime_release_contract(release, "gg_input_generation",
+                                               launch_storage="readonly-hardlinks-v1",
+                                               additional_files={"fixture.txt": b"approved"})
+    bootstrap = release / "workflow/support/gg_entrypoint_bootstrap.sh"
+    command = (f"source {shlex.quote(str(bootstrap))}; "
+               f"export KFAUTO_RUNTIME_RELEASE_SNAPSHOT_SHA256={snapshot}; "
+               "export KFAUTO_RUNTIME_NODE_CACHE=verified-local-v1; "
+               f"gg_validate_explicit_runtime_release {shlex.quote(str(release))} gg_input_generation")
+    first = run_bash(command, tmp_path)
+    assert first.returncode == 0, first.stderr
+    cached = Path(first.stdout.strip()).parent
+    assert cached != release and cached.parent.name == f".genegalleon-runtime-cache-{os.getuid()}"
+    try:
+        target = cached / "fixture.txt"
+        initial = target.stat()
+        original = release / "fixture.txt"
+        original.chmod(0o644)
+        original.write_bytes(b"changed!")
+        original.chmod(0o444)
+        second = run_bash(command, tmp_path)
+        assert second.returncode == 0 and second.stdout == first.stdout, second.stderr
+        assert target.read_bytes() == b"approved" and target.stat().st_ino == initial.st_ino
+        target.chmod(0o644)
+        target.write_bytes(b"changed!")
+        target.chmod(0o444)
+        blocked = run_bash(command, tmp_path)
+        assert blocked.returncode != 0 and "file changed: fixture.txt" in blocked.stderr
+    finally:
+        shutil.rmtree(cached)
+        cached.with_name(cached.name + ".lock").unlink()

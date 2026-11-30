@@ -125,10 +125,14 @@ run_cdskit_localize=1 # Predict targeting-peptide and peroxisome localization si
 
 # Alignment and tree workflow flags
 run_mafft=1 # In-frame nucleotide alignment using MAFFT.
+mafft_strategy="standard" # standard|query_backbone; select and align representatives before adding query2family candidates.
+mafft_backbone_size=100 # Maximum representatives including matching query sequences in query_backbone mode.
 run_alignment_stats_original=1 # Alignment statistics before MaxAlign and TrimAl using cdskit stats.
 run_maxalign=0 # Remove anomalous sequences by cdskit maxalign.
 run_trimal=0 # Remove less-alignable codon sites.
 run_clipkit=1 # Remove less-alignable codon sites.
+clipkit_mode="gappy" # gappy uses a fixed gap threshold; smart-gap estimates it from the alignment.
+clipkit_gaps="0.90" # Missing-data fraction at which gappy mode removes a site.
 clipkit_binary="clipkit" # Command or executable path for the native ClipKIT runtime.
 clipkit_source_manifest="" # Optional immutable source inventory for an external native ClipKIT runtime.
 run_alignment_stats_cleaned=1 # Alignment statistics after MaxAlign and TrimAl using cdskit stats.
@@ -163,6 +167,8 @@ run_tree_pruning=0 # If 1, discard genes without expression data.
 # Workflow control flags
 check_pruned=0 # Delete downstream outputs if inconsistent to run_tree_pruning.
 gene_evolution_plot_only=0 # Render from verified existing summary tables without rerunning upstream stages.
+gene_evolution_plot_frozen_summary=0 # In plot-only mode, verify and retain the original statistics recipe.
+gene_evolution_plot_producer_support="" # Optional host support directory of that historical producer.
 gene_evolution_statistics_only=0 # Reuse existing gene trees; regenerate LCA reconciliation and summary statistics only.
 
 # dN/dS workflow flags
@@ -185,9 +191,15 @@ run_tree_plot=1 # Tree visualization pdf.
 
 # Query2family parameters
 query_blast_method="diamond" # diamond|tblastn; diamond translates species CDS and runs protein BLASTP-style searches, while tblastn searches protein queries against nucleotide CDS databases.
+query_blast_diamond_sensitivity="default" # default|ultra-sensitive.
 query_blast_evalue="auto" # BLAST E-value threshold. Set "auto" to choose by query max AA length.
 query_blast_auto_evalue_maxlen_cutoffs="40:1000,80:100,150:10,300:1,inf:0.01" # Auto E-value table: max_query_aa_length:evalue.
-query_blast_coverage="0.25" # BLAST coverage threshold.
+query_blast_coverage="0.25" # Minimum query coverage fraction. 0 retains every hit with valid coverage.
+query_family_filter="off" # off|swissprot_interpro; screen ranked query2family hits before applying the hit cap.
+query_family_interpro_targets="" # TSV with query and interpro_family_id columns.
+query_family_interpro_entries="" # InterPro entry.list from the selected release.
+query_family_interpro_tree="" # InterPro ParentChildTreeFile.txt from the same release.
+query_family_swissprot_prefix="" # Optional absolute prefix for a matched Swiss-Prot MMseqs2 database and .meta.tsv.gz.
 max_num_gene_blast_hit_retrieval=5000 # Maximum number of genes to retrieve.
 retain_query_in_maxalign=1 # Keep query sequences during MaxAlign filtering in query2family mode so seed genes are not removed as alignment outliers.
 
@@ -217,6 +229,7 @@ radte_gamma_categories="${radte_gamma_categories:-4}" # Number of site-rate gamm
 radte_inference="${radte_inference:-auto}" # auto|marginal|joint-map.
 radte_likelihood="${radte_likelihood:-auto}" # auto|exact|quadratic.
 radte_uncertainty="${radte_uncertainty:-profile}" # profile|laplace|bootstrap|none; conditional on fixed species ages.
+radte_bootstrap_workers=1 # Bootstrap only; positive integer or auto to use the task CPU allocation.
 radte_interval_level="${radte_interval_level:-0.95}" # Nominal conditional interval level; broad coverage is not established.
 radte_rate_sd="${radte_rate_sd:-}" # Empty estimates relaxed-clock SD; 0 selects a strict clock.
 radte_maxiter="${radte_maxiter:-1000}" # Maximum optimizer iterations.
@@ -247,6 +260,7 @@ rsc_species_evolution_model="brownian" # Evolutionary covariance model for speci
 rsc_species_evolution_parameter="auto" # auto or a fixed numeric shape parameter.
 rsc_inference="wald" # wald|parametric-bootstrap (continuous expression responses).
 rsc_bootstrap_replicates=1000 # Simulations used only for parametric-bootstrap inference.
+rsc_bootstrap_workers=1 # Bootstrap only; positive integer or auto to use the task CPU allocation.
 rsc_seed=1 # Reproducible NWKIT simulation seed.
 rsc_confidence_level="0.95" # Two-sided confidence interval level.
 rsc_reml="yes" # yes|no; REML for Gaussian variance components.
@@ -294,6 +308,7 @@ native_ou_max_shifts="auto" # Tree- and budget-aware cap; integer overrides rema
 native_ou_calibration_replicates=199 # Complete searches per test when criterion=bootstrap.
 native_ou_calibration_level="0.05" # Sequential plug-in bootstrap test level.
 native_ou_bootstrap=0 # Complete selection repetitions for stability frequencies.
+native_ou_bootstrap_workers=1 # Bootstrap calibration or support; positive integer or auto.
 native_ou_seed=1 # Calibration random stream.
 native_ou_bootstrap_seed=2 # Independent stability-bootstrap random stream.
 native_ou_convergence=1 # Shared regimes and nested returns; requires auto/exhaustive/lasso.
@@ -338,11 +353,11 @@ treevis_heatmap_transform="no" # "no", "log2", "log10p1", "log2p1"; transform ap
 treevis_pie_chart_value_transformation="identity" # identity|delog2|delog2p1|delog10|delog10p1; transform expression-like values before pie-chart rendering.
 treevis_max_intergenic_dist=100000 # Maximum distance between genes in bp.
 treevis_synteny=1 # Generate and display local synteny evidence around orthogroup genes when genome/GFF inputs are available.
-treevis_sequence_similarity=1 # Display pairwise amino-acid identity from the analysis alignment when available.
+treevis_sequence_similarity=0 # Display pairwise amino-acid identity from the analysis alignment when available.
 treevis_sequence_similarity_width_mm=15 # Physical width of the sequence identity triangle.
 treevis_cis_similarity=1 # Display motif-set similarity when FIMO and promoter FASTA are available.
 treevis_cis_similarity_width_mm=15 # Physical width of the promoter cis-element triangle.
-treevis_synteny_similarity=1 # Display pairwise synteny similarity when neighborhood input is available.
+treevis_synteny_similarity=0 # Display pairwise synteny similarity when neighborhood input is available.
 treevis_synteny_similarity_width_mm=15 # Physical width of the triangular similarity column.
 synteny_search_window=20 # Number of neighboring genes on each side included in the similarity search.
 synteny_nonlocal_gene_policy="error" # error|missing: protein-mode coordinates for explicitly trans-spliced nonlocal genes.
@@ -373,6 +388,22 @@ gg_apply_registered_env_overrides "${gg_entrypoint_name}" "delete_tmp_dir" "dele
 forward_config_vars_to_container_env "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir"
 if ! gg_entrypoint_prepare_container_runtime 1; then
   exit 1
+fi
+if [[ -n "${gene_evolution_plot_producer_support:-}" ]]; then
+  if [[ "${gene_evolution_plot_only}" != 1 || "${gene_evolution_plot_frozen_summary}" != 1 ||
+        "${gene_evolution_plot_producer_support}" != /*/support ]]; then
+    echo "Historical producer support requires a full absolute support directory in frozen-summary plotting mode." >&2
+    exit 3
+  fi
+  gg_plot_producer_workflow=$(gg_resolve_physical_path "${gene_evolution_plot_producer_support%/support}") || exit 3
+  if [[ ! -d "${gg_plot_producer_workflow}/support" || "${gg_plot_producer_workflow}" == *[:,$'\n']* ]]; then
+    echo "Invalid historical producer workflow directory." >&2
+    exit 3
+  fi
+  gg_add_container_bind_mount "${gg_plot_producer_workflow}:/gg_historical_producer:ro"
+  gene_evolution_plot_producer_support=/gg_historical_producer/support
+  gg_export_var_to_container_env_if_set gene_evolution_plot_producer_support
+  unset gg_plot_producer_workflow
 fi
 gg_entrypoint_activate_container_runtime
 

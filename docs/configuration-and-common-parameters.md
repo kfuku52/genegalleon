@@ -135,7 +135,7 @@ changing outputs.
 
 The earlier `species_tree_busco_copy_policy=best-score` option remains available
 with its HMM score, aligned length and gene-ID ranking and its original
-`species_tree/busco_representative_selection.tsv` schema. Use only one opt-in
+`species_tree/busco_representative_selection.tsv.gz` schema. Use only one opt-in
 policy at a time; enabling both stops before changing outputs. The
 `species_tree_busco_duplicate_policy=best_score` option adds the sequence-quality
 ranking and selection reasons described below.
@@ -160,7 +160,7 @@ input/output path overlaps, including hard-linked report destinations, before
 removing any managed FASTAs or truncating a report.
 
 The persistent audit is
-`output/species_tree/busco_summary_table/busco_copy_selection.tsv`.
+`output/species_tree/busco_summary_table/busco_copy_selection.tsv.gz`.
 It contains one row per candidate source gene for duplicated groups: original
 BUSCO sequence IDs/status/length, score, sequence mode and genetic code,
 sequence length (nucleotides for CDS, residues for protein), internal stops,
@@ -168,8 +168,8 @@ ambiguous fraction, selected flag, reason, selected and runner-up IDs, and
 score margin (selected minus runner-up; it can be negative when quality wins).
 Multiple transcript-coordinate hits for one source gene are collapsed using
 their highest complete-candidate score. Rows are sorted independently of input
-order. In `exclude` mode the audit has a header only, clearing earlier decisions
-when extraction is rerun with that policy. The original all-copy BUSCO summary
+order. In `exclude` mode no new selection audit is written. A successful
+rerun removes the compressed audit from the previous policy. The all-copy BUSCO summary
 and duplicate-aware genome-evolution inputs remain unchanged. Existing `exclude`
 results can be reused without a selection audit; `best_score` requires its audit
 as part of the provenance contract.
@@ -418,6 +418,45 @@ bash workflow/gg_genome_evolution_entrypoint.sh
 GG_GENE_EVOLUTION_MODE_GENE_EVOLUTION=orthogroup \
 bash workflow/gg_gene_evolution_entrypoint.sh
 ```
+
+For a domain-informed two-stage alignment in `query2family`, set
+`mafft_strategy=query_backbone` or use the entrypoint override:
+
+```bash
+GG_GENE_EVOLUTION_MAFFT_STRATEGY=query_backbone \
+GG_GENE_EVOLUTION_MAFFT_BACKBONE_SIZE=100 \
+bash workflow/gg_gene_evolution_entrypoint.sh
+```
+
+The maximum backbone size includes all query sequences present in the family.
+GeneGalleon ranks candidates by available Swiss-Prot family evidence and how
+much of the query's RPS-BLAST domain profile they cover in the same order.
+It prefers one representative per species before taking additional copies.
+CDSKIT handles the two-stage alignment. It reuses the saved family RPS-BLAST
+results and searches for any external query that needs its own domain
+annotation. If no query domains are detected, family evidence and species
+still guide selection. Complete saved annotations allow alignment without
+opening the Pfam database. When a search manifest is available, CDSKIT
+checks that any additional queries use its recorded database.
+The default `mafft_strategy=standard` uses a single MAFFT alignment.
+
+MAFFT adds every remaining candidate to the backbone. Insertion columns
+retain original protein residues and allow the existing CDS back-alignment
+and domain-coordinate projection to consume the result. ClipKIT and any
+other configured filters run afterwards. The selection and column mapping
+are saved under `mafft_backbone/`. Use `artifact_stale_policy=rebuild` to
+change the strategy for an existing tracked alignment or regenerate a
+tracked backbone produced before the switch to CDSKIT.
+
+Gene-family protein and codon alignments use ClipKIT `gappy` with
+`clipkit_gaps=0.90` by default. Sites with at least 90% missing data are
+removed. Set `GG_GENE_EVOLUTION_CLIPKIT_GAPS` to change the fixed cutoff or
+`GG_GENE_EVOLUTION_CLIPKIT_MODE=smart-gap` to estimate the cutoff from the
+alignment. The fixed cutoff applies only in `gappy` mode. The ClipKIT
+manifest records the mode and any fixed cutoff used. To replace a tracked
+alignment produced with different settings, use `artifact_stale_policy=rebuild`.
+For an alignment without provenance, use `artifact_legacy_policy=rebuild`
+to apply the fixed cutoff.
 
 Gene-tree inference and concatenated protein/DNA species-tree inference use
 IQ-TREE's maximum-likelihood `.treefile`, including its UFBoot branch supports
@@ -834,7 +873,10 @@ It contains manifests, candidate source rows, raw `csubst sites` outputs,
 focused tree/site plots and combined reports. Shared candidate analyses are
 cached once across thresholds; source summaries, selection parameters and
 required input signatures govern archive reuse. Missing report inputs are
-recorded as skipped candidates. With a lineage bound enabled, ZIPs and run
+recorded as skipped candidates. Candidate and per-trait site ZIPs receive a
+full CRC check when created. Reuse reads ZIP metadata and, for candidate
+reports, the manifests. To check every stored file after archival or transfer,
+run `python -m zipfile -t ARCHIVE.zip`. With a lineage bound enabled, ZIPs and run
 manifests also carry `_min_lineage_support_<S>` in their names. Both bounds are
 recorded in package metadata, candidate TSVs/manifests and PDF annotations;
 archive reuse verifies them even when the surviving candidates are identical.
@@ -851,11 +893,15 @@ permutations.
 
 Per-family outputs are written under `csubst_scan/`, `csubst_scan_units/`,
 `csubst_scan_foreground_branch/`, `csubst_scan_plot/` and `csubst_scan_log/`.
-`csubst_scan_audit/<family>_csubst_scan_audit.zip` preserves the complete scan
-output, JSON inference definitions/disabled-calibration record and copies of
-its input alignment, topology and foreground table. It is verified and
-atomically published before scratch cleanup, including for empty scans.
-Source execution paths may need relocation when reproducing a saved run.
+`csubst_scan_audit/<family>_csubst_scan_audit.zip` preserves scan diagnostics,
+the inference and calibration JSON, and exact input alignment, topology and
+foreground bytes. Its `external_members.json` records checksums of the two
+published scan tables. The audit and tables are staged together before scratch
+cleanup, including for empty scans. To export a self-contained archive with
+both tables, use `diagnostic_archive.py materialize --source AUDIT.zip
+--logical-root FAMILY_OUTPUT_ROOT --destination COMPLETE.zip`. The command
+reads both ordinary files and the logical gene-family ZIP store and validates
+the table checksums. It also reads historical self-contained scan archives.
 
 Current score/analytical-P/analytical-q/testability/inference marker columns are
 required; optional columns are unioned by header name. Unsupported legacy scan

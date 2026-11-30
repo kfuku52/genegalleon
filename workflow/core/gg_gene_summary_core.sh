@@ -49,6 +49,7 @@ csubst_scan_candidate_sites_pdb=$(echo "${csubst_scan_candidate_sites_pdb:-none}
 presence_absence_include_incomplete="${presence_absence_include_incomplete:-0}"
 presence_absence_heatmap_value=$(echo "${presence_absence_heatmap_value:-presence}" | tr '[:upper:]' '[:lower:]')
 presence_absence_evidence_layout=$(echo "${presence_absence_evidence_layout:-band}" | tr '[:upper:]' '[:lower:]')
+presence_absence_glyph_height="${presence_absence_glyph_height:-fill}"
 presence_absence_ortholog_basis=$(echo "${presence_absence_ortholog_basis:-reference_species}" | tr '[:upper:]' '[:lower:]')
 presence_absence_dup_conf_score_threshold="${presence_absence_dup_conf_score_threshold:-0}"
 presence_absence_species_tree="${presence_absence_species_tree:-auto}"
@@ -61,18 +62,27 @@ presence_absence_family_ids="${presence_absence_family_ids:-}"
 presence_absence_family_file="${presence_absence_family_file:-}"
 presence_absence_family_manifest="${presence_absence_family_manifest:-}"
 presence_absence_query_metadata="${presence_absence_query_metadata:-}"
+presence_absence_mark_terminal_losses="${presence_absence_mark_terminal_losses:-1}"
+presence_absence_loss_table="${presence_absence_loss_table:-}"
 presence_absence_query_selection="${presence_absence_query_selection:-all}"
 presence_absence_target_species="${presence_absence_target_species:-}"
 presence_absence_selection_species="${presence_absence_selection_species:-}"
 presence_absence_query_label="${presence_absence_query_label:-id}"
 presence_absence_label_map="${presence_absence_label_map:-}"
+presence_absence_taxonomy="${presence_absence_taxonomy:-off}"
+presence_absence_taxonomy_groups="${presence_absence_taxonomy_groups:-}"
+presence_absence_taxonomy_ranks="${presence_absence_taxonomy_ranks:-auto}"
 presence_absence_focus_species="${presence_absence_focus_species:-}"
 presence_absence_legend_columns="${presence_absence_legend_columns:-auto}"
 # Preserve caller-relative paths before core helpers change directories.
-for presence_input in presence_absence_family_manifest presence_absence_query_metadata presence_absence_label_map; do
+for presence_input in presence_absence_family_manifest presence_absence_query_metadata presence_absence_label_map presence_absence_loss_table; do
   case "${!presence_input}" in ""|/*) ;; *) printf -v "${presence_input}" '%s/%s' "${PWD}" "${!presence_input}" ;; esac
 done
 unset presence_input
+case "${presence_absence_taxonomy}" in
+  off|auto|/*) ;;
+  *) presence_absence_taxonomy="${PWD}/${presence_absence_taxonomy}" ;;
+esac
 if [[ -n "${presence_absence_family_manifest}" && "${presence_absence_ortholog_basis}" != "query_gene" ]]; then
   echo 'presence_absence_family_manifest requires presence_absence_ortholog_basis=query_gene' >&2
   exit 1
@@ -80,6 +90,22 @@ fi
 case "${presence_absence_query_selection}" in all|closest) ;; *) echo 'Invalid presence_absence_query_selection (all|closest)' >&2; exit 1 ;; esac
 case "${presence_absence_query_label}" in id|label) ;; *) echo 'Invalid presence_absence_query_label (id|label)' >&2; exit 1 ;; esac
 case "${presence_absence_legend_columns}" in auto|1|2|3) ;; *) echo 'Invalid presence_absence_legend_columns (auto|1|2|3)' >&2; exit 1 ;; esac
+case "${presence_absence_glyph_height}" in compact|fill) ;; *) echo 'Invalid presence_absence_glyph_height (compact|fill)' >&2; exit 1 ;; esac
+case "${presence_absence_mark_terminal_losses}" in
+  0) presence_absence_loss_table="" ;;
+  1) ;;
+  *) echo 'Invalid presence_absence_mark_terminal_losses (0|1)' >&2; exit 1 ;;
+esac
+if [[ -n "${presence_absence_loss_table}" ]]; then
+  if [[ "${presence_absence_ortholog_basis}" == "reference_species" || ! -f "${presence_absence_loss_table}" || ! -r "${presence_absence_loss_table}" ]]; then
+    echo 'presence_absence_loss_table requires a readable TSV and query_gene/both ortholog basis' >&2
+    exit 1
+  fi
+  if [[ "${gene_family_source}" != "query2family" && -z "${presence_absence_family_manifest}" ]]; then
+    echo 'presence_absence_loss_table requires query2family or a saved-family manifest' >&2
+    exit 1
+  fi
+fi
 if [[ "${presence_absence_query_selection}" == "closest" && ( -z "${presence_absence_target_species}" || "${presence_absence_ortholog_basis}" == "reference_species" ) ]]; then
   echo 'closest requires presence_absence_target_species and query_gene/both ortholog basis' >&2
   exit 1
@@ -250,9 +276,51 @@ if [[ "${csubst_site_output_dir}" == "auto" ]]; then
   csubst_site_output_dir="${default_dir_convergent_sites}"
 fi
 
-mkdir -p "${summary_output_dir}"
-
 file_gene_family_db="${dir_gene_family}/gg_orthogroup.db"
+orthogroup_summary_selection="${orthogroup_summary_selection:-}"
+orthogroup_summary_attempt="${orthogroup_summary_attempt:-}"
+orthogroup_summary_producer_inputs="${orthogroup_summary_producer_inputs:-}"
+if [[ -n "${orthogroup_summary_attempt}${orthogroup_summary_producer_inputs}" && -z "${orthogroup_summary_selection}" ]]; then
+  echo "A summary attempt or producer archive requires an explicit orthogroup selection." >&2
+  exit 3
+fi
+if [[ -n "${orthogroup_summary_attempt}" && ! "${orthogroup_summary_attempt}" =~ ^[0-9a-f]{32}$ ]]; then
+  echo "orthogroup_summary_attempt must be 32 lowercase hexadecimal digits." >&2
+  exit 3
+fi
+if [[ -n "${orthogroup_summary_producer_inputs}" && ( "${orthogroup_summary_producer_inputs}" != /* ||
+      ! -d "${orthogroup_summary_producer_inputs}" || -L "${orthogroup_summary_producer_inputs}" ) ]]; then
+  echo "The summary producer archive must be an absolute regular directory." >&2
+  exit 3
+fi
+if [[ -n "${orthogroup_summary_selection}" ]]; then
+  if [[ "${gene_family_source}" != orthogroup || "${run_gene_family_database_build}" != 1 ||
+        "${run_family_completion_summary}" != 0 || "${run_presence_absence_summary}" != 0 ||
+        "${run_species_taxonomy}" != 0 || "${run_gene_annotation_database}" != 0 ||
+        "${run_reconciliation_summary}" != 0 || "${run_csubst_scan_aa_change_summary}" != 0 ||
+        "${run_csubst_scan_candidate_sites}" != 0 || "${run_csubst_site_convergence_summary}" != 0 ||
+        "${run_hgt_trait_focus}" != 0 || ! -f "${orthogroup_summary_selection}" ||
+        -L "${orthogroup_summary_selection}" ]]; then
+    echo "An orthogroup selection requires a regular list and the orthogroup database/HGT-only stages." >&2
+    exit 3
+  fi
+  scope_hash=$(sha256sum < "${orthogroup_summary_selection}") || exit $?
+  scoped_parent="${gg_workspace_output_dir}/gene_summary/scoped_orthogroups"
+  scoped_selection_dir="${scoped_parent}/${scope_hash%% *}"
+  summary_output_dir="${scoped_selection_dir}"
+  if [[ -n "${orthogroup_summary_attempt}" ]]; then
+    summary_output_dir="${scoped_selection_dir}/attempt-${orthogroup_summary_attempt}"
+  fi
+  hgt_summary_output_dir="${summary_output_dir}/hgt"
+  file_gene_family_db="${summary_output_dir}/gg_orthogroup.db"
+  for scoped_path in "${scoped_parent%/*}" "${scoped_parent}" "${scoped_selection_dir}" "${summary_output_dir}" "${hgt_summary_output_dir}"; do
+    if [[ -L "${scoped_path}" ]]; then
+      echo "Scoped summary output cannot use a symbolic link: ${scoped_path}" >&2
+      exit 3
+    fi
+  done
+fi
+mkdir -p "${summary_output_dir}"
 resolve_orthogroup_genecount_selected() {
   local catalog
   catalog=$(gg_orthogroup_catalog_path) || return $?
@@ -502,6 +570,7 @@ run_family_completion_summary_for_source() {
       --dir_query2family "${dir_gene_family}" \
       --dir_query_gene "${dir_query_gene}" \
       --ncpu "${GG_TASK_CPUS:-1}" \
+      --out_search_settings "${summary_output_dir}/query2family_search_settings.tsv" \
       --out "${summary_output_dir}/query2family_summary.tsv"
   else
     echo "Generating orthogroup completion summary."
@@ -586,6 +655,21 @@ run_presence_absence_summary_for_source() {
     --focus_species="${presence_absence_focus_species}"
     --legend_columns="${presence_absence_legend_columns}"
   )
+  if [[ "${presence_absence_taxonomy}" != off ]]; then
+    local taxonomy_lineage="${presence_absence_taxonomy}"
+    if [[ "${taxonomy_lineage}" == auto ]]; then
+      taxonomy_lineage="${gg_workspace_output_dir}/species_taxonomy/species_lineage.tsv"
+    fi
+    if [[ ! -f "${taxonomy_lineage}" || ! -r "${taxonomy_lineage}" ]]; then
+      echo "Cannot read presence/absence taxonomy lineage: ${taxonomy_lineage}. Enable run_species_taxonomy=1 or set presence_absence_taxonomy to a readable lineage TSV." >&2
+      return 1
+    fi
+    plot_common_args+=(
+      --taxonomy_lineage="${taxonomy_lineage}"
+      --taxonomy_groups="${presence_absence_taxonomy_groups}"
+      --taxonomy_ranks="${presence_absence_taxonomy_ranks}"
+    )
+  fi
   if [[ -n "${file_species_tree_ci}" ]]; then plot_common_args+=(--species_tree_ci="${file_species_tree_ci}"); fi
   if [[ -n "${file_species_tree_support}" ]]; then plot_common_args+=(--support_tree="${file_species_tree_support}"); fi
   if [[ -n "${file_busco_table}" ]]; then plot_common_args+=(--busco_table="${file_busco_table}"); fi
@@ -683,11 +767,13 @@ run_presence_absence_summary_for_source() {
       local file_reference_dup_conf="${summary_output_dir}/query2family_reference_gene_orthologs.dup_conf.tsv"
       local file_reference_pdf="${summary_output_dir}/query2family_reference_gene_orthologs.pdf"
       local file_reference_svg="${summary_output_dir}/query2family_reference_gene_orthologs.svg"
+      local file_reference_losses=""
 
       if [[ ${#ortholog_jobs[@]} -gt 0 ]]; then ortholog_jobs+=(--next-job); fi
       ortholog_jobs+=(
         --basis reference_species
         --dir_gene_family "${dir_gene_family}"
+        --species_mapping_tree "${file_species_mapping_tree}"
         --dir_query_gene "${dir_query_gene}"
         --family_file "${file_selection}"
         --reference_species "${reference_species_resolved}"
@@ -699,6 +785,10 @@ run_presence_absence_summary_for_source() {
         --out_synteny "${file_reference_synteny}"
         --out_ufboot "${file_reference_ufboot}"
       )
+      if [[ "${presence_absence_mark_terminal_losses}" == 1 ]]; then
+        file_reference_losses="${summary_output_dir}/query2family_reference_gene_orthologs.terminal_losses.tsv"
+        ortholog_jobs+=(--species_tree "${file_species_tree}" --out_terminal_losses "${file_reference_losses}")
+      fi
 
       render_reference=1
 
@@ -715,6 +805,7 @@ run_presence_absence_summary_for_source() {
       local file_query_pdf="${summary_output_dir}/query2family_query_gene_orthologs.pdf"
       local file_query_svg="${summary_output_dir}/query2family_query_gene_orthologs.svg"
       local file_query_long="${summary_output_dir}/query2family_query_gene_orthologs.long.tsv"
+      local file_query_losses="${presence_absence_loss_table}"
       local query_input_args=(
         --family_manifest "${presence_absence_family_manifest}"
         --query_metadata "${presence_absence_query_metadata}"
@@ -734,6 +825,7 @@ run_presence_absence_summary_for_source() {
       ortholog_jobs+=(
         --basis query_gene
         --dir_gene_family "${dir_gene_family}"
+        --species_mapping_tree "${file_species_mapping_tree}"
         --dir_query_gene "${dir_query_gene:-}"
         --family_file "${file_selection}"
         --out_columns "${file_query_columns}"
@@ -744,12 +836,20 @@ run_presence_absence_summary_for_source() {
         --out_query_map "${file_query_map}"
         "${query_input_args[@]}"
       )
+      if [[ "${presence_absence_mark_terminal_losses}" == 1 && -z "${file_query_losses}" ]]; then
+        file_query_losses="${summary_output_dir}/query2family_query_gene_orthologs.terminal_losses.tsv"
+        ortholog_jobs+=(--out_terminal_losses "${file_query_losses}")
+      fi
 
       render_query=1
 
     fi
     if [[ ${#ortholog_jobs[@]} -gt 0 ]]; then
       python "${gg_support_dir}/query_gene_orthologs.py" --batch "${ortholog_jobs[@]}"
+      local file_labelled_mapping_tree="${summary_output_dir}/query2family_species_mapping.nwk"
+      python "${gg_support_dir}/presence_absence_mapping.py" \
+        "${file_species_mapping_tree}" "${file_labelled_mapping_tree}"
+      file_species_mapping_tree="${file_labelled_mapping_tree}"
     fi
     if [[ ${render_reference} -eq 1 ]]; then
       if [[ $(wc -l < "${file_reference_columns}") -gt 1 && $(wc -l < "${file_reference_glyphs}") -gt 1 ]]; then
@@ -767,6 +867,8 @@ run_presence_absence_summary_for_source() {
           --reference_species="${reference_species_resolved}"
           --dup_conf_score_threshold="${presence_absence_dup_conf_score_threshold}"
           --evidence_layout="${presence_absence_evidence_layout}"
+          --glyph_height="${presence_absence_glyph_height}"
+          --loss_table="${file_reference_losses}"
           --value=presence
           --out_pdf="${file_reference_pdf}"
           --out_svg="${file_reference_svg}"
@@ -793,6 +895,8 @@ run_presence_absence_summary_for_source() {
           --species_mapping_tree="${file_species_mapping_tree}"
           --ortholog_basis=query_gene
           --evidence_layout="${presence_absence_evidence_layout}"
+          --glyph_height="${presence_absence_glyph_height}"
+          --loss_table="${file_query_losses}"
           --value=presence
           --out_pdf="${file_query_pdf}"
           --out_svg="${file_query_svg}"
@@ -801,6 +905,10 @@ run_presence_absence_summary_for_source() {
         presence_plot_jobs+=("${query_gene_plot_args[@]}")
         presence_plot_count=$((presence_plot_count + 1))
       else
+        if [[ -n "${presence_absence_loss_table}" ]]; then
+          echo 'presence_absence_loss_table requires mapped query-gene ortholog columns and glyphs' >&2
+          return 1
+        fi
         echo "Skipping query-gene ortholog plot because no mapped query-anchor glyphs were found."
       fi
     fi
@@ -843,6 +951,14 @@ run_gene_family_database_for_source() {
       --parameter "family_scope=selected_orthogroups_v1"
     )
   fi
+  if [[ -n "${orthogroup_summary_selection}" ]]; then
+    database_provenance_args+=(--orthogroup-store-selection "${orthogroup_summary_selection}"
+      --parameter "orthogroup_selection_sha256=${scope_hash%% *}")
+    local producer_archive="${orthogroup_summary_producer_inputs:-${gg_workspace_output_dir}/.gg_producer_inputs}"
+    if [[ -e "${producer_archive}" || -L "${producer_archive}" ]]; then
+      database_provenance_args+=(--input "producer_input_archive=${producer_archive}")
+    fi
+  fi
   gg_artifact_prepare_stage database_needs_update run_gene_family_database_build "${database_provenance_args[@]}" || return $?
   if [[ ${run_gene_family_database_build} -ne 1 ]]; then
     echo "Skipping database prep because run_gene_family_database_build=0."
@@ -857,10 +973,14 @@ run_gene_family_database_for_source() {
     --logical-root "${dir_gene_family}"
     --workspace-root "${gg_workspace_dir}"
     --output-tsv "${provenance_report}"
+    --report-detail exceptions
     --mode "${gene_family_source}"
     --workers "${GG_TASK_CPUS:-1}"
     --check-csubst-branches
   )
+  if [[ -n "${orthogroup_summary_selection}" ]]; then
+    provenance_audit_args+=(--archive-verification "${orthogroup_summary_archive_verification:-tracked}")
+  fi
   if [[ "${gene_family_source}" == "query2family" ]]; then
     provenance_audit_args+=(--query-dir "${dir_query_gene}")
   fi
@@ -1050,6 +1170,7 @@ run_hgt_summary_for_source() {
   hgt_gene_family_dir="${dir_gene_family}" \
   hgt_gene_family_mode="${gene_family_source}" \
   hgt_db_path="${file_gene_family_db}" \
+  hgt_orthogroup_store_selection="${orthogroup_summary_selection}" \
   hgt_output_dir="${hgt_summary_output_dir}" \
   run_hgt_eval="${run_hgt_candidate_summary}" \
   run_hgt_plot="${run_hgt_summary_plots}" \

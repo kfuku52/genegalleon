@@ -1,9 +1,12 @@
 """Lossless compact publications, selective integrity, and legacy interoperability."""
 import copy
+import errno
 import gzip
 import hashlib
 import json
 import sqlite3
+import zipfile
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -14,7 +17,7 @@ from workflow.support import rescue_model_store as store
 def receipt(directory):
     files = {p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in directory.rglob("*") if p.is_file() and p.name != "receipt.json"}
-    (directory / "receipt.json").write_text(json.dumps({"key": {"species": "test"}, "files": files}))
+    (directory / "receipt.json").write_text(json.dumps({"key": {"species": "test"}, "files": files}, sort_keys=True))
 
 
 def model(i=0, status="proposal"):
@@ -31,21 +34,48 @@ def model(i=0, status="proposal"):
             "unknown": {"null": None, "empty": [], "unicode": "β植物", "number": -0.0}}
 
 
-def published(tmp_path, records, *, partial=None, revisions=None, codec="gzip"):
+def published(tmp_path, records, *, partial=None, revisions=None, codec="gzip", archive_shards=False):
     directory = tmp_path / "worker"
     manifest = store.write_model_store(directory, iter(records), partial_models=partial,
-                                       revisions=revisions, shard_bytes=900, codec=codec)
+                                       revisions=revisions, shard_bytes=900, codec=codec, archive_shards=archive_shards)
     receipt(directory)
     return directory, manifest
 
 
+@pytest.mark.parametrize("token", [b"NaN", b"-Infinity", b"1e999", b'"\\ud800"', b'{"\\udfff":0}'])
+def test_model_envelope_rejects_invalid_nested_values(token):
+    with pytest.raises(ValueError):
+        store._decode_line(b'{"context":{"nested":[' + token + b']}}\n')
+
+
+def test_model_envelope_preserves_unicode_and_float_values():
+    text = '{"context":{"literal":"植物","escaped":"\\ud83c\\udf31","x":-2.5e-10}}'
+    for encoding in ("utf-8", "utf-16"):
+        assert store._decode_line(text.encode(encoding)) == json.loads(text)
+
+
+@pytest.mark.parametrize("codec", ["gzip", "zstd"])
+def test_externally_verified_shards_skip_only_the_second_digest(tmp_path, monkeypatch, codec):
+    if codec == "zstd":
+        pytest.importorskip("zstandard")
+    path = tmp_path / "shard"
+    path.write_bytes(store._compress(b'{"context":{}}\n', codec, 1))
+    with pytest.raises(ValueError, match="checksum changed"):
+        list(store._lines(path, codec, "0" * 64))
+    def redundant_digest(*args):
+        pytest.fail("unexpected second shard hash")
+    monkeypatch.setattr(store, "_HashReader", redundant_digest)
+    assert list(store._lines(path, codec)) == [{"context": {}}]
+
+
+@pytest.mark.parametrize("archive_shards", [False, True])
 @pytest.mark.parametrize("codec", ["gzip", "auto", "zstd"])
-def test_exact_all_records_fields_order_and_raw_binding(tmp_path, codec):
+def test_exact_all_records_fields_order_and_raw_binding(tmp_path, codec, archive_shards):
     if codec == "zstd":
         pytest.importorskip("zstandard")
     original = [model(0, "accepted"), model(1, "accepted_alternative_path"), model(2), model(3)]
     revisions = [{**model(2), "support": [model(0)["evidence"], model(3)["evidence"]]}]
-    directory, manifest = published(tmp_path, original, revisions=revisions, codec=codec)
+    directory, manifest = published(tmp_path, original, revisions=revisions, codec=codec, archive_shards=archive_shards)
     restored = list(store.iter_models(directory))
     assert restored == original
     assert json.dumps(restored, ensure_ascii=False) == json.dumps(original, ensure_ascii=False)
@@ -58,6 +88,84 @@ def test_exact_all_records_fields_order_and_raw_binding(tmp_path, codec):
     assert list(store.iter_models(directory / "model_store")) == original
 
 
+def even_candidate(context):
+    return int(context["query"].removeprefix("query")) % 2 == 0
+
+
+@pytest.mark.parametrize("archive_shards", [False, True])
+@pytest.mark.parametrize("reader", ["raw_cache", "selective", "parallel_selective", "revision"])
+@pytest.mark.parametrize("fault", [None, "full", "corrupt", "source_replaced"])
+def test_replay_body_database_uses_verified_scratch(tmp_path, monkeypatch, reader, fault, archive_shards):
+    from workflow.support.input_generation_array_state import FreshDigestBatch
+
+    records = [model(i) for i in range(8)]
+    directory, _ = published(tmp_path, records, revisions=records if reader == "revision" else None,
+                             archive_shards=archive_shards)
+    filename = "revision.sqlite" if reader == "revision" else "bodies.sqlite"
+    original = directory / "model_store" / filename
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    real_stat, real_copy, real_open = store._stat, store.shutil.copyfile, store._readonly
+    opened = []
+
+    def separate_device(path):
+        stats = real_stat(path)
+        return (-1, *stats[1:]) if path == original else stats
+
+    def copy_body(source, destination):
+        if fault == "full":
+            destination.write_bytes(b"partial")
+            raise OSError(errno.ENOSPC, "No space")
+        real_copy(source, destination)
+        if fault == "corrupt":
+            destination.write_bytes(b"corrupt")
+        elif fault == "source_replaced":
+            replacement = original.with_name("replacement.sqlite")
+            real_copy(source, replacement)
+            replacement.replace(original)
+
+    def traced(path):
+        opened.append(path)
+        if fault == "full":
+            assert not any(scratch.glob("gg-model-bodies-*"))
+        return real_open(path)
+
+    monkeypatch.setattr(store, "_stat", separate_device)
+    monkeypatch.setattr(store.tempfile, "gettempdir", lambda: str(scratch))
+    monkeypatch.setattr(store.shutil, "copyfile", copy_body)
+    monkeypatch.setattr(store, "_readonly", traced)
+    if reader == "raw_cache":
+        rows = store.iter_models(directory, verification=FreshDigestBatch())
+        expected = records
+    elif reader == "revision":
+        rows = store.iter_revision_models(directory, frozen_key=store.frozen_model_store_key(directory, kind="revision"))
+        expected = records
+    else:
+        workers = 2 if reader == "parallel_selective" else 1
+        rows = store.iter_model_items(directory, context_filter=even_candidate, scan_workers=workers)
+        expected = [(i, records[i]) for i in range(0, len(records), 2)]
+    if fault in {"corrupt", "source_replaced"}:
+        with pytest.raises(ValueError, match="changed during scratch copy"):
+            list(rows)
+        assert not opened
+    else:
+        assert list(rows) == expected
+        assert len(opened) == 1
+        assert opened[0] == original if fault == "full" else scratch in opened[0].parents
+    assert not any(scratch.iterdir())
+
+
+def test_revision_overlay_checks_source_if_scratch_is_on_same_device(tmp_path, monkeypatch):
+    records = [model(0)]
+    directory, _ = published(tmp_path, records, revisions=records)
+    key = store.frozen_model_store_key(directory, kind="revision")
+    original = directory / "model_store/revision.sqlite"
+    monkeypatch.setattr(store.tempfile, "gettempdir", lambda: str(tmp_path))
+    original.write_bytes(original.read_bytes() + b"corrupt")
+    with pytest.raises(ValueError, match="checksum changed: revision.sqlite"):
+        list(store.iter_revision_models(directory, frozen_key=key))
+
+
 def test_mutating_restored_candidate_does_not_change_other_candidates(tmp_path):
     directory, _ = published(tmp_path, [model(0), model(1)])
     iterator = store.iter_models(directory)
@@ -68,6 +176,112 @@ def test_mutating_restored_candidate_does_not_change_other_candidates(tmp_path):
     second = next(iterator)
     assert second == model(1)
     assert list(iterator) == []
+
+
+def test_parallel_model_store_hashes_preserve_manifest_and_verify_copies(tmp_path, monkeypatch):
+    records = [model(i, "accepted" if i % 2 else "proposal") for i in range(16)]
+    source, manifest = published(tmp_path, records, archive_shards=True)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    @contextmanager
+    def separate_scratch(_):
+        yield scratch
+
+    monkeypatch.setattr(store, "scratch_build_directory", separate_scratch)
+    destination = tmp_path / "parallel"
+    result = store.write_model_store(destination, records, shard_bytes=900, codec="gzip", publication_workers=4)
+    assert result == manifest
+    assert (destination / "model_store/manifest.json").read_bytes() == (source / "model_store/manifest.json").read_bytes()
+
+    real_copy = store.shutil.copyfile
+
+    def corrupt_copy(origin, target):
+        real_copy(origin, target)
+        if target.name == "bodies.sqlite":
+            target.write_bytes(b"corrupt")
+
+    for path in scratch.iterdir():
+        path.unlink()
+    monkeypatch.setattr(store.shutil, "copyfile", corrupt_copy)
+    failed = tmp_path / "corrupt"
+    with pytest.raises(OSError, match="Copied model-store member differs: bodies.sqlite"):
+        store.write_model_store(failed, records, shard_bytes=900, codec="gzip", publication_workers=4)
+    assert not (failed / "model_store").exists()
+
+    def fail_sync(path):
+        if path.name == "manifest.json":
+            raise OSError("failed to sync manifest")
+
+    for path in scratch.iterdir():
+        path.unlink()
+    monkeypatch.setattr(store.shutil, "copyfile", real_copy)
+    monkeypatch.setattr(store, "_sync_file", fail_sync)
+    failed = tmp_path / "unsynced"
+    with pytest.raises(OSError, match="failed to sync manifest"):
+        store.write_model_store(failed, records, shard_bytes=900, codec="gzip", publication_workers=4)
+    assert not (failed / "model_store").exists()
+
+
+@pytest.mark.parametrize('codec', ['gzip', 'zstd'])
+def test_stored_body_with_matching_prefix_is_rejected(tmp_path, codec):
+    if codec == 'zstd':
+        pytest.importorskip('zstandard')
+    body = b'expected body'
+    sha = hashlib.sha256(body).hexdigest()
+    with closing(store._database(tmp_path / 'bodies.sqlite')) as database:
+        database.execute('INSERT INTO bodies VALUES (?,?)', (sha, store._compress(body + b'extra', codec, 1)))
+        with pytest.raises(ValueError, match='Model-store body hash collision'):
+            store._insert_body(database, body, 1, codec, packed_sha=sha)
+
+
+@pytest.mark.parametrize('frames', ['sized', 'unsized', 'concatenated'])
+def test_zstd_model_store_frame_fast_path_preserves_streamed_bytes_and_bound(monkeypatch, frames):
+    zstd = pytest.importorskip('zstandard')
+    data = b'bounded record'
+    first = zstd.ZstdCompressor(write_content_size=frames != 'unsized').compress(data)
+    encoded = first + zstd.ZstdCompressor().compress(b'another record') if frames == 'concatenated' else first
+    with closing(zstd.ZstdDecompressor().stream_reader(encoded)) as reader:
+        expected = reader.read(store.MAX_RECORD_BYTES + 1)
+    assert store._decompress(encoded, 'zstd') == expected
+    monkeypatch.setattr(store, 'MAX_RECORD_BYTES', len(data) - 1)
+    with pytest.raises(ValueError, match='Model-store record exceeds bounded buffer'):
+        store._decompress(encoded, 'zstd')
+
+
+def test_scratch_publication_preserves_exact_store_and_rejects_corrupt_copy(tmp_path, monkeypatch):
+    records = [model(0, 'accepted'), model(1), model(2)]
+    before, expected = published(tmp_path / 'direct', records, revisions=records, archive_shards=True)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+
+    @contextmanager
+    def scratch_directory(staging):
+        assert not any(staging.iterdir())
+        with store.tempfile.TemporaryDirectory(dir=scratch) as directory:
+            yield Path(directory)
+
+    monkeypatch.setattr(store, 'scratch_build_directory', scratch_directory)
+    after, actual = published(tmp_path / 'local', records, revisions=records, archive_shards=True)
+    assert actual == expected
+    assert (after / 'receipt.json').read_bytes() == (before / 'receipt.json').read_bytes()
+    assert list(store.iter_models(after)) == records
+    assert list(store.iter_revision_models(after)) == records
+
+    copy = store.shutil.copyfile
+
+    def corrupt_copy(source, destination):
+        assert scratch in source.parents
+        copy(source, destination)
+        with destination.open('ab') as handle:
+            handle.write(b'damage')
+
+    monkeypatch.setattr(store.shutil, 'copyfile', corrupt_copy)
+    failed = tmp_path / 'failed'
+    with pytest.raises(OSError, match='Copied model-store member differs'):
+        store.write_model_store(failed, records, codec='gzip')
+    assert not any(failed.iterdir())
+    assert not any(scratch.iterdir())
 
 
 @pytest.mark.parametrize('scope', ['models', 'accepted', 'partial', 'revision'])
@@ -274,16 +488,18 @@ def test_partial_scope_excludes_unrelated_shards_and_preserves_explicit_order(tm
     assert list(store.iter_partial_models(directory, frozen_key=key)) == [records[2], records[0], records[2]]
 
 
-def test_partial_sparse_repeated_reordered_records_keep_full_qc_and_independence(tmp_path):
+@pytest.mark.parametrize("ordinals", [(12, 2, 2, 7, 0, 12), (2, 2, 2, 7, 12, 12)])
+def test_partial_sparse_repeated_records_keep_full_qc_and_independence(tmp_path, ordinals):
     records = [model(i, "accepted_alternative_path" if i == 2 else "proposal") for i in range(13)]
     for i, record in enumerate(records):
         record["problems"] = ["missing_stop", "internal_stop"] if i % 3 == 0 else []
         record["unknown"]["lineage"] = {"source_rescue": [i, "植物🙂"]}
-    partial = [records[i] for i in (12, 2, 2, 7, 0, 12)]
+    partial = [records[i] for i in ordinals]
     directory = tmp_path / "worker"
     manifest = store.write_model_store(directory, records, partial_models=partial,
                                        shard_bytes=5500, codec="gzip")
     assert len(manifest["shards"]) > 1
+    assert manifest["partial_ordered"] == (list(ordinals) == sorted(ordinals))
     receipt(directory)
     restored = list(store.iter_partial_models(directory))
     assert json.dumps(restored, ensure_ascii=False) == json.dumps(partial, ensure_ascii=False)
@@ -338,7 +554,7 @@ def test_partial_consumes_trailing_unreferenced_bytes_and_checks_hash(tmp_path):
     records = [model(i) for i in range(3)]
     directory = tmp_path / "worker"
     manifest = store.write_model_store(directory, records, partial_models=[records[0]],
-                                       shard_bytes=1024 * 1024, codec="gzip")
+                                       shard_bytes=1024 * 1024, codec="gzip", archive_shards=False)
     receipt(directory)
     key = store.frozen_model_store_key(directory, kind="partial")
     path = directory / "model_store" / manifest["shards"][0]["path"]
@@ -641,6 +857,15 @@ def test_directory_export_source_generation_change_discards_partial_output(tmp_p
     assert not list(tmp_path.glob(".model-export-*"))
 
 
+def test_manifest_rejects_duplicate_shard_with_matching_ordinals(tmp_path):
+    directory, manifest = published(tmp_path, [model(0), model(1)])
+    manifest["shards"][1]["path"] = manifest["shards"][0]["path"]
+    (directory / "model_store/manifest.json").write_text(json.dumps(manifest))
+    receipt(directory)
+    with pytest.raises(ValueError, match="Malformed model-store shard index"):
+        store.frozen_model_store_key(directory)
+
+
 @pytest.mark.parametrize("change", ["schema", "codec", "count", "scope", "unsafe_shard"])
 def test_unknown_or_malformed_manifest_rejected_even_with_new_receipt(tmp_path, change):
     directory, manifest = published(tmp_path, [model(0)])
@@ -674,3 +899,31 @@ def test_legacy_export_cannot_overwrite_its_source(tmp_path):
     with pytest.raises(ValueError, match="consumed source"):
         store.export_legacy_models(tmp_path, tmp_path / "models.json")
     assert json.loads((tmp_path / "models.json").read_text()) == records
+
+
+def test_writer_defaults_to_a_stored_zip_and_rejects_a_changed_member(tmp_path):
+    directory = tmp_path / "worker"
+    records = [model(i, "accepted" if i == 0 else "proposal") for i in range(6)]
+    manifest = store.write_model_store(directory, records, shard_bytes=900, codec="gzip")
+    receipt(directory)
+    root = directory / "model_store"
+    archive = root / store.SHARD_ARCHIVE
+    key = store.frozen_model_store_key(directory)
+    assert key["files"]["model_store/models.zip"] == manifest["files"]["models.zip"]
+    assert not any((root / shard["path"]).exists() for shard in manifest["shards"])
+    assert list(store.iter_models(directory, frozen_key=key)) == records
+
+    # Repacking a modified gzip member gives it a valid ZIP CRC. The rescue
+    # reader still rejects it by the original member's receipted SHA-256.
+    replacement = tmp_path / "replacement.zip"
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(replacement, "x") as output:
+        for i, info in enumerate(source.infolist()):
+            assert info.compress_type == zipfile.ZIP_STORED
+            body = source.read(info)
+            output.writestr(info, body + gzip.compress(b"") if i == 0 else body)
+    replacement.replace(archive)
+    assert list(store.iter_accepted_models(directory)) == [records[0]]
+    with pytest.raises(ValueError, match="Model-store shard checksum changed"):
+        list(store.iter_models(directory, frozen_key=key))
+    with pytest.raises(ValueError, match="Model-store checksum changed"):
+        store.verify_model_store_key(directory, key)

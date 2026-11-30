@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -197,6 +198,8 @@ def test_fastq_restart_at_gzip_member_boundary_requires_complete_source(
     if checksum and recovery == "changed":
         digest = hashlib.md5(expected).hexdigest()
     namespace = _fallback_definition_namespace()  # No in-memory state survives the restart.
+    if not checksum:
+        namespace["file_md5"] = lambda path: pytest.fail(f"Unexpected MD5 scan without a provider checksum: {path}")
     namespace["download_fastq_atomically"](dest, url, digest)
     assert dest.read_bytes() == expected
     assert gzip.decompress(dest.read_bytes()) == gzip.decompress(expected)
@@ -254,16 +257,16 @@ def _run_manifest_validator(metadata_path: Path, output_dir: Path):
     )
 
 
-def _run_manifest_index_validator(metadata_path: Path, output_dir: Path):
+def _run_manifest_index_validator(metadata_path: Path, output_dir: Path, scope="all"):
     script = "\n".join(
         [
             "set -u",
             _source_core(),
-            'validate_amalgkit_getfastq_completion_manifest_index "$1/getfastq_completion.json" "$2"',
+            'validate_amalgkit_getfastq_completion_manifest_index "$1/getfastq_completion.json" "$2" no "$3"',
         ]
     )
     return subprocess.run(
-        ["bash", "-s", "--", str(output_dir), str(metadata_path)],
+        ["bash", "-s", "--", str(output_dir), str(metadata_path), scope],
         input=script,
         text=True,
         capture_output=True,
@@ -288,16 +291,16 @@ def _run_contract_recovery(output_dir: Path):
     )
 
 
-def _run_manifest_binder(metadata_path: Path, output_dir: Path):
+def _run_manifest_binder(metadata_path: Path, output_dir: Path, proof_path=""):
     script = "\n".join(
         [
             "set -u",
             _source_core(),
-            'bind_amalgkit_getfastq_completion_manifest "$1/getfastq_completion.json" "$2"',
+            'bind_amalgkit_getfastq_completion_manifest "$1/getfastq_completion.json" "$2" "$3"',
         ]
     )
     return subprocess.run(
-        ["bash", "-s", "--", str(output_dir), str(metadata_path)],
+        ["bash", "-s", "--", str(output_dir), str(metadata_path), str(proof_path)],
         input=script,
         text=True,
         capture_output=True,
@@ -888,7 +891,30 @@ def test_skip_index_validator_rejects_truncated_bound_fastq_without_full_content
     source = _shell_function_source("validate_amalgkit_getfastq_completion_manifest_index")
     assert 'path.open("rb")' not in source
     assert "gzip.open" not in source
-    assert "hashlib" not in source
+    assert 'if stats_only and hashlib.sha256(stats_path.read_bytes())' in source
+
+
+def test_merge_can_verify_bound_stats_after_fastq_retirement(monkeypatch, tmp_path):
+    metadata_path = tmp_path / "metadata.tsv"
+    output_dir = tmp_path / "getfastq"
+    _metadata(metadata_path, ["RUN1"])
+    fastq_url = "https://example.invalid/RUN1.fastq"
+    responses = {
+        "https://trace.ncbi.nlm.nih.gov/Traces/sra-db-be/run_new?acc=RUN1": _xml("RUN1.fastq", fastq_url),
+        fastq_url: b"@read\nACGT\n+\n!!!!\n",
+    }
+    _run_fallback(monkeypatch, metadata_path, output_dir, responses)
+    (output_dir / "RUN1" / "RUN1.amalgkit.fastq.gz").unlink()
+    stats_path = output_dir / "RUN1" / "getfastq_stats.tsv"
+    result = _run_manifest_index_validator(metadata_path, output_dir, scope="stats")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"getfastq_stats_1={stats_path.resolve()}"
+
+    content = stats_path.read_bytes()
+    stats_path.write_bytes(b"X" + content[1:])
+    changed = _run_manifest_index_validator(metadata_path, output_dir, scope="stats")
+    assert changed.returncode != 0
+    assert "statistics changed" in changed.stderr
 
 
 def test_drifted_bound_fastq_and_manifest_are_preserved_for_recovery(monkeypatch, tmp_path):
@@ -916,15 +942,24 @@ def test_drifted_bound_fastq_and_manifest_are_preserved_for_recovery(monkeypatch
     assert (output_dir / "getfastq_completion.json.pre_integrity_recovery").is_file()
 
 
-def test_amalgkit_manifest_is_bound_to_validated_fastq_bytes(tmp_path):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_amalgkit_manifest_is_bound_to_validated_fastq_bytes(tmp_path, wrapped, monkeypatch):
+    monkeypatch.setenv("GG_TASK_CPUS", "2")
     metadata_path = tmp_path / "metadata.tsv"
     output_dir = tmp_path / "getfastq"
     run_dir = output_dir / "RUN1"
     run_dir.mkdir(parents=True)
     _metadata(metadata_path, ["RUN1"])
-    fastq_path = run_dir / "RUN1.amalgkit.fastq.gz"
-    with gzip.open(fastq_path, "wb") as handle:
-        handle.write(b"@read\nACGT\n+\n!!!!\n")
+    fastq_path = run_dir / "RUN1_1.amalgkit.fastq.gz"
+    second_mate = run_dir / "RUN1_2.amalgkit.fastq.gz"
+    second_mate.write_bytes(gzip.compress(b"@read\nTGCA\n+\n!!!!\n"))
+    if wrapped:
+        fastq_path.write_bytes(
+            gzip.compress(b"@read\r\nAC\r\nGT\r\n+\r\n!!\r\n")
+            + gzip.compress(b"!!\r\n") + b"\0\0"
+        )
+    else:
+        fastq_path.write_bytes(gzip.compress(b"@read\nACGT\n+\n!!!!\n"))
     stale_path = output_dir / "STALE" / "STALE.amalgkit.fastq.gz"
     stale_path.parent.mkdir()
     with gzip.open(stale_path, "wb") as handle:
@@ -944,9 +979,9 @@ def test_amalgkit_manifest_is_bound_to_validated_fastq_bytes(tmp_path):
                 "runs": [
                     {
                         "run": "RUN1",
-                        "layout": "single",
+                        "layout": "paired",
                         "fingerprint": "b" * 64,
-                        "outputs": [{"name": "RUN1.amalgkit.fastq.gz"}],
+                        "outputs": [{"name": path.name} for path in (fastq_path, second_mate)],
                     }
                 ],
             }
@@ -955,18 +990,19 @@ def test_amalgkit_manifest_is_bound_to_validated_fastq_bytes(tmp_path):
         encoding="utf-8",
     )
 
-    bound = _run_manifest_binder(metadata_path, output_dir)
+    receipt_path = tmp_path / "quant_proof.json"
+    receipt_path.touch(mode=0o600)
+    bound = _run_manifest_binder(metadata_path, output_dir, receipt_path)
 
     assert bound.returncode == 0, bound.stderr
     manifest = json.loads((output_dir / "getfastq_completion.json").read_text(encoding="utf-8"))
-    contract = manifest["runs"][0]["files"][0]
     assert manifest["schema_version"] == 4
     assert manifest["read_source"] == "amalgkit"
-    assert contract == {
-        "path": "RUN1/RUN1.amalgkit.fastq.gz",
-        "size": fastq_path.stat().st_size,
-        "sha256": hashlib.sha256(fastq_path.read_bytes()).hexdigest(),
-    }
+    assert manifest["runs"][0]["files"] == [
+        {"path": path.relative_to(output_dir).as_posix(), "size": path.stat().st_size,
+         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for path in (fastq_path, second_mate)
+    ]
     assert manifest["runs"][0]["stats"] == {
         "path": "RUN1/getfastq_stats.tsv",
         "size": stats_path.stat().st_size,
@@ -978,6 +1014,94 @@ def test_amalgkit_manifest_is_bound_to_validated_fastq_bytes(tmp_path):
     ).is_file()
     validated = _run_manifest_validator(metadata_path, output_dir)
     assert validated.returncode == 0, validated.stderr
+
+    def check_published(directory):
+        script = "\n".join([
+            "set -eu",
+            _source_core(),
+            'mark_amalgkit_getfastq_content_validated "$1/getfastq_completion.json" "$2" "$3"',
+        ])
+        return subprocess.run(
+            ["bash", "-s", "--", str(directory), str(metadata_path), str(receipt_path)],
+            input=script, text=True, capture_output=True, check=False,
+        )
+
+    bound_receipt = receipt_path.read_bytes()
+    bound_receipt_mtime = receipt_path.stat().st_mtime_ns
+    published = tmp_path / "published"
+    output_dir.rename(published)
+    reused = check_published(published)
+    assert reused.returncode == 0, reused.stderr
+    assert receipt_path.read_bytes() == bound_receipt
+    assert receipt_path.stat().st_mtime_ns == bound_receipt_mtime
+    bindings = json.loads(bound_receipt)["files"]
+    assert [entry["sha256"] for entry in bindings] == [entry["sha256"] for entry in manifest["runs"][0]["files"]]
+
+    copied = tmp_path / "copied"
+    shutil.copytree(published, copied)
+    verified_copy = check_published(copied)
+    assert verified_copy.returncode == 0, verified_copy.stderr
+    copied_bindings = json.loads(receipt_path.read_bytes())["files"]
+    assert [entry["sha256"] for entry in copied_bindings] == [entry["sha256"] for entry in bindings]
+    assert [entry["stat"] for entry in copied_bindings] != [entry["stat"] for entry in bindings]
+
+
+def test_fastq_proof_rejects_same_byte_replacement_during_validation(tmp_path, monkeypatch):
+    from workflow.support import fastq_proof
+
+    path = tmp_path / "original.fastq.gz"
+    replacement = tmp_path / "replacement.fastq.gz"
+    payload = gzip.compress(b"@read\nACGT\n+\n!!!!\n")
+    path.write_bytes(payload)
+    replacement.write_bytes(payload)
+    parse = fastq_proof._complete_fastq
+
+    def replace_after_parsing(handle):
+        complete = parse(handle)
+        replacement.replace(path)
+        return complete
+
+    monkeypatch.setattr(fastq_proof, "_complete_fastq", replace_after_parsing)
+    with pytest.raises(fastq_proof.FastqChanged):
+        fastq_proof.proof_fastq(path)
+
+
+@pytest.mark.parametrize("payload", [
+    pytest.param(gzip.compress(b"@read\nACGT\n+\n!!!\n", mtime=0), id="short-quality"),
+    pytest.param(gzip.compress(b"@read\nACGT\n+\n!!!!\n", mtime=0)[:-5], id="truncated-gzip"),
+])
+def test_full_validator_rejects_invalid_fastq_even_when_digest_matches(tmp_path, payload):
+    root = tmp_path / "getfastq"
+    run_dir = root / "RUN1"
+    run_dir.mkdir(parents=True)
+    metadata = tmp_path / "metadata.tsv"
+    _metadata(metadata, ["RUN1"])
+    fastq = run_dir / "RUN1.amalgkit.fastq.gz"
+    fastq.write_bytes(payload)
+    contract = {"path": fastq.relative_to(root).as_posix(), "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest()}
+    manifest = {"schema_version": 3, "read_source": "public-original", "status": "complete",
+                "run_count": 1, "runs": [{"run": "RUN1", "status": "complete", "files": [contract]}]}
+    (root / "getfastq_completion.json").write_text(json.dumps(manifest))
+
+    result = _run_manifest_validator(metadata, root)
+    assert result.returncode != 0
+    assert "complete gzip/FASTQ" in result.stderr
+
+
+def test_quant_stats_digest_covers_rows_after_matching_run(tmp_path):
+    from workflow.support.fastq_proof import quant_stats_digest
+
+    path = tmp_path / "getfastq_stats.tsv"
+    content = (b"run\tnum_written\tbp_rrna_in\tnote\r\n"
+               b'RUN1\t2\t8\t"line one\r\nline two"\r\n'
+               + b"OTHER\t1\t4\tunused\r\n" * 1000)
+    path.write_bytes(content)
+    assert quant_stats_digest(path, "RUN1") == (len(content), hashlib.sha256(content).hexdigest())
+    with path.open("ab") as handle:
+        handle.write(b"RUN1\t1\t4\tduplicate\r\n")
+    with pytest.raises(ValueError, match="ambiguous"):
+        quant_stats_digest(path, "RUN1")
 
 
 def test_amalgkit_manifest_rejects_nonfinite_quant_statistics(tmp_path):
@@ -1089,6 +1213,21 @@ validate_amalgkit_getfastq_completion_manifest_once manifest metadata
         "index",
     ]
     assert "filesystem identity changed" in completed.stderr
+
+
+def test_prefetched_read_processing_failure_preserves_stage_boundary(tmp_path):
+    script = '\n'.join([
+        'set -euo pipefail',
+        _source_core(),
+        'dir_tmp=$1; amalgkit_rrna_filter=yes; amalgkit_use_prefetched_reads=1',
+        'run_amalgkit_getfastq_attempt() { printf "%s\\n" "$2"; return 2; }',
+        'download_public_original_fastqs_for_metadata() { echo unexpected-network-download; exit 9; }',
+        'run_amalgkit_getfastq_or_fallback',
+    ])
+    completed = subprocess.run(['bash', '-s', '--', str(tmp_path)], input=script, text=True, capture_output=True)
+    assert completed.returncode == 1
+    assert completed.stdout.strip() == 'initial'
+    assert 'repair the affected cached reads' in completed.stderr
 
 
 def test_content_validator_rejects_same_size_fastq_mutation(monkeypatch, tmp_path):
@@ -1452,227 +1591,35 @@ def test_resume_staging_rejects_symlink_outside_published_root(tmp_path):
     assert "does not resolve to the exact published output directory" in completed.stderr
 
 
-def test_fatal_then_incomplete_retry_routes_through_public_fallback(tmp_path):
-    trace_path = tmp_path / "trace.txt"
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
-    script = "\n".join(
-        [
-            "set -u",
-            _source_core(),
-            r'''
-trace_path=$1
-dir_tmp=$2
-file_amalgkit_metadata="${dir_tmp}/metadata.tsv"
-dir_amalgkit_getfastq_sp="${dir_tmp}/published"
+@pytest.mark.parametrize(("read_stage", "failed_status", "attempts"), [
+    ("combined", 2, ["yes:initial", "no:retry_rrna_filter_no"]),
+    ("combined", 3, ["yes:initial"]),
+    ("prefetched", 2, ["yes:initial"]),
+])
+def test_getfastq_failure_cannot_bypass_amalgkit_acquisition_policy(tmp_path, read_stage, failed_status, attempts):
+    script = _source_core() + "\n" + r'''
+set -u
+dir_tmp=$1
 amalgkit_rrna_filter=yes
-attempt_count=0
-
+amalgkit_allow_read_format_fallback=yes
+amalgkit_use_prefetched_reads=$2
+fail=$3
 run_amalgkit_getfastq_attempt() {
-  attempt_count=$((attempt_count + 1))
-  printf 'attempt:%s:%s\n' "$1" "$2" >> "${trace_path}"
-  if [[ ${attempt_count} -eq 1 ]]; then
-    return 2
-  fi
-  return 3
+    printf '%s:%s\n' "$1" "$2"
+    return "$fail"
 }
-has_resumable_getfastq_run_state() {
-  printf 'resume-state-present\n' >> "${trace_path}"
-  return 0
-}
-prepare_getfastq_outputs_for_public_fallback() {
-  printf 'prepare\n' >> "${trace_path}"
-}
-download_public_original_fastqs_for_metadata() {
-  printf 'download:%s:%s\n' "$1" "$2" >> "${trace_path}"
-  return 0
-}
-validate_amalgkit_getfastq_completion_manifest_index() {
-  printf 'prevalidate:%s:%s\n' "$1" "$2" >> "${trace_path}"
-  return 0
-}
-mark_amalgkit_getfastq_content_validated() {
-  printf 'validate:%s:%s\n' "$1" "$2" >> "${trace_path}"
-  return 0
-}
-mv_out_replace_dir() {
-  printf 'publish:%s:%s\n' "$1" "$2" >> "${trace_path}"
-}
-rm() {
-  printf 'cleanup:%s\n' "$*" >> "${trace_path}"
-}
-
+download_public_original_fastqs_for_metadata() { exit 92; }
 run_amalgkit_getfastq_or_fallback
-''',
-        ]
-    )
-
+'''
     completed = subprocess.run(
-        ["bash", "-s", "--", str(trace_path), str(work_dir)],
+        ["bash", "-s", "--", str(tmp_path), str(int(read_stage == "prefetched")), str(failed_status)],
         input=script,
         text=True,
         capture_output=True,
         check=False,
     )
-
-    assert completed.returncode == 0, completed.stderr + completed.stdout
-    assert trace_path.read_text(encoding="utf-8").splitlines() == [
-        "attempt:yes:initial",
-        "attempt:no:retry_rrna_filter_no",
-        "prepare",
-        f"download:{work_dir / 'metadata.tsv'}:{work_dir / 'getfastq_public_original'}",
-        f"prevalidate:{work_dir / 'getfastq_public_original/getfastq_completion.json'}:{work_dir / 'metadata.tsv'}",
-        f"publish:{work_dir / 'getfastq_public_original'}:{work_dir / 'published'}",
-        f"validate:{work_dir / 'published/getfastq_completion.json'}:{work_dir / 'metadata.tsv'}",
-        f"cleanup:-rf -- {work_dir / 'getfastq_public_original'}",
-    ]
-    assert "incomplete all-run manifest" in completed.stdout
-
-
-def _run_fatal_route_fixture(tmp_path: Path, final_log_lines: list[str]) -> subprocess.CompletedProcess[str]:
-    trace_path = tmp_path / "trace.txt"
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
-    script = "\n".join(
-        [
-            "set -u",
-            _source_core(),
-            r'''
-trace_path=$1
-dir_tmp=$2
-final_log_lines=$3
-file_amalgkit_metadata="${dir_tmp}/metadata.tsv"
-dir_amalgkit_getfastq_sp="${dir_tmp}/published"
-amalgkit_rrna_filter=yes
-attempt_count=0
-
-run_amalgkit_getfastq_attempt() {
-  attempt_count=$((attempt_count + 1))
-  local log_file="${dir_tmp}/amalgkit_getfastq.$2.log"
-  printf 'attempt:%s:%s\n' "$1" "$2" >> "${trace_path}"
-  if [[ ${attempt_count} -eq 2 ]]; then
-    printf '%s\n' "${final_log_lines}" > "${log_file}"
-  fi
-  return 2
-}
-has_resumable_getfastq_run_state() {
-  printf 'resume-state-present\n' >> "${trace_path}"
-  return 0
-}
-prepare_getfastq_outputs_for_public_fallback() {
-  printf 'prepare\n' >> "${trace_path}"
-}
-download_public_original_fastqs_for_metadata() {
-  printf 'download\n' >> "${trace_path}"
-  return 0
-}
-validate_amalgkit_getfastq_completion_manifest_index() {
-  printf 'prevalidate\n' >> "${trace_path}"
-  return 0
-}
-mark_amalgkit_getfastq_content_validated() {
-  printf 'validate\n' >> "${trace_path}"
-  return 0
-}
-mv_out_replace_dir() {
-  printf 'publish\n' >> "${trace_path}"
-}
-rm() {
-  printf 'cleanup\n' >> "${trace_path}"
-}
-
-run_amalgkit_getfastq_or_fallback
-''',
-        ]
-    )
-    return subprocess.run(
-        ["bash", "-s", "--", str(trace_path), str(work_dir), "\n".join(final_log_lines)],
-        input=script,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-
-def test_download_source_exhaustion_only_routes_through_public_fallback(tmp_path):
-    completed = _run_fatal_route_fixture(
-        tmp_path,
-        ["ERROR: Configured download sources were exhausted."],
-    )
-
-    assert completed.returncode == 0, completed.stderr + completed.stdout
-    trace = (tmp_path / "trace.txt").read_text(encoding="utf-8").splitlines()
-    assert trace == [
-        "attempt:yes:initial",
-        "attempt:no:retry_rrna_filter_no",
-        "prepare",
-        "download",
-        "prevalidate",
-        "publish",
-        "validate",
-        "cleanup",
-    ]
-    assert "Every fatal condition" in completed.stdout
-
-
-def test_aggregate_download_source_exhaustion_routes_through_public_fallback(tmp_path):
-    completed = _run_fatal_route_fixture(
-        tmp_path,
-        [
-            "ERROR: getfastq failed for 1/56 SRA runs. "
-            "ERR4643641: SRA file download failed for ERR4643641. "
-            "Expected PATH: /tmp/ERR4643641.sra. "
-            "Configured download sources were exhausted."
-        ],
-    )
-
-    assert completed.returncode == 0, completed.stderr + completed.stdout
-    trace = (tmp_path / "trace.txt").read_text(encoding="utf-8").splitlines()
-    assert trace == [
-        "attempt:yes:initial",
-        "attempt:no:retry_rrna_filter_no",
-        "prepare",
-        "download",
-        "prevalidate",
-        "publish",
-        "validate",
-        "cleanup",
-    ]
-    assert "Every fatal condition" in completed.stdout
-
-
-def test_download_source_exhaustion_mixed_with_another_fatal_fails_closed(tmp_path):
-    completed = _run_fatal_route_fixture(
-        tmp_path,
-        [
-            "ERROR: Configured download sources were exhausted.",
-            "ERROR: Metadata validation failed.",
-        ],
-    )
-
-    assert completed.returncode != 0
-    trace = (tmp_path / "trace.txt").read_text(encoding="utf-8").splitlines()
-    assert trace == ["attempt:yes:initial", "attempt:no:retry_rrna_filter_no"]
-    assert "Exiting without fallback" in completed.stdout
-
-
-def test_aggregate_exhaustion_mixed_with_another_run_failure_fails_closed(tmp_path):
-    completed = _run_fatal_route_fixture(
-        tmp_path,
-        [
-            "ERROR: getfastq failed for 2/56 SRA runs. "
-            "ERR4643641: SRA file download failed for ERR4643641. "
-            "Expected PATH: /tmp/ERR4643641.sra. "
-            "Configured download sources were exhausted. "
-            "SRR0000001: Metadata validation failed."
-        ],
-    )
-
-    assert completed.returncode != 0
-    trace = (tmp_path / "trace.txt").read_text(encoding="utf-8").splitlines()
-    assert trace == ["attempt:yes:initial", "attempt:no:retry_rrna_filter_no"]
-    assert "Exiting without fallback" in completed.stdout
-
+    assert completed.returncode == (1 if read_stage == "prefetched" else failed_status)
+    assert [line for line in completed.stdout.splitlines() if ":initial" in line or ":retry_" in line] == attempts
 
 def test_relaxed_metadata_normalization_preserves_old_output_when_sed_fails(tmp_path):
     output = tmp_path / "metadata.tsv"

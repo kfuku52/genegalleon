@@ -160,6 +160,79 @@ def test_concurrent_pruning_uses_shared_source_contract(tmp_path):
     assert not Path(str(pruned) + ".lock").exists()
 
 
+def test_parallel_current_pruned_tree_never_needs_the_writer_lock(tmp_path):
+    script, source, pruned = pruning_harness(tmp_path)
+    result = run("bash", script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = Path(str(pruned) + ".provenance.json")
+    cache = pruned.read_bytes(), manifest.read_bytes(), pruned.stat().st_mtime_ns, manifest.stat().st_mtime_ns
+
+    script.write_text(script.read_text().removesuffix("prepare_species_tree_pruned\n") + """
+gg_shared_lock_acquire() { echo 'Writer lock required' >&2; return 71; }
+prepare_species_tree_pruned
+""")
+    processes = [subprocess.Popen(["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for _ in range(4)]
+    for process in processes:
+        stdout, stderr = process.communicate(timeout=30)
+        assert process.returncode == 0, stdout + stderr
+
+    source.write_text(source.read_text().replace("1.2345678901234567", "2.0"))
+    for policy in ("stop", "rebuild", "reuse"):
+        result = run("bash", script, policy)
+        assert result.returncode == 71 and "Writer lock required" in result.stderr
+    assert (pruned.read_bytes(), manifest.read_bytes(), pruned.stat().st_mtime_ns, manifest.stat().st_mtime_ns) == cache
+
+
+
+def test_prepared_plot_tree_never_needs_the_shared_cache(tmp_path):
+    script, source, pruned = pruning_harness(tmp_path)
+    script.write_text(script.read_text().removesuffix("prepare_species_tree_pruned\n") + """
+frozen_plot_runtime="$2"
+species_tree_pruned="${frozen_plot_runtime}/dated_species_tree.pruned.nwk"
+gg_shared_lock_acquire() { return 71; }
+gg_find_fasta_files() { return 72; }
+prepare_species_tree_pruned
+""")
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    source.unlink()
+    result = run("bash", script, "stop", prepared)
+    assert result.returncode == 2 and "Prepared species tree is missing" in result.stderr
+    (prepared / "dated_species_tree.pruned.nwk").write_text(ANNOTATED)
+    result = run("bash", script, "stop", prepared)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not pruned.exists()
+
+
+def test_parameter_copy_only_locks_distinct_files(tmp_path):
+    text = CORE.read_text()
+    begin = text.index("# Copy parameter files and codes")
+    stage = text[begin:text.index('\ncd "${gg_workspace_dir}"', begin)]
+    parameters = tmp_path / "parameters"
+    parameters.mkdir()
+    source = tmp_path / "source.nwk"
+    source.write_text(ANNOTATED)
+    pruned = parameters / "pruned.nwk"
+    pruned.write_text(ANNOTATED)
+    script = f'''set -euo pipefail
+file_og_parameters_dir="$1"
+file_sp_trait="$2/missing.tsv"
+species_tree="$2/source.nwk"
+species_tree_pruned="$1/pruned.nwk"
+gg_shared_lock_acquire() {{ printf '%s\\n' "$1" >> {shlex.quote(str(tmp_path / "lock-events"))}; }}
+gg_shared_lock_start_heartbeat() {{ :; }}
+gg_shared_lock_stop_heartbeat() {{ :; }}
+gg_shared_lock_release() {{ :; }}
+cp_out() {{ cp -- "$@"; }}
+{stage}
+'''
+    result = run("bash", "-c", script, "parameter-copy", parameters, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "lock-events").read_text().splitlines() == [str(parameters / "source.nwk.lock")]
+    assert (parameters / "source.nwk").read_text() == pruned.read_text() == ANNOTATED
+
+
 def test_generax_shared_species_cache_refreshes_when_source_root_changes(tmp_path):
     text = CORE.read_text()
     begin = text.index('  generax_out_sptree="')

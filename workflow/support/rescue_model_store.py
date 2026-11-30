@@ -6,20 +6,36 @@ The manifest is an index, not an independent trust anchor: verified readers bind
 it and their consumed members to the enclosing producer receipt. A streaming
 reader must be exhausted to complete its checksum and generation fence.
 """
+import errno
 import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
 import sys
 import tempfile
-from collections import OrderedDict
+import zipfile
+from collections import OrderedDict, deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from itertools import batched, chain, islice
+from multiprocessing import get_context
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from .filesystem_io import scratch_build_directory
+    from .stage_output_hashes import hash_paths
+else:
+    from filesystem_io import scratch_build_directory
+    from stage_output_hashes import hash_paths
+
 FORMAT = "gg_rescue_model_store_v1"
+SHARD_ARCHIVE = "models.zip"
+LEGACY_SHARD_ARCHIVE = "legacy-models.zip"
 KINDS = {"models", "accepted", "partial", "revision"}
 BODY_FIELDS = frozenset({
     "seqid", "strand", "cds", "sequence", "assembly_ambiguous_bases",
@@ -28,14 +44,18 @@ BODY_FIELDS = frozenset({
 # Donor alignment metrics belong to the existing per-candidate context, including
 # raw_prediction. Otherwise each metric variant duplicates an identical DNA body.
 # The layout records both placements, so old stores and readers remain valid.
+SHARD_BYTES = 128 * 1024 * 1024
+BODY_DB_BATCH = 128
 MAX_RECORD_BYTES = 64 * 1024 * 1024
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _PAF = re.compile(r"\A(##?PAF\t)?([^\t\r\n]+)(\t[^\r\n]*)(\r?\n)?\Z")
+_JSON = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+_SORTED_JSON = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
 
 
 def _json(value, *, sort=False):
-    return json.dumps(value, ensure_ascii=False, allow_nan=False,
-                      separators=(",", ":"), sort_keys=sort).encode("utf-8")
+    encoder = _SORTED_JSON if sort else _JSON
+    return encoder.encode(value).encode("utf-8")
 
 
 def _codec(value):
@@ -59,14 +79,29 @@ def _compress(value, codec, level):
     return zstandard.ZstdCompressor(level=level, write_checksum=True).compress(value)
 
 
-def _decompress(value, codec):
+def _decompress(value, codec, *, expected_size=None):
+    limit = MAX_RECORD_BYTES if expected_size is None else min(MAX_RECORD_BYTES, expected_size)
     if codec == "gzip":
         reader = gzip.GzipFile(fileobj=io.BytesIO(value), mode="rb")
     else:
         import zstandard
-        reader = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(value))
+        decoder = zstandard.ZstdDecompressor()
+        try:
+            # SQLite bodies and overlays written here are single frames with
+            # a declared size. Keep the streaming path for older encodings
+            # and require the same bounds before allocating output.
+            size = zstandard.frame_content_size(value)
+            if 0 < size <= limit:
+                return decoder.decompress(value, allow_extra_data=False)
+        except zstandard.ZstdError:
+            # The streaming reader retains its existing behavior for frames
+            # with extra data and reports errors on undecodable content.
+            decoder = zstandard.ZstdDecompressor()
+        reader = decoder.stream_reader(io.BytesIO(value))
     with reader:
-        result = reader.read(MAX_RECORD_BYTES + 1)
+        # A writer comparing a stored body to known bytes needs at most one
+        # extra byte to reject unequal bodies. Readers keep the full bound.
+        result = reader.read(limit + 1)
     if len(result) > MAX_RECORD_BYTES:
         raise ValueError("Model-store record exceeds bounded buffer")
     return result
@@ -93,6 +128,21 @@ def _sync_directory(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _sync_file(path):
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _sync_files(paths, workers):
+    if workers == 1:
+        for path in paths:
+            _sync_file(path)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for batch in batched(paths, workers * 16):
+                list(executor.map(_sync_file, batch))
 
 
 def _safe_member(value):
@@ -146,7 +196,28 @@ def _split_fields(record):
     return shared, context, list(record)
 
 
-def _pack(record, *, _validate_envelope=True):
+def _shared_body_key(fields):
+    """Key plain values and private-batch CDS aliases without copying the latter."""
+    items = []
+    for name, value in fields.items():
+        kind = type(value)
+        if kind in (str, int, bool, type(None)):
+            key = kind, value
+        elif name == "cds" and kind is list:
+            # The worker owns the materialized batch and never mutates it.
+            key = list, id(value)
+        elif name == "raw_prediction" and kind is dict:
+            nested = _shared_body_key(value)
+            if nested is None:
+                return None
+            key = dict, nested
+        else:
+            return None
+        items.append((name, key))
+    return tuple(items)
+
+
+def _pack(record, *, _validate_envelope=True, _batch_bodies=None):
     if not isinstance(record, dict) or any(not isinstance(k, str) for k in record):
         raise ValueError("Model-store records must be JSON objects")
     shared, context, order = _split_fields(record)
@@ -155,10 +226,18 @@ def _pack(record, *, _validate_envelope=True):
         raw_body, raw_context, raw_order = _split_fields(record["raw_prediction"])
         shared["raw_prediction"] = raw_body
         context["raw_prediction"] = raw_context
-    body = _json(shared, sort=True)
-    if len(body) > MAX_RECORD_BYTES:
-        raise ValueError("Model-store body exceeds bounded buffer")
-    envelope = {"body": hashlib.sha256(body).hexdigest(), "context": context, "order": order}
+    key = _shared_body_key(shared) if _batch_bodies is not None else None
+    saved = _batch_bodies.get(key) if key is not None else None
+    if saved is None:
+        body = _json(shared, sort=True)
+        if len(body) > MAX_RECORD_BYTES:
+            raise ValueError("Model-store body exceeds bounded buffer")
+        sha = hashlib.sha256(body).hexdigest()
+        if key is not None:
+            _batch_bodies[key] = body, sha
+    else:
+        body, sha = saved
+    envelope = {"body": sha, "context": context, "order": order}
     if raw_order is not None:
         envelope["raw_order"] = raw_order
     # Direct calls retain candidate-only validation, including nonfinite values.
@@ -198,13 +277,9 @@ def _unpack(envelope, body, *, _context_owned=False, _body_decoded=False):
     # Copies must be independent: callers routinely modify CDS/evidence/status.
     shared = body if _body_decoded else json.loads(body)
     context = envelope["context"]
-    if _context_owned:
-        # Streaming readers decoded this envelope exclusively for this record.
-        # Retain finite-number/UTF-8 validation without decoding its context a
-        # second time. Mutable shared-body containers are already private to this
-        # record, including when its immutable DNA strings came from the cache.
-        _json(context)
-    else:
+    # Owned contexts were decoded by _decode_line or written to our private
+    # partial spool with _json. Other callers still need a validated private copy.
+    if not _context_owned:
         context = json.loads(_json(context))
     if "raw_order" in envelope:
         if "raw_prediction" not in shared or "raw_prediction" not in context:
@@ -222,8 +297,8 @@ def _database(path):
     return db
 
 
-def _insert_body(db, body, level, codec, cache=None):
-    sha = hashlib.sha256(body).hexdigest()
+def _insert_body(db, body, level, codec, cache=None, *, packed_sha=None):
+    sha = hashlib.sha256(body).hexdigest() if packed_sha is None else packed_sha
     if cache is not None and sha in cache.cache:
         if cache.cache[sha] != body:
             raise ValueError("Model-store body hash collision")
@@ -231,12 +306,40 @@ def _insert_body(db, body, level, codec, cache=None):
         return sha
     found = db.execute("SELECT data FROM bodies WHERE sha=?", (sha,)).fetchone()
     if found is None:
-        db.execute("INSERT INTO bodies VALUES (?,?)", (sha, _compress(body, codec, level)))
-    elif _decompress(found[0], codec) != body:
+        db.execute("INSERT INTO bodies VALUES (?,?)", (sha, cache.compress(body, level) if cache is not None
+                                                        else _compress(body, codec, level)))
+    elif _decompress(found[0], codec, expected_size=len(body)) != body:
         raise ValueError("Model-store body hash collision")
     if cache is not None:
         cache.remember(sha, body)
     return sha
+
+
+
+def _insert_bodies(db, bodies, cache, level):
+    """Verify and insert bounded sets of bodies with one SQLite writer."""
+    for batch in batched(bodies.items(), BODY_DB_BATCH):
+        missing = {}
+        for sha, body in batch:
+            earlier = cache.cache.get(sha)
+            if earlier is None:
+                missing[sha] = body
+            elif earlier != body:
+                raise ValueError("Model-store body hash collision")
+            else:
+                cache.cache.move_to_end(sha)
+        if not missing:
+            continue
+        parameters = ",".join("?" for _ in missing)
+        present = dict(db.execute(f"SELECT sha,data FROM bodies WHERE sha IN ({parameters})", tuple(missing)))
+        inserts = []
+        for sha, body in missing.items():
+            if sha not in present:
+                inserts.append((sha, cache.compress(body, level)))
+            elif _decompress(present[sha], cache.codec, expected_size=len(body)) != body:
+                raise ValueError("Model-store body hash collision")
+            cache.remember(sha, body)
+        db.executemany("INSERT INTO bodies VALUES (?,?)", inserts)
 
 
 def _overlay(path):
@@ -246,20 +349,27 @@ def _overlay(path):
 
 
 def _add_overlay(db, ordinal, body, envelope, level, codec, cache=None, *, _encoded_envelope=None):
-    _insert_body(db, body, level, codec, cache)
-    if _encoded_envelope is None:
-        db.execute("INSERT INTO entries VALUES (?,?)", (ordinal, _compress(_json(envelope), codec, level)))
-    else:
-        db.execute("INSERT INTO entries VALUES (?,?)", (ordinal, _compress(_encoded_envelope, codec, level)))
+    encoded = _json(envelope) if _encoded_envelope is None else _encoded_envelope
+    _add_packed_overlay(db, ordinal, body, envelope["body"], encoded, level, codec, cache)
+
+
+def _add_packed_overlay(db, ordinal, body, sha, encoded, level, codec, cache):
+    _insert_body(db, body, level, codec, cache, packed_sha=sha)
+    db.execute("INSERT INTO entries VALUES (?,?)", (ordinal, _compress(encoded, codec, level)))
 
 
 def write_model_store(directory, models, *, partial_models=None, revisions=None,
-                      shard_bytes=8 * 1024 * 1024, codec="auto", compression_level=1):
+                      shard_bytes=SHARD_BYTES, codec="auto", compression_level=1,
+                      publication_workers=1, packing_workers=1, archive_shards=True):
     """Atomically publish into ``directory/model_store`` without replacing data.
 
     ``partial_models=None`` records references for ``partial_evidence.partial``.
     Explicit partial records must be exact members of models. Revision records
     can differ from models and are stored in an independent, small overlay.
+    ``publication_workers`` bounds concurrent checksums and file syncs.
+    Parallel packing requires stable, picklable input records and is used only
+    when the main stream supplies its own partial references.
+    Shards are published in a stored ZIP by default. Existing loose shards remain readable.
     Publication is immutable; the enclosing stage subsequently hashes all files
     into its normal receipt. No receipt is fabricated by this writer.
     """
@@ -268,13 +378,171 @@ def write_model_store(directory, models, *, partial_models=None, revisions=None,
         raise ValueError("Unsupported model-store compression")
     if type(shard_bytes) is not int or shard_bytes < 1:
         raise ValueError("Invalid model-store shard bound")
+    if type(publication_workers) is not int or publication_workers < 1:
+        raise ValueError("Model-store publication workers must be a positive integer")
+    if type(packing_workers) is not int or packing_workers < 1:
+        raise ValueError("Model-store packing workers must be a positive integer")
     directory = Path(directory)
     target = directory if directory.name == "model_store" else directory / "model_store"
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() or target.is_symlink():
         raise ValueError("Model-store publication already exists")
-    tmp = Path(tempfile.mkdtemp(prefix=".model-store-", dir=target.parent))
-    dbs, shard_handle = [], None
+    with tempfile.TemporaryDirectory(prefix=".model-store-", dir=target.parent) as directory:
+        staging = Path(directory)
+        with scratch_build_directory(staging) as work:
+            manifest = _build_model_store(work, models, partial_models, revisions, shard_bytes,
+                                          codec, codec_version, compression_level, publication_workers, packing_workers,
+                                          archive_shards)
+            if work != staging:
+                def copy_member(path):
+                    target_path = staging / path.name
+                    shutil.copyfile(path, target_path)
+                    copied = _digest(target_path)
+                    if copied != manifest["files"][path.name]:
+                        raise OSError(f"Copied model-store member differs: {path.name}")
+                    return copied
+
+                hash_paths(work, (work / name for name in _physical_files(manifest)),
+                           workers=publication_workers, hash_function=copy_member)
+        (staging / "manifest.json").write_bytes(_json(manifest) + b"\n")
+        _sync_files(staging.iterdir(), publication_workers)
+        os.rename(staging, target)
+        _sync_directory(target.parent)
+        return manifest
+
+
+def _encode_model(record, ordinal, *, track_fingerprint=False, batch_bodies=None):
+    body, envelope = _pack(record, _validate_envelope=False, _batch_bodies=batch_bodies)
+    fingerprint = hashlib.sha256(_json(envelope)).digest() if track_fingerprint else None
+    envelope["ordinal"] = ordinal
+    packed = _json(envelope) + b"\n"
+    if len(packed) > MAX_RECORD_BYTES:
+        raise ValueError("Model-store record exceeds bounded buffer")
+    return body, envelope["body"], packed, fingerprint
+
+
+def _encode_model_batch(batch, first):
+    # Live native rescue already shares checked CDS lists across donor hits.
+    # Input without such aliases uses the original canonical serializer.
+    def is_native(record):
+        return type(record) is dict and record.get("search") == "oriongeno_genomewide_path"
+
+    native = [row for row in batch if is_native(row)]
+    memo = {} if len(native) > len({id(row.get("cds")) for row in native}) else None
+    return [_encode_model(record, ordinal, batch_bodies=memo if is_native(record) else None)
+            for ordinal, record in enumerate(batch, first)]
+
+
+def _encoded_models(models, track_fingerprint, workers):
+    batch_size = 128
+    minimum_records = 512
+    models = iter(models)
+    if workers > 1 and not track_fingerprint:
+        first = list(islice(models, minimum_records))
+        models = chain(first, models)
+        if len(first) < minimum_records:
+            workers = 1
+        del first
+    if workers == 1 or track_fingerprint:
+        for ordinal, record in enumerate(models):
+            yield record, _encode_model(record, ordinal, track_fingerprint=track_fingerprint)
+        return
+
+    pending = deque()
+    ordinal = 0
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        def consume():
+            batch, future = pending.popleft()
+            yield from zip(batch, future.result(), strict=True)
+
+        for batch in batched(models, batch_size):
+            pending.append((batch, pool.submit(_encode_model_batch, batch, ordinal)))
+            ordinal += len(batch)
+            if len(pending) >= workers * 2:
+                yield from consume()
+        while pending:
+            yield from consume()
+
+
+def _write_shard(path, packed, codec, level):
+    with _writer(path, codec, level) as handle:
+        handle.write(packed)
+
+
+class _ModelShards:
+    """Write final shards in order, with at most four queued compression blocks."""
+
+    def __init__(self, path, shard_bytes, codec, level, archive):
+        self.path, self.shard_bytes, self.codec, self.level = path, shard_bytes, codec, level
+        self.archive = archive
+        self.streams = ExitStack()
+        self.executor = None
+        self.handle = None
+        self.pending = deque()
+        self.manifest = []
+        self.packed = bytearray()
+        self.first = self.rows = self.size = 0
+
+    def append(self, packed):
+        if self.rows and self.size + len(packed) > self.shard_bytes:
+            self._flush(last=True)
+        location = len(self.manifest), self.rows
+        self.packed.extend(packed)
+        self.rows += 1
+        self.size += len(packed)
+        if len(self.packed) >= 1024 * 1024:
+            self._flush(last=False)
+        return location
+
+    def _write(self, name, packed, last):
+        if self.handle is None:
+            if self.archive is None:
+                writer = _writer(self.path / name, self.codec, self.level)
+            else:
+                raw = self.streams.enter_context(self.archive.open(name, "w", force_zip64=True))
+                if self.codec == "gzip":
+                    writer = gzip.GzipFile(filename=name, fileobj=raw, mode="wb",
+                                           compresslevel=self.level, mtime=0)
+                else:
+                    import zstandard
+                    writer = zstandard.ZstdCompressor(level=self.level, write_checksum=True).stream_writer(
+                        raw, closefd=False)
+            self.handle = self.streams.enter_context(writer)
+        self.handle.write(packed)
+        if last:
+            self.close()
+
+    def _flush(self, *, last):
+        extension = "gz" if self.codec == "gzip" else "zst"
+        name = f"models-{len(self.manifest):06d}.jsonl.{extension}"
+        arguments = name, self.packed, last
+        if self.executor is None:
+            self._write(*arguments)
+        else:
+            if len(self.pending) >= 4:
+                self.pending.popleft().result()
+            self.pending.append(self.executor.submit(self._write, *arguments))
+        self.packed = bytearray()
+        if last:
+            self.manifest.append({"path": name, "first": self.first, "count": self.rows})
+            self.first += self.rows
+            self.rows = self.size = 0
+
+    def close(self):
+        self.handle = None
+        self.streams.close()
+
+    def finish(self):
+        if self.rows:
+            self._flush(last=True)
+        while self.pending:
+            self.pending.popleft().result()
+        return self.manifest
+
+
+def _build_model_store(tmp, models, partial_models, revisions, shard_bytes, codec, codec_version, compression_level,
+                       hash_workers, packing_workers, archive_shards):
+    dbs = []
     try:
         body_db = _database(tmp / "bodies.sqlite")
         lookup_db = None
@@ -298,43 +566,51 @@ def write_model_store(directory, models, *, partial_models=None, revisions=None,
         body_cache = _Bodies(body_db, codec)
         accepted_cache = _Bodies(accepted_db, codec)
         revision_cache = _Bodies(revision_db, codec)
-        shards, shard_size, line, count, accepted_count, partial_count = [], 0, 0, 0, 0, 0
+        count = accepted_count = partial_count = 0
         partial_ordered, last_partial_ordinal = True, -1
-        for ordinal, record in enumerate(models):
-            body, envelope = _pack(record, _validate_envelope=False)
-            if lookup_db is not None:
-                fingerprint = hashlib.sha256(_json(envelope)).digest()
-            envelope["ordinal"] = ordinal
-            packed = _json(envelope) + b"\n"
-            if len(packed) > MAX_RECORD_BYTES:
-                raise ValueError("Model-store record exceeds bounded buffer")
-            if shard_handle is None or (shard_size and shard_size + len(packed) > shard_bytes):
-                if shard_handle is not None:
-                    shard_handle.close()
-                extension = "gz" if codec == "gzip" else "zst"
-                shard = f"models-{len(shards):06d}.jsonl.{extension}"
-                shards.append({"path": shard, "first": ordinal, "count": 0})
-                shard_handle = _writer(tmp / shard, codec, compression_level)
-                shard_size, line = 0, 0
-            shard_handle.write(packed)
-            _insert_body(body_db, body, compression_level, codec, body_cache)
-            if lookup_db is not None:
-                lookup_db.execute("INSERT INTO model_refs VALUES (?,?,?,?)",
-                                  (fingerprint, ordinal, len(shards) - 1, line))
-            if record.get("status") == "accepted":
-                _add_overlay(accepted_db, ordinal, body, envelope, compression_level, codec, accepted_cache,
-                             _encoded_envelope=memoryview(packed)[:-1])
-                accepted_count += 1
-            if partial_models is None and isinstance(record.get("partial_evidence"), dict) and record["partial_evidence"].get("partial"):
-                partial_db.execute("INSERT INTO refs VALUES (?,?,?,?)", (partial_count, ordinal, len(shards) - 1, line))
-                partial_count += 1
-            shard_size += len(packed)
-            line += 1
-            shards[-1]["count"] += 1
-            count += 1
-        if shard_handle is not None:
-            shard_handle.close()
-            shard_handle = None
+        # Compression uses a single stream and shares the existing worker
+        # budget with packers. No full uncompressed shard is buffered.
+        threaded = hash_workers > 1 and packing_workers >= 4
+        with ExitStack() as resources:
+            archive = None
+            if archive_shards:
+                archive = resources.enter_context(zipfile.ZipFile(tmp / SHARD_ARCHIVE, "x", compression=zipfile.ZIP_STORED))
+            shards = _ModelShards(tmp, shard_bytes, codec, compression_level, archive)
+            resources.callback(shards.close)
+            if threaded:
+                shards.executor = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+            packers = packing_workers - int(threaded)
+            encoded = resources.enter_context(closing(_encoded_models(models, lookup_db is not None, packers)))
+            bodies = {}
+            body_bytes = 0
+            for ordinal, (record, (body, sha, packed, fingerprint)) in enumerate(encoded):
+                shard, line = shards.append(packed)
+                if sha in body_cache.cache:
+                    if body_cache.cache[sha] != body:
+                        raise ValueError("Model-store body hash collision")
+                    body_cache.cache.move_to_end(sha)
+                elif sha in bodies:
+                    if bodies[sha] != body:
+                        raise ValueError("Model-store body hash collision")
+                else:
+                    bodies[sha] = body
+                    body_bytes += len(body)
+                    if len(bodies) >= BODY_DB_BATCH or body_bytes >= 8 * 1024 * 1024:
+                        _insert_bodies(body_db, bodies, body_cache, compression_level)
+                        bodies.clear()
+                        body_bytes = 0
+                if lookup_db is not None:
+                    lookup_db.execute("INSERT INTO model_refs VALUES (?,?,?,?)", (fingerprint, ordinal, shard, line))
+                if record.get("status") == "accepted":
+                    _add_packed_overlay(accepted_db, ordinal, body, sha, memoryview(packed)[:-1],
+                                        compression_level, codec, accepted_cache)
+                    accepted_count += 1
+                if partial_models is None and isinstance(record.get("partial_evidence"), dict) and record["partial_evidence"].get("partial"):
+                    partial_db.execute("INSERT INTO refs VALUES (?,?,?,?)", (partial_count, ordinal, shard, line))
+                    partial_count += 1
+                count += 1
+            _insert_bodies(body_db, bodies, body_cache, compression_level)
+            shards = shards.finish()
         if partial_models is not None:
             for record in partial_models:
                 body, envelope = _pack(record, _validate_envelope=False)
@@ -343,7 +619,7 @@ def write_model_store(directory, models, *, partial_models=None, revisions=None,
                 if match is None:
                     raise ValueError("Partial record is not an exact model-store member")
                 # Verify equal body bytes, not only equal SHA, before referencing.
-                _insert_body(body_db, body, compression_level, codec, body_cache)
+                _insert_body(body_db, body, compression_level, codec, body_cache, packed_sha=envelope["body"])
                 if match[0] < last_partial_ordinal:
                     partial_ordered = False
                 last_partial_ordinal = match[0]
@@ -368,38 +644,105 @@ def write_model_store(directory, models, *, partial_models=None, revisions=None,
             db.commit()
             db.close()
         dbs = []
-        files = {p.name: _digest(p) for p in sorted(tmp.iterdir())}
+        hashes = hash_paths(tmp, tmp.iterdir(), workers=hash_workers, hash_function=_digest)
+        storage = {}
+        if archive_shards:
+            storage["shard_archive"] = SHARD_ARCHIVE
+            hashes.update(_archive_shard_hashes(tmp, shards))
+        files = dict(sorted(hashes.items()))
         scopes = {
             "models": ["bodies.sqlite", *(s["path"] for s in shards)],
             "accepted": ["accepted.sqlite"],
             "revision": ["revision.sqlite"],
             "partial": ["partial.sqlite", *(["bodies.sqlite", *partial_shards] if partial_count else [])],
         }
-        manifest = {"schema": 1, "format": FORMAT, "codec": codec, "body_codec": codec,
-                    "codec_version": codec_version,
-                    "compression_level": compression_level, "files": files, "scopes": scopes,
-                    "shards": shards, "partial_ordered": partial_ordered,
-                    "counts": {"models": count, "accepted": accepted_count,
-                                                 "partial": partial_count, "revision": revision_count,
-                                                 "bodies": body_count}}
-        (tmp / "manifest.json").write_bytes(_json(manifest) + b"\n")
-        for path in tmp.iterdir():
-            with path.open("rb") as handle:
-                os.fsync(handle.fileno())
-        os.rename(tmp, target)
-        _sync_directory(target.parent)
-        return manifest
-    except BaseException:
-        if shard_handle is not None:
-            shard_handle.close()
+        return {"schema": 1, "format": FORMAT, "codec": codec, "body_codec": codec,
+                "codec_version": codec_version,
+                "compression_level": compression_level, "files": files, "scopes": scopes,
+                "shards": shards, "partial_ordered": partial_ordered, **storage,
+                "counts": {"models": count, "accepted": accepted_count,
+                                             "partial": partial_count, "revision": revision_count,
+                                             "bodies": body_count}}
+    finally:
         for db in dbs:
             db.close()
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise
 
 
-def _manifest(store):
-    manifest, sha = _snapshot(store / "manifest.json")
+def _physical_files(manifest, names=None):
+    """Map logical shard dependencies to the receipted files on disk."""
+    files = manifest["files"]
+    names = files if names is None else names
+    archive = manifest.get("shard_archive")
+    if archive is None:
+        return {name: files[name] for name in names}
+    shards = {item["path"] for item in manifest["shards"]}
+    return {name: files[name] for name in (archive if name in shards else name for name in names)}
+
+
+def _legacy_archive(store, manifest):
+    if "shard_archive" in manifest or not manifest["shards"]:
+        return None
+    path = store / LEGACY_SHARD_ARCHIVE
+    if not os.path.lexists(path):
+        return None
+    return _member(store, LEGACY_SHARD_ARCHIVE)
+
+
+def _legacy_members(root, store, manifest, files):
+    prefix = store.relative_to(root).as_posix()
+    names = (shard["path"] for shard in manifest["shards"])
+    return {f"{prefix}/{name}": name for name in names if f"{prefix}/{name}" in files}
+
+
+@contextmanager
+def _open_shards(store, manifest, *, legacy_archive=None):
+    archive = manifest.get("shard_archive") or (legacy_archive.name if legacy_archive else None)
+    if archive is None:
+        yield store
+        return
+    try:
+        with zipfile.ZipFile(_member(store, archive)) as handle:
+            members = handle.infolist()
+            names = {item["path"] for item in manifest["shards"]}
+            if (len(members) != len(names) or {member.filename for member in members} != names
+                    or any(member.compress_type != zipfile.ZIP_STORED or member.flag_bits & 1 for member in members)):
+                raise ValueError("Model-store ZIP membership or encoding changed")
+            yield zipfile.Path(handle)
+    except zipfile.BadZipFile as error:
+        raise ValueError("Invalid model-store ZIP") from error
+
+
+def _copy_zip_member(source, archive, name, expected):
+    checksum = hashlib.sha256()
+    with source.open("rb") as raw, archive.open(name, "w", force_zip64=True) as dest:
+        for block in iter(lambda: raw.read(1024 * 1024), b""):
+            checksum.update(block)
+            dest.write(block)
+    if checksum.hexdigest() != expected:
+        raise ValueError(f"Model-store source shard changed: {name}")
+
+
+def _archive_shard_hashes(store, shards):
+    manifest = {"shard_archive": SHARD_ARCHIVE, "shards": shards}
+    hashes = {}
+    with _open_shards(store, manifest) as source:
+        for shard in shards:
+            name = shard["path"]
+            with (source / name).open("rb") as raw:
+                hashes[name] = hashlib.file_digest(raw, "sha256").hexdigest()
+    return hashes
+
+
+# Spawned workers each open the ZIP index once and keep their own reader.
+_worker_shards = None
+
+
+def _initialize_worker_shards(store, archive):
+    global _worker_shards
+    _worker_shards = zipfile.Path(_member(store, archive)) if archive else store
+
+
+def _validate_manifest(manifest):
     if (not isinstance(manifest, dict) or type(manifest.get("schema")) is not int
             or manifest.get("schema") != 1 or manifest.get("format") != FORMAT
             or manifest.get("codec") not in {"gzip", "zstd"} or manifest.get("body_codec") != manifest.get("codec")
@@ -418,21 +761,32 @@ def _manifest(store):
             raise ValueError("Malformed model-store count")
     _codec(manifest["codec"])
     ordinal = 0
-    shard_names = []
+    shard_names, seen = [], set()
     for shard in manifest["shards"]:
         if (not isinstance(shard, dict) or set(shard) != {"path", "first", "count"}
-                or shard["path"] not in manifest["files"] or shard["path"] in shard_names
+                or shard["path"] not in manifest["files"] or shard["path"] in seen
                 or type(shard["first"]) is not int or shard["first"] != ordinal
                 or type(shard["count"]) is not int or shard["count"] < 1):
             raise ValueError("Malformed model-store shard index")
         shard_names.append(shard["path"])
+        seen.add(shard["path"])
         ordinal += shard["count"]
+    if "shard_archive" in manifest and (manifest["shard_archive"] != SHARD_ARCHIVE
+            or SHARD_ARCHIVE not in manifest["files"] or SHARD_ARCHIVE in seen
+            or any("/" in name or not name.endswith((".jsonl.gz", ".jsonl.zst")) for name in seen)):
+        raise ValueError("Malformed model-store shard archive")
+    partial_members = seen | {"partial.sqlite", "bodies.sqlite"}
     if (ordinal != manifest["counts"]["models"] or manifest["scopes"]["models"] != ["bodies.sqlite", *shard_names]
             or manifest["scopes"]["accepted"] != ["accepted.sqlite"]
             or manifest["scopes"]["revision"] != ["revision.sqlite"]
             or not manifest["scopes"]["partial"] or manifest["scopes"]["partial"][0] != "partial.sqlite"
-            or any(p not in {"partial.sqlite", "bodies.sqlite", *shard_names} for p in manifest["scopes"]["partial"])):
+            or not partial_members.issuperset(manifest["scopes"]["partial"])):
         raise ValueError("Malformed model-store scope dependencies")
+
+
+def _manifest(store):
+    manifest, sha = _snapshot(store / "manifest.json")
+    _validate_manifest(manifest)
     return manifest, sha
 
 
@@ -460,7 +814,7 @@ def frozen_model_store_key(directory, *, kind="models"):
         manifest, manifest_sha = _manifest(store)
         prefix = store.relative_to(root).as_posix()
         files = {f"{prefix}/manifest.json": manifest_sha}
-        files.update({f"{prefix}/{p}": manifest["files"][p] for p in manifest["scopes"][kind]})
+        files.update({f"{prefix}/{p}": digest for p, digest in _physical_files(manifest, manifest["scopes"][kind]).items()})
         if any(receipt["files"].get(p) != sha for p, sha in files.items()):
             raise ValueError("Model-store manifest/members are not bound to producer receipt")
         return {"schema": 1, "format": FORMAT, "kind": kind, "manifest_sha256": manifest_sha,
@@ -488,13 +842,45 @@ def _check_key(directory, key, kind=None):
         raise ValueError("Model-store publication generation changed")
 
 
+@contextmanager
+def verified_legacy_shards(directory, files):
+    """Verify selected archived receipt members and fence their ZIP through the caller's read."""
+    root, store = _layout(directory)
+    if not os.path.lexists(store / LEGACY_SHARD_ARCHIVE):
+        yield {}
+        return
+    manifest, manifest_sha = _manifest(store)
+    archive = _legacy_archive(store, manifest)
+    members = _legacy_members(root, store, manifest, files) if archive else {}
+    if not members:
+        yield {}
+        return
+    receipt, receipt_sha = _receipt(root)
+    manifest_member = f"{store.relative_to(root).as_posix()}/manifest.json"
+    if (receipt["files"].get(manifest_member) != manifest_sha
+            or any(files[member] != manifest["files"][name]
+                   or files[member] != receipt["files"].get(member) for member, name in members.items())):
+        raise ValueError("Archived model-store shards are not bound to producer receipt")
+    identity = _stat(archive)
+    with _open_shards(store, manifest, legacy_archive=archive) as shards:
+        for member, name in members.items():
+            with (shards / name).open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != files[member]:
+                    raise ValueError(f"Model-store checksum changed: {member}")
+    yield members
+    if (_stat(_member(store, archive.name)) != identity or _receipt(root)[1] != receipt_sha
+            or _manifest(store)[1] != manifest_sha):
+        raise ValueError("Archived model-store generation changed")
+
+
 def verify_model_store_key(directory, key):
     """Return True after hashing every consumed member; reject changed generations."""
     _check_key(directory, key)
     root, _ = _layout(directory)
-    for member, expected in key["files"].items():
-        if _digest(_member(root, member)) != expected:
-            raise ValueError(f"Model-store checksum changed: {member}")
+    with verified_legacy_shards(directory, key["files"]) as archived:
+        for member, expected in key["files"].items():
+            if member not in archived and _digest(_member(root, member)) != expected:
+                raise ValueError(f"Model-store checksum changed: {member}")
     _check_key(directory, key)
     return True
 
@@ -503,12 +889,51 @@ def _readonly(path):
     return sqlite3.connect(Path(path).as_uri() + "?mode=ro&immutable=1", uri=True)
 
 
+@contextmanager
+def _open_body_database(path, expected=None, *, verify_source=False):
+    """Use a private, byte-verified SQLite copy for random reads on shared storage."""
+    with ExitStack() as resources:
+        readable = path
+        if expected is not None:
+            source = _stat(path)
+            scratch = Path(tempfile.gettempdir())
+            if scratch.stat().st_dev != source[0] and shutil.disk_usage(scratch).free >= source[2]:
+                try:
+                    directory = resources.enter_context(tempfile.TemporaryDirectory(
+                        prefix="gg-model-bodies-", dir=scratch))
+                    copied = Path(directory) / path.name
+                    shutil.copyfile(path, copied)
+                except OSError as error:
+                    if error.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                        raise
+                    resources.close()
+                else:
+                    if _digest(copied) != expected or _stat(path) != source:
+                        raise ValueError("Model-store body database changed during scratch copy")
+                    readable = copied
+            if readable == path and verify_source and _digest(path) != expected:
+                raise ValueError(f"Model-store checksum changed: {path.name}")
+        yield resources.enter_context(closing(_readonly(readable)))
+
+
 class _Bodies:
     def __init__(self, db, codec):
         self.db = db
         self.codec = codec
         self.cache = OrderedDict()
         self.bytes = 0
+        self._compressor = None
+        self._compression_level = None
+
+    def compress(self, body, level):
+        if self.codec == "gzip":
+            return _compress(body, self.codec, level)
+        if self._compressor is None or level != self._compression_level:
+            import zstandard
+
+            self._compressor = zstandard.ZstdCompressor(level=level, write_checksum=True)
+            self._compression_level = level
+        return self._compressor.compress(body)
 
     def read(self, sha):
         if sha in self.cache:
@@ -620,9 +1045,9 @@ class _HashReader:
         self.handle.close()
 
 
-def _lines(path, codec, expected=None):
-    with Path(path).open("rb") as raw:
-        reader = _HashReader(raw)
+def _record_lines(path, codec, expected=None):
+    with path.open("rb") as raw:
+        reader = raw if expected is None else _HashReader(raw)
         if codec == "gzip":
             handle = gzip.GzipFile(fileobj=reader, mode="rb")
         else:
@@ -632,12 +1057,91 @@ def _lines(path, codec, expected=None):
             while line := handle.readline(MAX_RECORD_BYTES + 1):
                 if len(line) > MAX_RECORD_BYTES or not line.endswith(b"\n"):
                     raise ValueError("Malformed or oversized model-store JSONL record")
-                try:
-                    yield json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                    raise ValueError("Malformed model-store JSONL record") from error
+                yield line
         if expected is not None and reader.hash.hexdigest() != expected:
             raise ValueError("Model-store shard checksum changed")
+
+
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Nonfinite number in model-store record")
+    return value
+
+
+_ENVELOPE_DECODER = json.JSONDecoder(parse_float=_finite_float, parse_constant=_finite_float)
+
+
+def _decode_line(line):
+    try:
+        text = line.decode(json.detect_encoding(line))
+        envelope = _ENVELOPE_DECODER.decode(text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Malformed model-store JSONL record") from error
+    # Literal text has already passed Unicode decoding. Escapes can introduce a
+    # lone surrogate; validate those uncommon records before handing off ownership.
+    if "\\u" in text:
+        _json(envelope)
+    return envelope
+
+
+def _lines(path, codec, expected=None):
+    for line in _record_lines(path, codec, expected):
+        yield _decode_line(line)
+
+
+def _selection_context(envelope):
+    if (not isinstance(envelope, dict) or set(envelope) - {"body", "context", "order", "raw_order", "ordinal"}
+            or not _SHA.fullmatch(str(envelope.get("body", "")))
+            or not isinstance(envelope.get("context"), dict)):
+        raise ValueError("Malformed model-store envelope")
+    return envelope["context"]
+
+
+def _filter_shard(member, codec, expected, first, count, predicate, destination):
+    seen = 0
+    with destination.open("xb") as output:
+        for line in _record_lines(_worker_shards / member, codec, expected):
+            envelope = _decode_line(line)
+            context = _selection_context(envelope)
+            if envelope.get("ordinal") != first + seen:
+                raise ValueError("Model-store candidate order changed")
+            if predicate(context):
+                output.write(line)
+            seen += 1
+    if seen != count:
+        raise ValueError("Model-store shard count changed")
+
+
+def _selected_shard_rows(store, manifest, verify_shards, predicate, workers, *, legacy_archive=None):
+    """Verify each complete shard and consume its selected lines in source order."""
+    codec = manifest["codec"]
+    archive = manifest.get("shard_archive") or (legacy_archive.name if legacy_archive else None)
+    pending = deque()
+    with tempfile.TemporaryDirectory(prefix="gg-model-selection-") as directory, \
+            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
+                                initializer=_initialize_worker_shards,
+                                initargs=(store, archive)) as pool:
+        def consume():
+            path, future = pending.popleft()
+            future.result()
+            with path.open("rb") as handle:
+                while line := handle.readline(MAX_RECORD_BYTES + 1):
+                    if len(line) > MAX_RECORD_BYTES or not line.endswith(b"\n"):
+                        raise ValueError("Malformed model-store selection scratch record")
+                    yield _decode_line(line)
+            path.unlink()
+
+        for index, shard in enumerate(manifest["shards"]):
+            member = shard["path"]
+            expected = manifest["files"][member] if verify_shards else None
+            output = Path(directory) / str(index)
+            pending.append((output, pool.submit(_filter_shard, member, codec, expected,
+                                                shard["first"], shard["count"], predicate, output)))
+            if len(pending) >= workers * 2:
+                yield from consume()
+        while pending:
+            yield from consume()
 
 
 def _stat(path):
@@ -646,7 +1150,7 @@ def _stat(path):
 
 
 def _iter(directory, kind, *, statuses=None, verify=True, frozen_key=None, verification=None, model_ids=None,
-          context_filter=None, with_ordinals=False):
+          context_filter=None, with_ordinals=False, scan_workers=1):
     if model_ids is not None:
         if isinstance(model_ids, (str, bytes)):
             raise ValueError("Model IDs must be a collection of strings")
@@ -655,16 +1159,21 @@ def _iter(directory, kind, *, statuses=None, verify=True, frozen_key=None, verif
             raise ValueError("Model IDs must be a collection of strings")
     root, store = _layout(directory)
     key = frozen_key or (frozen_model_store_key(directory, kind=kind) if verify or verification is not None else None)
-    if key is not None:
+    if frozen_key:
         _check_key(directory, key, kind)
-    paths = {p: _member(root, p) for p in key["files"]} if key is not None else {}
-    stats = {p: _stat(path) for p, path in paths.items()}
+    manifest = _manifest(store)[0] if (store / "manifest.json").is_file() else None
+    legacy_archive = _legacy_archive(store, manifest) if manifest and kind in {"models", "partial"} else None
+    files = key["files"] if key is not None else {}
+    archived = _legacy_members(root, store, manifest, files) if legacy_archive else {}
+    archive_identity = _stat(legacy_archive) if key is not None and legacy_archive else None
+    paths = {p: _member(root, p) for p in files if p not in archived}
+    stats = {p: _stat(path) for p, path in paths.items()} if verification is None else {}
     if verification is not None:
         expected = {str(path): key["files"][member] for member, path in paths.items()}
         expected[str(root / "receipt.json")] = key["producer_receipt_sha256"]
         if verification.read(expected) != expected:
             raise ValueError("Model-store checksum changed within verification boundary")
-    if not (store / "manifest.json").is_file():
+    if manifest is None:
         # Lazy import avoids a cycle with prediction-cache's new-store reader.
         try:
             from rescue_prediction_cache import stream_json_array
@@ -685,19 +1194,29 @@ def _iter(directory, kind, *, statuses=None, verify=True, frozen_key=None, verif
             if key is not None and hasher is not None and hasher.hexdigest() != key["files"][member]:
                 raise ValueError("Legacy model checksum changed")
     else:
-        manifest, _ = _manifest(store)
         prefix = store.relative_to(root).as_posix()
+        revision_member = f"{prefix}/revision.sqlite" if kind == "revision" else None
+        archive_member = f"{prefix}/{manifest['shard_archive']}" if "shard_archive" in manifest else None
         if key is not None and verification is None:
             for member, path in paths.items():
-                if not member.endswith((".jsonl.gz", ".jsonl.zst")) and _digest(path) != key["files"][member]:
+                if (member not in (revision_member, archive_member) and not member.endswith((".jsonl.gz", ".jsonl.zst"))
+                        and _digest(path) != key["files"][member]):
                     raise ValueError(f"Model-store checksum changed: {member}")
         if kind in {"accepted", "revision"}:
-            db = _readonly(store / f"{kind}.sqlite")
-            try:
+            path = store / f"{kind}.sqlite"
+            if revision_member is not None and key is not None:
+                # The overlay's body lookups are random even though its
+                # envelopes are consumed in ordinal order. Verify the local
+                # copy, or the source when no separate scratch is available.
+                database = _open_body_database(path, key["files"][revision_member],
+                                               verify_source=verification is None)
+            else:
+                database = closing(_readonly(path))
+            with database as db:
                 bodies = _DecodedBodies(db, manifest["body_codec"])
                 count = 0
                 for ordinal, blob in db.execute("SELECT ordinal,envelope FROM entries ORDER BY ordinal"):
-                    envelope = json.loads(_decompress(blob, manifest["codec"]))
+                    envelope = _decode_line(_decompress(blob, manifest["codec"]))
                     if envelope.get("ordinal") != ordinal:
                         raise ValueError("Model-store overlay order changed")
                     record = bodies.unpack(envelope, context_owned=True)
@@ -708,19 +1227,33 @@ def _iter(directory, kind, *, statuses=None, verify=True, frozen_key=None, verif
                         yield (ordinal, record) if with_ordinals else record
                 if count != manifest["counts"][kind]:
                     raise ValueError("Model-store overlay count changed")
-            finally:
-                db.close()
         elif kind == "partial":
-            yield from _partials(root, store, manifest, key)
+            shard_reader = (_open_shards(store, manifest, legacy_archive=legacy_archive)
+                            if manifest["counts"]["partial"] else nullcontext(store))
+            with shard_reader as shards:
+                yield from _partials(store, manifest, key, shards)
+        elif (scan_workers > 1 and context_filter is not None and model_ids is None and key is not None
+              and len(manifest["shards"]) >= scan_workers * 2):
+            with _open_shards(store, manifest, legacy_archive=legacy_archive), \
+                    _open_body_database(store / "bodies.sqlite", key["files"][f"{prefix}/bodies.sqlite"]) as db:
+                bodies = _DecodedBodies(db, manifest["body_codec"])
+                for envelope in _selected_shard_rows(store, manifest, verification is None or bool(legacy_archive),
+                                                     context_filter, scan_workers, legacy_archive=legacy_archive):
+                    record = bodies.unpack(envelope, context_owned=True)
+                    if statuses is None or record.get("status") in statuses:
+                        yield (envelope["ordinal"], record) if with_ordinals else record
         else:
-            db = _readonly(store / "bodies.sqlite")
-            try:
+            stage_bodies = context_filter is not None or verification is not None
+            checksum = key["files"][f"{prefix}/bodies.sqlite"] if key is not None and stage_bodies else None
+            with _open_shards(store, manifest, legacy_archive=legacy_archive) as shards, \
+                    _open_body_database(store / "bodies.sqlite", checksum) as db:
                 bodies, ordinal = _DecodedBodies(db, manifest["body_codec"]), 0
                 for shard in manifest["shards"]:
                     count = 0
-                    relative = f"{prefix}/{shard['path']}"
-                    path = _member(root, relative)
-                    expected = key["files"][relative] if key is not None and verification is None else None
+                    name = shard["path"]
+                    path = _member(store, name) if shards is store else shards / name
+                    expected = (manifest["files"][name]
+                                if key is not None and (verification is None or legacy_archive) else None)
                     if shard["first"] != ordinal:
                         raise ValueError("Model-store shard order changed")
                     for envelope in _lines(path, manifest["codec"], expected):
@@ -733,13 +1266,10 @@ def _iter(directory, kind, *, statuses=None, verify=True, frozen_key=None, verif
                             # complete body DB. Only selected body payloads need
                             # decompression/reassembly; the full reader remains
                             # available for validating every record's layout.
-                            if (set(envelope) - {"body", "context", "order", "raw_order", "ordinal"}
-                                    or not _SHA.fullmatch(str(envelope.get("body", "")))
-                                    or not isinstance(envelope.get("context"), dict)):
-                                raise ValueError("Malformed model-store envelope")
-                            if model_ids is not None and envelope["context"].get("model_id") not in model_ids:
+                            context = _selection_context(envelope)
+                            if model_ids is not None and context.get("model_id") not in model_ids:
                                 continue
-                            if context_filter is not None and not context_filter(envelope["context"]):
+                            if context_filter is not None and not context_filter(context):
                                 continue
                         record = bodies.unpack(envelope, context_owned=True)
                         if statuses is None or record.get("status") in statuses:
@@ -748,17 +1278,16 @@ def _iter(directory, kind, *, statuses=None, verify=True, frozen_key=None, verif
                         raise ValueError("Model-store shard count changed")
                 if ordinal != manifest["counts"]["models"]:
                     raise ValueError("Model-store candidate count changed")
-            finally:
-                db.close()
     if key is not None:
         _check_key(directory, key, kind)
-        if any(_stat(path) != stats[member] for member, path in paths.items()):
+        if (any(_stat(paths[member]) != identity for member, identity in stats.items())
+                or (archive_identity is not None and _stat(_member(store, legacy_archive.name)) != archive_identity)):
             raise ValueError("Model-store member changed during consumption")
     if verification is not None:
         verification.check()
 
 
-def _partials(root, store, manifest, key):
+def _partials(store, manifest, key, shards):
     refs = _readonly(store / "partial.sqlite")
     body_db = None
     try:
@@ -771,11 +1300,11 @@ def _partials(root, store, manifest, key):
         bodies = _DecodedBodies(body_db, manifest["body_codec"])
         if manifest.get("partial_ordered") is True:
             position = 0
-            for found_position, envelope in _partial_entries(root, store, manifest, key, refs):
+            for found_position, envelope, context_owned in _partial_entries(store, manifest, key, refs, shards):
                 if found_position != position:
                     raise ValueError("Model-store partial order changed")
                 position += 1
-                yield bodies.unpack(envelope)
+                yield bodies.unpack(envelope, context_owned=context_owned)
             if position != count:
                 raise ValueError("Missing model-store partial reference")
             return
@@ -785,13 +1314,13 @@ def _partials(root, store, manifest, key):
             spool = sqlite3.connect(Path(tmp) / "partial.sqlite")
             try:
                 spool.execute("CREATE TABLE entries (position INTEGER PRIMARY KEY,envelope BLOB)")
-                for position, envelope in _partial_entries(root, store, manifest, key, refs):
+                for position, envelope, _ in _partial_entries(store, manifest, key, refs, shards):
                     spool.execute("INSERT INTO entries VALUES (?,?)", (position, _json(envelope)))
                 if spool.execute("SELECT COUNT(*) FROM entries").fetchone()[0] != count:
                     raise ValueError("Missing model-store partial reference")
                 for (_, blob) in spool.execute("SELECT position,envelope FROM entries ORDER BY position"):
                     envelope = json.loads(blob)
-                    yield bodies.unpack(envelope)
+                    yield bodies.unpack(envelope, context_owned=True)
             finally:
                 spool.close()
     finally:
@@ -800,19 +1329,20 @@ def _partials(root, store, manifest, key):
             body_db.close()
 
 
-def _partial_entries(root, store, manifest, key, refs):
-    prefix = store.relative_to(root).as_posix()
+def _partial_entries(store, manifest, key, refs, shards):
     for (shard_index,) in refs.execute("SELECT DISTINCT shard FROM refs ORDER BY shard"):
         if type(shard_index) is not int or not 0 <= shard_index < len(manifest["shards"]):
             raise ValueError("Malformed model-store partial shard reference")
         shard = manifest["shards"][shard_index]["path"]
-        relative = f"{prefix}/{_safe_member(shard)}"
-        expected = key["files"][relative] if key is not None else None
+        path = _member(store, shard) if shards is store else shards / shard
+        expected = manifest["files"][shard] if key is not None else None
+        if key is not None and shard not in manifest["scopes"]["partial"]:
+            raise ValueError("Model-store partial shard is not in the producer scope")
         references = refs.execute(
             "SELECT line,position,ordinal FROM refs WHERE shard=? ORDER BY line,position", (shard_index,))
         reference = next(references, None)
         count = 0
-        for line, envelope in enumerate(_lines(_member(root, relative), manifest["codec"], expected)):
+        for line, envelope in enumerate(_lines(path, manifest["codec"], expected)):
             count += 1
             if (not isinstance(envelope, dict) or type(envelope.get("ordinal")) is not int
                     or envelope["ordinal"] != manifest["shards"][shard_index]["first"] + line):
@@ -824,35 +1354,44 @@ def _partial_entries(root, store, manifest, key, refs):
                 if (type(position) is not int or position < 0 or type(ordinal) is not int
                         or envelope["ordinal"] != ordinal):
                     raise ValueError("Model-store partial reference changed")
-                yield position, envelope
                 reference = next(references, None)
+                # Earlier references to the same envelope must leave it intact.
+                yield position, envelope, reference is None or reference[0] != line
         if count != manifest["shards"][shard_index]["count"]:
             raise ValueError("Model-store partial shard count changed")
         if reference is not None:
             raise ValueError("Missing model-store partial line reference")
 
 
-def iter_models(directory, *, statuses=None, verify=True, frozen_key=None, model_ids=None):
+def iter_models(directory, *, statuses=None, verify=True, frozen_key=None, model_ids=None, verification=None):
     """Read ordered candidates, optionally materializing only given model IDs.
 
     ID selection preserves repeated matches and still consumes/checksums every
-    source shard and the complete body database. As with every streaming reader,
-    exhaust it to finish the generation fence. Unselected bodies are not decoded
+    source shard and the complete body database. A caller can share its live
+    verification batch when it has already hashed those members. This also
+    enables a verified scratch copy for body lookups. Exhaust the iterator
+    to finish the generation fence. Unselected bodies are not decoded
     or layout-validated; use the default full reader for a complete layout audit.
     """
     return _iter(directory, "models", statuses=statuses, verify=verify, frozen_key=frozen_key,
-                 model_ids=model_ids)
+                 model_ids=model_ids, verification=verification)
 
 
-def iter_model_items(directory, *, context_filter=None, frozen_key=None, verification=None):
+def iter_model_items(directory, *, context_filter=None, frozen_key=None, verification=None, scan_workers=1):
     """Yield original ordinals and selected models after full stream verification.
 
     The predicate reads candidate context only and must not mutate it. Unselected
     DNA bodies need not be restored, but every raw shard and body database is
     freshly hashed. Exhaust before consuming decisions or publishing a result.
+    Parallel scans require a picklable predicate without side effects and use
+    bounded batches of private scratch files for selected rows. A selective
+    scan uses a checksum-verified body database copy when the temporary
+    directory is on a separate filesystem with sufficient space.
     """
+    if type(scan_workers) is not int or scan_workers < 1:
+        raise ValueError("Model-store scan workers must be a positive integer")
     return _iter(directory, "models", context_filter=context_filter,
-                 frozen_key=frozen_key, verification=verification, with_ordinals=True)
+                 frozen_key=frozen_key, verification=verification, with_ordinals=True, scan_workers=scan_workers)
 
 
 def iter_accepted_models(directory, *, verify=True, frozen_key=None, verification=None):

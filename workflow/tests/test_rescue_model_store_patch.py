@@ -1,5 +1,6 @@
 """Lossless admission updates, immutable source proof and sparse decoding."""
 import copy
+import gzip
 import json
 import os
 import weakref
@@ -9,6 +10,10 @@ import pytest
 from workflow.support import rescue_model_store as store
 from workflow.support.rescue_model_store_patch import patch_model_store
 from workflow.tests.test_rescue_model_store import model, published, receipt
+
+
+def clean_context(context):
+    return not context['problems']
 
 
 def test_patch_keeps_only_a_bounded_number_of_serialized_envelopes(tmp_path, monkeypatch):
@@ -38,8 +43,30 @@ def test_patch_keeps_only_a_bounded_number_of_serialized_envelopes(tmp_path, mon
     assert maximum <= 4
 
 
+@pytest.mark.parametrize('archive_shards', [False, True])
 @pytest.mark.parametrize('codec', ['gzip', 'auto'])
-def test_patch_keeps_raw_order_unknown_fields_partials_and_independent_bytes(tmp_path, codec):
+def test_parallel_patch_matches_serial_across_changed_shards(tmp_path, codec, archive_shards):
+    records = [model(i) for i in range(12)]
+    source, before = published(tmp_path, records, codec=codec, archive_shards=archive_shards)
+    assert len(before['shards']) >= 8
+    changes = {i: {**row, 'new_admission_metadata': {'index': i}} for i, row in enumerate(records)}
+    serial, parallel = tmp_path / 'serial', tmp_path / 'parallel'
+    expected = patch_model_store(source, serial, changes)
+    assert patch_model_store(source, parallel, changes, publication_workers=4) == expected
+    receipt(parallel)
+    assert list(store.iter_models(parallel)) == list(changes.values())
+
+    broken = {**changes, 9: {**changes[9], 'sequence': 'ATGCCCTAA'}}
+    failed = tmp_path / 'failed'
+    with pytest.raises(ValueError, match='predictor/DNA'):
+        patch_model_store(source, failed, broken, publication_workers=4)
+    assert not (failed / 'model_store').exists()
+    assert not list(failed.glob('.model-patch-*'))
+
+
+@pytest.mark.parametrize('codec', ['gzip', 'auto'])
+@pytest.mark.parametrize('workers', [1, 4])
+def test_patch_keeps_raw_order_unknown_fields_partials_and_independent_bytes(tmp_path, codec, workers):
     records = [model(0, 'accepted'), model(1), model(2, 'accepted'), model(3)]
     source, before = published(tmp_path, records, partial=[records[3], records[1], records[3]], codec=codec)
     original = {str(p.relative_to(source)): p.read_bytes() for p in source.rglob('*') if p.is_file()}
@@ -48,7 +75,8 @@ def test_patch_keeps_raw_order_unknown_fields_partials_and_independent_bytes(tmp
     appended = {**model(4, 'accepted'), 'sequence': 'ATGAAATAA', 'cds': [[6, 15, 0]]}
     revisions = [{**model(2), 'support': [{'new': 'proof'}]}]
     output = tmp_path / 'result'
-    result = patch_model_store(source, output, changes, appended=[appended], revisions=revisions)
+    result = patch_model_store(source, output, changes, appended=[appended], revisions=revisions,
+                               publication_workers=workers)
     receipt(output)
     expected = [changes.get(i, m) for i, m in enumerate(records)] + [appended]
     assert json.dumps(list(store.iter_models(output)), ensure_ascii=False) == json.dumps(expected, ensure_ascii=False)
@@ -58,8 +86,10 @@ def test_patch_keeps_raw_order_unknown_fields_partials_and_independent_bytes(tmp
     assert result['counts']['models'] == before['counts']['models'] + 1
     assert result['counts']['partial'] == before['counts']['partial']
     assert {str(p.relative_to(source)): p.read_bytes() for p in source.rglob('*') if p.is_file()} == original
-    for name in before['files']:
+    assert (output / 'model_store' / store.SHARD_ARCHIVE).is_file()
+    for name in before['files'].keys() & store._physical_files(result).keys():
         assert not os.path.samefile(source / 'model_store' / name, output / 'model_store' / name)
+    assert not any((output / 'model_store' / shard['path']).exists() for shard in result['shards'])
 
 
 @pytest.mark.parametrize('field,value', [('sequence', 'ATGCCCTAA'), ('partial_evidence', {'partial': True}),
@@ -86,8 +116,9 @@ def test_patch_rejects_corrupted_source_members(tmp_path, fault):
     assert not (tmp_path / 'output/model_store').exists()
 
 
-def test_context_selection_keeps_original_ordinals_without_decoding_rejections(tmp_path, monkeypatch):
-    rows = [model(i) for i in range(10)]
+@pytest.mark.parametrize('workers', [1, 4, 8])
+def test_context_selection_keeps_original_ordinals_without_decoding_rejections(tmp_path, monkeypatch, workers):
+    rows = [model(i) for i in range(18)]
     for i, m in enumerate(rows):
         m['problems'] = [] if i in {2, 7} else ['internal_stop']
     source, _ = published(tmp_path, rows)
@@ -96,7 +127,7 @@ def test_context_selection_keeps_original_ordinals_without_decoding_rejections(t
         calls.append(envelope['ordinal'])
         return unpack(envelope, *args, **kwargs)
     monkeypatch.setattr(store, '_unpack', record)
-    assert list(store.iter_model_items(source, context_filter=lambda c: not c['problems'])) == [(2, rows[2]), (7, rows[7])]
+    assert list(store.iter_model_items(source, context_filter=clean_context, scan_workers=workers)) == [(2, rows[2]), (7, rows[7])]
     assert calls == [2, 7]
 
 
@@ -109,22 +140,32 @@ def test_context_selection_finishes_generation_fence_after_last_match(tmp_path):
         list(iterator)
 
 
-def test_patch_source_replacement_during_copy_is_not_published(tmp_path, monkeypatch):
+def test_parallel_context_selection_checks_rejected_shards(tmp_path):
+    rows = [{**model(i), 'problems': [] if i == 0 else ['internal_stop']} for i in range(10)]
+    source, manifest = published(tmp_path, rows)
+    shard = source / 'model_store' / manifest['shards'][-1]['path']
+    with shard.open('ab') as stream:
+        stream.write(gzip.compress(b''))
+    with pytest.raises(ValueError, match='shard checksum changed'):
+        list(store.iter_model_items(source, context_filter=clean_context, scan_workers=4))
+
+
+@pytest.mark.parametrize('workers', [1, 4])
+def test_patch_source_replacement_during_copy_is_not_published(tmp_path, monkeypatch, workers):
     source, _ = published(tmp_path, [model(0), model(1)])
-    from workflow.support import rescue_model_store_patch as patch
-    original, changed = patch._copy, False
-    def replace(*args):
+    original, changed = store._copy_zip_member, False
+    def replace(*args, **kwargs):
         nonlocal changed
-        original(*args)
-        if not changed:
+        original(*args, **kwargs)
+        if not changed and args[0].name.startswith('models-000000.'):
             changed = True
             path = source / 'model_store/bodies.sqlite'
             replacement = source / 'new-body'
             replacement.write_bytes(path.read_bytes())
             replacement.replace(path)
-    monkeypatch.setattr(patch, '_copy', replace)
+    monkeypatch.setattr(store, '_copy_zip_member', replace)
     with pytest.raises(ValueError, match='changed'):
-        patch_model_store(source, tmp_path / 'output', {})
+        patch_model_store(source, tmp_path / 'output', {}, publication_workers=workers)
     assert not (tmp_path / 'output/model_store').exists()
 
 
@@ -255,3 +296,61 @@ def test_new_partial_candidates_append_without_changing_old_partial_references(t
     assert result['counts']['partial'] == before['counts']['partial'] + 2
     assert result['partial_ordered'] == before['partial_ordered']
     assert {str(p.relative_to(source)): p.read_bytes() for p in source.rglob('*') if p.is_file()} == original
+
+
+@pytest.mark.parametrize('workers', [1, 4])
+def test_appended_shards_preserve_ordinals_and_partial_locations(tmp_path, monkeypatch, workers):
+    from workflow.support import rescue_model_store_patch as patch
+
+    monkeypatch.setattr(patch, 'APPEND_SHARD_BYTES', 900)
+    rows = [model(i) for i in range(24)]
+    source, before = published(tmp_path, rows[:2])
+    output = tmp_path / 'appended'
+    result = patch.patch_model_store(source, output, {}, appended=rows[2:],
+                                     append_partial_evidence=True, publication_workers=workers)
+    receipt(output)
+    added = result['shards'][len(before['shards']):]
+    assert len(added) > 1
+    first = 2
+    for shard in added:
+        assert shard['first'] == first
+        first += shard['count']
+    assert first == len(rows)
+    assert list(store.iter_models(output)) == rows
+    assert list(store.iter_partial_models(output)) == rows[1::2]
+
+
+
+@pytest.mark.parametrize('member', ['shard', 'partial.sqlite'])
+def test_copied_unchanged_member_is_checked_at_publication(tmp_path, monkeypatch, member):
+    from workflow.support import rescue_model_store_patch as patch
+
+    source, manifest = published(tmp_path, [model(0), model(1)])
+    name = manifest['shards'][0]['path'] if member == 'shard' else member
+    copy = patch._copy
+
+    def corrupt_destination(src, dst, expected, *, verify_destination=True):
+        copy(src, dst, expected, verify_destination=verify_destination)
+        if src.name == name:
+            assert not verify_destination
+            dst.write_bytes(b'damaged after copy')
+
+    if member == 'shard':
+        copy_zip = store._copy_zip_member
+
+        def corrupt_archive(src, archive, dest, expected):
+            if dest == name:
+                archive.writestr(dest, b'damaged during ZIP write')
+            else:
+                copy_zip(src, archive, dest, expected)
+
+        monkeypatch.setattr(store, '_copy_zip_member', corrupt_archive)
+        message = 'ZIP member differs'
+    else:
+        monkeypatch.setattr(patch, '_copy', corrupt_destination)
+        message = 'differs at publication'
+    output = tmp_path / 'output'
+    with pytest.raises(ValueError, match=message):
+        patch.patch_model_store(source, output, {})
+    assert not list(output.iterdir())
+    assert list(store.iter_models(source)) == [model(0), model(1)]

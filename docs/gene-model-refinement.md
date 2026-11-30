@@ -113,11 +113,14 @@ flowchart LR
    and independent protein similarity agree. Predictions must have the correct
    locus/strand, canonical splice sites, consistent phases, genomic start/stop,
    sufficient protein coverage/identity and no frameshift, internal stop or
-   assembly ambiguity. Overlap with another locus remains a proposal. Split or
-   merged genes are not applied automatically.
+   assembly ambiguity. Overlap with another locus remains a proposal. Explicitly
+   reviewed merges of consecutive fragments can be published through the split-model interface.
 4. **Effective inputs:** retain original transcripts in `full_annotation`, add
    accepted paths with stable assembly/coordinate/phase/CDS-derived IDs, and
    publish a selected GFF with the exact transcript behind every representative.
+   The self-contained genome copy preserves the supplied gzip bytes. Consumers
+   use the genome path in `effective/inputs.tsv` and expand it in scratch when
+   their tools need an uncompressed FASTA.
    Selected transcripts receive [longest projected UTRs](oriongeno-genome-annotation.md#longest-projected-utr-per-side) from existing annotation and optional OrionGeno predictions; original exon/UTR metadata stays archived. CDSs of
    unresolved biological negatives remain unchanged; unusable translations are
    excluded from the analysis protein FASTA with an explicit admission audit.
@@ -209,6 +212,72 @@ Verified native ANNEVO GFF/receipts can supplement these candidates with
 Donor support is measured independently and all existing adoption gates remain;
 see [connection, provenance and masking comparison](annevo-model-improvement.md).
 
+## Use the same fixed donors for rescue and refinement
+
+Use one frozen donor-only rescue plan for the cohort and a separate rescue
+and refinement output directory per target. The panel specifies exact CDS,
+GFF, genome, BUSCO and genetic code inputs. See
+[preparing a fixed rescue donor panel](gene-model-rescue.md#fixed-donor-panel).
+
+For a genomic target, complete rescue with `--donor-plan /path/to/panel`
+first. Refinement takes the same donors and the verified target-to-donor
+synteny comparisons from the rescue publication. The target never serves as
+its own donor, even when it is a member of the panel.
+
+```bash
+python workflow/support/gene_model_refinement.py plan \
+  --rescue-output /path/to/targets/Genus_species/rescue \
+  --output /path/to/targets/Genus_species/refinement
+python workflow/support/gene_model_refinement.py run \
+  --output /path/to/targets/Genus_species/refinement --cpus 4
+```
+
+For a target that has assembled transcripts only, use the same panel and
+select its isoform FASTA from the standard assembly directory. A one-species
+`--transcriptome-inputs` manifest from `prepare-transcriptome` also works.
+DIAMOND compares the target to the fixed donor proteins using the same
+reciprocal-match and ambiguity rules as the existing sequence-only mode.
+
+```bash
+python workflow/support/gene_model_refinement.py plan \
+  --donor-plan /path/to/panel --target Genus_species \
+  --transcriptome-assembly-dir /path/to/transcriptome_assembly \
+  --output /path/to/targets/Genus_species/refinement
+```
+
+Run it with the same `run` and `qc` commands as for a genomic target. Both routes
+publish selected CDS/protein inputs in `effective/sequence/inputs.tsv`; only
+genomic targets also publish `effective/inputs.tsv` with GFF and genome. For
+a genomic target with RNA evidence, the existing `--rna-bam-dir` or `--rna`
+interface accepts whole coding paths aligned to that genome. The sequence-only
+FASTA route does not turn assembly contigs into genomic coordinates.
+
+The donor representative stays fixed to the source baseline. Other annotated
+donor isoforms remain available to nominate local genomic predictions. The
+usual independent support and adoption checks still run on the target.
+Donor catalogs, DIAMOND databases, protein comparisons and identical local
+miniprot searches are cached by inputs and tool identity under
+`gene_model_refinement_donor_cache/` next to the panel. Keep the panel, caches
+and completed target directories available when adding targets. A new
+target does not invalidate existing results. A revised target or panel
+requires a new output directory; unchanged donor artifacts can still be reused.
+Shared-cache publications are serialized across compute nodes using atomic
+filesystem namespace operations, including when Lustre is mounted with
+`localflock`. Finish older jobs before sharing a cache with the current
+implementation. An interrupted writer can leave a lock with an owner record in
+the cache's `.locks` directory. Inspect it with `shared_namespace_lock.py inspect`
+and reconcile it only after the workspace's users have stopped.
+When targets have separate parent directories, set
+`GG_INPUT_GENE_MODEL_RESCUE_COMPARISON_CACHE` (CLI `--comparison-cache` on
+`run`) to one shared directory to reuse matching genomic comparisons across
+revisions as well.
+
+The input-generation entrypoint accepts
+`GG_INPUT_GENE_MODEL_RESCUE_DONOR_PLAN=/path/to/panel` and, when discovering
+an assembly-only target, `GG_INPUT_GENE_MODEL_REFINEMENT_TARGET=Genus_species`.
+Use a separate workspace or explicit per-target output paths; a fixed-panel
+refinement publication contains one target.
+
 ## Run from input generation
 
 Set `run_gene_model_refinement=1` in
@@ -246,10 +315,16 @@ Important settings:
 | `gene_model_refinement_mode` | `conservative` | `off` skips prediction; `audit` retains prediction proposals; `conservative` accepts only supported predictions. |
 | `gene_model_refinement_dir` | blank | `output/input_generation/gene_model_refinement`. Use a new directory for changed inputs/settings/implementation. |
 | `gene_model_refinement_inputs` | blank | Optional original species CDS/GFF/genome TSV, paired with `gene_model_refinement_edges`. |
+| `gene_model_refinement_transcriptome_inputs` | blank | Assembly coding isoforms and their gene assignments, paired with `gene_model_refinement_edges`. |
 | `gene_model_refinement_rescue_dir` | blank | Explicit frozen synteny plan to reuse. |
 | `gene_model_refinement_rna` | blank | Target whole coding RNA-path evidence TSV. |
+| `gene_model_refinement_accession_rna` | `auto` | Discover `refinement_accession_rna/inputs.tsv` under workspace inputs, or use the configured manifest. Blank disables discovery. |
+| `gene_model_refinement_rna_bam_dir` | `auto` | Discover RNA BAMs under the workspace input directory, or use the configured directory. Blank disables discovery. |
+| `gene_model_refinement_assembly_dir` | `auto` | Discover standard transcriptome assembly output. Blank disables discovery. |
+| `gene_model_refinement_split_model_merges` | blank | Reviewed split-model candidates from a completed rescue publication. |
+| `gene_model_refinement_model_repairs` | blank | Reviewed single-locus candidates from a completed rescue publication. |
 | `gene_model_refinement_min_margin` | `0.10` | Experimental score margin for adoption. |
-| `gene_model_refinement_min_support` | `2` | Independent donor species for acceptance/adoption. |
+| `gene_model_refinement_min_support` | `2` | Independent donor species for cross-species acceptance/adoption. |
 | `gene_model_refinement_candidate_limit` | `32` | Exceeding the selection limit abstains; prediction does not silently truncate alternatives. |
 | `gene_model_refinement_padding` | `2000` | Local window padding in bp. |
 
@@ -259,6 +334,327 @@ requires reciprocal protein coverage ≥0.75 and aligned identity ≥0.35, as we
 as its margin and donor gates. These distinct comparisons are not accuracy
 estimates. The new output namespace does not replace rescue
 outputs or install files into curated `workspace/input`.
+
+### Automatic OrionGeno CDS extensions
+
+In conservative mode, a native OrionGeno CDS can extend a single unambiguous
+source model when the two paths belong to the same locus. The extension must
+add at least 90 coding bases and 20% of the source CDS length, retain at least
+90% of the source CDS in frame, and produce a genomic ORF with validated start,
+stop, phases and splice sites. For a partial source CDS, it must preserve any
+validated source terminus. When neither source terminus is known, at least
+95% of the source CDS must remain in frame.
+
+At least two external donor species (or the configured minimum, if greater)
+must support both the retained and added portions of the OrionGeno CDS.
+When the source already encodes a complete ORF, the new path also requires
+at least two distinct, whole-CDS target RNA witnesses. Whole-CDS RNA support
+for the original candidate or a competing qualifying repair holds the
+extension. Accepted extensions preserve the locus ID and appear in
+`effective/model_repairs.json`.
+
+### Automatic split-model merges
+
+In conservative mode, refinement adopts a unique split-model candidate when
+two or more external donor species support the same complete genomic CDS.
+Each fragment must be usable, and the candidate must preserve at least
+two-thirds of each incomplete fragment in frame. If one source model has a
+complete ORF, the merged CDS must preserve it in full and extend it in frame.
+For the external-donor route with a complete source ORF, a frozen OrionGeno
+transcript must match every CDS boundary and phase. The source fragments must
+align to ordered, disjoint regions of each supporting donor protein.
+
+A second route uses a complete, independently annotated copy at a different
+locus in the same genome. It applies to two single-exon source models when the
+upstream model lacks a stop codon and the downstream model has a complete ORF.
+One complete genomic CDS must contain both originals in frame. The intervening
+segment must encode at least eight amino acids and align contiguously with its
+flanks to the reference copy, with at least 75% identity in the intervening
+segment. The whole alignment requires 90% coverage of each protein and 80%
+identity, as well as the configured homology checks. This route uses a
+within-species comparison and a conserved coding bridge as evidence.
+
+Refinement also searches native OrionGeno paths that span adjacent source CDSs,
+including loci absent from the rescue split publication. A path must preserve at
+least two-thirds of each usable source CDS in frame. It can recover missing
+coding regions beyond those CDSs when a single protein per supporting donor
+species aligns across at least 90% of the length of both proteins with at least
+50% identity. At least 80% of the projected codons from each source fragment
+must align to a donor residue. The configured coverage minimum also applies to
+the proportion of paired residues across the two proteins. The configured
+homology and independent-species minimums also apply. This search
+uses the frozen rescue donor panel or the original proteins of the input
+genomes when running refinement directly.
+
+For a completed rescue, refinement uses the verified `native_split_candidates`
+publication when the annotation, OrionGeno input and homology settings match.
+The rescue `split-candidates` command can recreate that publication from
+existing rescue outputs.
+
+Genomic ownership, splice and ORF checks apply to every route. An original CDS
+with usable translation, a start, an in-frame stop and no initial phase offset
+counts as complete even if its GFF record carries a partial flag.
+
+Two or more complete source ORFs can be joined when two external donor species
+project the same genomic coding path. A full-length donor alignment must cover
+the junction between consecutive fragments. Each source peptide must align to a
+distinct, ordered part of that donor, and at least 90% of its aligned residues
+must survive in the joined CDS. At least two species must pass these protein
+checks. Unique full-length fragment hits to separate collinear genes within
+10 kb in a donor hold the join. Refinement can disregard such a pair when
+all corresponding intervals place both hits elsewhere, at least three species
+project the joined CDS from the same protein that supports both source fragments,
+and two of those proteins lie within conserved flanks. For competing joins
+of exactly the same source genes, these positive checks can identify one path
+when all qualifying projections for every rival come from outside its flanks. The same residue checks apply to joins
+retaining less than 80% of any source CDS in frame. Every fragment must retain
+at least two-thirds of its coding bases. In the absence of matching projections,
+OrionGeno joins of complete ORFs require at least 80% in-frame retention and
+two distinct target RNA molecules spanning the joined CDS. An observed complete
+original transcript holds the join in either route. Competing paths and protected
+annotations remain unresolved.
+
+`effective/split_model_merges.json` records the adoption basis and the matching
+OrionGeno transcripts or source reference locus. RNA-supported merges also
+record the whole-CDS witness count.
+
+### Automatic resolution of fused gene models
+
+With native OrionGeno predictions in conservative mode, refinement can replace
+one selected original CDS with two independently supported genes. Each
+non-overlapping prediction must have a complete ORF of at least 100 amino acids, preserve at least 80% of
+its own coding bases in frame in the source CDS, and explain at least 10% of the
+source CDS. Together the predictions must explain at least 85% of the original
+CDS in frame, with one original splice junction that connects the two regions.
+The automatic route requires a single original model without protected
+annotation.
+
+For each replacement, its best qualifying protein hit in each donor must have at
+least 45% identity, 65% coverage on both proteins and 60% of the longer protein
+paired to a residue. In at least two donor species (or the configured
+independent-species minimum, if greater), the hits must be to distinct genes on
+the same chromosome and strand, in the same transcriptional order, within 10 kb.
+A pair 10–100 kb apart can also contribute when both genes are consecutive
+in the representative annotation. This route requires at least three donor species,
+no opposing fusion hit, and consecutive pairs inside conserved flanks in at least
+two species. Each outer anchor is within 500 kb of its target boundary and the
+corresponding donor interval spans at most 1 Mb. The eligible donors must occupy at least two different sister branches along
+the target lineage. At the nearest ancestor with informative donors, at least
+one donor must support the split. A source-like full-length donor annotation
+is recorded as opposing evidence. Donors with unresolved support for both
+architectures do not count towards split support. If the nearest informative group contains both
+architectures, refinement holds the candidate for review. For runs with
+rescue synteny, refinement examines the existing flanks of opposing hits when
+enough donor species have collinear split copies. Two conserved flanks must
+identify a unique corresponding interval to classify a hit. A donor with all
+spanning hits outside the interval can be excluded as opposing evidence. Two
+split-supporting species and a fusion annotation within the corresponding
+interval trigger review. Independent accession RNA can confirm the split in
+this case. Two whole-CDS RNA witnesses for a fusion within that interval hold
+the split even when the donor is more distant.
+
+A nearest donor whose fusion model is supported by at
+least two matching whole-CDS RNA witnesses in `--rna` holds the candidate for
+review. A qualifying lower-scoring isoform of the same donor locus can
+also supply this RNA evidence. RNA from a different paralog cannot veto
+the split through the representative donor hit.
+
+Refinement shares one DIAMOND search per target species across native
+merges, terminal extensions and splits. Each decision reads only its own
+query hits. Splits that overlap another proposed edit are still held for
+review.
+
+Refinement reuses the rescue guide tree. A guide generated by BUSCO/RapidNJ
+is midpoint-rooted for this comparison. For a direct-input run, supply a
+rooted Newick with `--species-tree`; `gg_input_generation` forwards the
+configured `taxonomy_species_tree` for direct genomic inputs. A run lacking a
+species tree reports candidates for review. Competing splits or model edits
+also leave the locus unresolved.
+
+If target RNA is available, refinement checks candidates supported by
+comparative evidence or held for conflicting nearest donors. The same indexed
+BAM pass checks for a primary, strand-matched read spanning the intact CDS,
+including its fusion splice, and for reads spanning the exact diagnostic
+junction. Duplicate read names across BAMs count once.
+The same path can be supplied via `--rna` with
+counts from independent molecules. One whole-CDS witness holds the split for
+review and two or more support retaining the fused model. Two primary
+RNA fragments with distinct alignment extents, MAPQ of at least 30 and at
+least 16 aligned bases on each side of the exact splice also hold the split
+for review. A missing RNA input or zero validated witnesses contributes no
+evidence to the decision.
+
+#### RNA evidence from another accession
+
+Supply `--accession-rna inputs.tsv` to the refinement planner, or configure
+`gene_model_refinement_accession_rna`. The tab-separated manifest has one row
+per evidence accession and uses the target's existing species identifier.
+Each row configures the data files and provenance for the entire accession.
+
+```tsv
+species	target_accession	evidence_accession	gtf	protein	rna_sources
+Solanum_lycopersicum	Heinz 1706	M82	TomatoRTD_transfix.gtf.zip	TomatoRTD_transfeat_coding_pep.zip	SJ:isoseq&rnaseq
+```
+
+Paths are relative to the manifest or absolute. The GTF needs exon rows with
+quoted `gene_id` and `transcript_id` attributes. Each protein FASTA ID must
+identify the corresponding GTF transcript. Files can be plain text, gzip,
+or ZIP with a single GTF or FASTA inside. The comma-separated `rna_sources`
+values name the GTF column-2 labels that document independent RNA support.
+Use transcript-supported sources, with accession identity and labels checked
+against the provider's metadata.
+
+RNA from another accession can resolve a split supported on different sister
+branches when donor annotations conflict.
+Both validated replacement proteins must match full-length proteins exactly
+at a unique pair of loci in the other accession. The matching RNA-supported
+transcripts must be nonoverlapping, on the same contig and strand, and in the
+same transcriptional order within 10 kb. An RNA-supported transcript with
+exons in both matched models, or a full-length supported fusion, leaves the
+conflict unresolved. Target RNA retains priority. Donor species remain the
+units of comparative support.
+
+When comparative split support is sparse or confined to one sister branch,
+the accession evidence also requires two flanking genes. Among the nearest ten
+representatives on each side, the closest qualifying protein must be unique in
+the target and map to a single RNA-supported accession locus. The two accession
+flanks must bracket the candidate on one chromosome within 1 Mb, in either order.
+The same check can identify a projected join or a longer CDS. Each join needs
+two independent donor projections and at least two-thirds in-frame retention per
+fragment. A longer CDS requires projections from two species assigned to the source
+locus by synteny or reciprocal protein matching, at least 90%
+in-frame retention and a gain of at least 15 residues and 10% of the source protein.
+A supported original protein at the corresponding accession locus, a target RNA
+witness for the original CDS, or replicated target reads at a lost splice hold
+the repair. Competing CDS paths for identical source loci can be resolved if
+exactly one path matches. Distinct CDS paths encoding the same matched protein
+remain ambiguous. Existing adoption records include the accession transcripts
+and the flanking genes used for these decisions.
+
+The representative CDS, protein, and GFF views publish the two new genes.
+`effective/fused_model_split_decisions.json` records split and fusion support,
+the nearest informative donors, and the decision for each tested candidate.
+`effective/fused_model_splits.json` gives the accepted IDs, source splice
+coordinates (zero-based, half-open), OrionGeno transcripts, and CDS hashes.
+Source views retain the input annotation. The check reuses rescue protein and
+coordinate inputs without rerunning whole-genome Miniprot.
+
+A completed rescue run can supply its augmented annotation, existing native
+predictions, and verified synteny comparisons to a fresh refinement plan.
+Refinement verifies comparison receipts and member bytes under the frozen
+rescue plan before consulting its own comparison backend. A comparison
+missing from an older rescue backend can be restored with the source and
+plan that produced that run.
+
+### Reviewed split-model merges
+
+Review `rescued/<species>/split_model_candidates.json` from a completed rescue
+run with split-model support, including donor support and alternative candidate
+paths for the same fragments. Each candidate links two or more consecutive
+fragments through one complete donor-supported genomic CDS. Rescue can search
+incomplete and copy-ambiguous matches through its bounded whole-genome fallback.
+Candidate placement flags and competing structures warrant review before
+changing the locus count.
+
+Make a tab-separated file with columns `species` and `candidate_id`, with one
+row for each approved candidate. Use a fresh refinement output directory and
+set `gene_model_refinement_split_model_merges` to that file and
+`gene_model_refinement_rescue_dir` to the completed rescue directory. The CLI
+equivalent is:
+
+```bash
+python workflow/support/gene_model_refinement.py plan \
+  --rescue-output RESCUE_DIR --output REFINEMENT_DIR \
+  --mode conservative --split-model-merges reviewed_merges.tsv
+python workflow/support/gene_model_refinement.py run --output REFINEMENT_DIR
+```
+
+Refinement freezes the review table and rescue candidate publication. It
+rejects duplicate approvals, shared source genes and paths whose ownership or
+genomic CDS fails revalidation. The approved model replaces all its fragments in
+the representative CDS, protein, transcript, GFF and analysis views. The
+original models remain in the source and full annotation views.
+`effective/split_model_merges.json` records all original owners and their
+retired representative IDs. Use `effective/inputs.tsv` for downstream analysis.
+
+### Automatic single-locus model repairs
+
+In conservative mode, refinement reads the verified rescue publication and
+selects a unique genomic coding path when two or more independently anchored
+reference species support it and the path passes current homology, ownership,
+splice and ORF checks. For an intact source CDS, the path must preserve all
+existing coding bases and their reading frame while extending the CDS. For a
+partial source, it must preserve at least two-thirds of the coding bases in
+frame and keep an annotated start or stop at its original coordinate.
+When syntenic anchors are unavailable, rescue can use unambiguous reciprocal
+protein matches. In that case the adopted path must retain all the original
+coding bases and their reading frame while extending the CDS. Refinement keeps
+competing supported paths unresolved.
+
+Refinement also corrects conflicting numeric CDS phases when one source
+transcript has the same complete CDS in the supplied FASTA and the genome.
+It preserves that transcript ID and CDS coordinates. Automatic changes are
+recorded with their evidence in `effective/model_repairs.json`. The standard
+rescue and conservative refinement commands use this behavior without target
+or approval tables.
+
+#### Repairing individual coding isoforms
+
+Default conservative refinement compares each proposed CDS with the source
+transcripts at its genomic locus. It considers shared splice junctions,
+in-frame coding overlap and matching termini. A revision must match one
+source coding path unambiguously. Transcripts with identical CDS coordinates
+and phases can share a revision while keeping their own IDs and UTRs.
+Protected source annotations and proposals that overlap a conflicting locus
+remain unresolved. A phase-only correction applies to an individual
+transcript only when its CDS rows can be edited independently.
+
+An accepted new coding path gets a transcript ID under the original gene in
+`effective/full_annotation/`. The original transcripts remain there.
+Admission requires a verified genomic ORF and qualifying homology from at
+least two other species (or the configured minimum if higher). The evidence
+must also support the change through a conserved CDS gain, a donor-supported
+native extension of a partial transcript, whole-CDS target RNA, or a matching
+RNA-derived translation at a uniquely anchored locus in another accession.
+
+The representative map and downstream FASTAs keep one sequence per gene.
+A unique repair of the current transcript can become representative when
+the source is partial or the revised path has direct RNA evidence.
+RNA evidence for both paths preserves the original representative.
+For unresolved paralog correspondence, promotion of that transcript requires
+whole-CDS target RNA or accession RNA together with independent syntenic
+projections. A directly supported revision of a different transcript can
+replace the current representative when it wins the configured representative
+comparison. The existing `model_repairs.json` records the original transcript
+IDs, changed CDS blocks and whether the repaired transcript became representative.
+
+### Reviewed single-locus model repairs
+
+Rescue writes `rescued/<species>/model_repair_candidates.json`. Coding-path
+candidates cover a single existing coding locus and may extend a CDS terminus
+or change its exon boundaries. Phase-only candidates have identical coding
+coordinates and conflicting numeric source phases. The publication includes
+donor coverage and identity, placement flags, CDS blocks and a CDS checksum.
+
+Put the reviewed `species` and `candidate_id` pairs in a TSV. Use
+`gene_model_refinement_model_repairs` with a completed
+`gene_model_refinement_rescue_dir`, or plan with the CLI.
+
+```bash
+python workflow/support/gene_model_refinement.py plan \
+  --rescue-output RESCUE_DIR --output REFINEMENT_DIR \
+  --mode conservative --model-repairs reviewed_repairs.tsv
+python workflow/support/gene_model_refinement.py run --output REFINEMENT_DIR
+```
+
+Refinement rechecks genomic ownership, splice sites, phases, translation and
+the CDS checksum. Coding-path repairs require at least two independent donor
+species that meet the refinement homology thresholds, or more if configured
+by `gene_model_refinement_min_support`. Phase-only repairs require one
+independent donor and an exact match to the supplied CDS. Coding-path repairs
+retain the gene ID and add a transcript. Phase-only repairs also retain the
+source transcript ID. The source inputs are archived and
+`effective/model_repairs.json` records the adopted paths.
 
 Slurm submission uses the existing array helper:
 
@@ -324,11 +720,106 @@ RNA evidence columns are `species`, `seqid`, `strand`, `cds_blocks`,
 `transcript_id`, `count`. `cds_blocks` is a JSON list of zero-based, half-open
 coding intervals in transcript order. The entire coding path must agree with
 one target transcript. A collection of individually supported junctions does not
-establish co-occurrence and must not be entered as a complete RNA path. This
-release consumes reviewed paths, rather than inferring them from BAM files.
-Exact matching paths support both existing annotated candidates and new
-predictions. Paths are indexed once for matching; partial paths and separately
+establish co-occurrence. The same full-path requirement applies to RNA BAMs. Place genome-aligned RNA BAMs in
+`workspace/input/refinement_rna_bam/` for input generation, or use
+`--rna-bam-dir` with the standalone CLI. Use `<species>.bam`,
+`<species>.<sample>.bam` or `<species>/<sample>.bam`. The workflow verifies
+the BAM reference dictionary and available sequence checksums, and generates
+an index in its own output if needed. A primary alignment with MAPQ at least
+20 must cover every coding block and match the strand and complete splice
+chain. Splice junctions must be encoded as CIGAR `N`. A strand-valued XS tag
+or the unambiguous splice orientation establishes the
+strand. Evidence records identify the BAM and supporting read. Exact matching
+paths from either input route support both existing annotated candidates and
+new predictions. Paths are indexed once for matching; partial paths and separately
 supported junctions do not strengthen a full transcript choice.
+
+## Transcriptome assembly inputs
+
+Input generation automatically discovers species without genomic inputs in
+`workspace/output/transcriptome_assembly/assembled_transcripts_with_isoforms/`.
+It prepares all CDS isoforms and their gene assignments from standard Trinity,
+rnaSPAdes or RNA-Bloom2 outputs, using the corresponding Corset clusters for
+RNA-Bloom2. The standalone CLI accepts `--transcriptome-assembly-dir` pointing
+to the parent `transcriptome_assembly` directory. An explicit
+`--transcriptome-inputs` manifest can still be supplied.
+
+Without an explicit `--edges` table, DIAMOND compares baseline proteins for
+species pairs that include a transcriptome. An inferred edge requires a
+reciprocal best match with at least 80% coverage in each protein and the
+configured minimum identity. The best hit must pass those thresholds after
+ranking all reported matches. A second distinct hit within 5% of the best
+score leaves the pair unresolved, even if that rival has lower coverage. The result supplies
+sequence-only evidence for representative selection. Genomic prediction
+uses the existing synteny correspondence.
+
+Refinement can select existing coding isoforms in a cohort of transcriptome
+assemblies, genome annotations, or both. For assembled cDNA, run this inside the
+GeneGalleon runtime with the original `*_isoform.fa.gz` file.
+
+```bash
+python workflow/support/gene_model_refinement.py prepare-transcriptome \
+  --assembly Genus_species_isoform.fa.gz --species Genus_species \
+  --assembler trinity --output assembly_candidates --cpus 4
+```
+
+Use `--assembler rnaspades` for rnaSPAdes or `--assembler rna-bloom2` with the
+matching `--corset-clusters` TSV for RNA-Bloom2. Use `--gene-map` in place of
+`--assembler` for explicit assignments. The command extracts one CDS per
+transcript with CDSKIT, preserving transcript IDs and identical CDSs belonging
+to distinct transcripts or genes. It also writes a gene-level
+`Genus_species_initial_longestCDS.fa` for initial orthology inference.
+
+The resulting `assembly_candidates/inputs.tsv` has `species`, `cds`,
+`transcript_gene_map` and optional `genetic_code` (default 1) columns. The optional
+`transcript` column binds the source assembly FASTA for exporting selected
+transcripts. You can also supply an existing per-transcript CDS FASTA and a
+`transcript_id`, `gene_id`
+mapping TSV directly. Every FASTA ID must have exactly one mapping. Use the
+`GENUS_SPECIES_GENEID` format for gene IDs. The optional `baseline` column can
+mark one existing representative per gene with `1`. Otherwise the longest input
+CDS, with ties broken by transcript ID, supplies the baseline. When combining
+manifests, resolve paths relative to the combined TSV or use absolute paths.
+
+To use curated gene-level ortholog correspondences, provide a frozen
+`edges.tsv`. Use columns `species_a`,
+`gene_a`, `species_b`, `gene_b` and optional `weight`, `evidence`, `ambiguous`.
+Mark unresolved copy assignments as `ambiguous`. An orthogroup can contain
+multiple copies, so its membership alone is insufficient to establish edges.
+
+```bash
+python workflow/support/gene_model_refinement.py plan --output mixed_refinement \
+  --transcriptome-inputs assembly_candidates/inputs.tsv \
+  --inputs genomic_sources.tsv --edges edges.tsv --mode off
+python workflow/support/gene_model_refinement.py run --output mixed_refinement --cpus 4
+python workflow/support/gene_model_refinement.py qc --output mixed_refinement
+```
+
+Omit `--inputs` for a transcriptome-only run. To reuse a frozen rescue plan for
+the genome species, use `--rescue-output` in place of `--inputs`. Refinement
+then combines rescue synteny edges with the supplied ortholog correspondences.
+The input-generation entrypoint accepts the same settings through
+`GG_INPUT_GENE_MODEL_REFINEMENT_TRANSCRIPTOME_INPUTS` and
+`GG_INPUT_GENE_MODEL_REFINEMENT_EDGES`, with `GG_INPUT_GENE_MODEL_REFINEMENT_INPUTS`
+or `GG_INPUT_GENE_MODEL_REFINEMENT_RESCUE_DIR` for a mixed cohort.
+
+Pairs involving an assembly use protein identity and reciprocal coverage, with
+internal-gap safeguards and no splice-junction score. Changing an assembly
+representative requires a positive conservation gain, sufficient independent
+donor support, and the score margin. Unresolved copies and weak comparisons
+keep their initial representative. Genome-based prediction and structural
+outputs use genome-annotated species.
+
+The complete cohort's paired FASTAs are in `effective/sequence/species_cds` and
+`effective/sequence/species_protein`, with their genetic codes and manifest in
+`effective/sequence/`. Use those sequence directories for sequence-based
+analyses. `effective/sequence/representative_map.tsv` records the source
+transcript, the initial transcript for assembly species, selection status and
+admission to the FASTAs. The usual `effective/inputs.tsv` covers the subset with
+genome and GFF inputs. When the source assembly FASTA is supplied, the selected
+cDNA sequences are also written to `effective/sequence/species_transcript`
+and listed in the sequence manifest. Both effective manifests support
+[transcript-reference quantification](main-stages-and-what-they-do.md#quantify-selected-transcripts).
 
 ## Review figures
 
@@ -522,17 +1013,32 @@ and the locus evidence alongside completeness.
 
 ### Compact method and UTR summary
 
-For an already audited reporting summary, draw the five-column method view with:
+The three-stage review writes the compact summary when the publication
+includes rescue-method and UTR evidence. The order is missing-gene rescue,
+model refinement, UTRs, BUSCO, and the two OMArk columns when the matching
+comparison is available. The bars show counts. The labels to the right show
+the percentage of final transcripts with UTRs, complete BUSCO groups,
+detected conserved HOGs, and consistent full-length proteins. The last label
+also gives the count of annotated protein-coding loci for that stage when
+available. For a transcriptome assembly, this count is the number of loci
+represented in the sequence set. The OMArk percentage uses the number of
+representative proteins evaluated by OMArk.
+
+For an already audited reporting summary, redraw the figure with:
 
 ```bash
 python workflow/support/gene_model_improvement_plot.py \
   --figure-data /path/to/figure_data.json --output /path/to/new-figures \
-  --refinement-output /path/to/refinement
+  --omark-comparison /path/to/refinement.review/omark_comparison.tsv
 ```
 
 This writes `busco_comparison.{pdf,png,svg}`, the consumed
 `improvement_figure_data.json`, and `improvement_method_provenance.json`.
-It runs neither predictors nor BUSCO. `--refinement-output` is optional when
+This redraw reuses saved BUSCO and OMArk results. Supply
+`--gene-totals /path/to/gene_totals.tsv` with columns `species`, `stage`, and
+`total_genes` for an older OMArk comparison that lacks annotation counts. Use
+`input`, `rescued`, and `refined` as stage values. OMArk is omitted if the
+comparison is absent. `--refinement-output` is optional when
 the supplied summary already has audited method counts; when present, it
 freshly verifies the frozen plan and prediction receipts and rederives the
 three refinement method groups. The summary must declare that same plan's
@@ -552,8 +1058,8 @@ count. It requires `mode` (`proteins` or `transcriptome`), positive integer
 | `species`, `analysed` | Species label and a Boolean model-analysis status. |
 | `busco` | `pre_rescue`, `before` (after rescue), and `after` (after refinement), each with integer `single`, `duplicated`, `fragmented`, `missing` summing to `groups`. An unanalysed species needs only `pre_rescue`. |
 | `rescue` | `method_counts` for `synteny_based`, `miniprot`, `oriongeno`; `exclusive_intersections` with `+`-joined route names; `unique_loci` and `loci_supported_by_multiple_methods`. Optional `swissprot_support` partitions these same loci into `te_only`, `other_only`, `both`, `no_informative_hit`, `not_assessed`. All counts must reconcile to the same distinct adopted loci. |
-| `coding_paths` | `repairs`, `isoforms`, three `counts` in Miniprot-only / OrionGeno-only / both-methods order, and matching `colours`. |
-| `utr` | Positive `final_genes`; `sides` (`five_only`, `three_only`, `both`, `none`) and `origins` (`original_gff_only`, `oriongeno_only`, `both`, `none`), each summing to `final_genes`. These require independently audited source assignments. |
+| `coding_paths` | `repairs`, `isoforms`, and optional `architecture` containing `merges` and `splits`. The reporting snapshot can also retain audited nomination counts and colours. |
+| `utr` | Positive `final_genes` (the number of exported coding transcripts); `sides` (`five_only`, `three_only`, `both`, `none`) and `origins` (`original_gff_only`, `oriongeno_only`, `both`, `none`), each summing to `final_genes`. These require independently audited source assignments. |
 
 Unanalysed rows must set the three model fields to null. The top-level
 `coding_path_legend` contains `labels` `["Miniprot only", "OrionGeno only",
@@ -563,25 +1069,18 @@ the verified predictions; the supplied revision/isoform totals must still agree.
 Donor-species support groups are a different measurement and are never relabelled
 as predictor methods. This reporting snapshot is not a model-admission input.
 
-The 7.2-inch figure has five equal columns: missing-gene rescue, refined coding
-paths, BUSCO groups, change in complete groups (S+D), and UTRs in final gene models.
-The two Miniprot routes form one exclusive blue stack, OrionGeno uses a separate
-green bar, and the lower warm/grey stack gives Swiss-Prot annotation of their
-non-redundant union. Historical inputs without Swiss-Prot counts show that union
-as not assessed, never as no informative hit. Refinement and UTR upper bars use the warm palette;
-their method/source lower bars use the blue palette. All bars have a common
-physical thickness. A baseline-only BUSCO bar stays in the top slot. BUSCO axes show group
-counts above and percentages below; nonnegative changes start at exactly zero.
-Unanalysed model panels show grey placeholders without a crossing zero line.
-Each bar group has a titled legend within its column. BUSCO shares one category
-legend, with top/middle/bottom identified as baseline/post-rescue/post-refinement.
-Legend fitting accounts for both PDF core-font and PNG metrics, including the
-space between UTR ends and UTR sources. If the legends and threshold notes need
-more room, the figure grows vertically while retaining its width, panel widths,
-row pitch and physical bar thickness; the resulting layout is checked again.
+The two Miniprot routes form one exclusive blue stack, OrionGeno uses a
+separate green bar, and the lower stack gives Swiss-Prot annotation of
+their combined loci. Historical inputs without Swiss-Prot counts show
+that union as unassessed. The refinement column stacks CDS repairs,
+merges, and splits in one bar with colour-matched counts underneath.
+The UTR column shows transcript counts by ends and source. BUSCO and
+OMArk show available stages from top to bottom in input, post-rescue,
+and post-refinement order. The model panels display `Not analyzed`
+for species that did not run genome model improvement.
 
-Optional top-level reporting metadata adds the dataset name and the thresholds
-below the plot. `busco_dataset` is the actual configured lineage name, for example
+Top-level reporting metadata can supply the dataset name. Use `--method-notes`
+to print recorded thresholds below the plot. `busco_dataset` is the actual configured lineage name, for example
 `embryophyta_odb12`. Copy `rescue_parameters` from the frozen rescue plan's
 `request.parameters`; the displayed fields are `minimum_coverage`,
 `minimum_identity`, `minimum_broad_coverage`, `minimum_lower_coverage_identity`,
@@ -599,15 +1098,20 @@ The existing BUSCO comparison and Swiss-Prot diagnostic interfaces remain availa
 `effective/inputs.tsv` binds paths, hashes and genetic codes for:
 
 - `species_cds`, `species_protein`, `species_gff`, `species_genome`;
-- `analysis_cds`, `analysis_gff`, `coding_admission.tsv`: admitted coding paths
+- `analysis_cds`, `analysis_gff`, `coding_admission.tsv.gz`: admitted coding paths
   with known first-phase bases and terminal incomplete codon bases removed;
   CDS coordinates and phases agree with the analysis sequence and protein;
 - `representative_map.tsv`, with one explicit locus-to-transcript choice;
 - `species_genetic_code.tsv`;
-- `full_annotation`, `all_candidates`, `changes.json`, `translation_admission.tsv`;
-- `species_transcript`, `utr_audit`, and `utr_summary.tsv` for projected representative UTRs;
+- `full_annotation`, `all_candidates`, `changes.json`, `translation_admission.tsv.gz`;
+- `species_transcript`, `utr_audit/SPECIES.json.gz`, and `utr_summary.tsv` for projected representative UTRs;
 - exact supplied CDS files in `source_cds`, decoded original GFF in
   `source_annotation`, `effective_exclusions.tsv`, `gene_bounds_changes.json`.
+
+Admission and per-species UTR diagnostics use streaming gzip compression. The
+decompressed TSV and JSON schemas stay the same. BUSCO protein preparation,
+refinement review, and UTR reassessment also read receipted plain-text outputs
+from previous runs.
 
 Inspect `predictions/SPECIES/predictions.json` for accepted/proposed candidates,
 reasons, donor support and `homology_only_predicted` versus `rna_path_supported`.
@@ -673,8 +1177,13 @@ or publication step.
 Selected sequence, synteny and CDS-resolution caches are separated by manifest
 identity and sequence view. Use separate workflow output directories when
 running different bundles against the same final analysis artifacts.
-Input verification freshly hashes every publication member once per boundary,
-sharing reads between role paths and receipt entries while checking mutations.
+`verify-inputs` without a field checks every member of the publication. With a
+field it verifies the supplied manifest against its publication receipt and
+hashes the requested files. Layout fields verify the directories and shared
+tables they return. For one exact file, use
+`verify-inputs --inputs effective/inputs.tsv --field cds --species Species_name`.
+Kallisto uses this lookup. Paired fractionation reads the requested species'
+CDS, GFF and representative map, and BUSCO input pairing verifies the CDS role.
 FASTA indices retain the decompressed UTF-8 byte total as private metadata for
 selected TBLASTN database sizes. Existing indices receive one atomic rebuild
 under `ensure`; public schema 2 manifests and extracted sequences are unchanged.
@@ -722,6 +1231,74 @@ cache, staging uses local temporary storage. Prediction nomination precedes
 indexing. Zero-window refinement skips staging; zero-candidate rescue still
 streams contig lengths to validate annotation bounds. Final effective bundles
 retain their self-contained genome copies.
+
+Set `TMPDIR` to writable node-local storage visible inside the container to
+build the rescue model store and both refinement SQLite indexes there. When
+temporary storage and the output are on different filesystems, the workflow
+copies the completed files to the output stage, verifies their SHA-256, and
+publishes them using the existing stage checks. A single filesystem uses direct
+staging. Size temporary storage for the largest model store or locus index per
+concurrent task.
+The final index copies the verified initial SQLite index and applies the
+accepted predictions to that copy. This reuses the original catalog import
+and preserves the initial index for restart and inspection.
+
+## Comparing representative proteomes with OMArk
+
+Input generation defaults to `run_species_omark=auto` and evaluates the
+representative proteomes at refinement finalization when its runtime provides
+both OMArk and OMAmer. Set `GG_INPUT_RUN_SPECIES_OMARK=0` to skip the assessment
+or `=1` to require it. For a completed publication, run only the comparison
+with the existing refinement directory and workspace:
+
+```bash
+GG_INPUT_INPUT_GENERATION_MODE=refinement_omark \
+GG_INPUT_GENE_MODEL_REFINEMENT_DIR=/path/to/refinement \
+bash workflow/gg_input_generation_entrypoint.sh
+```
+
+To evaluate input representatives before refinement finishes, select
+`input_generation_mode=refinement_omark_baseline` and point
+`gene_model_refinement_dir` at a plan with completed species catalogues.
+Run one array task per species in plan order (`GG_ARRAY_TASK_ID`, starting at 1).
+A previous catalogue for the same original inputs is also suitable. Each task
+excludes that catalogue's newly rescued loci and caches only the input result.
+Use the same OMArk database and cache for the final comparison. It derives the
+representatives from the current catalogue and reuses matching protein sets.
+
+The table at `<refinement>.review/omark_comparison.tsv` has one row per species
+and evaluated stage. The input and rescued stages use the catalogue's baseline
+transcript and its admitted translation, one protein per locus. The input stage
+excludes loci appended by this rescue. Genomic targets without rescue and
+CDS-only targets have input and refined rows. The refined stage uses the exact
+published representative proteins, including the mixed cohort in
+`effective/sequence/inputs.tsv`.
+
+The table reports protein counts, taxonomically consistent full-length proteins
+(count and percentage), fragment and partial counts across placements, the
+selected clade, conserved HOGs and missing HOGs. The missing-HOG delta is
+relative to input and is populated only for a matching clade and HOG
+denominator. A stage with zero admitted proteins has empty HOG fields.
+Each evaluated row links to OMArk's native summary.
+
+Both workflows use `output/species_omark_cache` in their shared workspace.
+To share results across workspaces, set `omark_cache_dir` to the same absolute
+directory in both. Select the same database with `omark_db_path` (default
+`auto`). With `run_species_omark=1`, genome evolution reuses matching results
+and exposes the usual paths under `genome_evolution/omamer_search` and
+`genome_evolution/omark` as links. Keep the shared cache accessible while using
+these outputs. Previously generated local results retain the legacy workflow's
+reuse policy.
+
+Reuse matches species, protein IDs and amino-acid sequences, OMAmer database
+content, the ETE taxonomy database used to select the clade, and tool versions
+and executables. Record order, descriptions, wrapping
+and a terminal stop are normalised before search. A CDS translation that yields
+a different protein set gets its own result. Each distinct result is published
+only when both tools succeed. Unchanged database and catalogue files use the
+existing digest cache where file timestamps permit. The comparison consumes
+the published locus catalogue and effective proteins, without replaying
+predictors or checking genome and GFF contents.
 
 ## Three-stage BUSCO
 

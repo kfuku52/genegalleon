@@ -42,6 +42,27 @@ def test_writer_rejects_non_json_body_without_publication(tmp_path):
     assert_unpublished(directory)
 
 
+@pytest.mark.parametrize(("codec", "workers"), [("gzip", 4), ("auto", 8)])
+def test_parallel_packing_preserves_model_store_bytes_and_order(tmp_path, codec, workers):
+    records = [model(i, "accepted" if i % 13 == 0 else "unresolved") for i in range(530)]
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    options = {"codec": codec, "shard_bytes": 64000, "revisions": [records[13]]}
+    expected = store.write_model_store(serial, iter(records), **options)
+    actual = store.write_model_store(parallel, iter(records), **options, packing_workers=workers)
+    assert actual == expected
+    receipt(parallel)
+    assert list(store.iter_models(parallel)) == records
+
+
+def test_parallel_packing_aborts_on_invalid_later_record(tmp_path):
+    records = [model(i) for i in range(640)]
+    records[600]["evidence"]["invalid"] = float("nan")
+    directory = tmp_path / "worker"
+    with pytest.raises(ValueError, match="Out of range float values"):
+        store.write_model_store(directory, iter(records), packing_workers=4)
+    assert_unpublished(directory)
+
+
 @pytest.mark.parametrize("codec", ["gzip", "auto"])
 @pytest.mark.parametrize("status", ["proposal", "accepted"])
 def test_record_bound_includes_jsonl_newline(tmp_path, monkeypatch, codec, status):
@@ -95,3 +116,20 @@ def test_shared_bodies_have_independent_accepted_partial_and_revision_contexts(t
     restored_partial[0]["support"].append({"donor": "changed"})
     assert restored_partial[2] == records[2]
     assert list(store.iter_partial_models(directory)) == partials
+
+
+def test_native_batch_reuses_only_identical_canonical_bodies():
+    item = model(0)
+    item['search'] = 'oriongeno_genomewide_path'
+    # Genome-wide OrionGeno candidates use protein scores without a PAF row.
+    item.pop('paf', None)
+    item['raw_prediction'].pop('paf', None)
+    peer = {**item, 'query': 'different', 'evidence': {'donor': 'different'}}
+    other = {**item, 'frameshift': 0}
+    item['frameshift'] = peer['frameshift'] = False
+    records = [item, peer, other]
+    packed = store._encode_model_batch(records, 0)
+    expected = [store._encode_model(record, ordinal) for ordinal, record in enumerate(records)]
+    assert packed == expected
+    assert packed[0][0] is packed[1][0]
+    assert packed[0][1] != packed[2][1]

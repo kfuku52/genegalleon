@@ -10,6 +10,8 @@ fi
 # shellcheck disable=SC1090
 source "${gg_core_bootstrap}"
 unset gg_core_bootstrap
+# shellcheck disable=SC1090
+source "$(gg_resolve_core_support_dir "${BASH_SOURCE[0]:-$0}")/gg_amalgkit_runtime.sh"
 if [[ "${GG_CORE_SOURCE_ONLY:-0}" != "1" ]]; then
 gg_source_common_params_from_core "${BASH_SOURCE[0]:-$0}"
 
@@ -37,10 +39,15 @@ transcriptome_tmp_max_bytes="${transcriptome_tmp_max_bytes:-1099511627776}"
 transcriptome_tmp_max_files="${transcriptome_tmp_max_files:-200000}"
 mode_transcriptome_assembly=$(echo "${mode_transcriptome_assembly:-sraid}" | tr '[:upper:]' '[:lower:]')
 requested_assembly_method=$(printf '%s' "${assembly_method:-auto}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
+amalgkit_rrna_filter="${amalgkit_rrna_filter:-no}"
 amalgkit_ncbi_metadata_max_concurrency="${amalgkit_ncbi_metadata_max_concurrency:-20}"
 amalgkit_ncbi_download_max_concurrency="${amalgkit_ncbi_download_max_concurrency:-20}"
 amalgkit_aws_download_max_concurrency="${amalgkit_aws_download_max_concurrency:-20}"
 amalgkit_gcp_download_max_concurrency="${amalgkit_gcp_download_max_concurrency:-20}"
+amalgkit_gsa_download_max_concurrency="${amalgkit_gsa_download_max_concurrency:-2}"
+amalgkit_use_prefetched_reads="${amalgkit_use_prefetched_reads:-0}"
+amalgkit_read_source_format="${amalgkit_read_source_format:-auto}"
+amalgkit_allow_read_format_fallback="${amalgkit_allow_read_format_fallback:-auto}"
 amalgkit_quant_backend="${amalgkit_quant_backend:-auto}"
 amalgkit_oarfish_seq_tech="${amalgkit_oarfish_seq_tech:-auto}"
 amalgkit_oarfish_options="${amalgkit_oarfish_options:-}"
@@ -76,9 +83,11 @@ classified_pacbio_fastq_files=()
 classified_ont_fastq_files=()
 getfastq_content_validated=0
 getfastq_content_validation_fingerprint=""
+quant_fastq_proof=""
 getfastq_cache_enabled=0
 getfastq_cache_reused=0
 transcriptome_tmp_lock_fd=""
+transcriptome_species_lock_token=""
 fi
 
 # Named stage functions for gg_transcriptome_generation_core.sh.
@@ -96,7 +105,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 try:
     mode = sys.argv[2]
-    if mode not in {'files', 'provenance'}:
+    if mode not in {'files', 'paired', 'provenance'}:
         raise ValueError(f"Unknown FASTQ discovery output mode: {mode}")
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"FASTQ input directory must be a physical directory: {root}")
@@ -124,12 +133,28 @@ try:
             index = len(selected)
             provenance.extend(('--input', f'fastq_{index}={target}',
                                '--parameter', f'fastq_name_{index}={path.name}'))
+    if mode == 'paired':
+        from amalgkit.integrate import parse_fastq_basename, resolve_run_fastq_layout, validate_paired_fastq_structure
+
+        runs = {}
+        for path in selected:
+            name = Path(path).name
+            run, mate = parse_fastq_basename(name)
+            runs.setdefault(run, []).append(dict(path=path, mate=mate, basename=name))
+        for run, records in runs.items():
+            layout, first, second = resolve_run_fastq_layout(run, records)
+            if layout == 'paired' and not validate_paired_fastq_structure(first, second, run, max_records=4096):
+                raise ValueError(f"Empty paired-end FASTQ input for {run}")
 except (OSError, ValueError) as exc:
     print(f"Native FASTQ input discovery failed: {exc}", file=sys.stderr)
     raise SystemExit(1) from exc
-for value in selected if mode == 'files' else provenance:
+for value in provenance if mode == 'provenance' else selected:
     print(value)
 PY
+}
+
+discover_verified_native_fastq_files() {
+  discover_native_fastq_files "$1" paired
 }
 
 validate_native_fastq_provenance_bindings() {
@@ -412,27 +437,6 @@ normalize_amalgkit_download_limit_value() {
     return 0
   fi
   printf '%d\n' "$((10#${normalized_value}))"
-}
-
-amalgkit_command_supports_option() {
-  local subcommand=$1
-  local option_name=$2
-  local help_text=""
-  help_text=$(amalgkit "${subcommand}" --help 2>&1 || true)
-  grep -Fq -- "${option_name}" <<< "${help_text}"
-}
-
-require_amalgkit_supported_options() {
-  local subcommand=$1
-  shift
-  local option_name=""
-
-  for option_name in "$@"; do
-    if ! amalgkit_command_supports_option "${subcommand}" "${option_name}"; then
-      echo "Installed amalgkit ${subcommand} does not support ${option_name}. Update amalgkit to a build with shared download throttling. Exiting." >&2
-      exit 1
-    fi
-  done
 }
 
 build_entrez_or_search_string_from_file() {
@@ -862,6 +866,43 @@ if audit_file is not None:
 PY
 }
 
+prepare_transcriptome_quant_work_dirs() {
+  local directory
+  for directory in ./fasta ./index ./quant; do
+    if [[ "${quantification_only:-0}" == 1 && "${artifact_stale_policy:-stop}" != rebuild ]]; then
+      if [[ -L "${directory}" || ( -e "${directory}" && ! -d "${directory}" ) ]]; then
+        echo "Unsafe transcriptome quantification work directory: ${directory}" >&2
+        return 1
+      fi
+      ensure_dir "${directory}" || return $?
+    else
+      recreate_dir "${directory}" || return $?
+    fi
+  done
+}
+
+resolve_transcriptome_quant_metadata() {
+  local source=$1
+  local getfastq_dir=$2
+  local state="${getfastq_dir}/gsa_metadata_state.json"
+  if [[ ! -e "${state}" && ! -L "${state}" ]]; then
+    printf '%s\n' "${source}"
+    return 0
+  fi
+  python - "${source}" "${getfastq_dir}" <<'PY_METADATA'
+import os
+import sys
+
+from amalgkit.gsa_snapshot import verified_gsa_snapshot
+
+source, getfastq_dir = sys.argv[1:]
+snapshot = verified_gsa_snapshot(getfastq_dir, source)
+if snapshot == source:
+    raise SystemExit("GSA measured metadata does not match the selected source: " + source)
+print(os.path.abspath(snapshot))
+PY_METADATA
+}
+
 stage_amalgkit_merge_metadata_for_species() {
   local metadata_file=$1
   local output_file=$2
@@ -1010,12 +1051,6 @@ run_amalgkit_metadata_query() {
   "${metadata_cmd[@]}"
 }
 
-prepare_getfastq_outputs_for_public_fallback() {
-  # Keep public-original recovery isolated from amalgkit's potentially filtered
-  # resumable files so one completion manifest can never mix both sources.
-  ensure_dir "${dir_tmp}/getfastq_public_original"
-}
-
 validate_transcriptome_tmp_limits() {
   local variable_name=""
   local variable_value=""
@@ -1150,12 +1185,16 @@ PY
 }
 
 acquire_transcriptome_tmp_lock() {
-  local lock_path="${dir_tmp}/.gg_active.lock"
+  local lock_path=${1:-"${dir_tmp}/.gg_active.lock"}
+  if [[ -L "$(dirname "${lock_path}")" ]]; then
+    echo "Unsafe transcriptome lock directory: ${lock_path}" >&2
+    return 1
+  fi
   if [[ -e "${lock_path}" && ! -f "${lock_path}" ]] || [[ -L "${lock_path}" ]]; then
     echo "Unsafe transcriptome scratch lock path: ${lock_path}" >&2
     return 1
   fi
-  ensure_dir "${dir_tmp}"
+  ensure_dir "$(dirname "${lock_path}")"
   exec {transcriptome_tmp_lock_fd}>"${lock_path}"
   if ! flock -n "${transcriptome_tmp_lock_fd}"; then
     echo "Transcriptome scratch directory is already active: ${dir_tmp}" >&2
@@ -1171,6 +1210,29 @@ release_transcriptome_tmp_lock() {
     eval "exec ${transcriptome_tmp_lock_fd}>&-" 2>/dev/null || true
     transcriptome_tmp_lock_fd=""
   fi
+}
+
+acquire_transcriptome_species_lock() {
+  local lock_path=$1
+  local owner_pid=${BASHPID:-$$}
+  transcriptome_species_lock_path=${lock_path}
+  transcriptome_species_lock_helper="$(gg_resolve_core_support_dir "${BASH_SOURCE[0]}")/shared_namespace_lock.py" || return $?
+  transcriptome_species_lock_token=$(python "${transcriptome_species_lock_helper}" acquire-exclusive \
+    "${lock_path}" --owner-pid "${owner_pid}" --nonblocking) || {
+    echo "Could not acquire transcriptome quantification species lock: ${lock_path}" >&2
+    return 1
+  }
+}
+
+release_transcriptome_species_lock_on_exit() {
+  local status=$?
+  # A terminated core can still have subprocesses unwinding. Leave its owner
+  # record available for reconciliation once the scheduler confirms it ended.
+  if (( status < 128 )) && [[ -n "${transcriptome_species_lock_token:-}" ]]; then
+    python "${transcriptome_species_lock_helper}" release-exclusive \
+      "${transcriptome_species_lock_path}" --token "${transcriptome_species_lock_token}" || status=1
+  fi
+  exit "${status}"
 }
 
 retire_transcriptome_tmp() {
@@ -1201,7 +1263,8 @@ write_getfastq_cache_contract() {
     "${getfastq_content_validation_fingerprint:-}" \
     "${amalgkit_rrna_filter}" "${amalgkit_rrna_filter_jobs}" \
     "${amalgkit_rrna_filter_chunk_spots}" "${amalgkit_rrna_filter_memory_limit}" \
-    "${amalgkit_contam_filter}" "${contamination_removal_rank_for_amalgkit}" <<'PY'
+    "${amalgkit_contam_filter}" "${contamination_removal_rank_for_amalgkit}" \
+    "${amalgkit_read_source_format:-auto}" "${amalgkit_allow_read_format_fallback:-no}" <<'PY'
 import hashlib
 import json
 import os
@@ -1234,6 +1297,8 @@ parameters = {
     "ena": "yes",
     "redo": "no",
 }
+if sys.argv[11] != "auto":
+    parameters["read_source_format"], parameters["allow_read_format_fallback"] = sys.argv[11:13]
 contract = {
     "schema_version": 1,
     "species": species,
@@ -1262,7 +1327,8 @@ validate_getfastq_cache_contract() {
     "${sp_ub}" "${file_amalgkit_metadata}" \
     "${amalgkit_rrna_filter}" "${amalgkit_rrna_filter_jobs}" \
     "${amalgkit_rrna_filter_chunk_spots}" "${amalgkit_rrna_filter_memory_limit}" \
-    "${amalgkit_contam_filter}" "${contamination_removal_rank_for_amalgkit}" <<'PY'
+    "${amalgkit_contam_filter}" "${contamination_removal_rank_for_amalgkit}" \
+    "${amalgkit_read_source_format:-auto}" "${amalgkit_allow_read_format_fallback:-no}" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -1303,6 +1369,8 @@ expected = {
     "ena": "yes",
     "redo": "no",
 }
+if sys.argv[10] != "auto":
+    expected["read_source_format"], expected["allow_read_format_fallback"] = sys.argv[10:12]
 if contract.get("parameters") != expected or contract.get("completion_manifest") != "getfastq_completion.json":
     raise SystemExit(1)
 manifest = contract_path.parent / "getfastq_completion.json"
@@ -1421,67 +1489,31 @@ PY
   done
 }
 
-has_resumable_getfastq_run_state() {
-  [[ -d "${dir_tmp}/getfastq" ]] || return 1
-  [[ -n "$(find "${dir_tmp}/getfastq" -mindepth 2 -maxdepth 2 -type f -name 'getfastq_run_state.json' -print -quit 2> /dev/null)" ]]
-}
-
 bind_amalgkit_getfastq_completion_manifest() {
   local completion_manifest=$1
   local metadata_tsv=$2
+  local quant_proof=${3:-}
+  local support_dir
+  support_dir=$(gg_resolve_core_support_dir "${BASH_SOURCE[0]:-$0}") || return $?
 
-  python - "${completion_manifest}" "${metadata_tsv}" <<'PY'
+  python - "${completion_manifest}" "${metadata_tsv}" "${support_dir}" "${GG_TASK_CPUS:-1}" "${quant_proof}" <<'PY'
 import csv
-import gzip
-import hashlib
 import json
-import math
 import os
 import pathlib
 import re
 import sys
 
+sys.path.insert(0, sys.argv[3])
+from fastq_proof import FastqChanged, capture_fastq_identities, proof_fastqs, quant_stats_digest, write_quant_fastq_receipt
+
 manifest_path = pathlib.Path(sys.argv[1])
 metadata_path = pathlib.Path(sys.argv[2])
+workers = int(sys.argv[4])
+quant_proof = sys.argv[5]
 if not manifest_path.is_file() or manifest_path.is_symlink() or manifest_path.stat().st_size == 0:
     raise SystemExit("Missing, empty, or symlinked amalgkit getfastq completion manifest: {}".format(manifest_path))
 output_root = manifest_path.parent.resolve(strict=True)
-
-
-def validate_fastq_gzip(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
-        return False
-    try:
-        with gzip.open(path, "rb") as handle:
-            record_count = 0
-            while True:
-                header = handle.readline()
-                if not header:
-                    break
-                if not header.startswith(b"@") or len(header.rstrip(b"\r\n")) < 2:
-                    return False
-                sequence_length = 0
-                while True:
-                    line = handle.readline()
-                    if not line:
-                        return False
-                    if line.startswith(b"+"):
-                        break
-                    sequence_length += len(line.rstrip(b"\r\n"))
-                if sequence_length == 0:
-                    return False
-                quality_length = 0
-                while quality_length < sequence_length:
-                    line = handle.readline()
-                    if not line:
-                        return False
-                    quality_length += len(line.rstrip(b"\r\n"))
-                if quality_length != sequence_length:
-                    return False
-                record_count += 1
-            return record_count > 0
-    except (EOFError, OSError, ValueError):
-        return False
 
 
 def safe_fastq_path(raw_value):
@@ -1504,29 +1536,6 @@ def safe_fastq_path(raw_value):
     return value, path
 
 
-def file_contract(raw_value):
-    value, path = safe_fastq_path(raw_value)
-    if not validate_fastq_gzip(path):
-        raise SystemExit("Completion manifest FASTQ is not a complete gzip/FASTQ: {}".format(value))
-    before = path.stat()
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    after = path.stat()
-    if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
-        raise SystemExit("Completion manifest FASTQ changed while hashing: {}".format(value))
-    return {"path": value, "size": after.st_size, "sha256": digest.hexdigest()}
-
-
-def positive_number(value):
-    try:
-        numeric = float(value)
-        return math.isfinite(numeric) and numeric > 0
-    except (TypeError, ValueError):
-        return False
-
-
 def stats_contract(run):
     value = "{}/getfastq_stats.tsv".format(run)
     relative = pathlib.PurePosixPath(value)
@@ -1543,29 +1552,11 @@ def stats_contract(run):
         or path.stat().st_size == 0
     ):
         raise SystemExit("Completed amalgkit run has unsafe getfastq statistics: {}".format(run))
-    with path.open("rt", encoding="utf-8", newline="") as handle:
-        rows = list(csv.DictReader(handle, delimiter="\t"))
-    matching_rows = [
-        row for row in rows
-        if str(row.get("run", "") or "").strip() == run
-    ]
-    if len(matching_rows) != 1:
-        raise SystemExit("Completed amalgkit run has ambiguous getfastq statistics: {}".format(run))
-    row = matching_rows[0]
-    if not positive_number(row.get("num_written")) or not any(
-        positive_number(row.get(column_name))
-        for column_name in ("bp_fastp_in", "bp_rrna_in", "bp_contam_in")
-    ):
-        raise SystemExit("Completed amalgkit run has unusable getfastq statistics: {}".format(run))
-    before = path.stat()
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    after = path.stat()
-    if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
-        raise SystemExit("getfastq statistics changed while binding: {}".format(run))
-    return {"path": value, "size": after.st_size, "sha256": digest.hexdigest()}
+    try:
+        size, checksum = quant_stats_digest(path, run)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc))
+    return {"path": value, "size": size, "sha256": checksum}
 
 
 def quarantine_unbound_fastqs(bound_paths):
@@ -1607,6 +1598,7 @@ if len(expected_runs) != len(set(expected_runs)):
     raise SystemExit("Metadata contains duplicate run IDs: {}".format(metadata_path))
 
 bound_runs = []
+pending_files = []
 seen_runs = set()
 seen_paths = set()
 run_id_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -1642,11 +1634,10 @@ for entry in manifest["runs"]:
         output_names.append(str(output.get("name", "") or "").strip())
     if sorted(output_names) != sorted(expected_names) or len(output_names) != len(set(output_names)):
         raise SystemExit("Completion manifest output set differs from the run layout: {}".format(run))
-    contracts = [
-        file_contract("{}/{}".format(run, output_name))
-        for output_name in expected_names
-    ]
-    paths = [item["path"] for item in contracts]
+    paths_and_files = [safe_fastq_path("{}/{}".format(run, name)) for name in expected_names]
+    paths = [value for value, _ in paths_and_files]
+    contracts = [{"path": value} for value in paths]
+    pending_files.extend((contract, path) for contract, (_, path) in zip(contracts, paths_and_files))
     if len(paths) != len(set(paths)) or any(path in seen_paths for path in paths):
         raise SystemExit("Completion manifest contains a duplicate FASTQ path for run: {}".format(run))
     seen_runs.add(run)
@@ -1661,7 +1652,23 @@ if sorted(seen_runs) != sorted(expected_runs):
     raise SystemExit("Completion manifest run IDs differ from metadata.")
 if manifest.get("run_count") != len(bound_runs):
     raise SystemExit("Completion manifest run_count does not match its runs list.")
+try:
+    identities = capture_fastq_identities(pending_files) if quant_proof else {}
+    proofs = proof_fastqs([path for _, path in pending_files], workers)
+except FastqChanged as exc:
+    raise SystemExit("Completion manifest FASTQ changed while hashing: {}".format(exc))
+except OSError as exc:
+    raise SystemExit("Completion manifest FASTQ could not be read: {}".format(exc))
+for (contract, _), (complete, size, checksum) in zip(pending_files, proofs):
+    if not complete:
+        raise SystemExit("Completion manifest FASTQ is not a complete gzip/FASTQ: {}".format(contract["path"]))
+    contract.update(size=size, sha256=checksum)
 quarantine_unbound_fastqs(seen_paths)
+if quant_proof:
+    try:
+        write_quant_fastq_receipt(quant_proof, pending_files, identities)
+    except OSError as exc:
+        raise SystemExit("Could not retain the verified FASTQ receipt: {}".format(exc))
 
 bound_manifest = {
     "schema_version": 4,
@@ -1689,20 +1696,26 @@ PY
 validate_amalgkit_getfastq_completion_manifest() {
   local completion_manifest=$1
   local metadata_tsv=$2
+  local quant_proof=${3:-}
 
-  python - "${completion_manifest}" "${metadata_tsv}" <<'PY'
+  local support_dir
+  support_dir=$(gg_resolve_core_support_dir "${BASH_SOURCE[0]:-$0}") || return $?
+
+  python - "${completion_manifest}" "${metadata_tsv}" "${support_dir}" "${GG_TASK_CPUS:-1}" "${quant_proof}" <<'PY'
 import csv
-import gzip
-import hashlib
 import json
-import math
 import os
 import pathlib
 import re
 import sys
 
+sys.path.insert(0, sys.argv[3])
+from fastq_proof import FastqChanged, capture_fastq_identities, proof_fastqs, quant_stats_digest, write_quant_fastq_receipt
+
 manifest_path = pathlib.Path(sys.argv[1])
 metadata_path = pathlib.Path(sys.argv[2])
+workers = int(sys.argv[4])
+quant_proof = sys.argv[5]
 if not manifest_path.is_file() or manifest_path.is_symlink() or manifest_path.stat().st_size == 0:
     raise SystemExit("Missing, empty, or symlinked amalgkit getfastq completion manifest: {}".format(manifest_path))
 with manifest_path.open("rt", encoding="utf-8") as handle:
@@ -1723,42 +1736,6 @@ if not (
 ):
     raise SystemExit("amalgkit getfastq completion manifest is not complete: {}".format(manifest_path))
 output_root = manifest_path.parent.resolve(strict=True)
-
-
-def validate_fastq_gzip(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
-        return False
-    try:
-        with gzip.open(path, "rb") as handle:
-            record_count = 0
-            while True:
-                header = handle.readline()
-                if not header:
-                    break
-                if not header.startswith(b"@") or len(header.rstrip(b"\r\n")) < 2:
-                    return False
-                sequence_length = 0
-                while True:
-                    line = handle.readline()
-                    if not line:
-                        return False
-                    if line.startswith(b"+"):
-                        break
-                    sequence_length += len(line.rstrip(b"\r\n"))
-                if sequence_length == 0:
-                    return False
-                quality_length = 0
-                while quality_length < sequence_length:
-                    line = handle.readline()
-                    if not line:
-                        return False
-                    quality_length += len(line.rstrip(b"\r\n"))
-                if quality_length != sequence_length:
-                    return False
-                record_count += 1
-            return record_count > 0
-    except (EOFError, OSError, ValueError):
-        return False
 
 
 def validate_file_contract(contract, run, seen_paths):
@@ -1791,27 +1768,10 @@ def validate_file_contract(contract, run, seen_paths):
         or not path.is_file()
     ):
         raise SystemExit("Completion manifest FASTQ path changed: {}".format(value))
-    before = path.stat()
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    after = path.stat()
-    if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
-        raise SystemExit("Completion manifest FASTQ changed while validating: {}".format(value))
-    if after.st_size != expected_size or digest.hexdigest() != expected_sha256:
+    if path.stat().st_size != expected_size:
         raise SystemExit("Completion manifest FASTQ content contract changed: {}".format(value))
-    if not validate_fastq_gzip(path):
-        raise SystemExit("Completion manifest FASTQ is not a complete gzip/FASTQ: {}".format(value))
     seen_paths.add(value)
-
-
-def positive_number(value):
-    try:
-        numeric = float(value)
-        return math.isfinite(numeric) and numeric > 0
-    except (TypeError, ValueError):
-        return False
+    return path
 
 
 def validate_stats_contract(contract, run, seen_paths):
@@ -1841,24 +1801,14 @@ def validate_stats_contract(contract, run, seen_paths):
         or not path.is_file()
     ):
         raise SystemExit("Completion manifest getfastq statistics path changed: {}".format(value))
-    before = path.stat()
-    digest = hashlib.sha256(path.read_bytes())
-    after = path.stat()
-    if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
-        raise SystemExit("Completion manifest getfastq statistics changed while validating: {}".format(value))
-    if after.st_size != expected_size or digest.hexdigest() != expected_sha256:
+    if path.stat().st_size != expected_size:
         raise SystemExit("Completion manifest getfastq statistics content contract changed: {}".format(value))
-    with path.open("rt", encoding="utf-8", newline="") as handle:
-        rows = list(csv.DictReader(handle, delimiter="\t"))
-    matching_rows = [row for row in rows if str(row.get("run", "") or "").strip() == run]
-    if len(matching_rows) != 1:
-        raise SystemExit("Completion manifest getfastq statistics are ambiguous for run: {}".format(run))
-    row = matching_rows[0]
-    if not positive_number(row.get("num_written")) or not any(
-        positive_number(row.get(column_name))
-        for column_name in ("bp_fastp_in", "bp_rrna_in", "bp_contam_in")
-    ):
-        raise SystemExit("Completion manifest getfastq statistics are unusable for quant: {}".format(run))
+    try:
+        size, checksum = quant_stats_digest(path, run)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc))
+    if size != expected_size or checksum != expected_sha256:
+        raise SystemExit("Completion manifest getfastq statistics content contract changed: {}".format(value))
     seen_paths.add(value)
 
 
@@ -1875,6 +1825,7 @@ manifest_entries = manifest.get("runs")
 if not isinstance(manifest_entries, list):
     raise SystemExit("Completion manifest lacks a runs list: {}".format(manifest_path))
 manifest_runs = []
+pending_files = []
 seen_paths = set()
 seen_stats_paths = set()
 for entry in manifest_entries:
@@ -1890,7 +1841,8 @@ for entry in manifest_entries:
     if run == "" or entry.get("status") != "complete" or not isinstance(files, list) or not files:
         raise SystemExit("Completion manifest contains an incomplete run contract: {}".format(run))
     for contract in files:
-        validate_file_contract(contract, run, seen_paths)
+        path = validate_file_contract(contract, run, seen_paths)
+        pending_files.append((contract, path))
     if not legacy_public_original:
         validate_stats_contract(entry.get("stats"), run, seen_stats_paths)
     manifest_runs.append(run)
@@ -1930,6 +1882,26 @@ if not legacy_public_original:
                 ",".join(sorted(seen_stats_paths - actual_stats_paths)),
             )
         )
+
+try:
+    identities = capture_fastq_identities(pending_files) if quant_proof else {}
+    proofs = proof_fastqs([path for _, path in pending_files], workers)
+except FastqChanged as exc:
+    raise SystemExit("Completion manifest FASTQ changed while validating: {}".format(exc))
+except OSError as exc:
+    raise SystemExit("Completion manifest FASTQ could not be read: {}".format(exc))
+for (contract, _), (complete, size, checksum) in zip(pending_files, proofs):
+    value = contract["path"]
+    if not complete:
+        raise SystemExit("Completion manifest FASTQ content contract changed or is not a complete gzip/FASTQ: {}".format(value))
+    if size != contract["size"] or checksum != contract["sha256"]:
+        raise SystemExit("Completion manifest FASTQ content contract changed: {}".format(value))
+if quant_proof:
+    try:
+        write_quant_fastq_receipt(quant_proof, pending_files, identities)
+    except OSError as exc:
+        raise SystemExit("Could not retain the verified FASTQ receipt: {}".format(exc))
+
 PY
 }
 
@@ -1937,9 +1909,12 @@ validate_amalgkit_getfastq_completion_manifest_index() {
   local completion_manifest=$1
   local metadata_tsv=$2
   local print_stat_fingerprint=${3:-no}
+  local scope=${4:-all}
+  local quant_proof=${5:-}
 
-  python - "${completion_manifest}" "${metadata_tsv}" "${print_stat_fingerprint}" <<'PY'
+  python - "${completion_manifest}" "${metadata_tsv}" "${print_stat_fingerprint}" "${scope}" "${quant_proof}" <<'PY'
 import csv
+import hashlib
 import json
 import os
 import pathlib
@@ -1949,6 +1924,8 @@ import sys
 manifest_path = pathlib.Path(sys.argv[1])
 metadata_path = pathlib.Path(sys.argv[2])
 print_stat_fingerprint = sys.argv[3] == "yes"
+stats_only = sys.argv[4] == "stats"
+quant_proof = sys.argv[5]
 if not manifest_path.is_file() or manifest_path.is_symlink() or manifest_path.stat().st_size == 0:
     raise SystemExit("Missing, empty, or symlinked amalgkit getfastq completion manifest: {}".format(manifest_path))
 with manifest_path.open("rt", encoding="utf-8") as handle:
@@ -1978,6 +1955,8 @@ with metadata_path.open("rt", encoding="utf-8", newline="") as handle:
 expected_runs = [run for run in expected_runs if run]
 if len(expected_runs) != len(set(expected_runs)):
     raise SystemExit("Metadata contains duplicate run IDs: {}".format(metadata_path))
+if stats_only and legacy_public_original:
+    raise SystemExit("Legacy getfastq completion manifest does not bind run statistics.")
 
 entries = manifest.get("runs")
 if not isinstance(entries, list):
@@ -1986,6 +1965,7 @@ manifest_runs = []
 seen_paths = set()
 seen_stats_paths = set()
 stat_fingerprint = []
+published_proof = []
 for entry in entries:
     expected_entry_keys = (
         {"run", "status", "files"}
@@ -1998,7 +1978,7 @@ for entry in entries:
     files = entry.get("files")
     if run == "" or entry.get("status") != "complete" or not isinstance(files, list) or not files:
         raise SystemExit("Completion manifest contains an incomplete run contract: {}".format(run))
-    for contract in files:
+    for contract in (() if stats_only else files):
         if not isinstance(contract, dict) or set(contract) != {"path", "size", "sha256"}:
             raise SystemExit("Completion manifest has an invalid FASTQ contract for run: {}".format(run))
         value = str(contract.get("path", "") or "").strip()
@@ -2041,6 +2021,8 @@ for entry in entries:
                 stat_result.st_ctime_ns,
             ]
         )
+        if quant_proof:
+            published_proof.append({"path": value, "stat": stat_fingerprint[-1][1:], "sha256": expected_sha256})
         seen_paths.add(value)
     if not legacy_public_original:
         stats_contract = entry.get("stats")
@@ -2073,6 +2055,8 @@ for entry in entries:
         stats_stat = stats_path.stat()
         if stats_stat.st_size != expected_stats_size:
             raise SystemExit("Completion manifest getfastq statistics size changed: {}".format(stats_value))
+        if stats_only and hashlib.sha256(stats_path.read_bytes()).hexdigest() != expected_stats_sha256:
+            raise SystemExit("Completion manifest getfastq statistics changed: {}".format(stats_value))
         stat_fingerprint.append(
             [
                 stats_value,
@@ -2091,6 +2075,13 @@ if sorted(manifest_runs) != sorted(expected_runs):
     raise SystemExit("Completion manifest run IDs differ from metadata.")
 if len(manifest_runs) != len(set(manifest_runs)):
     raise SystemExit("Completion manifest contains duplicate run IDs: {}".format(manifest_path))
+if stats_only:
+    for index, value in enumerate(sorted(seen_stats_paths), start=1):
+        relative = pathlib.PurePosixPath(value)
+        if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts or "\n" in str(output_root / relative):
+            raise SystemExit("Unsafe getfastq statistics path: {}".format(value))
+        print(f"getfastq_stats_{index}={output_root / relative}")
+    raise SystemExit(0)
 actual_paths = {
     path.relative_to(output_root).as_posix()
     for path in output_root.rglob("*.amalgkit.fastq.gz")
@@ -2116,6 +2107,11 @@ if not legacy_public_original:
                 ",".join(sorted(seen_stats_paths - actual_stats_paths)),
             )
         )
+if quant_proof:
+    with pathlib.Path(quant_proof).open(encoding="utf-8") as handle:
+        receipt = json.load(handle)
+    if receipt != {"schema_version": 1, "files": published_proof}:
+        raise SystemExit(3)
 if print_stat_fingerprint:
     print(json.dumps(stat_fingerprint, separators=(",", ":")))
 PY
@@ -2124,14 +2120,22 @@ PY
 mark_amalgkit_getfastq_content_validated() {
   local completion_manifest=$1
   local metadata_tsv=$2
+  local quant_proof=${3:-}
   local stat_fingerprint=""
+  local status=0
 
-  if ! stat_fingerprint=$(validate_amalgkit_getfastq_completion_manifest_index \
+  stat_fingerprint=$(validate_amalgkit_getfastq_completion_manifest_index \
     "${completion_manifest}" \
     "${metadata_tsv}" \
-    yes)
-  then
-    return 1
+    yes all "${quant_proof}") || status=$?
+  if [[ ${status} -eq 3 && -n "${quant_proof}" ]]; then
+    # Moving to another filesystem produces new file identities. Verify the
+    # published bytes once before making them eligible for quantification.
+    validate_amalgkit_getfastq_completion_manifest "${completion_manifest}" "${metadata_tsv}" "${quant_proof}" || return $?
+    stat_fingerprint=$(validate_amalgkit_getfastq_completion_manifest_index \
+      "${completion_manifest}" "${metadata_tsv}" yes all "${quant_proof}") || return $?
+  elif [[ ${status} -ne 0 ]]; then
+    return "${status}"
   fi
   if [[ -z "${stat_fingerprint}" ]]; then
     echo "Failed to capture the getfastq FASTQ filesystem identity." >&2
@@ -2141,9 +2145,26 @@ mark_amalgkit_getfastq_content_validated() {
   getfastq_content_validated=1
 }
 
+collect_transcriptome_merge_stats() {
+  local getfastq_dir=$1 metadata=$2
+  local manifest="${getfastq_dir}/getfastq_completion.json"
+  if [[ ! -e "${manifest}" && ! -L "${manifest}" ]] || is_public_original_completion_manifest_v3 "${manifest}"; then
+    return 0
+  fi
+  validate_amalgkit_getfastq_completion_manifest_index "${manifest}" "${metadata}" no stats
+}
+
+link_transcriptome_merge_getfastq() {
+  if [[ -L ./getfastq ]]; then
+    rm -f -- ./getfastq || return $?
+  fi
+  ln -sT -- "$1" ./getfastq
+}
+
 validate_amalgkit_getfastq_completion_manifest_once() {
   local completion_manifest=$1
   local metadata_tsv=$2
+  local quant_proof=${3:-}
   local current_stat_fingerprint=""
 
   if [[ ${getfastq_content_validated:-0} -eq 1 && -n "${getfastq_content_validation_fingerprint:-}" ]]; then
@@ -2162,7 +2183,8 @@ validate_amalgkit_getfastq_completion_manifest_once() {
 
   if ! validate_amalgkit_getfastq_completion_manifest \
     "${completion_manifest}" \
-    "${metadata_tsv}"
+    "${metadata_tsv}" \
+    "${quant_proof}"
   then
     return 1
   fi
@@ -2227,12 +2249,13 @@ if manifest.get("schema_version") in {2, 3, 4} and isinstance(manifest.get("runs
                 continue
             if path.is_symlink() or not path.is_file() or path.resolve(strict=True) != path:
                 raise SystemExit("Refusing to preserve an unsafe drifted FASTQ path: {}".format(value))
-            digest = hashlib.sha256()
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            if path.stat().st_size == expected_size and digest.hexdigest() == expected_sha256:
-                continue
+            if path.stat().st_size == expected_size:
+                digest = hashlib.sha256()
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                if path.stat().st_size == expected_size and digest.hexdigest() == expected_sha256:
+                    continue
             backup = next_backup(path, ".pre_integrity_recovery")
             os.replace(path, backup)
             print("Preserved drifted FASTQ before bounded recovery: {}".format(backup))
@@ -2288,62 +2311,13 @@ amalgkit_getfastq_log_has_fatal_message() {
   grep -Eq '^ERROR: ' "${log_file}"
 }
 
-amalgkit_getfastq_log_has_only_download_source_exhaustion() {
-  local log_file=$1
-  [[ -s "${log_file}" ]] || return 1
-  python - "${log_file}" <<'PY'
-import pathlib
-import re
-import sys
-
-log_path = pathlib.Path(sys.argv[1])
-fatal_lines = [
-    line.rstrip("\n")
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    if line.startswith("ERROR: ")
-]
-if not fatal_lines:
-    raise SystemExit(1)
-
-legacy_exhaustion = "ERROR: Configured download sources were exhausted."
-summary_pattern = re.compile(
-    r"^ERROR: getfastq failed for (?P<failed>[1-9][0-9]*)/"
-    r"(?P<total>[1-9][0-9]*) SRA runs\. (?P<details>.+)$"
-)
-entry_pattern = re.compile(
-    r"(?P<run>[A-Za-z0-9][A-Za-z0-9._-]*): "
-    r"SRA file download failed for (?P=run)\. "
-    r"Expected PATH: \S+\. Configured download sources were exhausted\."
-    r"(?: |$)"
-)
-
-for line in fatal_lines:
-    if line == legacy_exhaustion:
-        continue
-    summary = summary_pattern.fullmatch(line)
-    if summary is None:
-        raise SystemExit(1)
-    failed = int(summary.group("failed"))
-    total = int(summary.group("total"))
-    details = summary.group("details")
-    position = 0
-    entries = 0
-    for match in entry_pattern.finditer(details):
-        if match.start() != position:
-            raise SystemExit(1)
-        position = match.end()
-        entries += 1
-    if position != len(details) or entries != failed or failed > total:
-        raise SystemExit(1)
-PY
-}
-
 run_amalgkit_getfastq_attempt() {
   local rrna_filter_value=$1
   local attempt_label=$2
   local log_file="${dir_tmp}/amalgkit_getfastq.${attempt_label}.log"
   local getfastq_cmd=()
   local status_amalgkit_attempt=0
+  local bound_quant_proof=""
 
   rm -f -- "${log_file}"
   echo "Running amalgkit getfastq attempt '${attempt_label}' with --rrna_filter ${rrna_filter_value}"
@@ -2352,16 +2326,8 @@ run_amalgkit_getfastq_attempt() {
   echo "amalgkit getfastq AWS download max concurrency: ${amalgkit_aws_download_max_concurrency}"
   echo "amalgkit getfastq GCP download max concurrency: ${amalgkit_gcp_download_max_concurrency}"
   echo "amalgkit getfastq rRNA jobs/chunk/memory: ${amalgkit_rrna_filter_jobs}/${amalgkit_rrna_filter_chunk_spots}/${amalgkit_rrna_filter_memory_limit}"
-  require_amalgkit_supported_options "getfastq" \
-    "--download_lock_dir" \
-    "--ncbi_metadata_max_concurrency" \
-    "--ncbi_download_max_concurrency" \
-    "--aws_download_max_concurrency" \
-    "--gcp_download_max_concurrency" \
-    "--ena" \
-    "--rrna_filter_jobs" \
-    "--rrna_filter_chunk_spots" \
-    "--rrna_filter_memory_limit"
+  local required_options=()
+  gg_amalgkit_getfastq_options required_options
 
   getfastq_cmd=(
     amalgkit getfastq
@@ -2388,8 +2354,18 @@ run_amalgkit_getfastq_attempt() {
     --aws yes
     --ncbi yes
     --ena yes
+    --read_source_format "${amalgkit_read_source_format:-auto}"
+    --allow_read_format_fallback "${amalgkit_allow_read_format_fallback:-auto}"
     --redo no
   )
+  if [[ -n "${amalgkit_gsa_download_max_concurrency:-}" ]]; then
+    getfastq_cmd+=(--gsa_download_max_concurrency "${amalgkit_gsa_download_max_concurrency}")
+  fi
+  if [[ "${amalgkit_use_prefetched_reads:-0}" == 1 ]]; then
+    getfastq_cmd+=(--read_stage process --prefetch_dir "${gg_workspace_downloads_dir}/amalgkit_prefetch")
+  fi
+
+  require_amalgkit_supported_options "getfastq" "${required_options[@]}" || return $?
 
   if "${getfastq_cmd[@]}" > "${log_file}" 2>&1; then
     if amalgkit_getfastq_log_has_fatal_message "${log_file}"; then
@@ -2399,9 +2375,12 @@ run_amalgkit_getfastq_attempt() {
     fi
     echo "amalgkit getfastq safely finished."
     echo "amalgkit getfastq log: ${log_file}"
+    if [[ ${run_amalgkit_quant:-0} -eq 1 ]]; then
+      bound_quant_proof=$(mktemp -- "${dir_tmp}/quant_fastq_proof.XXXXXX") || return 3
+    fi
     if ! bind_amalgkit_getfastq_completion_manifest \
       "${dir_tmp}/getfastq/getfastq_completion.json" \
-      "${file_amalgkit_metadata}"
+      "${file_amalgkit_metadata}" "${bound_quant_proof}"
     then
       echo "amalgkit getfastq finished without a valid all-run completion manifest."
       return 3
@@ -2419,7 +2398,7 @@ run_amalgkit_getfastq_attempt() {
     fi
     if ! mark_amalgkit_getfastq_content_validated \
       "${dir_amalgkit_getfastq_sp}/getfastq_completion.json" \
-      "${file_amalgkit_metadata}"
+      "${file_amalgkit_metadata}" "${bound_quant_proof}"
     then
       echo "Published amalgkit getfastq output failed its completion-index check." >&2
       return 3
@@ -2428,6 +2407,7 @@ run_amalgkit_getfastq_attempt() {
       echo "Failed to write the persistent getfastq cache contract." >&2
       return 3
     fi
+    quant_fastq_proof=${bound_quant_proof}
     rm -rf -- "${dir_tmp}/getfastq"
     return 0
   else
@@ -3185,7 +3165,7 @@ def download_fastq_atomically(dest: Path, url: str, expected_md5: str = "") -> N
 
     last_exc = None
     for attempt in range(1, 6):
-        source_digest = hashlib.md5()
+        source_digest = hashlib.md5() if expected_md5 else None
         source_bytes = 0
         retain_resumable_part = False
         try:
@@ -3284,7 +3264,8 @@ def download_fastq_atomically(dest: Path, url: str, expected_md5: str = "") -> N
                         with gzip.GzipFile(fileobj=raw_out, mode="wb") as gzip_out:
                             chunk = first_chunk
                             while chunk:
-                                source_digest.update(chunk)
+                                if source_digest is not None:
+                                    source_digest.update(chunk)
                                 source_bytes += len(chunk)
                                 gzip_out.write(chunk)
                                 chunk = response.read(DOWNLOAD_CHUNK_BYTES)
@@ -3309,25 +3290,17 @@ def download_fastq_atomically(dest: Path, url: str, expected_md5: str = "") -> N
 
             if source_is_gzip:
                 source_bytes = part.stat().st_size
-                actual_md5 = file_md5(part)
-            else:
-                actual_md5 = source_digest.hexdigest()
-            if expected_md5 and actual_md5 != expected_md5:
-                retain_resumable_part = False
-                raise ValueError(
-                    "checksum mismatch expected={} actual={} bytes={}".format(
-                        expected_md5,
-                        actual_md5,
-                        source_bytes,
+            if expected_md5:
+                actual_md5 = file_md5(part) if source_is_gzip else source_digest.hexdigest()
+                if actual_md5 != expected_md5:
+                    retain_resumable_part = False
+                    raise ValueError(
+                        "checksum mismatch expected={} actual={} bytes={}".format(
+                            expected_md5, actual_md5, source_bytes,
+                        )
                     )
-                )
             if not is_valid_fastq_gzip(part):
-                raise ValueError(
-                    "incomplete FASTQ gzip actual_md5={} bytes={}".format(
-                        actual_md5,
-                        source_bytes,
-                    )
-                )
+                raise ValueError("incomplete FASTQ gzip bytes={}".format(source_bytes))
             publish_partial()
             return
         except Exception as exc:  # pragma: no cover - network retry integration
@@ -3601,77 +3574,24 @@ PY
 
 run_amalgkit_getfastq_or_fallback() {
   local status_amalgkit=0
-  local fatal_log_file="${dir_tmp}/amalgkit_getfastq.initial.log"
-  local fatal_retry_suffix=""
-  local fatal_retry_download_source_exhaustion=0
-  local fatal_retry_incomplete_manifest=0
+  local initial_log="${dir_tmp}/amalgkit_getfastq.initial.log"
 
   if run_amalgkit_getfastq_attempt "${amalgkit_rrna_filter}" "initial"; then
     return 0
   else
     status_amalgkit=$?
   fi
-
-  if [[ ${status_amalgkit} -eq 2 ]]; then
-    if [[ "${amalgkit_rrna_filter}" != "no" ]]; then
-      echo "Retrying amalgkit getfastq once with --rrna_filter no because the previous attempt logged a fatal error."
-      fatal_retry_suffix=" after retrying with --rrna_filter no"
-      if run_amalgkit_getfastq_attempt "no" "retry_rrna_filter_no"; then
-        return 0
-      else
-        status_amalgkit=$?
-      fi
-      fatal_log_file="${dir_tmp}/amalgkit_getfastq.retry_rrna_filter_no.log"
-      if [[ ${status_amalgkit} -eq 3 ]]; then
-        fatal_retry_incomplete_manifest=1
-        echo "The fatal-condition retry produced an incomplete all-run manifest. Routing retained FASTQs through the bounded public-original fallback."
-      fi
-    fi
-    if [[ ${status_amalgkit} -eq 2 ]] && amalgkit_getfastq_log_has_only_download_source_exhaustion "${fatal_log_file}"; then
-      fatal_retry_download_source_exhaustion=1
-      echo "Every fatal condition in the final amalgkit attempt was configured download-source exhaustion. Routing retained FASTQs through the bounded public-original fallback."
-    fi
-    if [[ ${fatal_retry_incomplete_manifest} -eq 0 && ${fatal_retry_download_source_exhaustion} -eq 0 ]]; then
-      echo "amalgkit getfastq encountered a fatal error${fatal_retry_suffix}. Exiting without fallback download so partial outputs do not reach downstream steps."
-      return 1
-    fi
-  fi
-
-  if [[ ${fatal_retry_incomplete_manifest} -eq 0 && ${fatal_retry_download_source_exhaustion} -eq 0 ]] && has_resumable_getfastq_run_state; then
-    echo "amalgkit getfastq left validated run-level resume state. Preserving it and exiting for a resumable retry instead of replacing it with unfiltered original FASTQ files."
+  if [[ "${amalgkit_use_prefetched_reads:-0}" == 1 ]]; then
+    echo "Prefetched getfastq processing failed. Inspect ${initial_log}; repair the affected cached reads before retrying." >&2
     return 1
   fi
-  echo "amalgkit getfastq did not safely finish. Attempting fallback download of public original FASTQ files."
-  prepare_getfastq_outputs_for_public_fallback
-  if download_public_original_fastqs_for_metadata "${file_amalgkit_metadata}" "${dir_tmp}/getfastq_public_original"; then
-    if ! validate_amalgkit_getfastq_completion_manifest_index \
-      "${dir_tmp}/getfastq_public_original/getfastq_completion.json" \
-      "${file_amalgkit_metadata}"
-    then
-      echo "Fallback direct FASTQ recovery finished without a valid all-run completion index. Exiting." >&2
-      return 1
-    fi
-    if ! mv_out_replace_dir "${dir_tmp}/getfastq_public_original" "${dir_amalgkit_getfastq_sp}"; then
-      echo "Failed to atomically publish fallback direct FASTQ recovery. Exiting." >&2
-      return 1
-    fi
-    if ! mark_amalgkit_getfastq_content_validated \
-      "${dir_amalgkit_getfastq_sp}/getfastq_completion.json" \
-      "${file_amalgkit_metadata}"
-    then
-      echo "Fallback direct FASTQ recovery finished without a valid all-run completion index. Exiting." >&2
-      return 1
-    fi
-    if ! write_getfastq_cache_contract; then
-      echo "Failed to write the persistent getfastq cache contract." >&2
-      return 1
-    fi
-    rm -rf -- "${dir_tmp}/getfastq_public_original"
-    echo "Fallback download of public original FASTQ files succeeded and was atomically published."
-    return 0
+  if [[ ${status_amalgkit} -eq 2 && "${amalgkit_rrna_filter}" != no ]]; then
+    echo "Retrying amalgkit getfastq once with --rrna_filter no because the previous attempt logged a fatal error."
+    run_amalgkit_getfastq_attempt no retry_rrna_filter_no
+    return $?
   fi
-  echo "Fallback direct FASTQ recovery also failed. Exiting."
-  return 1
+  echo "amalgkit getfastq failed. See ${initial_log}. Validated run-level outputs remain available for retry." >&2
+  return "${status_amalgkit}"
 }
 
 
@@ -3706,18 +3626,41 @@ run_amalgkit_getfastq_or_fallback() {
 
 
 
+require_rnaspades_memory_budget() {
+  if [[ "${GG_SCHEDULER_KIND:-}" == slurm || -n "${SLURM_JOB_ID:-}" ]]; then
+    case "${GG_MEM_TOTAL_SOURCE:-unknown}" in
+      slurm-env|slurm-alloc-tres|explicit) ;;
+      *)
+        echo "rnaSPAdes: Slurm memory could not be verified. Use --mem/--mem-per-cpu or set GG_MEM_TOTAL_GB to the confirmed allocation. Refusing the estimated budget." >&2
+        return 1
+        ;;
+    esac
+  fi
+  if [[ ! "${1:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "rnaSPAdes: no memory remains after the assembly reserve. Increase the allocation or correct the reserve." >&2
+    return 1
+  fi
+}
+
 if [[ "${GG_CORE_SOURCE_ONLY:-0}" == "1" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 
 # Setting modes
-if [[ ${gg_debug_mode:-0} -eq 1 ]]; then
+if [[ ${gg_debug_mode:-0} -eq 1 && "${quantification_only:-0}" != 1 ]]; then
   enable_all_run_flags_for_debug_mode
   echo "gg debug mode: max_assembly_input_fastq_size is set to 30,000,000 bp."
   max_assembly_input_fastq_size="30,000,000"
 fi
 
 dir_transcriptome_assembly_output="${gg_workspace_output_dir}/transcriptome_assembly"
+if [[ "${quantification_only:-0}" == 1 ]]; then
+  dir_transcriptome_assembly_output="${gg_workspace_output_dir}/transcriptome_quantification"
+  if [[ -L "${dir_transcriptome_assembly_output}" || -L "${dir_transcriptome_assembly_output}/amalgkit_getfastq" ]]; then
+    echo "Refusing a redirected quantification output or reads directory." >&2
+    exit 1
+  fi
+fi
 dir_input_fastq="${gg_workspace_input_dir}/species_rnaseq"
 dir_input_sra_list="${gg_workspace_input_dir}/query_sra_id"
 dir_input_amalgkit_metadata="$(transcriptome_metadata_input_root "${gg_workspace_input_dir}" "${transcriptome_metadata_input_subdir:-amalgkit_metadata}")" || exit 1
@@ -3851,7 +3794,7 @@ if [[ "${selected_transcriptome_mode}" == "fastq" ]]; then
   dir_species_fastq="${dirs[${id}]}"
   sp_ub="$(basename "${dir_species_fastq}")"
   files_fastq=()
-  native_fastq_listing=$(discover_native_fastq_files "${dir_species_fastq}") || exit 1
+  native_fastq_listing=$(discover_verified_native_fastq_files "${dir_species_fastq}") || exit 1
   if [[ -n "${native_fastq_listing}" ]]; then
     mapfile -t files_fastq <<< "${native_fastq_listing}"
   fi
@@ -3905,14 +3848,27 @@ elif [[ "${selected_transcriptome_mode}" == "metadata" ]]; then
   fi
 fi
 
-dir_tmp=$(gg_task_tmp_path "${dir_transcriptome_assembly_output}/tmp/${GG_ARRAY_TASK_ID}_${sp_ub}") || exit 1
+transcriptome_task_key="${GG_ARRAY_TASK_ID}_${sp_ub}"
+if [[ "${quantification_only:-0}" == 1 ]]; then
+  transcriptome_task_key="0_${sp_ub}"
+fi
+dir_tmp=$(gg_task_tmp_path "${dir_transcriptome_assembly_output}/tmp/${transcriptome_task_key}") || exit 1
 transcriptome_tmp_root=$(dirname "${dir_tmp}")
 if [[ -L "${dir_tmp}" || ( -e "${dir_tmp}" && ! -d "${dir_tmp}" ) ]]; then
   echo "Refusing an unsafe transcriptome scratch path: ${dir_tmp}" >&2
   exit 1
 fi
-cleanup_transcriptome_tmp "${transcriptome_tmp_root}" "$(basename "${dir_tmp}")" || exit 1
-acquire_transcriptome_tmp_lock || exit 1
+if [[ "${quantification_only:-0}" == 1 ]]; then
+  # This lock stays outside the scratch tree that normal completion retires.
+  acquire_transcriptome_species_lock "${dir_transcriptome_assembly_output}/.locks/${sp_ub}" || exit 1
+  trap 'release_transcriptome_species_lock_on_exit' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+else
+  cleanup_transcriptome_tmp "${transcriptome_tmp_root}" "$(basename "${dir_tmp}")" || exit 1
+  acquire_transcriptome_tmp_lock "${dir_tmp}/.gg_active.lock" || exit 1
+fi
 if [[ ${getfastq_cache_enabled} -eq 1 ]]; then
   dir_amalgkit_getfastq_sp="${transcriptome_getfastq_cache_dir}/${sp_ub}"
   if [[ -e "${dir_amalgkit_getfastq_sp}" && \
@@ -3925,7 +3881,14 @@ else
   dir_amalgkit_getfastq_sp="${dir_transcriptome_assembly_output}/amalgkit_getfastq/${sp_ub}"
 fi
 dir_amalgkit_download_dir="${gg_workspace_downloads_dir}"
-dir_amalgkit_download_lock_dir="${dir_amalgkit_download_dir}/locks"
+if [[ "${quantification_only:-0}" == 1 ]]; then
+  if [[ -L "${dir_amalgkit_getfastq_sp}" || -L "${dir_tmp}/downloads" ]]; then
+    echo "Refusing a redirected job-owned read directory." >&2
+    exit 1
+  fi
+  dir_amalgkit_download_dir="${dir_tmp}/downloads"
+fi
+dir_amalgkit_download_lock_dir="${gg_workspace_downloads_dir}/locks"
 amalgkit_rrna_filter_jobs="${amalgkit_rrna_filter_jobs:-1}"
 amalgkit_rrna_filter_chunk_spots="${amalgkit_rrna_filter_chunk_spots:-5000000}"
 amalgkit_rrna_filter_memory_limit="${amalgkit_rrna_filter_memory_limit:-32G}"
@@ -3971,6 +3934,23 @@ amalgkit_ncbi_metadata_max_concurrency="$(normalize_amalgkit_download_limit_valu
 amalgkit_ncbi_download_max_concurrency="$(normalize_amalgkit_download_limit_value "${amalgkit_ncbi_download_max_concurrency}" "amalgkit_ncbi_download_max_concurrency")"
 amalgkit_aws_download_max_concurrency="$(normalize_amalgkit_download_limit_value "${amalgkit_aws_download_max_concurrency}" "amalgkit_aws_download_max_concurrency")"
 amalgkit_gcp_download_max_concurrency="$(normalize_amalgkit_download_limit_value "${amalgkit_gcp_download_max_concurrency}" "amalgkit_gcp_download_max_concurrency")"
+amalgkit_gsa_download_max_concurrency="$(normalize_amalgkit_download_limit_value "${amalgkit_gsa_download_max_concurrency}" "amalgkit_gsa_download_max_concurrency")"
+case "${amalgkit_read_source_format}" in
+  auto|fastq|sra) ;;
+  *) echo "amalgkit_read_source_format must be auto, fastq, or sra." >&2; exit 1 ;;
+esac
+case "${amalgkit_allow_read_format_fallback}" in
+  auto|yes|no) ;;
+  *) echo "amalgkit_allow_read_format_fallback must be auto, yes, or no." >&2; exit 1 ;;
+esac
+if [[ "${amalgkit_read_source_format}" != auto && "${amalgkit_allow_read_format_fallback}" == auto ]]; then
+  # Explicit format selections use the same acquisition and cache policy as no.
+  amalgkit_allow_read_format_fallback=no
+fi
+if [[ "${amalgkit_use_prefetched_reads}" != 0 && "${amalgkit_use_prefetched_reads}" != 1 ]]; then
+  echo "amalgkit_use_prefetched_reads must be 0 or 1." >&2
+  exit 1
+fi
 
 
 # shellcheck shell=bash
@@ -4084,6 +4064,123 @@ fi
 detect_transcriptome_read_technology_from_metadata "${file_amalgkit_metadata}" "${file_amalgkit_read_technology}" "${file_amalgkit_read_technology_summary_sh}"
 configure_transcriptome_runtime_from_detected_metadata
 
+select_transcriptome_quant_reference() {
+  file_kallisto_reference_fasta=""
+  file_quant_transcript_map=""
+  quant_transcript_map_sha256=""
+  if [[ ${kallisto_reference} == 'species_transcript' ]]; then
+    if [[ -z "${representative_inputs}" ]]; then
+      echo "species_transcript quantification requires verified representative_inputs." >&2
+      return 1
+    fi
+    file_quant_transcript_map="${dir_tmp}/transcript_gene.tsv"
+    file_kallisto_reference_fasta=$(python "${gg_support_dir}/gene_model_refinement.py" verify-quant-transcripts \
+      --inputs "${representative_inputs}" --species "${sp_ub}" --gene-map "${file_quant_transcript_map}") || return 1
+    quant_transcript_map_sha256=$(sha256sum -- "${file_quant_transcript_map}") || return 1
+    quant_transcript_map_sha256=${quant_transcript_map_sha256%% *}
+  elif [[ ${kallisto_reference} == 'species_cds' ]]; then
+    if [[ -n "${representative_inputs}" ]]; then
+      # Existing outputs can still trigger a provenance check or automatic rebuild.
+      if [[ ${run_amalgkit_quant} -eq 1 || -s "${transcriptome_provenance_dir}/${sp_ub}.quant.json" ||
+            -e "${dir_amalgkit_quant}/${sp_ub}" || -e "${dir_amalgkit_quant}/${sp_ub}.zip" ]]; then
+        file_kallisto_reference_fasta=$(python "${gg_support_dir}/gene_model_refinement.py" verify-inputs \
+          --inputs "${representative_inputs}" --field cds --species "${sp_ub}") || return 1
+      fi
+    else
+      dir_kallisto_species_cds="${gg_workspace_input_dir}/species_cds"
+      kallisto_ref_candidates=()
+      mapfile -t kallisto_ref_candidates < <(gg_find_species_files_by_label "${dir_kallisto_species_cds}" "${sp_ub}")
+      if [[ ${#kallisto_ref_candidates[@]} -eq 1 ]]; then
+        file_kallisto_reference_fasta="${kallisto_ref_candidates[0]}"
+      elif [[ ${run_amalgkit_quant} -eq 1 ]]; then
+        echo "Expected exactly one species_cds reference for ${sp_ub}; found ${#kallisto_ref_candidates[@]}. Exiting."
+        return 1
+      fi
+    fi
+  elif [[ ${kallisto_reference} == 'longest_transcript' ]]; then
+    file_kallisto_reference_fasta=${file_longestcds_transcript}
+  elif [[ ${kallisto_reference} == 'longest_cds' ]]; then
+    file_kallisto_reference_fasta=${file_longestcds}
+  elif [[ ${kallisto_reference} == 'contamination_removed_longest_cds' ]]; then
+    file_kallisto_reference_fasta=${file_longestcds_contamination_removal_fasta}
+  else
+    echo "Unknown kallisto_reference: ${kallisto_reference}" >&2
+    return 1
+  fi
+}
+
+prepare_transcriptome_quantification() {
+  file_amalgkit_quant_metadata=$(resolve_transcriptome_quant_metadata \
+    "${file_amalgkit_metadata}" "${dir_amalgkit_getfastq_sp}") || return $?
+  quant_needs_update=0
+  gg_artifact_contract_init quant_provenance_args "transcriptome_quant" "${sp_ub}" "${transcriptome_provenance_dir}/${sp_ub}.quant.json"
+  quant_provenance_args+=(
+    --input "metadata=${file_amalgkit_metadata}"
+    --input "getfastq_completion=${dir_amalgkit_getfastq_sp}/getfastq_completion.json"
+    --input "reference=${file_kallisto_reference_fasta}"
+    --output "quant_directory=${dir_amalgkit_quant}/${sp_ub}"
+    --parameter "reference_type=${kallisto_reference}"
+    --parameter "quant_backend=${amalgkit_quant_backend}"
+    --parameter "oarfish_seq_tech=${amalgkit_oarfish_seq_tech}"
+    --parameter "oarfish_options=${amalgkit_oarfish_options}"
+    --parameter "clean_fastq=no"
+    --parameter "build_index=yes"
+  )
+  if [[ "${amalgkit_read_source_format:-auto}" != auto ]]; then
+    quant_provenance_args+=(--parameter "read_source_format=${amalgkit_read_source_format:-auto}"
+      --parameter "allow_read_format_fallback=${amalgkit_allow_read_format_fallback:-no}")
+  fi
+  if [[ "${file_amalgkit_quant_metadata}" != "${file_amalgkit_metadata}" ]]; then
+    quant_provenance_args+=(
+      --input "gsa_measured_metadata=${file_amalgkit_quant_metadata}"
+      --input "gsa_metadata_state=${dir_amalgkit_getfastq_sp}/gsa_metadata_state.json"
+    )
+  fi
+  if [[ "${kallisto_reference}" == "species_cds" && -n "${representative_inputs}" ]]; then
+    quant_provenance_args+=(--input "representative_inputs=${representative_inputs}")
+  fi
+  if [[ -n "${file_quant_transcript_map}" ]]; then
+    quant_provenance_args+=(--parameter "transcript_gene_map_sha256=${quant_transcript_map_sha256}")
+  fi
+  quant_output_validation=""
+  # A published ZIP already passed the structured checks. Compare its
+  # logical byte identity against the recorded result without reparsing TSVs.
+  # gg-cache-guard: audited - the else branch proves output identity before reuse.
+  if [[ ${run_amalgkit_quant} -eq 1 &&
+      ( ! -s "${quant_manifest}" || ! -e "${quant_species_output_dir}.zip" ||
+        "${artifact_stale_policy:-stop}" == reuse ) ]] && ! quant_output_validation=$(python \
+    "${gg_support_dir}/validate_transcriptome_quant_outputs.py" \
+    --metadata "${file_amalgkit_quant_metadata}" \
+    --quant-root "${dir_amalgkit_quant}/${sp_ub}" 2>&1)
+  then
+    echo "Existing amalgkit quant output is unavailable or invalid; rebuilding: ${quant_output_validation}" >&2
+    quant_needs_update=1
+  else
+    gg_artifact_prepare_stage quant_needs_update run_amalgkit_quant "${quant_provenance_args[@]}" || return $?
+  fi
+}
+
+quant_species_output_dir="${dir_amalgkit_quant%/}/${sp_ub}"
+quant_archive_script="${gg_support_dir}/archive_transcriptome_quant.py"
+quant_manifest="${transcriptome_provenance_dir}/${sp_ub}.quant.json"
+quantification_reused=0
+if [[ "${quantification_only:-0}" == 1 ]]; then
+  select_transcriptome_quant_reference || exit $?
+  if [[ -e "${quant_species_output_dir}" && -e "${quant_species_output_dir}.zip" ]]; then
+    # Resume a conversion interrupted after ZIP publication and before retirement.
+    python "${quant_archive_script}" pack --raw "${quant_species_output_dir}" \
+      --source "${quant_species_output_dir}" --manifest "${quant_manifest}" || exit $?
+  fi
+  if [[ -s "${transcriptome_provenance_dir}/${sp_ub}.quant.json" ]]; then
+    prepare_transcriptome_quantification || exit $?
+    if [[ ${quant_needs_update} -eq 0 ]]; then
+      echo "Reusing existing quantification; skipping getfastq."
+      run_amalgkit_getfastq=0
+      quantification_reused=1
+    fi
+  fi
+fi
+
 task="amalgkit getfastq"
 amalgkit_fastq_files=()
 if [[ -d "${dir_amalgkit_getfastq_sp}" ]]; then
@@ -4113,6 +4210,10 @@ getfastq_provenance_args+=(
   --parameter "redo=no"
 )
 gg_artifact_add_input_if_present getfastq_provenance_args "contam_filter_db" "${dir_mmseqs2_db}/UniRef90_DB"
+if [[ "${amalgkit_read_source_format}" != auto ]]; then
+  getfastq_provenance_args+=(--parameter "read_source_format=${amalgkit_read_source_format}"
+    --parameter "allow_read_format_fallback=${amalgkit_allow_read_format_fallback}")
+fi
 if [[ ${getfastq_cache_enabled} -eq 1 ]]; then
   if getfastq_cache_is_reusable; then
     echo "Reusing validated persistent amalgkit getfastq cache: ${dir_amalgkit_getfastq_sp}"
@@ -4145,6 +4246,14 @@ then
 fi
 if [[ ${run_amalgkit_getfastq} -eq 1 && ${getfastq_needs_update} -eq 1 ]]; then
   gg_step_start "${task}"
+  # A getfastq run for quantification must also have a compatible downstream
+  # executable before staging completed reads or starting remote transfers.
+  if [[ ${quantification_only:-0} == 1 && ${run_amalgkit_quant} -eq 1 ]]; then
+    gg_amalgkit_require_quant_options || exit $?
+  fi
+  getfastq_runtime_options=()
+  gg_amalgkit_getfastq_options getfastq_runtime_options
+  require_amalgkit_supported_options getfastq "${getfastq_runtime_options[@]}" || exit $?
   ensure_dir "${dir_amalgkit_getfastq_sp}"
 
   clear_getfastq_safely_removed_markers
@@ -4186,6 +4295,7 @@ fi
 
 task='De novo transcriptome assembly'
 assembly_needs_update=0
+rnaspades_graph_prefix="${dir_transcriptome_assembly_output}/rnaspades_graph/${sp_ub}"
 gg_artifact_contract_init assembly_provenance_args "transcriptome_assembly" "${sp_ub}" "${transcriptome_provenance_dir}/${sp_ub}.assembly.json"
 assembly_provenance_args+=(
   --input "getfastq_completion=${dir_amalgkit_getfastq_sp}/getfastq_completion.json"
@@ -4197,6 +4307,16 @@ assembly_provenance_args+=(
   --parameter "subsample_seed=11"
   --parameter "trinity_min_contig_length=200"
 )
+if [[ "${effective_assembly_method}" == rnaspades && "${protocol_rna_seq}" == mixed ]]; then
+  assembly_provenance_args+=(--parameter "mixed_library_selection=all")
+fi
+if [[ "${effective_assembly_method}" == rnaspades ]]; then
+  assembly_provenance_args+=(
+    --optional-output "paths=${rnaspades_graph_prefix}.paths.gz"
+    --optional-output "graph=${rnaspades_graph_prefix}.fastg.gz"
+    --optional-output "graph_kmer=${rnaspades_graph_prefix}.kmer.txt"
+  )
+fi
 gg_artifact_prepare_stage assembly_needs_update run_assembly "${assembly_provenance_args[@]}" || exit $?
 if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
   gg_step_start "${task}"
@@ -4228,6 +4348,9 @@ if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
     assembly_ram_reserved_gb=${GG_MEM_TOOL_RESERVE_GB}
   fi
   assembly_mem_gb=$((${GG_MEM_TOTAL_GB} - ${assembly_ram_reserved_gb}))
+  if [[ "${effective_assembly_method}" == 'rnaspades' ]]; then
+    require_rnaspades_memory_budget "${assembly_mem_gb}" || exit 1
+  fi
   if [[ ${assembly_cpus} -lt 1 ]]; then
     echo "Adjusted assembly_cpus from ${assembly_cpus} to 1 because it must be >=1."
     assembly_cpus=1
@@ -4303,64 +4426,25 @@ if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
       echo "Paired-end samples were not detected. SE reads will be used for transcriptome assembly."
       lib_layout='single'
     else
-      echo "Paired-end samples were detected. PE reads and their same-run unpaired companions will be used; independent SE libraries will not be used."
+      echo "Paired-end samples were detected."
       lib_layout='paired'
     fi
 
-    selected_fastq_dir="./tmp_selected_fastq"
-    if [[ -e "${selected_fastq_dir}" ]]; then
-      rm -rf -- "${selected_fastq_dir}"
+    selected_fastq_dir=${dir_amalgkit_getfastq_sp}
+    # A mixed rnaSPAdes dataset also supports independent SE libraries.
+    include_independent_single=0
+    if [[ "${effective_assembly_method}" == rnaspades && "${protocol_rna_seq}" == mixed ]]; then
+      include_independent_single=1
     fi
-    mkdir -p "${selected_fastq_dir}"
-    if [[ "${effective_assembly_method}" == "rnaspades" && ${protocol_rna_seq} == "mixed" ]]; then
-      if [[ ${lib_layout} == 'single' ]]; then
-        mapfile -t candidate_fastq_files < <(find "${dir_amalgkit_getfastq_sp}" -type f -name "*.amalgkit.fastq.gz" | sort)
-      elif [[ ${lib_layout} == 'paired' ]]; then
-        mapfile -t candidate_fastq_files < <(find "${dir_amalgkit_getfastq_sp}" -type f -name "*_1.amalgkit.fastq.gz" | sort)
-      fi
-      n_pair=${#candidate_fastq_files[@]}
-      if [[ ${n_pair} -ge 10 ]]; then
-        echo "Selecting top 9 ${lib_layout}-end fastq files by size to fit SPAdes/rnaSPAdes numbered library input slots (--s1..--s9 or --pe1..--pe9)."
-        echo "For details, please refer to the rnaSPAdes manual: https://ablab.github.io/spades/rna.html"
-        echo "Selected fastq files:"
-        if [[ ${lib_layout} == 'single' ]]; then
-          find "${dir_amalgkit_getfastq_sp}" -type f -name "*.amalgkit.fastq.gz" -exec du -b {} + |
-            sort -nr | head -n 9 | cut -f2 | while read -r file; do
-            cp_out "${file}" "${selected_fastq_dir}"
-            echo "${file}"
-          done
-        elif [[ ${lib_layout} == 'paired' ]]; then
-          find "${dir_amalgkit_getfastq_sp}" -type f -name "*_1.amalgkit.fastq.gz" -exec du -b {} + |
-            sort -nr | head -n 9 | cut -f2 | while read -r file1; do
-            file2="${file1/_1.amalgkit.fastq.gz/_2.amalgkit.fastq.gz}"
-            cp_out "${file1}" "${selected_fastq_dir}"
-            echo "${file1}"
-            cp_out "${file2}" "${selected_fastq_dir}"
-            echo "${file2}"
-            while IFS= read -r companion; do
-              cp_out "${companion}" "${selected_fastq_dir}"
-              echo "${companion}"
-            done < <(find_paired_companion_fastqs "${file1}")
-          done
-        fi
-      else
-        echo "All ${lib_layout}-end fastq files will be used for transcriptome assembly."
-        selected_fastq_dir=${dir_amalgkit_getfastq_sp}
-      fi
-    else
-      echo "All ${lib_layout}-end fastq files will be used for transcriptome assembly."
-      selected_fastq_dir=${dir_amalgkit_getfastq_sp}
-    fi
-
-    if [[ ${lib_layout} == 'single' ]]; then
+    if [[ ${lib_layout} == single || ${include_independent_single} -eq 1 ]]; then
       total_fastq_len=$(get_total_fastq_len "${selected_fastq_dir}" "*.amalgkit.fastq.gz")
-    elif [[ ${lib_layout} == 'paired' ]]; then
+    else
       total_fastq_len1=$(get_total_fastq_len "${selected_fastq_dir}" "*_1.amalgkit.fastq.gz")
       total_fastq_len2=$(get_total_fastq_len "${selected_fastq_dir}" "*_2.amalgkit.fastq.gz")
       mapfile -t selected_left < <(find "${selected_fastq_dir}" -type f -name "*_1.amalgkit.fastq.gz" | sort)
       mapfile -t selected_companions < <(find_paired_companion_fastqs "${selected_left[@]}")
       total_fastq_len_unpaired=$(get_total_fastq_len_from_files "${selected_companions[@]}")
-      total_fastq_len=$((${total_fastq_len1} + ${total_fastq_len2} + ${total_fastq_len_unpaired}))
+      total_fastq_len=$((total_fastq_len1 + total_fastq_len2 + total_fastq_len_unpaired))
     fi
     max_assembly_input_fastq_size="${max_assembly_input_fastq_size//,/}"
     if [[ ${total_fastq_len} -gt ${max_assembly_input_fastq_size} ]]; then
@@ -4374,7 +4458,7 @@ if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
       proportion=$(awk -v max="${max_assembly_input_fastq_size}" -v total="${total_fastq_len}" 'BEGIN {printf "%.3f\n", max/total}')
       echo "Proportion of fastq reads to be used: ${proportion} (${max_assembly_input_fastq_size}/${total_fastq_len})"
       files=()
-      if [[ ${lib_layout} == 'single' ]]; then
+      if [[ ${lib_layout} == 'single' || ${include_independent_single} -eq 1 ]]; then
         mapfile -t files < <(find "${selected_fastq_dir}" -type f -name "*.amalgkit.fastq.gz" | sort)
       elif [[ ${lib_layout} == 'paired' ]]; then
         mapfile -t files1 < <(find "${selected_fastq_dir}" -type f -name "*_1.amalgkit.fastq.gz" | sort)
@@ -4407,10 +4491,21 @@ if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
         echo "Detected left/right counts: ${#files_left[@]}/${#files_right[@]}. Exiting."
         exit 1
       fi
+      expected_pair_count=${#files_left[@]}
+      expected_right_count=${#files_right[@]}
       if ! filter_valid_paired_fastq_files "${dir_tmp}/paired_fastq_validation.tsv"; then
         exit 1
       fi
-      mapfile -t files_unpaired < <(find_paired_companion_fastqs "${files_left[@]}")
+      if [[ ${include_independent_single} -eq 1 ]]; then
+        if [[ ${#files_left[@]} -ne ${expected_pair_count} || ${#files_right[@]} -ne ${expected_right_count} ]]; then
+          echo "Mixed-library rnaSPAdes requires every selected mate pair to pass validation." >&2
+          exit 1
+        fi
+        mapfile -t files_unpaired < <(find "${assembly_input_fastq_dir}" -type f -name '*.amalgkit.fastq.gz' \
+          ! -name '*_1.amalgkit.fastq.gz' ! -name '*_2.amalgkit.fastq.gz' | sort)
+      else
+        mapfile -t files_unpaired < <(find_paired_companion_fastqs "${files_left[@]}")
+      fi
       files_single=()
       for file in "${files_unpaired[@]}"; do
         if ! companion_count=$(fastq_num_seqs_from_file "${file}"); then
@@ -4418,6 +4513,9 @@ if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
         fi
         if [[ ${companion_count} -gt 0 ]]; then
           files_single+=("${file}")
+        elif [[ ${include_independent_single} -eq 1 && ! -f "${file%.amalgkit.fastq.gz}_1.amalgkit.fastq.gz" ]]; then
+          echo "Selected single-end library has no reads after sampling: ${file}" >&2
+          exit 1
         else
           echo "Unpaired companion has no reads after sampling: ${file}"
         fi
@@ -4493,23 +4591,10 @@ if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
           done
         fi
       elif [[ ${protocol_rna_seq} == "mixed" ]]; then
-        if [[ ${lib_layout} == 'single' ]]; then
-          for i in "${!files_single[@]}"; do
-            j=$((i + 1))
-            rnaspades_input_args+=("--s${j}" "${files_single[i]}")
-          done
-        elif [[ ${lib_layout} == 'paired' ]]; then
-          for i in "${!files_left[@]}"; do
-            j=$((i + 1))
-            rnaspades_input_args+=("--pe${j}-1" "${files_left[i]}" "--pe${j}-2" "${files_right[i]}")
-            companion="${files_left[i]%_1.amalgkit.fastq.gz}.amalgkit.fastq.gz"
-            for file in "${files_single[@]}"; do
-              if [[ "${file}" == "${companion}" ]]; then
-                rnaspades_input_args+=("--pe${j}-s" "${file}")
-              fi
-            done
-          done
-        fi
+        rnaspades_dataset="${dir_tmp}/rnaspades-dataset.yaml"
+        python "${gg_support_dir}/rnaspades_dataset.py" "${rnaspades_dataset}" \
+          "${#files_left[@]}" "${#files_right[@]}" "${files_left[@]}" "${files_right[@]}" "${files_single[@]}" || exit 1
+        rnaspades_input_args=(--dataset "${rnaspades_dataset}")
       else
         echo "Invalid value for 'protocol_rna_seq'. Please specify either 'same' or 'mixed'."
         echo "Exiting."
@@ -4532,7 +4617,29 @@ if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
           echo "Failed to generate tmp.isoform.fa.gz from rnaSPAdes output: ${rnaspades_transcript_fasta}. Exiting."
           exit 1
         fi
-        mv_out "tmp.isoform.fa.gz" "${file_isoform}"
+        if [[ "${rnaspades_transcript_fasta##*/}" == transcripts.fasta ]]; then
+          rnaspades_final_k=0
+          for kdir in "${dir_tmp}/rnaspades_output"/K*; do
+            if [[ -d "${kdir}" && "${kdir##*/}" =~ ^K([1-9][0-9]*)$ && ${BASH_REMATCH[1]} -gt ${rnaspades_final_k} ]]; then
+              rnaspades_final_k=${BASH_REMATCH[1]}
+            fi
+          done
+          if [[ ${rnaspades_final_k} -eq 0 || ! -s rnaspades_output/transcripts.paths || ! -s rnaspades_output/assembly_graph.fastg ]]; then
+            echo "Missing rnaSPAdes graph, transcript paths, or final k-mer directory." >&2
+            exit 1
+          fi
+          gzip -c rnaspades_output/transcripts.paths > tmp.rnaspades.paths.gz
+          gzip -c rnaspades_output/assembly_graph.fastg > tmp.rnaspades.fastg.gz
+          printf '%s\n' "${rnaspades_final_k}" > tmp.rnaspades.kmer.txt
+          mv_out_bundle "tmp.isoform.fa.gz" "${file_isoform}" \
+            tmp.rnaspades.paths.gz "${rnaspades_graph_prefix}.paths.gz" \
+            tmp.rnaspades.fastg.gz "${rnaspades_graph_prefix}.fastg.gz" \
+            tmp.rnaspades.kmer.txt "${rnaspades_graph_prefix}.kmer.txt" || exit $?
+        else
+          printf 'none\n' > tmp.rnaspades.kmer.txt
+          mv_out_bundle "tmp.isoform.fa.gz" "${file_isoform}" \
+            tmp.rnaspades.kmer.txt "${rnaspades_graph_prefix}.kmer.txt" || exit $?
+        fi
       else
         echo "rnaSPAdes did not produce a supported transcript fasta under: ${dir_tmp}/rnaspades_output."
         echo "Checked: transcripts.fasta, soft_filtered_transcripts.fasta, hard_filtered_transcripts.fasta"
@@ -4649,6 +4756,54 @@ fi
 
 task='Longest CDS extraction'
 disable_if_no_input_file "run_longestcds" "${file_isoform}"
+longestcds_selection="longest"
+orf_representative_mode="${orf_representative_mode:-homology-orfs}"
+orf_catalog_rescue="${orf_catalog_rescue:-auto}"
+orf_homology_split="${orf_homology_split:-off}"
+rnaspades_group_audit="${rnaspades_group_audit:-no}"
+rnaspades_locus_table="${rnaspades_locus_table:-}"
+rnaspades_junction_table="${rnaspades_junction_table:-}"
+case "${orf_representative_mode}" in
+  length|homology|homology-orfs) ;;
+  *)
+    echo "Invalid orf_representative_mode=${orf_representative_mode}; expected length, homology, or homology-orfs." >&2
+    exit 2
+    ;;
+esac
+case "${orf_homology_split}" in
+  off) ;;
+  report|apply)
+    if [[ "${orf_representative_mode}" != homology-orfs ||
+        "${effective_assembly_method}" != rnaspades || "${orf_aggregation_level}" != i ]]; then
+      echo "orf_homology_split requires homology-orfs and rnaSPAdes aggregation level i." >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "Invalid orf_homology_split=${orf_homology_split}; expected off, report, or apply." >&2
+    exit 2
+    ;;
+esac
+orf_catalog_rescue_enabled=no
+case "${orf_catalog_rescue}" in
+  off) ;;
+  auto|on)
+    if [[ "${orf_representative_mode}" == homology-orfs &&
+          ( "${effective_assembly_method}" == rnaspades || "${effective_assembly_method}" == trinity ) &&
+          "${orf_aggregation_level}" == i && "${orf_homology_split}" == off ]]; then
+      if [[ "${orf_catalog_rescue}" == on || -z "${rnaspades_locus_table}" ]]; then
+        orf_catalog_rescue_enabled=yes
+      fi
+    elif [[ "${orf_catalog_rescue}" == on ]]; then
+      echo "orf_catalog_rescue=on requires homology-orfs, Trinity or rnaSPAdes aggregation level i, and orf_homology_split=off." >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "Invalid orf_catalog_rescue=${orf_catalog_rescue}; expected auto, on, or off." >&2
+    exit 2
+    ;;
+esac
 longestcds_needs_update=0
 gg_artifact_contract_init longestcds_provenance_args "transcriptome_longest_cds" "${sp_ub}" "${transcriptome_provenance_dir}/${sp_ub}.longest_cds.json"
 longestcds_provenance_args+=(
@@ -4657,10 +4812,98 @@ longestcds_provenance_args+=(
   --output "longest_transcript=${file_longestcds_transcript}"
   --parameter "assembly_method=${effective_assembly_method}"
   --parameter "orf_aggregation_level=${orf_aggregation_level}"
+  --parameter "orf_selection=${longestcds_selection}"
   --parameter "genetic_code=${genetic_code}"
 )
 if [[ "${effective_assembly_method}" == 'rna-bloom2' ]]; then
   longestcds_provenance_args+=(--input "corset_clusters=${file_corset_clusters}")
+fi
+rnaspades_group_args=()
+rnaspades_unconditional_loci=""
+if [[ "${orf_homology_split}" == off && "${orf_catalog_rescue_enabled}" == no ]]; then
+  rnaspades_unconditional_loci="${rnaspades_locus_table}"
+fi
+if [[ "${rnaspades_group_audit}" != no || -n "${rnaspades_unconditional_loci}${rnaspades_junction_table}" ]]; then
+  if [[ "${rnaspades_group_audit}" != no && "${rnaspades_group_audit}" != yes ]] ||
+    [[ "${effective_assembly_method}" != rnaspades || "${orf_aggregation_level}" != i ]]; then
+    echo "rnaSPAdes group auditing requires assembly_method=rnaspades, orf_aggregation_level=i, and rnaspades_group_audit=yes or no." >&2
+    exit 2
+  fi
+  rnaspades_group_prefix="${dir_transcriptome_assembly_output}/rnaspades_group_audit/${sp_ub}"
+  longestcds_provenance_args+=(
+    --parameter "rnaspades_grouping_policy=1"
+    --output "rnaspades_groups=${rnaspades_group_prefix}.groups.tsv"
+    --output "rnaspades_group_audit=${rnaspades_group_prefix}.audit.tsv"
+  )
+  rnaspades_final_k=""
+  if [[ -s "${rnaspades_graph_prefix}.kmer.txt" ]]; then
+    rnaspades_final_k=$(cat "${rnaspades_graph_prefix}.kmer.txt")
+  fi
+  if [[ "${rnaspades_final_k}" =~ ^[1-9][0-9]*$ && -s "${rnaspades_graph_prefix}.paths.gz" && -s "${rnaspades_graph_prefix}.fastg.gz" ]]; then
+    rnaspades_group_args+=(
+      --paths "${rnaspades_graph_prefix}.paths.gz"
+      --fastg "${rnaspades_graph_prefix}.fastg.gz"
+      --kmer_size "${rnaspades_final_k}"
+    )
+    longestcds_provenance_args+=(
+      --input "paths=${rnaspades_graph_prefix}.paths.gz"
+      --input "graph=${rnaspades_graph_prefix}.fastg.gz"
+      --input "graph_kmer=${rnaspades_graph_prefix}.kmer.txt"
+    )
+  elif [[ "${rnaspades_group_audit}" == yes || -n "${rnaspades_junction_table}" ]]; then
+    echo "The rnaSPAdes graph audit requires the archived FASTG, transcript paths, and final k-mer size." >&2
+    exit 1
+  fi
+  if [[ -n "${rnaspades_unconditional_loci}" ]]; then
+    rnaspades_group_args+=(--locus_table "${rnaspades_unconditional_loci}")
+    longestcds_provenance_args+=(--input "rnaspades_loci=${rnaspades_unconditional_loci}")
+  fi
+  if [[ -n "${rnaspades_junction_table}" ]]; then
+    rnaspades_group_args+=(--junction_table "${rnaspades_junction_table}")
+    longestcds_provenance_args+=(--input "rnaspades_junctions=${rnaspades_junction_table}")
+  fi
+fi
+if [[ "${orf_representative_mode}" != length && ( ${run_longestcds} -eq 1 || -e "${file_longestcds}" ) ]]; then
+  orf_swissprot_db=$(ensure_uniprot_sprot_db "${gg_workspace_dir}") || exit $?
+  orf_cdskit_version=$(cdskit --version) || exit $?
+  orf_diamond_version=$(diamond version) || exit $?
+  orf_selection_report="${dir_transcriptome_assembly_output}/orf_representative_selection/${sp_ub}_orf_selection.tsv"
+  longestcds_provenance_args+=(
+    --input "swissprot_db=${orf_swissprot_db}.dmnd"
+    --output "orf_selection_report=${orf_selection_report}"
+    --parameter "orf_representative_mode=${orf_representative_mode}"
+    --parameter "orf_homology_policy=3"
+    --parameter "orf_cdskit_version=${orf_cdskit_version}"
+    --parameter "orf_diamond_version=${orf_diamond_version}"
+  )
+  if [[ "${orf_homology_split}" != off || "${orf_catalog_rescue_enabled}" == yes ]]; then
+    longestcds_provenance_args+=(--input "swissprot_targets=${orf_swissprot_db}.pep")
+    if [[ -n "${rnaspades_locus_table}" ]]; then
+      longestcds_provenance_args+=(--input "rnaspades_loci=${rnaspades_locus_table}")
+    fi
+  fi
+  if [[ "${orf_homology_split}" != off ]]; then
+    orf_split_prefix="${dir_transcriptome_assembly_output}/orf_homology_split/${sp_ub}"
+    longestcds_provenance_args+=(
+      --output "orf_homology_split_groups=${orf_split_prefix}.groups.tsv"
+      --output "orf_homology_split_audit=${orf_split_prefix}.audit.tsv"
+      --parameter "orf_homology_split=${orf_homology_split}"
+      --parameter "orf_homology_split_policy=1"
+    )
+    if [[ "${orf_homology_split}" == report ]]; then
+      longestcds_provenance_args+=(
+        --output "orf_homology_split_preview=${orf_split_prefix}.preview.tsv"
+        --parameter "orf_homology_split_preview_policy=1"
+      )
+    fi
+  fi
+  if [[ "${orf_catalog_rescue_enabled}" == yes ]]; then
+    orf_catalog_rescue_report="${dir_transcriptome_assembly_output}/orf_catalog_rescue/${sp_ub}.tsv"
+    longestcds_provenance_args+=(
+      --output "orf_catalog_rescue_report=${orf_catalog_rescue_report}"
+      --parameter "orf_catalog_rescue_policy=1"
+    )
+  fi
 fi
 gg_artifact_prepare_stage longestcds_needs_update run_longestcds "${longestcds_provenance_args[@]}" || exit $?
 if [[ ${longestcds_needs_update} -eq 1 && ${run_longestcds} -eq 1 ]]; then
@@ -4708,10 +4951,32 @@ if [[ ${longestcds_needs_update} -eq 1 && ${run_longestcds} -eq 1 ]]; then
   fi
 
   longestcds_tmp="${sp_ub}.tmp.longestcds.raw.fa"
+  aggregate_args=(-x "${aggregate_expression}")
+  homology_group_args=(--expression "${aggregate_expression}")
+  rnaspades_split=no
+  if (( ${#rnaspades_group_args[@]} )); then
+    cdskit regroup --seq_file "${file_isoform}" "${rnaspades_group_args[@]}" \
+      --out_file "${sp_ub}.tmp.groups.tsv" --report "${sp_ub}.tmp.group_audit.tsv" || exit $?
+    if [[ -n "${rnaspades_unconditional_loci}" ]]; then
+      rnaspades_split=$(python "${gg_support_dir}/rnaspades_group_ids.py" normalize \
+        "${sp_ub}.tmp.groups.tsv" "${sp_ub}.tmp.group_audit.tsv" \
+        "${sp_ub}" "${sp_ub}.tmp.normalized_groups.tsv") || exit $?
+    fi
+  fi
+  if [[ "${rnaspades_split}" == yes ]]; then
+    aggregate_args=(--group_table "${sp_ub}.tmp.normalized_groups.tsv")
+    homology_group_args=(--group-table "${sp_ub}.tmp.normalized_groups.tsv")
+  fi
+  alternate_orf_args=()
+  if [[ "${orf_representative_mode}" == homology-orfs ]]; then
+    alternate_orf_args=(--alternate_orfs "${sp_ub}.tmp.alternate_orfs.fa")
+  fi
   if ! cdskit longestorf \
     --seq_file "${sp_ub}.tmp.renamed.fa" \
     --out_file "${longestcds_tmp}" \
     --codon_table "${genetic_code}" \
+    --selection "${longestcds_selection}" \
+    "${alternate_orf_args[@]}" \
     --annotate_seq_name no \
     --threads "${GG_TASK_CPUS}"; then
     echo "Error: cdskit longestorf failed."
@@ -4723,11 +4988,61 @@ if [[ ${longestcds_needs_update} -eq 1 && ${run_longestcds} -eq 1 ]]; then
     exit 1
   fi
 
-  seqkit rmdup --by-seq "${longestcds_tmp}" |
+  if [[ "${rnaspades_split}" == yes ]]; then
+    seqkit rmdup --by-seq "${longestcds_tmp}" |
+      python "${gg_support_dir}/rnaspades_group_ids.py" restore-split-candidates \
+        "${sp_ub}.tmp.normalized_groups.tsv" "${longestcds_tmp}"
+  else
+    seqkit rmdup --by-seq "${longestcds_tmp}"
+  fi |
     cdskit pad --codon_table "${genetic_code}" |
     seqkit sort --by-name --threads "${GG_TASK_CPUS}" |
-    cdskit aggregate -x "${aggregate_expression}" \
-      > "${sp_ub}.tmp.aggregated.fa"
+    if [[ "${orf_representative_mode}" == length ]]; then
+      cdskit aggregate "${aggregate_args[@]}" > "${sp_ub}.tmp.aggregated.fa"
+    else
+      cat > "${sp_ub}.tmp.baseline_orfs.fa"
+    fi
+  if [[ "${orf_representative_mode}" != length ]]; then
+    homology_args=()
+    if [[ "${orf_representative_mode}" == homology-orfs ]]; then
+      homology_args=(--alternates "${sp_ub}.tmp.alternate_orfs.fa")
+    fi
+    if [[ "${orf_homology_split}" != off || "${orf_catalog_rescue_enabled}" == yes ]]; then
+      homology_args+=(
+        --split-mode "${orf_homology_split}" --split-transcripts "${file_isoform}"
+        --split-assembler "${effective_assembly_method}"
+        --split-species "${sp_ub}" --split-extra-baseline "${longestcds_tmp}"
+        --split-targets "${orf_swissprot_db}.pep"
+      )
+      if [[ -n "${rnaspades_locus_table}" ]]; then
+        homology_args+=(--split-loci "${rnaspades_locus_table}")
+      fi
+    fi
+    if [[ "${orf_homology_split}" != off ]]; then
+      homology_args+=(
+        --split-report "${sp_ub}.tmp.homology_split_audit.tsv"
+        --split-groups "${sp_ub}.tmp.normalized_groups.tsv"
+      )
+      if [[ "${orf_homology_split}" == report ]]; then
+        homology_args+=(--split-preview "${sp_ub}.tmp.homology_split_preview.tsv")
+      fi
+    fi
+    if [[ "${orf_catalog_rescue_enabled}" == yes ]]; then
+      homology_args+=(
+        --rescue-report "${sp_ub}.tmp.catalog_rescue.tsv"
+        --rescue-groups "${sp_ub}.tmp.normalized_groups.tsv"
+      )
+    fi
+    python "${gg_support_dir}/transcriptome_homology.py" \
+      --baseline "${sp_ub}.tmp.baseline_orfs.fa" "${homology_args[@]}" \
+      --orf-transcripts "${sp_ub}.tmp.renamed.fa" \
+      --database "${orf_swissprot_db}.dmnd" "${homology_group_args[@]}" \
+      --genetic-code "${genetic_code}" --cpus "${GG_TASK_CPUS}" \
+      --output "${sp_ub}.tmp.ranked_orfs.fa" --report "${sp_ub}.tmp.orf_selection.tsv" || exit $?
+    # Preserve the source transcript ID in the published CDS and cDNA pair.
+    sed -E '/^>/ {s/[[:space:]].*//; s/\.cdskit-orf-[0-9]+$//;}' \
+      "${sp_ub}.tmp.ranked_orfs.fa" > "${sp_ub}.tmp.aggregated.fa"
+  fi
 
   awk '/^>/ {sub(/^>/, "", $0); sub(/[[:space:]].*$/, "", $0); sub(/\.p[0-9].*$/, "", $0); print}' \
     "${sp_ub}.tmp.aggregated.fa" > "${sp_ub}.tmp.aggregated.transcript_id.txt"
@@ -4739,10 +5054,49 @@ if [[ ${longestcds_needs_update} -eq 1 && ${run_longestcds} -eq 1 ]]; then
       --pattern-file "${sp_ub}.tmp.aggregated.transcript_id.txt" \
       "${sp_ub}.tmp.renamed.fa" \
       --out-file "${sp_ub}.tmp.longestcds.transcript.fa.gz"
-    mv_out "${sp_ub}.tmp.longestcds.transcript.fa.gz" "${file_longestcds_transcript}"
-    sed -e "s/[[:space:]].*//" -e "s/${aggregate_expression}//" "${sp_ub}.tmp.aggregated.fa" |
+    if [[ "${rnaspades_split}" == yes || "${orf_homology_split}" != off || "${orf_catalog_rescue_enabled}" == yes ]]; then
+      python "${gg_support_dir}/rnaspades_group_ids.py" rename-selected \
+        "${sp_ub}.tmp.normalized_groups.tsv" "${sp_ub}.tmp.aggregated.fa"
+    else
+      sed -e "s/[[:space:]].*//" -e "s/${aggregate_expression}//" "${sp_ub}.tmp.aggregated.fa"
+    fi |
       seqkit seq --threads "${GG_TASK_CPUS}" --out-file "${sp_ub}.tmp.longestcds.fa.gz"
-    mv_out "${sp_ub}.tmp.longestcds.fa.gz" "${file_longestcds}"
+    if (( ${#rnaspades_group_args[@]} )) || [[ "${orf_homology_split}" != off || "${orf_catalog_rescue_enabled}" == yes ]]; then
+      longestcds_bundle=(
+        "${sp_ub}.tmp.longestcds.transcript.fa.gz" "${file_longestcds_transcript}"
+        "${sp_ub}.tmp.longestcds.fa.gz" "${file_longestcds}"
+      )
+      if (( ${#rnaspades_group_args[@]} )); then
+        longestcds_bundle+=(
+          "${sp_ub}.tmp.groups.tsv" "${rnaspades_group_prefix}.groups.tsv"
+          "${sp_ub}.tmp.group_audit.tsv" "${rnaspades_group_prefix}.audit.tsv"
+        )
+      fi
+      if [[ "${orf_homology_split}" != off ]]; then
+        longestcds_bundle+=(
+          "${sp_ub}.tmp.normalized_groups.tsv" "${orf_split_prefix}.groups.tsv"
+          "${sp_ub}.tmp.homology_split_audit.tsv" "${orf_split_prefix}.audit.tsv"
+        )
+      fi
+      if [[ "${orf_homology_split}" == report ]]; then
+        longestcds_bundle+=(
+          "${sp_ub}.tmp.homology_split_preview.tsv" "${orf_split_prefix}.preview.tsv"
+        )
+      fi
+      if [[ "${orf_catalog_rescue_enabled}" == yes ]]; then
+        longestcds_bundle+=("${sp_ub}.tmp.catalog_rescue.tsv" "${orf_catalog_rescue_report}")
+      fi
+      if [[ "${orf_representative_mode}" != length ]]; then
+        longestcds_bundle+=("${sp_ub}.tmp.orf_selection.tsv" "${orf_selection_report}")
+      fi
+      mv_out_bundle "${longestcds_bundle[@]}" || exit $?
+    else
+      mv_out "${sp_ub}.tmp.longestcds.transcript.fa.gz" "${file_longestcds_transcript}"
+      mv_out "${sp_ub}.tmp.longestcds.fa.gz" "${file_longestcds}"
+      if [[ "${orf_representative_mode}" != length ]]; then
+        mv_out "${sp_ub}.tmp.orf_selection.tsv" "${orf_selection_report}"
+      fi
+    fi
   else
     echo "Output file not detected for the task: ${task}"
   fi
@@ -5104,30 +5458,8 @@ fi
 
 task='amalgkit quant'
 disable_if_no_input_file "run_amalgkit_quant" "${file_amalgkit_metadata}"
-file_kallisto_reference_fasta=""
-if [[ ${kallisto_reference} == 'species_cds' ]]; then
-  dir_kallisto_species_cds="${gg_workspace_input_dir}/species_cds"
-  if [[ -n "${representative_inputs}" ]]; then
-    dir_kallisto_species_cds=$(python "${gg_support_dir}/gene_model_refinement.py" verify-inputs \
-      --inputs "${representative_inputs}" --field cds) || exit 1
-  fi
-  kallisto_ref_candidates=()
-  mapfile -t kallisto_ref_candidates < <(gg_find_species_files_by_label "${dir_kallisto_species_cds}" "${sp_ub}")
-  if [[ ${#kallisto_ref_candidates[@]} -eq 1 ]]; then
-    file_kallisto_reference_fasta="${kallisto_ref_candidates[0]}"
-  elif [[ ${run_amalgkit_quant} -eq 1 ]]; then
-    echo "Expected exactly one species_cds reference for ${sp_ub}; found ${#kallisto_ref_candidates[@]}. Exiting."
-    exit 1
-  fi
-elif [[ ${kallisto_reference} == 'longest_transcript' ]]; then
-  file_kallisto_reference_fasta=${file_longestcds_transcript}
-elif [[ ${kallisto_reference} == 'longest_cds' ]]; then
-  file_kallisto_reference_fasta=${file_longestcds}
-elif [[ ${kallisto_reference} == 'contamination_removed_longest_cds' ]]; then
-  file_kallisto_reference_fasta=${file_longestcds_contamination_removal_fasta}
-else
-  echo "Please check the input parameter. kallisto_reference must not be: ${kallisto_reference}"
-  exit 1
+if [[ "${quantification_only:-0}" != 1 ]]; then
+  select_transcriptome_quant_reference || exit $?
 fi
 if [[ ${run_amalgkit_quant} -eq 1 ]] && \
   is_public_original_completion_manifest_v3 \
@@ -5165,40 +5497,19 @@ then
   fi
   echo "Migrated public FASTQ completion metadata without re-downloading reads or rebuilding the assembly."
 fi
-quant_needs_update=0
-gg_artifact_contract_init quant_provenance_args "transcriptome_quant" "${sp_ub}" "${transcriptome_provenance_dir}/${sp_ub}.quant.json"
-quant_provenance_args+=(
-  --input "metadata=${file_amalgkit_metadata}"
-  --input "getfastq_completion=${dir_amalgkit_getfastq_sp}/getfastq_completion.json"
-  --input "reference=${file_kallisto_reference_fasta}"
-  --output "quant_directory=${dir_amalgkit_quant}/${sp_ub}"
-  --parameter "reference_type=${kallisto_reference}"
-  --parameter "quant_backend=${amalgkit_quant_backend}"
-  --parameter "oarfish_seq_tech=${amalgkit_oarfish_seq_tech}"
-  --parameter "oarfish_options=${amalgkit_oarfish_options}"
-  --parameter "clean_fastq=no"
-  --parameter "build_index=yes"
-)
-if [[ "${kallisto_reference}" == "species_cds" && -n "${representative_inputs}" ]]; then
-  quant_provenance_args+=(--input "representative_inputs=${representative_inputs}")
+if [[ ${quantification_reused} -eq 0 ]]; then
+  prepare_transcriptome_quantification || exit $?
 fi
-quant_output_validation=""
-if [[ ${run_amalgkit_quant} -eq 1 ]] && ! quant_output_validation=$(python \
-  "${gg_support_dir}/validate_transcriptome_quant_outputs.py" \
-  --metadata "${file_amalgkit_metadata}" \
-  --quant-root "${dir_amalgkit_quant}/${sp_ub}" 2>&1)
-then
-  echo "Existing amalgkit quant output is unavailable or invalid; rebuilding: ${quant_output_validation}" >&2
-  quant_needs_update=1
-else
-  gg_artifact_prepare_stage quant_needs_update run_amalgkit_quant "${quant_provenance_args[@]}" || exit $?
-fi
+quant_merge_scratch_ready=0
 if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
   gg_step_start "${task}"
-  if [[ "${selected_transcriptome_mode}" == "sraid" ]] && \
+  if [[ -z "${quant_fastq_proof:-}" ]]; then
+    quant_fastq_proof=$(mktemp -- "${dir_tmp}/quant_fastq_proof.XXXXXX") || exit $?
+  fi
+  if [[ "${selected_transcriptome_mode}" == "sraid" || "${quantification_only:-0}" == 1 ]] && \
     ! validate_amalgkit_getfastq_completion_manifest_once \
       "${dir_amalgkit_getfastq_sp}/getfastq_completion.json" \
-      "${file_amalgkit_metadata}"
+      "${file_amalgkit_metadata}" "${quant_fastq_proof}"
   then
     echo "getfastq completion contract changed before quant FASTQ reuse. Exiting." >&2
     exit 1
@@ -5211,9 +5522,10 @@ if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
     echo "Refusing to clear an unsafe amalgkit quant output path." >&2
     exit 1
   fi
-  quant_species_output_dir="${dir_amalgkit_quant%/}/${sp_ub}"
-  rm -rf -- "${quant_species_output_dir}"
-  ensure_dir "${quant_species_output_dir}"
+  if [[ "${quantification_only:-0}" != 1 ]]; then
+    rm -rf -- "${quant_species_output_dir}"
+    ensure_dir "${quant_species_output_dir}"
+  fi
   if [[ ! -d "${dir_amalgkit_getfastq_sp}" ]]; then
     echo "amalgkit getfastq output directory not found: ${dir_amalgkit_getfastq_sp}. Exiting."
     exit 1
@@ -5227,16 +5539,14 @@ if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
     rm -rf -- "./getfastq"
   fi
   ln -s "${dir_amalgkit_getfastq_sp}" "./getfastq"
-  recreate_dir "./fasta"
-  recreate_dir "./index"
-  recreate_dir "./quant"
+  prepare_transcriptome_quant_work_dirs || exit $?
   quant_reference_alias_audit="./quant_reference_aliases.tsv"
   rm -f -- "${quant_reference_alias_audit}"
   echo "kallisto reference = ${kallisto_reference}: ${file_kallisto_reference_fasta}"
   if [[ -e "${file_kallisto_reference_fasta}" ]]; then
     staged_quant_reference_aliases=""
     if ! staged_quant_reference_aliases=$(stage_quant_reference_fasta_aliases \
-        "${file_amalgkit_metadata}" \
+        "${file_amalgkit_quant_metadata}" \
         "${file_kallisto_reference_fasta}" \
         "./fasta" \
         "${sp_ub}" \
@@ -5259,8 +5569,9 @@ if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
     amalgkit quant
     --out_dir "./"
     --threads "${GG_TASK_CPUS}"
-    --metadata "${file_amalgkit_metadata}"
+    --metadata "${file_amalgkit_quant_metadata}"
     --clean_fastq no
+    --redo no
     --fasta_dir "./fasta"
     --build_index yes
     --quant_backend "${amalgkit_quant_backend}"
@@ -5269,12 +5580,17 @@ if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
   if [[ -n "${amalgkit_oarfish_options}" ]]; then
     amalgkit_quant_cmd+=(--oarfish_options "${amalgkit_oarfish_options}")
   fi
+  if [[ -s "${quant_fastq_proof}" ]]; then
+    require_amalgkit_supported_options quant --verified_fastq_proof || exit 1
+    amalgkit_quant_cmd+=(--verified_fastq_proof "${quant_fastq_proof}")
+  fi
 
   if "${amalgkit_quant_cmd[@]}"; then
     exit_code_amalgkit_quant=0
   else
     exit_code_amalgkit_quant=$?
   fi
+  rm -f -- "${quant_fastq_proof}"
 
   if [[ ${exit_code_amalgkit_quant} -ne 0 ]]; then
     echo "amalgkit quant failed with exit code ${exit_code_amalgkit_quant}"
@@ -5282,7 +5598,7 @@ if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
   else
     echo "amalgkit quant finished successfully"
     if ! python "${gg_support_dir}/validate_transcriptome_quant_outputs.py" \
-      --metadata "${file_amalgkit_metadata}" \
+      --metadata "${file_amalgkit_quant_metadata}" \
       --quant-root "./quant"
     then
       echo "amalgkit quant finished but its per-run output contract is incomplete or invalid."
@@ -5291,8 +5607,18 @@ if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
     if [[ -s "${quant_reference_alias_audit}" ]]; then
       mv -- "${quant_reference_alias_audit}" "./quant/reference_aliases.tsv"
     fi
-    mv_out_replace_dir "./quant" "${dir_amalgkit_quant}/${sp_ub}"
-    rm -rf -- "./quant"
+    if [[ -n "${file_quant_transcript_map}" ]]; then
+      mv -- "${file_quant_transcript_map}" "./quant/transcript_gene.tsv"
+    fi
+    if [[ "${quantification_only:-0}" == 1 && ! -e "${quant_species_output_dir}" &&
+      ( "${amalgkit_quant_storage:-directory}" == zip || -e "${quant_species_output_dir}.zip" ) ]]; then
+      python "${quant_archive_script}" pack --raw "${quant_species_output_dir}" --source "./quant" || exit $?
+      # Reuse fresh local TSVs for merge, saving an archive read and extraction.
+      quant_merge_scratch_ready=1
+    else
+      mv_out_replace_dir "./quant" "${quant_species_output_dir}"
+      rm -rf -- "./quant"
+    fi
     rm -f -- "./getfastq" # Do not put -r, otherwise the original getfastq files will be deleted.
   fi
 
@@ -5304,17 +5630,27 @@ else
 fi
 
 task='amalgkit merge'
-disable_if_no_input_file "run_amalgkit_merge" "${file_amalgkit_metadata}"
+disable_if_no_input_file "run_amalgkit_merge" "${file_amalgkit_quant_metadata}"
 merge_needs_update=0
 gg_artifact_contract_init merge_provenance_args "transcriptome_merge" "${sp_ub}" "${transcriptome_provenance_dir}/${sp_ub}.merge.json"
 merge_provenance_args+=(
-  --input "metadata=${file_amalgkit_metadata}"
+  --input "metadata=${file_amalgkit_quant_metadata}"
   --input "quant_directory=${dir_amalgkit_quant}/${sp_ub}"
   --output "effective_length=${file_amalgkit_merge_efflen}"
   --output "estimated_counts=${file_amalgkit_merge_count}"
   --output "tpm=${file_amalgkit_merge_tpm}"
   --output "metadata_output=${file_amalgkit_merge_metadata}"
 )
+merge_getfastq_stats=""
+if [[ ${run_amalgkit_merge} -eq 1 || -s "${transcriptome_provenance_dir}/${sp_ub}.merge.json" ]]; then
+  merge_getfastq_stats=$(collect_transcriptome_merge_stats "${dir_amalgkit_getfastq_sp}" "${file_amalgkit_quant_metadata}") || exit $?
+  if [[ -n "${merge_getfastq_stats}" ]]; then
+    mapfile -t merge_getfastq_stats_inputs <<< "${merge_getfastq_stats}"
+    for stats_input in "${merge_getfastq_stats_inputs[@]}"; do
+      merge_provenance_args+=(--input "${stats_input}")
+    done
+  fi
+fi
 gg_artifact_prepare_stage merge_needs_update run_amalgkit_merge "${merge_provenance_args[@]}" || exit $?
 if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
   gg_step_start "${task}"
@@ -5326,12 +5662,20 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
   merge_output_dir=""
   merge_metadata_file="./metadata.merge_species_level.tsv"
 
-  if [[ -e ./quant ]]; then
+  if [[ ${quant_merge_scratch_ready} -eq 0 ]]; then
     rm -rf -- ./quant
+    if [[ -e "${quant_species_output_dir}.zip" ]]; then
+      python "${quant_archive_script}" stage-merge --raw "${quant_species_output_dir}" \
+        --metadata "${file_amalgkit_quant_metadata}" --destination ./quant || exit $?
+    else
+      ln -s "${quant_species_output_dir}" "./quant"
+    fi
   fi
-  ln -s "${dir_amalgkit_quant}/${sp_ub}" "./quant"
+  if [[ -n "${merge_getfastq_stats}" ]]; then
+    link_transcriptome_merge_getfastq "${dir_amalgkit_getfastq_sp}" || exit $?
+  fi
   stage_amalgkit_merge_metadata_for_species \
-    "${file_amalgkit_metadata}" \
+    "${file_amalgkit_quant_metadata}" \
     "${merge_metadata_file}" \
     "${sp_ub}" \
     "${gg_support_dir}" \
@@ -5339,6 +5683,7 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
 
   amalgkit merge \
     --out_dir "./" \
+    --threads "${GG_TASK_CPUS}" \
     --metadata "${merge_metadata_file}"
 
   if merge_output_prefix=$(resolve_amalgkit_merge_output_prefix \
@@ -5353,7 +5698,14 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
     mv_out "${merge_output_dir}/${merge_output_prefix}_tpm.tsv" "${file_amalgkit_merge_tpm}"
     mv_out "./merge/metadata.tsv" "${file_amalgkit_merge_metadata}"
     rm -rf -- "./merge"
-    rm -f -- "./quant" # Do not put -r, otherwise the original quant files will be deleted.
+    if [[ -L ./quant ]]; then
+      rm -f -- ./quant
+    elif [[ ${quant_merge_scratch_ready} -eq 0 ]]; then
+      rm -rf -- ./quant # Only the temporary merge inputs.
+    fi
+    if [[ -n "${merge_getfastq_stats}" ]]; then
+      rm -f -- ./getfastq
+    fi
     rm -f -- "${merge_metadata_file}"
   else
     echo "amalgkit merge outputs were not found for the metadata scientific_name prefix under: ./merge"
@@ -5362,6 +5714,12 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
   echo "$(date): End: ${task}"
 else
   gg_step_skip "${task}"
+fi
+
+if [[ "${quantification_only:-0}" == 1 && "${amalgkit_quant_storage:-directory}" == zip &&
+  -d "${quant_species_output_dir}" ]]; then
+  python "${quant_archive_script}" pack --raw "${quant_species_output_dir}" \
+    --source "${quant_species_output_dir}" --manifest "${quant_manifest}" || exit $?
 fi
 
 task='Multispecies summary'
@@ -5375,7 +5733,9 @@ transcriptome_summary_finalizer_should_run=0
 transcriptome_summary_finalizer_claimed=0
 transcriptome_summary_transaction_lock_acquired=0
 transcriptome_summary_stage_parent=""
-if gg_array_finalizer_claim \
+if [[ "${quantification_only:-0}" == 1 ]]; then
+  : # Independent species quantification has no multispecies finalizer.
+elif gg_array_finalizer_claim \
   "${transcriptome_provenance_dir}/array_finalizers" \
   "multispecies_summary" \
   "${transcriptome_expected_tasks}"; then
@@ -5448,13 +5808,21 @@ if [[ ${transcriptome_summary_finalizer_should_run} -eq 1 && ${run_multispecies_
     mv_out "busco_cds.pdf" "$(basename "${dir_busco}").pdf"
   done
 
+  transcriptome_summary_merge_dir=$(dirname "$(dirname "${file_amalgkit_merge_tpm}")")
   Rscript "${gg_support_dir}/multispecies_transcriptome_summary.r" \
     --dir_assembly_stat="$(dirname "${file_assembly_stat}")" \
     --dir_amalgkit_metadata="${dir_input_amalgkit_metadata}" \
-    --dir_amalgkit_merge="$(dirname "$(dirname "${file_amalgkit_merge_tpm}")")" \
+    --dir_amalgkit_merge="${transcriptome_summary_merge_dir}" \
     --dir_busco_isoform="$(dirname "${file_busco_full_cdna_isoforms}")" \
     --dir_busco_longest_cds="$(dirname "${file_busco_full_longest_cds}")" \
     --dir_myscript="${gg_support_dir}"
+
+  if [[ -d "${transcriptome_summary_merge_dir}" && -n $(find "${transcriptome_summary_merge_dir}" \
+    -mindepth 2 -maxdepth 2 -type f -name '*_tpm.tsv' -print -quit) ]]; then
+    python "${gg_support_dir}/transcript_quantification_qc.py" \
+      --merge-dir "${transcriptome_summary_merge_dir}" \
+      --write-summary transcript_quantification_qc.tsv --output transcript_quantification_qc.pdf
+  fi
 
   if [[ -e "Rplots.pdf" ]]; then
     rm -f -- "Rplots.pdf"
@@ -5511,6 +5879,8 @@ else
 fi
 
 release_transcriptome_tmp_lock
-cleanup_transcriptome_tmp "${transcriptome_tmp_root}" "" || true
+if [[ "${quantification_only:-0}" != 1 ]]; then
+  cleanup_transcriptome_tmp "${transcriptome_tmp_root}" "" || true
+fi
 
 echo "$(date): Exiting Singularity environment"

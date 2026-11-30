@@ -16,6 +16,7 @@ import sys
 import tempfile
 import textwrap
 import zlib
+from itertools import chain
 from pathlib import Path
 from typing import Iterator, TextIO
 
@@ -25,6 +26,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from content_digest_cache import cached_sha256_file
 from content_digest_cache import configure as configure_digest_cache
+from shared_namespace_lock import NamespaceLockError, namespace_lock
 
 SCHEMA_VERSION = 2
 DEFAULT_MAX_DATABASE_BYTES = 20 * 1024 * 1024 * 1024
@@ -35,16 +37,19 @@ class SequenceStoreError(RuntimeError):
     pass
 
 
-def open_text(path: Path) -> TextIO:
+def open_text(path: Path, *, newline=None) -> TextIO:
     if path.name.lower().endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8")
-    return path.open("r", encoding="utf-8")
+        return gzip.open(path, "rt", encoding="utf-8", newline=newline)
+    return path.open("r", encoding="utf-8", newline=newline)
 
 
-def fasta_records(path: Path) -> Iterator[tuple[str, str, str]]:
+def fasta_records(path: Path, *, identifiers=None) -> Iterator[tuple[str, str, str]]:
     from cdskit.sequence_selection import fasta_records as records
     try:
-        yield from records(path, opener=open_text)
+        if identifiers is None:
+            yield from records(path, opener=open_text)
+        else:
+            yield from records(path, opener=open_text, identifiers=identifiers)
     except ValueError as exc:
         raise SequenceStoreError(str(exc)) from exc
 
@@ -137,7 +142,9 @@ def record_database_state(database: Path) -> None:
     )
 
 
-def database_content_current(database: Path, *, refresh_state: bool = True) -> bool:
+def database_content_current(
+    database: Path, *, refresh_state: bool = True, verify_content: bool = True,
+) -> bool:
     state_path = database_state_path(database)
     if not database.is_file() or database.is_symlink() or not state_path.is_file() or state_path.is_symlink():
         return False
@@ -148,6 +155,8 @@ def database_content_current(database: Path, *, refresh_state: bool = True) -> b
         signature_before = file_signature(database)
         if state.get("database_signature") == signature_before:
             return True
+        if not verify_content:
+            return False
         digest = sha256_file_uncached(database)
         signature_after = file_signature(database)
         if signature_before != signature_after or state.get("sha256") != digest:
@@ -233,11 +242,13 @@ def total_sequence_bytes(database: Path, manifest: Path) -> int:
         raise SequenceStoreError(f"Unable to validate FASTA sequence total: {exc}") from exc
 
 
-def manifest_current(database: Path, manifest: Path, sources: list[tuple[Path, str]]) -> bool:
+def manifest_current(
+    database: Path, manifest: Path, sources: list[tuple[Path, str]], *, verify_content: bool = True,
+) -> bool:
     if not database.is_file() or database.is_symlink() or not manifest.is_file() or manifest.is_symlink():
         return False
     try:
-        if not database_content_current(database):
+        if not database_content_current(database, verify_content=verify_content):
             return False
         payload = json.loads(manifest.read_text(encoding="utf-8"))
         if payload.get("schema_version") != SCHEMA_VERSION:
@@ -506,10 +517,13 @@ def ensure(args: argparse.Namespace) -> int:
     if args.max_database_bytes < 0 or args.minimum_free_bytes < 0:
         raise SequenceStoreError("FASTA sequence store byte limits must be nonnegative integers")
     sources = read_sources(args.source_list)
-    if manifest_current(args.database, args.manifest, sources):
+    # A stat hit needs no lock or digest. Only the cross-node lock owner
+    # may hash a changed database or publish a replacement state.
+    if manifest_current(args.database, args.manifest, sources, verify_content=False):
         print(args.manifest)
         return 0
-    with exclusive_lock(args.database.with_suffix(args.database.suffix + ".lock")):
+    lock = args.database.with_suffix(args.database.suffix + ".lock")
+    with namespace_lock(lock, exclusive=True, timeout=86400):
         if not manifest_current(args.database, args.manifest, sources):
             if not refresh_signatures_if_content_current(
                 args.database,
@@ -563,17 +577,16 @@ def extract(args: argparse.Namespace) -> int:
     if not patterns:
         args.output.write_text("", encoding="utf-8")
         return 0
+    normalize = (lambda value: value.lower()) if args.ignore_case else (lambda value: value)
+    missing = {normalize(pattern) for pattern in patterns} if args.require_all else None
+    record_count = 0
     connection = sqlite3.connect(f"file:{args.database}?mode=ro", uri=True)
-    connection.row_factory = sqlite3.Row
-    rows: list[sqlite3.Row] = []
     try:
         connection.execute("CREATE TEMP TABLE requested(pattern TEXT PRIMARY KEY)")
         requested = patterns
         if args.query_variants:
             species = [str(row[0]) for row in connection.execute("SELECT DISTINCT species FROM sequences")]
-            requested = list(patterns)
-            requested.extend(f"{sp}_{pattern}" for sp in species for pattern in patterns if sp)
-        normalize = (lambda value: value.lower()) if args.ignore_case else (lambda value: value)
+            requested = chain(patterns, (f"{sp}_{pattern}" for sp in species if sp for pattern in patterns))
         connection.executemany(
             "INSERT OR IGNORE INTO requested(pattern) VALUES (?)",
             ((normalize(pattern),) for pattern in requested),
@@ -584,41 +597,41 @@ def extract(args: argparse.Namespace) -> int:
         # original join-order choice; matching and output ordering are unchanged.
         from_clause = ("requested AS r CROSS JOIN sequences AS s" if requested_count <= 1024
                        else "sequences AS s JOIN requested AS r")
-        rows = list(
-            connection.execute(
-                f"""
-                SELECT s.identifier, s.header, s.sequence, s.species
-                FROM {from_clause} ON s.{identifier_column}=r.pattern
-                ORDER BY s.source_order, s.record_order
-                """
-            )
+        # Keep compressed sequence payloads in the cursor until they are written.
+        rows = connection.execute(
+            f"""
+            SELECT s.identifier, s.header, s.sequence, s.species
+            FROM {from_clause} ON s.{identifier_column}=r.pattern
+            ORDER BY s.source_order, s.record_order
+            """
         )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("w", encoding="utf-8") as handle:
+            for identifier, header, sequence, species in rows:
+                if missing is not None:
+                    missing.discard(normalize(str(identifier)))
+                if args.prefix_species:
+                    species = str(species)
+                    identifier = str(identifier)
+                    for separator in ("_", "-", "."):
+                        prefix = f"{species}{separator}"
+                        if species and identifier.startswith(prefix):
+                            identifier = identifier[len(prefix) :]
+                            break
+                    header = f"{species}_{identifier}" if species else identifier
+                write_record(handle, str(header), decode_sequence(sequence))
+                record_count += 1
     finally:
         connection.close()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            header = str(row["header"])
-            if args.prefix_species:
-                species = str(row["species"])
-                identifier = str(row["identifier"])
-                for separator in ("_", "-", "."):
-                    prefix = f"{species}{separator}"
-                    if species and identifier.startswith(prefix):
-                        identifier = identifier[len(prefix) :]
-                        break
-                header = f"{species}_{identifier}" if species else identifier
-            write_record(handle, header, decode_sequence(row["sequence"]))
-    if args.require_all and len(rows) != len(patterns):
-        found = {str(row["identifier"]).lower() if args.ignore_case else str(row["identifier"]) for row in rows}
-        missing = [pattern for pattern in patterns if normalize(pattern) not in found]
+    if missing is not None and record_count != len(patterns):
+        missing_patterns = [pattern for pattern in patterns if normalize(pattern) in missing]
         print(
-            f"Expected {len(patterns)} indexed FASTA records but extracted {len(rows)}; missing: "
-            + ", ".join(missing[:20]),
+            f"Expected {len(patterns)} indexed FASTA records but extracted {record_count}; missing: "
+            + ", ".join(missing_patterns[:20]),
             file=sys.stderr,
         )
         return 3
-    print(f"Extracted {len(rows)} indexed FASTA record(s) to {args.output}")
+    print(f"Extracted {record_count} indexed FASTA record(s) to {args.output}")
     return 0
 
 
@@ -675,7 +688,7 @@ def main() -> int:
         if args.command == "total-bytes":
             print(total_sequence_bytes(args.database, args.manifest))
             return 0
-    except (OSError, sqlite3.Error, SequenceStoreError, UnicodeError) as exc:
+    except (OSError, sqlite3.Error, NamespaceLockError, SequenceStoreError, UnicodeError) as exc:
         print(f"FASTA sequence store error: {exc}", file=sys.stderr)
         return 2
     return 2

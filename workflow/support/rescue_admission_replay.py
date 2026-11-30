@@ -11,15 +11,19 @@ import hashlib
 import json
 import shutil
 import time
-from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from itertools import chain
 from pathlib import Path
 
 try:
     import rescue_model_store as store
     from rescue_model_store_patch import patch_model_store
+    from stage_output_hashes import hash_paths
 except ImportError:
     from . import rescue_model_store as store
     from .rescue_model_store_patch import patch_model_store
+    from .stage_output_hashes import hash_paths
 
 POST = frozenset({'overlap_existing_annotation', 'competing_new_models',
                   'ambiguous_coding_path_representative', 'ambiguous_annevo_coding_path_representative',
@@ -58,11 +62,58 @@ FUNCTIONS = {
                             'confirm_transferred_structure'),
     'rescue_coding_paths.py': ('coding_shape', 'coding_overlap', 'alignment_support', 'compatible_paths', 'original_ownership'),
     'input_generation_array_state.py': ('FreshDigestBatch', 'digest', 'digest_paths', 'atomic_json'),
+    'gene_model_catalog.py': ('indexed_genome', 'create_index'),
 }
 ALLOWED_TOOL_CHANGES = frozenset({'implementation', 'model_store_implementation', 'resolve_coding_paths_implementation',
                                 'annevo_candidate_implementation', 'state_implementation',
                                 'comparison_copy_proof_implementation', 'output_hashes_implementation',
-                                'admission_replay_implementation', 'admission_patch_implementation'})
+                                'admission_replay_implementation', 'admission_patch_implementation', 'model_protein_correspondence',
+                                'genome_index_implementation'})
+
+
+# Exact revisions compared for identical QC results and records.
+_EQUIVALENT_QC = {
+    'rescue_raw_validation.py': ('959bf2ae6be0d92d8ee20b2f4291dc91d1f53f23eb49c9beaece1762b33cf701',
+                                 '64268276c0ffeabd754922c023117aaf22814bd850e34abb871596ad08dc95e8'),
+    'rescue_model_quality.py': ('0beabb4162772ec5f7ced15d6a195b3d19aea9a75cebb3136ca63bf0c079c878',
+                                'e175bb3f25334b0ffb6febc95c29dc1c2c38fbf506e8feb9d7bac00b75a79e64'),
+    'rescue_cached_validation.py': ('6a80b411fe0c35738734e41e59ed8542b50bbf832990bbee756112f871de3895',
+                                    '06570d76d24fc8132b58d65042819a05df4221d3b3f97c4d2d071f786287332e',
+                                    '35e8fc442c164915418162cfbe963f3c7dc163a8dbaed1df17430b1e2745079c'),
+}
+
+
+def qc_implementation_equivalent(filename, previous, current):
+    qualified = _EQUIVALENT_QC.get(filename)
+    return previous == current or (qualified is not None and current == qualified[-1] and previous in qualified[:-1])
+
+
+def replay_repair_targets(r, worker, files, tmp, targets, existing, ownership, proteins, genome, code, params, cpus):
+    """Reuse receipted local projections and align only newly nominated donor/locus pairs."""
+    def key(row):
+        return row['species'], row['gene_id'], row['donor'], row['query']
+
+    pending = {key(row): row for row in targets}
+    checked = []
+    archives = sorted({Path(member).parent for member in files if member.startswith('model_repair_search/')
+                       and Path(member).name in ('targets.json', r.LOCAL_RECORDS, r.INTERVAL_ARCHIVE)})
+    for archive in archives:
+        if not all((archive / item).as_posix() in files for item in ('targets.json', r.LOCAL_RECORDS, r.INTERVAL_ARCHIVE)):
+            raise ValueError('Incomplete receipted model repair search')
+        if pending:
+            recorded = {key(row) for row in json.loads((worker / archive / 'targets.json').read_text())}
+            common = [pending.pop(k) for k in sorted(pending.keys() & recorded)]
+            if common:
+                checked.extend(r.replay_model_repair_search(worker / archive, common, ownership, proteins, genome, code, params))
+    if pending:
+        archive = Path('model_repair_search')
+        if archive in archives:
+            # Content addressing makes additional archives reproducible across successive replays.
+            label = hashlib.sha256(json.dumps(sorted(pending)).encode()).hexdigest()
+            archive /= 'additional-' + label
+        checked.extend(r.search_model_repair_targets(tmp, list(pending.values()), existing, ownership, proteins,
+                                                     genome, code, params, cpus, archive_name=archive))
+    return checked
 
 
 def _r():
@@ -91,28 +142,42 @@ def prove_contract(previous_plan, producer_source):
                 'annevo_gene_models.py': 'annevo_candidate_implementation',
                 'rescue_coding_paths.py': 'resolve_coding_paths_implementation',
                 'input_generation_array_state.py': 'state_implementation'}
+    if 'source_verification_implementation' in before:
+        bindings['rescue_source_verification.py'] = 'source_verification_implementation'
+    cached_field = 'cached_validation_implementation'
+    if cached_field in before:
+        bindings['rescue_cached_validation.py'] = cached_field
     hashes = {}
     batch = r.FreshDigestBatch()
     observed = batch.read([*[old / filename for filename in bindings],
-                           *[current / filename for filename in MODULES.keys() | FUNCTIONS.keys()]])
+                           *[current / filename for filename in MODULES.keys() | FUNCTIONS.keys() | _EQUIVALENT_QC.keys()]])
     for filename, field in bindings.items():
         value = observed[str(old / filename)]
         if before.get(field) != value:
             raise ValueError('Producer source is not bound to its plan: ' + filename)
         hashes[str(old / filename)] = value
-    for filename in MODULES:
-        if hashes[str(old / filename)] != observed[str(current / filename)]:
+    # The catalog module also owns the FASTA indexer. Rescue uses only its
+    # indexed-genome entrypoint, so compare those two bound functions below.
+    for filename in MODULES.keys() - FUNCTIONS.keys():
+        if not qc_implementation_equivalent(filename, hashes[str(old / filename)], observed[str(current / filename)]):
             raise ValueError('Strict rescue evidence implementation changed: ' + filename)
     for filename, names in FUNCTIONS.items():
         if _definitions(old / filename, names) != _definitions(current / filename, names):
             raise ValueError('Rescue replay function changed: ' + filename)
     permitted = set(ALLOWED_TOOL_CHANGES)
+    for filename in _EQUIVALENT_QC.keys() & bindings.keys():
+        field = bindings[filename]
+        if qc_implementation_equivalent(filename, hashes[str(old / filename)], observed[str(current / filename)]):
+            permitted.add(field)
+    if 'source_verification_implementation' not in before:
+        permitted.add('source_verification_implementation')
     # This route is absent from legacy plans. Once used, its implementation is
     # strict evidence and cannot change during an admission-only replay.
     if not previous_plan['request'].get('oriongeno_genomewide'):
-        permitted.add('native_genomewide_implementation')
-    # The worker dispatcher was absent from older raw producers and is not
-    # executed by admission replay. Once declared, retain its exact identity.
+        permitted.update(('native_genomewide_implementation', 'native_protein_scoring_implementation',
+                          'native_protein_alignment_implementation', 'native_protein_alignment_source'))
+    # Older producers did not declare a worker dispatcher. For newer producers,
+    # the binding above checks its archived identity and measured equivalence.
     if 'cached_validation_implementation' not in before:
         permitted.add('cached_validation_implementation')
     if 'genomewide_reuse_implementation' not in before:
@@ -152,25 +217,46 @@ def _legacy_annotation_history(plan):
 
 
 def build_plan(previous_output, producer_source, output, *, native_extension=False,
-               completed_output=None, completed_producer_source=None):
+               completed_output=None, completed_producer_source=None, automatic=False, compact_diagnostics=False,
+               oriongeno_additions=False):
     r = _r()
     previous, root = Path(previous_output).resolve(strict=True), Path(output).resolve()
     if root == previous or previous in root.parents or root in previous.parents or root.exists():
         raise ValueError('Admission replay requires a new, disjoint output directory')
     prior = r.load(previous, inspect_only=True)
-    if native_extension:
+    if prior['request'].get('oriongeno_without_donor'):
+        message = 'Donor-free OrionGeno models require ordinary planning with --prediction-cache, not donor admission replay'
+        if automatic:
+            from rescue_native_genomewide_reuse import IncompatibleEvidence
+            raise IncompatibleEvidence(message)
+        raise ValueError(message)
+    if oriongeno_additions:
+        from rescue_oriongeno_admission import contract
+
+        if not prior['request'].get('oriongeno'):
+            raise ValueError('OrionGeno additions require frozen native predictions')
+        proof = {'scope': 'oriongeno_additions', 'policy': contract()}
+    elif native_extension:
         if prior['request'].get('oriongeno_genomewide'):
             raise ValueError('Native evidence extension requires the pre-genomewide producer')
         import rescue_native_genomewide_reuse
-        proof=rescue_native_genomewide_reuse.prove_contract(prior,producer_source)
+        try:
+            proof = rescue_native_genomewide_reuse.prove_contract(prior, producer_source)
+        except FileNotFoundError as exc:
+            raise rescue_native_genomewide_reuse.IncompatibleEvidence('Archived producer source is incomplete') from exc
     else:
+        if compact_diagnostics:
+            raise ValueError('Diagnostic conversion requires a native extension')
         if completed_output or completed_producer_source:
             raise ValueError('Completed imports require the explicit native extension route')
         proof = prove_contract(prior, producer_source)
     frozen = r.frozen_prediction_cache_key(previous)
     if set(frozen['species']) != set(prior['species']):
         raise ValueError('Admission replay requires all completed producer workers')
-    if any(row.get('model_store', {}).get('format') != store.FORMAT for row in frozen['species'].values()):
+    compact = sum(row.get('model_store', {}).get('format') == store.FORMAT for row in frozen['species'].values())
+    if automatic and not compact:
+        raise rescue_native_genomewide_reuse.IncompatibleEvidence('No compact producer publications')
+    if not automatic and compact != len(frozen['species']):
         raise ValueError('Admission replay requires compact raw publications')
     plan = copy.deepcopy(prior)
     plan['output'] = str(root)
@@ -180,22 +266,32 @@ def build_plan(previous_output, producer_source, output, *, native_extension=Fal
                                          'contract': proof, 'species': frozen['species'],
                                          'annotation_history': _legacy_annotation_history(prior)}
     plan['request'].pop('integration_reclassification', None)
+    if oriongeno_additions:
+        plan['request']['oriongeno_without_donor'] = proof['policy']
     if native_extension:
         import rescue_native_genomewide
         plan['request']['oriongeno_genomewide']=rescue_native_genomewide.CONTRACT
-        if bool(completed_output)!=bool(completed_producer_source):
-            raise ValueError('Completed native workers require their archived producer source')
+        if automatic:
+            plan['request']['admission_cache']['automatic'] = True
+        if compact_diagnostics:
+            plan['request']['admission_cache']['compact_diagnostics'] = True
+            plan['request']['output_storage'] = {**r.output_storage(prior), 'diagnostics': 'summary'}
         if completed_output:
-            plan['request']['native_genomewide_worker_imports']=rescue_native_genomewide_reuse.freeze_completed(
-                plan,completed_output,completed_producer_source)
+            try:
+                plan['request']['native_genomewide_worker_imports'] = rescue_native_genomewide_reuse.freeze_completed(
+                    plan, completed_output, completed_producer_source)
+            except rescue_native_genomewide_reuse.IncompatibleEvidence as exc:
+                raise ValueError('Cannot import completed native workers: ' + str(exc)) from exc
     metadata = {}
     for name in ('selection.nwk', 'quality.tsv', 'references.nwk', 'references.tsv'):
         metadata[name] = (previous / name).read_bytes()
     plan['request']['admission_cache']['metadata_sha256'] = {
         name: hashlib.sha256(raw).hexdigest() for name, raw in metadata.items()}
     r.require_same_key(frozen, r.frozen_prediction_cache_key(previous))
+    r.require_same_key(frozen['plan_sha256'], r.plan_digest(previous, prior))
     if any(r.digest(previous / name) != sha for name, sha in plan['request']['admission_cache']['metadata_sha256'].items()):
         raise ValueError('Admission metadata changed during plan creation')
+    r.refresh_source_versions(plan)
     root.mkdir(parents=True)
     for name, raw in metadata.items():
         (root / name).write_bytes(raw)
@@ -213,7 +309,12 @@ def previous_context(root, plan):
     if r.plan_digest(previous, prior) != cache['plan_sha256']:
         raise ValueError('Admission producer plan changed')
     native=cache['contract'].get('scope')=='native_genomewide_extension'
-    if native:
+    additions = cache['contract'].get('scope') == 'oriongeno_additions'
+    if additions:
+        from rescue_oriongeno_admission import contract
+
+        proof = {'scope': 'oriongeno_additions', 'policy': contract()}
+    elif native:
         import rescue_native_genomewide
         import rescue_native_genomewide_reuse
         proof=rescue_native_genomewide_reuse.prove_contract(prior,cache['contract']['producer_source'])
@@ -227,11 +328,18 @@ def previous_context(root, plan):
     expected['request']['prediction_cache'] = plan['request']['prediction_cache']
     expected['request']['admission_cache'] = cache
     expected['request'].pop('integration_reclassification', None)
+    if additions:
+        expected['request']['oriongeno_without_donor'] = proof['policy']
     if native:
         expected['request']['oriongeno_genomewide']=rescue_native_genomewide.CONTRACT
+        if cache.get('compact_diagnostics'):
+            expected['request']['output_storage'] = {**r.output_storage(prior), 'diagnostics': 'summary'}
         if 'native_genomewide_worker_imports' in plan['request']:
             expected['request']['native_genomewide_worker_imports']=plan['request']['native_genomewide_worker_imports']
-    r.require_same_key(expected, plan)
+    # Generation hints are refreshed by the planner. The source SHA-256 values
+    # in the inherited request remain part of this exact comparison.
+    expected.pop('source_versions', None)
+    r.require_same_key(expected, {k: v for k, v in plan.items() if k != 'source_versions'})
     r.require_same_key(plan['request']['prediction_cache'], r.frozen_prediction_cache_key(previous))
     for name, sha in cache['metadata_sha256'].items():
         if r.digest(root / name) != sha or r.digest(previous / name) != sha:
@@ -244,22 +352,35 @@ def prepare(root, plan, cpus):
     r = _r()
     previous, prior = previous_context(root, plan)
     old_hash, new_hash = r.plan_digest(previous, prior), r.plan_digest(root, plan)
-    inputs = r.FreshDigestBatch()
+    inputs = r.RescueSourceBatch(plan)
     def guard():
         inputs.check()
         r.require_same_key(old_hash, r.plan_digest(previous, prior))
         r.require_same_key(new_hash, r.plan_digest(root, plan))
-    for name in plan['species']:
-        r.verify_sources(plan, [name], ['fasta', 'gff', 'genome'], verification=inputs)
-        old_key, new_key = {'plan': old_hash, 'species': name}, {'plan': new_hash, 'species': name}
-        def build(tmp, name=name, old_key=old_key):
-            r.copy_verified_comparison(previous / 'prepared' / name, tmp, old_key, cpus)
-        r.stage(root, Path('prepared') / name, new_key, build, guard, hash_workers=cpus)
-    for job in plan['synteny_jobs']:
-        old_key, new_key = r.comparison_key(previous, job), r.comparison_key(root, job)
-        def build(tmp, job=job, old_key=old_key):
-            r.copy_verified_comparison(previous / 'synteny' / job['id'], tmp, old_key, cpus)
-        r.stage(root, Path('synteny') / job['id'], new_key, build, guard, hash_workers=cpus)
+
+    names = sorted({name for target in plan['species'] for name in (target, *plan['donors'][target])})
+    # Finish collecting source proofs before workers start checking them.
+    r.verify_sources(plan, names, ['fasta', 'gff', 'genome'], verification=inputs)
+    workers = min(cpus, 4, max(1, len(names), len(plan['synteny_jobs'])))
+    copy_workers = cpus // workers
+
+    def import_stage(relative, old_key, new_key):
+        def build(tmp):
+            r.copy_verified_comparison(previous / relative, tmp, old_key, copy_workers)
+        r.stage(root, relative, new_key, build, guard, hash_workers=copy_workers, publication_guard=guard)
+
+    def import_species(name):
+        import_stage(Path('prepared') / name, {'plan': old_hash, 'species': name}, {'plan': new_hash, 'species': name})
+
+    def import_comparison(job):
+        import_stage(Path('synteny') / job['id'], r.comparison_key(previous, job), r.comparison_key(root, job))
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        # Each comparison key requires both prepared stages to be complete.
+        for _ in executor.map(import_species, names):
+            pass
+        for _ in executor.map(import_comparison, plan['synteny_jobs']):
+            pass
 
 
 def eligible(context):
@@ -267,9 +388,10 @@ def eligible(context):
 
 
 def reset_admission(model):
-    result = copy.deepcopy({key: value for key, value in model.items() if key not in MUTABLE})
-    result['problems'] = sorted(set(result.get('problems', ())) - POST)
-    return result
+    """Clear the derived decisions from one privately decoded replay record."""
+    for key in MUTABLE & model.keys():
+        del model[key]
+    model['problems'] = sorted(set(model.get('problems', ())) - POST)
 
 
 def read_retained(root, plan, name, previous_worker, receipt_sha, batch, history):
@@ -304,22 +426,39 @@ def read_retained(root, plan, name, previous_worker, receipt_sha, batch, history
     return retained
 
 
+def _diagnostics():
+    try:
+        import rescue_diagnostics
+    except ImportError:
+        from . import rescue_diagnostics
+    return rescue_diagnostics
+
+
 def _rewrite_table(source, destination, updates, appended, make_row, count, *, allow_tail=False):
     import csv
-    with source.open(newline='') as inp, destination.open('x', newline='') as out:
-        reader, writer = csv.reader(inp, delimiter='\t'), csv.writer(out, delimiter='\t', lineterminator='\n')
-        writer.writerow(next(reader))
+    diagnostic = _diagnostics()
+    with diagnostic.text_open(source, 'r') as inp, diagnostic.text_open(destination, 'x') as out:
+        writer = csv.writer(out, delimiter='\t', lineterminator='\n')
+        writer.writerow(next(csv.reader(inp, delimiter='\t')))
+        field_limit = csv.field_size_limit()
         total = 0
         inserted = False
-        for ordinal, row in enumerate(reader):
+        for ordinal, line in enumerate(inp):
             if ordinal == count:
                 writer.writerows(make_row(m) for m in appended)
                 inserted = True
-            if ordinal in updates:
-                if row[0] != updates[ordinal]['query']:
-                    raise ValueError('Admission audit order changed')
-                row = make_row(updates[ordinal])
-            writer.writerow(row)
+            # Unchanged unquoted records already use the writer's encoding.
+            # The CSV reader still handles quoted multiline fields, changed
+            # ordinals and records that could exceed its field-size limit.
+            if ordinal in updates or '"' in line or len(line) > field_limit:
+                row = next(csv.reader(chain((line,), inp), delimiter='\t'))
+                if ordinal in updates:
+                    if row[0] != updates[ordinal]['query']:
+                        raise ValueError('Admission audit order changed')
+                    row = make_row(updates[ordinal])
+                writer.writerow(row)
+            else:
+                out.write(line if line.endswith('\n') and not line.endswith('\r\n') else line.rstrip('\r\n') + '\n')
             total += 1
         if total < count or (not allow_tail and total != count):
             raise ValueError('Admission audit/model count differs')
@@ -327,7 +466,7 @@ def _rewrite_table(source, destination, updates, appended, make_row, count, *, a
             writer.writerows(make_row(m) for m in appended)
 
 
-def rescue(root, plan, name, cpus):
+def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
     r = _r()
     from gene_model_catalog import indexed_genome
     from input_generation_array_state import FreshDigestBatch
@@ -339,36 +478,65 @@ def rescue(root, plan, name, cpus):
         raise ValueError('Admission worker generation changed')
     old_receipt, observed_sha = store._receipt(old_worker)
     r.require_same_key(frozen['receipt_sha256'], observed_sha)
-    r.require_same_key(old_receipt['key'], r.rescue_key(previous, prior, name))
+    r.require_same_key(old_receipt['key'], r.rescue_key(previous, prior, name, dependency_snapshot=dependencies))
     raw_key = store.frozen_model_store_key(old_worker)
     batch = FreshDigestBatch()
+    source_proof = r.RescueSourceBatch(plan)
     expected = {str(old_worker / member): sha for member, sha in old_receipt['files'].items()}
     expected[str(old_worker / 'receipt.json')] = frozen['receipt_sha256']
     expected.update(plan['request']['admission_cache']['contract']['source_files'])
-    key = r.rescue_key(root, plan, name)
-    def guard():
+    def current_key():
+        return r.rescue_key(root, plan, name, dependency_snapshot=dependencies)
+
+    key = current_key()
+    native_extension = plan['request']['admission_cache']['contract'].get('scope') == 'native_genomewide_extension'
+    score_checkpoint = root / 'oriongeno_scores' / f'{name}.sqlite3' if native_extension else None
+    expected[str(previous / 'plan.json')] = plan['request']['admission_cache']['plan_sha256']
+    expected[str(root / 'plan.json')] = key['plan']
+
+    def publication_guard():
         batch.check()
-        r.require_same_key(key, r.rescue_key(root, plan, name))
+        dependencies.check_all()
+        source_proof.check()
+
+    def guard():
+        publication_guard()
+        r.require_same_key(key, current_key())
         store._check_key(old_worker, raw_key, 'models')
-        r.verify_sources(plan, [name], ['genome', 'fasta', 'gff'])
+        r.verify_sources(plan, [name], ['genome', 'fasta', 'gff'], verification=source_proof)
+
     def build(tmp):
         started = time.perf_counter()
         if batch.read(expected) != expected:
             raise ValueError('Admission worker is incomplete or corrupted')
         history = []
         retained = read_retained(root, plan, name, old_worker, frozen['receipt_sha256'], batch, history)
-        counts = Counter()
-        def select(context):
-            counts['raw_records'] += 1
-            return eligible(context)
-        selected = dict(store.iter_model_items(old_worker, context_filter=select, frozen_key=raw_key, verification=batch))
+        manifest, manifest_sha = store._manifest(old_worker / 'model_store')
+        r.require_same_key(raw_key['manifest_sha256'], manifest_sha)
+        counts = {'raw_records': manifest['counts']['models']}
+        current = dict(store.iter_model_items(old_worker, context_filter=eligible, frozen_key=raw_key,
+                                              verification=batch, scan_workers=min(cpus, 8)))
         for ordinal, primary in store._iter(old_worker, 'accepted', verification=batch, with_ordinals=True):
-            if ordinal not in selected or store._json(selected[ordinal]) != store._json(primary):
+            if ordinal not in current or store._json(current[ordinal]) != store._json(primary):
                 raise ValueError('Prior primary is not an eligible, identical raw candidate')
-        fingerprints = {i: hashlib.sha256(store._json(m)).digest() for i, m in selected.items()}
-        partials = {i: copy.deepcopy(m.get('partial_evidence')) for i, m in selected.items()}
-        current = {i: reset_admission(m) for i, m in selected.items()}
-        selected.clear()
+        fingerprints = {i: hashlib.sha256(store._json(m)).digest() for i, m in current.items()}
+        partials = {i: copy.deepcopy(m.get('partial_evidence')) for i, m in current.items()}
+        # Each decoded row is independent. Its fingerprint and partial
+        # evidence above preserve the pre-admission values for comparison.
+        diagnostic = _diagnostics()
+        summary = (json.loads((old_worker / diagnostic.SUMMARY).read_text())
+                   if diagnostic.SUMMARY in old_receipt['files'] else None)
+        audit_path = diagnostic.legacy_table(old_worker, 'audit.tsv')
+        quality_path = diagnostic.legacy_table(old_worker, 'quality_flags.tsv')
+        if summary is None:
+            if (audit_path is None or quality_path is None
+                    or not {audit_path.name, quality_path.name} <= old_receipt['files'].keys()):
+                raise ValueError('Admission producer lacks diagnostics covered by its receipt')
+            if plan['request']['admission_cache'].get('compact_diagnostics'):
+                summary = diagnostic.summarize_legacy(audit_path, quality_path, tmp, counts['raw_records'])
+        prior_diagnostics = diagnostic.summarize(current.values()) if summary is not None else None
+        for model in current.values():
+            reset_admission(model)
         if any(m.get('evidence', {}).get(engine) and not plan['request'].get(engine)
                for m in current.values() for engine in ('annevo', 'oriongeno')):
             raise ValueError('Native evidence is not enabled by its frozen producer plan')
@@ -376,23 +544,27 @@ def rescue(root, plan, name, cpus):
         counts['unchanged_strict_rejections'] = counts['raw_records'] - len(current)
         with r.open_text(Path(source['gff'])) as handle:
             existing = r.original_ownership(handle, r.attributes)
+        ownership = r.OwnershipIndex(existing)
         proteins = {donor: {i: s for i, _, s in r.fasta_records(root / 'prepared' / donor / 'genes.pep')}
                     for donor in [name, *plan['donors'][name]]}
         native_audit = None
         with indexed_genome(source['genome']) as genome:
-            extra, historical = r.revalidate_retained_coding_paths(retained, list(current.values()), genome,
+            extra, historical = r.revalidate_retained_coding_paths(retained, current.values(), genome,
                                                                   source['genetic_code'], params, proteins, name)
             models = [*current.values(), *extra]
             for model in models:
                 r.check_interval(model)
-            if plan['request']['admission_cache']['contract'].get('scope') == 'native_genomewide_extension':
+            if native_extension:
+                import rescue_native_genomewide as native
                 import rescue_native_genomewide_reuse
+                search = partial(native.run_verified_protein_search, root, key, plan['request']['oriongeno'], name, guard)
                 additions, native_audit = rescue_native_genomewide_reuse.fresh_candidates(
-                    root, plan, name, proteins, genome, r.OwnershipIndex(existing), params, tmp, cpus, models)
+                    plan, name, proteins, genome, ownership, params, tmp, cpus, models, parser_proof=parser_proof,
+                    search=search, score_checkpoint=score_checkpoint, score_checkpoint_key=key)
                 extra.extend(additions)
                 models.extend(additions)
             placement = r.reassess_unanchored_models(models, params['unanchored_min_species'],
-                                                     ownership=r.OwnershipIndex(existing))
+                                                     ownership=ownership)
             r.consolidate(models, existing, name, plan.get('nearest_references', {}).get(name, ()),
                           retained_paths=retained)
             for model in models:
@@ -401,6 +573,15 @@ def rescue(root, plan, name, cpus):
                     if fresh['problems'] or fresh['cds'] != model['cds'] or fresh['sequence'] != model['sequence']:
                         raise ValueError('Admitted historical CDS failed fresh genomic QC')
                 model['quality_evidence'] = r.model_quality(model, source['genetic_code'])
+            r.atomic_json(tmp / 'split_model_candidates.json', r.split_model_candidates(
+                models, ownership, name, genome=genome, code=source['genetic_code'], params=params, proteins=proteins))
+            targets = [*r.verify_model_repair_targets(plan).get(name, []),
+                       *r.automatic_model_repair_targets(root, plan, name, proteins, params)]
+            targeted = replay_repair_targets(r, old_worker, old_receipt['files'], tmp, targets, existing,
+                                             ownership, proteins, genome, source['genetic_code'], params, cpus)
+            r.atomic_json(tmp / 'model_repair_candidates.json',
+                          r.model_repair_candidates(chain(models, targeted), ownership, name, source['gff']))
+            r.verify_model_repair_targets(plan)
         if native_audit is not None:
             import rescue_native_genomewide
             rescue_native_genomewide.finish_audit(native_audit, models)
@@ -415,34 +596,44 @@ def rescue(root, plan, name, cpus):
                                                           'problems': list(m['problems'])}}
                 revisions.setdefault(shape, {**m, 'support': []})['support'].append(evidence)
         changed = {i: m for i, m in current.items() if hashlib.sha256(store._json(m)).digest() != fingerprints[i]}
+        writing_started = time.perf_counter()
         manifest = patch_model_store(old_worker, tmp, changed, appended=extra,
                                      revisions=revisions.values(), frozen_key=raw_key,
-                                     append_partial_evidence=native_audit is not None)
+                                     append_partial_evidence=native_audit is not None,
+                                     publication_workers=min(cpus, 4))
+        model_store_seconds = time.perf_counter() - writing_started
         # Copy every other receipt member without truncating a shared inode.
-        mutable = {'audit.tsv', 'quality_flags.tsv', 'search_inputs.json', 'placement_audit.json',
+        mutable = {'audit.tsv', 'quality_flags.tsv', 'audit.tsv.gz', 'quality_flags.tsv.gz',
+                   diagnostic.SUMMARY, 'search_inputs.json', 'placement_audit.json',
+                   'split_model_candidates.json', 'model_repair_candidates.json',
                    'retained_path_revalidation.json', 'retained_annotation_sources.json', 'admission_replay.json'}
         if native_audit is not None:
             mutable.add('oriongeno_genomewide.json')
-        for member in old_receipt['files']:
-            if member.startswith('model_store/') or member in mutable:
-                continue
-            source_path, target = store._member(old_worker, member), tmp / member
+        sidecars = (store._member(old_worker, member) for member in old_receipt['files']
+                    if not member.startswith('model_store/') and member not in mutable)
+
+        def copy_sidecar(source_path):
+            member = source_path.relative_to(old_worker).as_posix()
+            target = tmp / member
             target.parent.mkdir(parents=True, exist_ok=True)
             with source_path.open('rb') as inp, target.open('xb') as out:
                 shutil.copyfileobj(inp, out)
-            if r.digest(target) != old_receipt['files'][member]:
+            actual = r.digest(target)
+            if actual != old_receipt['files'][member]:
                 raise ValueError('Admission sidecar changed during copying')
-        def audit(m):
-            return (m['query'], m['evidence']['query'], m['status'], ','.join(m['problems']),
-                    m['coverage'], m['identity'], m.get('model_id', ''))
-        def quality(m):
-            q = m['quality_evidence']
-            return (m['query'], m.get('model_id', ''), m['status'], q['start_codon'],
-                    q['terminal_alignment']['n_aligned'], q['terminal_alignment']['c_aligned'],
-                    ','.join(q['donor_species']), ','.join(q['flags']), q['query_alignment']['aligned_query_fraction'],
-                    q['query_alignment']['internal_unaligned_query_fraction'])
-        _rewrite_table(old_worker / 'audit.tsv', tmp / 'audit.tsv', current, extra, audit, counts['raw_records'], allow_tail=True)
-        _rewrite_table(old_worker / 'quality_flags.tsv', tmp / 'quality_flags.tsv', current, extra, quality, counts['raw_records'])
+            return actual
+
+        hash_paths(old_worker, sidecars, workers=min(cpus, 4), hash_function=copy_sidecar)
+
+        if summary is not None:
+            changed_diagnostics = diagnostic.summarize(chain(current.values(), extra))
+            r.atomic_json(tmp / diagnostic.SUMMARY,
+                          diagnostic.replace_counts(summary, prior_diagnostics, changed_diagnostics))
+        else:
+            _rewrite_table(audit_path, tmp / audit_path.name, current, extra, diagnostic.audit_row,
+                           counts['raw_records'], allow_tail=True)
+            _rewrite_table(quality_path, tmp / quality_path.name, current, extra, diagnostic.quality_row,
+                           counts['raw_records'])
         if 'search_inputs.json' in old_receipt['files']:
             search = json.loads((old_worker / 'search_inputs.json').read_text())
         elif counts['raw_records'] == 0:
@@ -462,5 +653,10 @@ def rescue(root, plan, name, cpus):
                       'source_worker': str(old_worker), 'source_receipt_sha256': frozen['receipt_sha256'],
                       'counts': dict(counts), 'changed_records': len(changed), 'appended_records': len(extra),
                       'published_counts': manifest['counts'], 'full_stream_verified': True,
-                      'admitted_cds_freshly_validated': True, 'wall_seconds': time.perf_counter() - started})
-    return r.stage(root, Path('rescued') / name, key, build, guard, hash_workers=cpus)
+                      'admitted_cds_freshly_validated': True, 'model_store_seconds': model_store_seconds,
+                      'wall_seconds': time.perf_counter() - started})
+    result = r.stage(root, Path('rescued') / name, key, build, guard, hash_workers=cpus,
+                     publication_guard=publication_guard)
+    if score_checkpoint is not None:
+        score_checkpoint.unlink(missing_ok=True)
+    return result

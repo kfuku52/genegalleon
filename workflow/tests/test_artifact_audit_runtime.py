@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -1285,3 +1286,188 @@ def test_subdirectory_digest_rejects_invalid_allocated_cpu_count(tmp_path, monke
     monkeypatch.setenv('GG_TASK_CPUS', value)
     with pytest.raises(ValueError):
         provenance.gene_family_subdir_digest(logical, 'stat_tree')
+
+
+@pytest.mark.parametrize("change_selected", [False, True])
+def test_frozen_family_audit_rechecks_only_selected_sources_after_publication(tmp_path, monkeypatch, change_selected):
+    logical = tmp_path / "orthogroup"
+    family = "OG0000001"
+    manifest = logical / "artifact_provenance" / f"{family}.summary_statistics.json"
+    input_path = logical / "clipkit" / f"{family}_cds.clipkit.fa"
+    branch = logical / "stat_branch" / f"{family}_stat.branch.tsv"
+    tree = logical / "stat_tree" / f"{family}_stat.tree.tsv"
+    for path in (input_path, branch, tree):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"approved\n")
+    args = ["--logical-root", str(logical), "--workspace-root", str(tmp_path),
+            "--manifest", str(manifest), "--step", "summary_statistics", "--family-id", family,
+            "--output", f"stat_branch={branch}", "--output", f"stat_tree={tree}"]
+    assert provenance.dispatch(["record", *args, "--input", f"input={input_path}"]) == 0
+    original = provenance.GeneFamilyOutputStore._read_index_epoch
+    changed = False
+
+    def publish_after_initial_read(store):
+        nonlocal changed
+        return "after" if changed else original(store)
+
+    original_audit = provenance.audit_manifest
+    original_open = provenance.open_reference
+    content_reads = Counter()
+
+    def counted_open(reference, *args, **kwargs):
+        content_reads[reference["label"]] += 1
+        return original_open(reference, *args, **kwargs)
+
+    def audit(*args, **kwargs):
+        nonlocal changed
+        status = original_audit(*args, **kwargs)
+        changed = True
+        if change_selected:
+            replacement = input_path.with_name("replacement")
+            replacement.write_bytes(b"replaced\n")
+            replacement.replace(input_path)
+        return status
+
+    monkeypatch.setattr(provenance.GeneFamilyOutputStore, "_read_index_epoch", publish_after_initial_read)
+    monkeypatch.setattr(provenance, "audit_manifest", audit)
+    monkeypatch.setattr(provenance, "open_reference", counted_open)
+    frozen = ["needs-run", *args, "--frozen-family-summary", "--legacy-policy", "stop", "--stale-policy", "stop"]
+    result = provenance.dispatch(frozen)
+    assert (result == provenance.CURRENT) is (not change_selected)
+    assert changed
+    if not change_selected:
+        assert content_reads == {"input": 2, "stat_branch": 2, "stat_tree": 2}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_frozen_plot_archive_reservation_retains_the_manifest_bound_members(tmp_path, monkeypatch, legacy):
+    from dataclasses import replace
+
+    from frozen_plot_archives import audited_family_versions
+
+    logical = tmp_path / "output/orthogroup"
+    family = "OG0000001"
+    manifest = logical / "artifact_provenance" / f"{family}.summary_statistics.json"
+    branch = logical / "stat_branch" / f"{family}_stat.branch.tsv"
+    tree = logical / "stat_tree" / f"{family}_stat.tree.tsv"
+    source = tmp_path / "catalog.tsv"
+    source.write_bytes(b"frozen input\n")
+    for path in (branch, tree):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"value\n1\n")
+    args = ["--logical-root", str(logical), "--workspace-root", str(tmp_path),
+            "--manifest", str(manifest), "--step", "summary_statistics", "--family-id", family,
+            "--output", f"stat_branch={branch}", "--output", f"stat_tree={tree}"]
+    assert provenance.dispatch(["record", *args, "--input", f"input={source}"]) == 0
+    recorded = provenance.load_manifest(manifest)
+    store_module.archive_completed_outputs(logical, "orthogroup", [family],
+                                           store_module.orthogroup_id_from_name, include_incomplete=True)
+    if legacy:
+        original = GeneFamilyOutputStore._artifact_unchecked
+
+        def read_legacy(self, *args, **kwargs):
+            artifact = original(self, *args, **kwargs)
+            return replace(artifact, zip_signature=None) if artifact and artifact.zip_path else artifact
+
+        monkeypatch.setattr(GeneFamilyOutputStore, "_artifact_unchecked", read_legacy)
+    store = GeneFamilyOutputStore(logical, family_filter=family)
+    versions = list(audited_family_versions(store, manifest.name, recorded))
+    assert {item.logical_path for item in versions} >= {str(branch.relative_to(logical)), str(tree.relative_to(logical))}
+    consumer = "ss-" + "f" * 32
+    selection = store.reserve_archive_versions(consumer, versions, max_bytes=1024 * 1024, verify_legacy=legacy)
+    monkeypatch.setenv("GG_FROZEN_PLOT_ARCHIVE_CONSUMER", consumer)
+    frozen = ["needs-run", *args, "--frozen-family-summary", "--legacy-policy", "stop", "--stale-policy", "stop"]
+    assert provenance.dispatch(frozen) == provenance.CURRENT
+    store.release_archive_versions(consumer, selection)
+    assert provenance.dispatch(frozen) != provenance.CURRENT
+
+
+def test_frozen_family_statistics_verifies_retained_packed_manifest(tmp_path):
+    from metadata_store import pack
+
+    logical = tmp_path / "output/orthogroup"
+    branch = logical / "stat_branch/OG0000001_stat.branch.tsv"
+    tree = logical / "stat_tree/OG0000001_stat.tree.tsv"
+    source = tmp_path / "input.tsv"
+    manifest_path = logical / "artifact_provenance/OG0000001.summary_statistics.json"
+    source.write_bytes(b"original data\n")
+    for path in (branch, tree):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"value\n1\n")
+    args = ["--logical-root", str(logical), "--workspace-root", str(tmp_path),
+            "--manifest", str(manifest_path), "--step", "summary_statistics", "--family-id", "OG0000001",
+            "--output", f"stat_branch={branch}", "--output", f"stat_tree={tree}"]
+    assert provenance.dispatch(["record", *args, "--input", f"source={source}"]) == 0
+    payload = provenance.load_manifest(manifest_path)
+    code = b"retained producer source\n"
+    digest = hashlib.sha256(code).hexdigest()
+    payload["inputs"].append({"label": "old_recipe", "artifact_type": "file",
+                              "scope": "absolute", "path": "/script/support/retained-test.py",
+                              "size_bytes": len(code), "sha256": digest})
+    provenance.write_manifest_atomic(manifest_path, payload)
+    pack(manifest_path.parent, writers_stopped=True, delete_originals=True)
+    archive = tmp_path / "output/.gg_producer_inputs"
+    archive.mkdir()
+    (archive / digest).write_bytes(code)
+    audit = ["needs-run", *args, "--frozen-family-summary", "--legacy-policy", "stop", "--stale-policy", "stop"]
+    assert provenance.dispatch(audit) == provenance.CURRENT
+    assert not manifest_path.exists()
+    assert provenance.load_manifest(manifest_path) == payload
+    source.write_bytes(b"changed data\n")
+    assert provenance.dispatch(audit) == provenance.STALE_STOP
+    source.write_bytes(b"original data\n")
+    (archive / digest).write_bytes(b"changed producer\n")
+    assert provenance.dispatch(audit) == provenance.STALE_STOP
+
+    (archive / digest).unlink()
+    producer_support = tmp_path / "retained" / "support"
+    producer_support.mkdir(parents=True)
+    producer_file = producer_support / "retained-test.py"
+    producer_file.write_bytes(code)
+    assert provenance.dispatch([*audit, "--producer-support-dir", str(producer_support)]) == provenance.CURRENT
+    producer_file.write_bytes(b"changed mounted producer\n")
+    assert provenance.dispatch([*audit, "--producer-support-dir", str(producer_support)]) == provenance.STALE_STOP
+
+
+@pytest.mark.parametrize("change", [None, "old-index", "same-size-rewrite"])
+def test_tracked_zip_reuses_only_a_published_inode(tmp_path, monkeypatch, change):
+    family = "OG0000001"
+    logical = tmp_path / "families"
+    name = f"{family}.txt"
+    source = logical / "results" / name
+    source.parent.mkdir(parents=True)
+    data = b"published artifact\n" * 1024
+    source.write_bytes(data)
+    store_module.archive_completed_outputs(
+        logical, "orthogroup", {family}, lambda _: family,
+        include_incomplete=True, compression="store",
+    )
+    store = GeneFamilyOutputStore(logical, family_filter=family)
+    artifact = store.source_artifact("results", name)
+    assert artifact.zip_signature == store_module._stat_signature(artifact.zip_path)
+    if change == "old-index":
+        from dataclasses import replace
+        monkeypatch.setattr(store, "source_artifact", lambda *_: replace(artifact, zip_signature=None))
+    elif change == "same-size-rewrite":
+        path = artifact.zip_path
+        before = path.stat()
+        data_in_zip = path.read_bytes()
+        assert data in data_in_zip
+        path.write_bytes(data_in_zip.replace(data, b"?" * len(data), 1))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert store_module._stat_signature(path) != artifact.zip_signature
+    entry = {"scope": "logical", "path": f"results/{name}"}
+    if change is None:
+        def disallow_open(*_, **__):
+            pytest.fail("tracked verification decompressed a verified ZIP member")
+        monkeypatch.setattr(store, "open_binary", disallow_open)
+    memo = AuditDigests(trust_published_zip=True)
+    if change == "same-size-rewrite":
+        from zipfile import BadZipFile
+        with pytest.raises(BadZipFile, match="Bad CRC"):
+            provenance.audit_entry_digest(entry, store, logical, tmp_path, memo)
+        return
+    result = provenance.audit_entry_digest(entry, store, logical, tmp_path, memo)
+    memo.validate()
+    assert result == (hashlib.sha256(data).hexdigest(), len(data))
+    assert memo.metrics()["digest_revalidation_reads"] == int(change == "old-index")

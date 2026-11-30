@@ -102,6 +102,19 @@ def test_changed_or_unbound_scientific_evidence_is_rejected(producer, fault):
         reuse.prove_contract(plan, source)
 
 
+def test_compact_pair_selection_is_part_of_completed_worker_proof(producer):
+    source, plan = producer
+    plan['request']['oriongeno_genomewide'] = native_tests.native.CONTRACT
+    module = source / 'workflow/support/rescue_native_genomewide.py'
+    assert reuse._NATIVE_SEARCH_EQUIVALENT_SOURCES[-1] == rescue.digest(module)
+    assert reuse.prove_contract(plan, source)['native_alignment_and_structure_unchanged']
+    text = module.read_text()
+    module.write_text(text.replace(' < minimum:', ' <= minimum:', 1))
+    plan['request']['tools']['native_genomewide_implementation'] = rescue.digest(module)
+    with pytest.raises(reuse.IncompatibleEvidence, match='search/structure decisions changed'):
+        reuse.prove_contract(plan, source)
+
+
 @pytest.mark.parametrize('coding_change', [False, True])
 def test_changed_utr_parser_must_preserve_actual_frozen_native_coding_paths(tmp_path, producer, coding_change):
     source, _ = producer
@@ -143,3 +156,11 @@ def test_strict_failed_bridge_cannot_change_placement_or_final_admission():
         return [(m['cds'],m['status'],m['problems']) for m in rows if m is not rows[-1] or 'internal_stop' not in m['problems']]
     assert decision(copy.deepcopy([valid,other])) == decision(copy.deepcopy([valid,other,rejected]))
     assert not replay.eligible({'problems':['internal_stop']})
+
+
+def test_scientific_signature_keeps_source_hashes_across_generation_refresh():
+    original = {'request': {'files': {'genome.fa': 'old-SHA'}}}
+    refreshed = {**copy.deepcopy(original), 'source_versions': {'genome.fa': ['old-SHA', ['new mount']]}}
+    assert reuse.scientific_signature(refreshed) == reuse.scientific_signature(original)
+    refreshed['request']['files']['genome.fa'] = 'new-SHA'
+    assert reuse.scientific_signature(refreshed) != reuse.scientific_signature(original)

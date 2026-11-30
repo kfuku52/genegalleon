@@ -14,6 +14,7 @@ import re
 import tempfile
 from collections import defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
+from hashlib import sha256
 from itertools import chain, islice
 from multiprocessing import get_context
 from pathlib import Path
@@ -31,23 +32,27 @@ try:
     from annevo_model_selection import PROFILES
     from format_species_annotation.common import parse_gff_attributes
     from gene_model_selection import pair_score
-    from genome_sequence_identity import genome_sequence_digest
-    from input_generation_array_state import atomic_json, digest, digest_paths
+    from genome_sequence_identity import genome_contig_fingerprints, genome_sequence_digest
+    from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
 except ImportError:
     from .annevo_model_selection import PROFILES
     from .format_species_annotation.common import parse_gff_attributes
     from .gene_model_selection import pair_score
-    from .genome_sequence_identity import genome_sequence_digest
-    from .input_generation_array_state import atomic_json, digest, digest_paths
+    from .genome_sequence_identity import genome_contig_fingerprints, genome_sequence_digest
+    from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
 
 
-def prediction_identity(gff, receipt, genome_sha256, genetic_code=1, genome=None, *, engine="annevo"):
-    """Verify actual GG native prediction provenance before importing a path."""
+def prediction_identity(gff, receipt, genome_sha256, genetic_code=1, genome=None, *, engine="annevo", verification=None):
+    """Verify native prediction provenance, fencing any supplied batch at its caller."""
+    standalone = verification is None
+    if standalone:
+        verification = FreshDigestBatch(scoped_reads=True)
     receipt = Path(receipt)
-    raw_sha = digest(receipt)
-    value = json.loads(receipt.read_text())
-    if digest(receipt) != raw_sha:
+    raw_sha = verification.read([receipt])[str(receipt)]
+    raw = receipt.read_bytes()
+    if sha256(raw).hexdigest() != raw_sha:
         raise ValueError('ANNEVO receipt changed during reading')
+    value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError('ANNEVO native receipt must be an object')
     if engine not in {'annevo', 'oriongeno'}:
@@ -72,11 +77,13 @@ def prediction_identity(gff, receipt, genome_sha256, genetic_code=1, genome=None
     if value.get('genome_sha256') != genome_sha256:
         expected_sequence = value.get('genome_sequence_sha256')
         if (genome is None or not re.fullmatch('[0-9a-f]{64}', str(expected_sequence))
-                or genome_sequence_digest(genome) != expected_sequence or digest(genome) != genome_sha256):
+                or genome_sequence_digest(genome) != expected_sequence
+                or verification.read([genome])[str(genome)] != genome_sha256):
             raise ValueError('ANNEVO candidate genome differs from the target assembly bytes or contig sequences')
         genome_match = 'contig_sequence_identity'
     gff = Path(gff)
-    if (type(value.get('GFF_bytes')) is not int or value.get('GFF_sha256') != digest(gff)
+    if (type(value.get('GFF_bytes')) is not int
+            or value.get('GFF_sha256') != verification.read([gff])[str(gff)]
             or value['GFF_bytes'] != gff.stat().st_size):
         raise ValueError('ANNEVO candidate GFF differs from its native receipt')
     if engine == 'oriongeno':
@@ -84,11 +91,14 @@ def prediction_identity(gff, receipt, genome_sha256, genetic_code=1, genome=None
             from oriongeno_outputs import verify_companions
         except ImportError:
             from .oriongeno_outputs import verify_companions
-        verify_companions(value, gff)
+        # Gene-model consumers do not use the separate repeat annotation.
+        verify_companions(value, gff, require_repeat=False)
     for field, size in (('runtime_digest', 64), ('model_sha256', 64), ('source_commit', 40), ('cache_key', 64),
                         ('genome_sha256', 64)):
         if not re.fullmatch('[0-9a-f]{' + str(size) + '}', str(value.get(field, ''))):
             raise ValueError('ANNEVO receipt lacks its exact ' + field)
+    if standalone:
+        verification.check()
     return {key: value[key] for key in ('genome_sha256', 'GFF_sha256', 'GFF_bytes', 'runtime_digest',
                                       'model_sha256', 'source_commit', 'model_profile', 'cache_key')} | {
                                           'receipt_sha256': raw_sha, 'target_genome_sha256': genome_sha256,
@@ -97,16 +107,77 @@ def prediction_identity(gff, receipt, genome_sha256, genetic_code=1, genome=None
                                              if value.get('genome_sequence_sha256') else {})}
 
 
+def scoped_oriongeno_rows(stream, contigs):
+    """Keep GFF rows on the selected contigs without changing their bytes."""
+    for line in stream:
+        if line.startswith(b'##FASTA'):
+            raise ValueError('Scoped OrionGeno GFF cannot contain embedded FASTA')
+        if line.startswith(b'##sequence-region'):
+            fields = line.split()
+            if len(fields) != 4:
+                raise ValueError('Invalid OrionGeno sequence-region directive')
+            if fields[1] not in contigs:
+                continue
+        elif line.strip() and not line.startswith(b'#'):
+            if b'\t' not in line:
+                raise ValueError('Invalid OrionGeno GFF feature row')
+            if line.partition(b'\t')[0] not in contigs:
+                continue
+        yield line
+
+
+def scoped_oriongeno_identity(gff, receipt, parent_genome, parent_gff, genome, genetic_code, *, verification):
+    """Bind a coordinate-preserving subset to its actual native prediction."""
+    paths = [Path(path) for path in (gff, receipt, parent_genome, parent_gff, genome)]
+
+    def stamps():
+        return [(s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                for s in (path.stat() for path in paths)]
+
+    before = stamps()
+    parent_sha = verification.read([parent_genome])[str(parent_genome)]
+    parent_identity = prediction_identity(parent_gff, receipt, parent_sha, genetic_code, parent_genome,
+                                          engine='oriongeno', verification=verification)
+    original = genome_contig_fingerprints(parent_genome)
+    selected = genome_contig_fingerprints(genome)
+    if not selected.keys() < original.keys() or any(fp != original[seqid] for seqid, fp in selected.items()):
+        raise ValueError('OrionGeno target must be an exact contig subset of its prediction genome')
+    expected = sha256()
+    with Path(parent_gff).open('rb') as stream:
+        for row in scoped_oriongeno_rows(stream, {seqid.encode() for seqid in selected}):
+            expected.update(row)
+    hashes = verification.read([genome, gff])
+    target_sha, scoped_sha = hashes[str(genome)], hashes[str(gff)]
+    if scoped_sha != expected.hexdigest():
+        raise ValueError('Scoped OrionGeno GFF differs from the selected native prediction rows')
+    if stamps() != before:
+        raise ValueError('Scoped OrionGeno inputs changed during verification')
+    return {**parent_identity, 'GFF_sha256': scoped_sha, 'GFF_bytes': before[0][2],
+            'genome_match': 'contig_subset_identity', 'target_genome_sha256': target_sha,
+            'selected_contigs': sorted(selected), 'parent_prediction': {
+                'genome': str(parent_genome), 'target_genome_sha256': parent_sha,
+                'gff': str(parent_gff), 'GFF_sha256': parent_identity['GFF_sha256']}}
+
+
 def freeze_inputs(path, sources, *, engine="annevo"):
     """Freeze a subset of target species; missing rows leave their route unchanged."""
-    table = Path(path).resolve()
+    verification = FreshDigestBatch(scoped_reads=True)
+    frozen = _freeze_inputs(Path(path).resolve(), sources, engine, verification)
+    try:
+        verification.check()
+    except OSError as error:
+        raise ValueError('ANNEVO inputs changed during planning') from error
+    return frozen
+
+
+def _freeze_inputs(table, sources, engine, verification):
     if table.is_dir() and engine == 'oriongeno':
         # Automatic cohort discovery freezes only this cohort's completed tables.
         tables = [table / name / 'candidate_inputs.tsv' for name in sorted(sources)
                   if (table / name / 'candidate_inputs.tsv').is_file()]
         predictions, files = {}, {}
         for source_table in tables:
-            part = freeze_inputs(source_table, sources, engine=engine)
+            part = _freeze_inputs(source_table.resolve(), sources, engine, verification)
             if set(predictions) & set(part['predictions']):
                 raise ValueError('Duplicate OrionGeno species in native tables')
             predictions.update(part['predictions'])
@@ -115,12 +186,14 @@ def freeze_inputs(path, sources, *, engine="annevo"):
         # cohort. Freeze this cohort's empty subset; missing native predictions
         # still allow existing-annotation UTR completion.
         return dict(table=str(table), tables=list(map(str, tables)), predictions=predictions, files=files)
-    table_sha = digest(table)
+    table_sha = verification.read([table])[str(table)]
     result, files = {}, {str(table): table_sha}
     with table.open(newline='') as stream:
         reader = csv.DictReader(stream, delimiter='\t')
-        if reader.fieldnames != ['species', 'gff', 'receipt']:
-            raise ValueError('ANNEVO input TSV requires species, gff, receipt columns in that order')
+        native_fields = ['species', 'gff', 'receipt']
+        scoped = engine == 'oriongeno' and reader.fieldnames == [*native_fields, 'parent_genome', 'parent_gff']
+        if reader.fieldnames != native_fields and not scoped:
+            raise ValueError('Prediction input TSV requires species, gff, receipt columns in that order')
         for row in reader:
             if None in row or any(not value for value in row.values()):
                 raise ValueError('Incomplete ANNEVO input row')
@@ -128,19 +201,25 @@ def freeze_inputs(path, sources, *, engine="annevo"):
             if name not in sources or name in result:
                 raise ValueError('Unknown or duplicate ANNEVO target species: ' + name)
             locations = {}
-            for role in ('gff', 'receipt'):
+            for role in reader.fieldnames[1:]:
                 location = Path(row[role])
                 locations[role] = str((location if location.is_absolute() else table.parent / location).resolve())
             source = sources[name]
-            genome_sha = digest(source['genome'])
-            identity = prediction_identity(**locations, genome_sha256=genome_sha,
-                                           genetic_code=source.get('genetic_code', 1), genome=source['genome'], engine=engine)
-            result[name] = {**locations, 'identity': identity}
+            if scoped:
+                identity = scoped_oriongeno_identity(**locations, genome=source['genome'],
+                                                     genetic_code=source.get('genetic_code', 1),
+                                                     verification=verification)
+                files[locations['parent_gff']] = identity['parent_prediction']['GFF_sha256']
+            else:
+                genome = source['genome']
+                genome_sha = verification.read([genome])[str(genome)]
+                identity = prediction_identity(**locations, genome_sha256=genome_sha, genome=genome,
+                                               genetic_code=source.get('genetic_code', 1), engine=engine,
+                                               verification=verification)
+            result[name] = {role: locations[role] for role in ('gff', 'receipt')} | {'identity': identity}
             files.update({locations['gff']: identity['GFF_sha256'], locations['receipt']: identity['receipt_sha256']})
     if not result:
         raise ValueError('ANNEVO input TSV contains no predictions')
-    if digest_paths(files) != files:
-        raise ValueError('ANNEVO inputs changed during planning')
     return {'table': str(table), 'predictions': result, 'files': files}
 
 
@@ -149,6 +228,8 @@ def verify_inputs(frozen, names=None, *, verification=None):
         return
     selected = frozen['predictions'] if names is None else {n: frozen['predictions'][n] for n in names if n in frozen['predictions']}
     paths = [*frozen.get('tables', [frozen['table']]), *(p[role] for p in selected.values() for role in ('gff', 'receipt'))]
+    paths.extend(p['identity']['parent_prediction']['gff'] for p in selected.values()
+                 if 'parent_prediction' in p.get('identity', {}))
     expected = {p: frozen['files'][p] for p in paths}
     if (verification.read(expected) if verification is not None else digest_paths(expected)) != expected:
         raise ValueError('Frozen ANNEVO candidate input changed')
@@ -158,9 +239,14 @@ def read_paths(path, genome, *, engine="annevo"):
     """Read native GFF relationships and zero-based CDS blocks without repair."""
     if engine == 'oriongeno':
         from transcript_utrs import load_models
+        references = set(genome.references)
         result = []
         for model in load_models(path).values():
-            if model['seqid'] not in genome.references or any(b > genome.get_reference_length(model['seqid']) for _, b in model['exons']):
+            seqid = model['seqid']
+            if seqid not in references:
+                raise ValueError('OrionGeno model outside target genome')
+            length = genome.get_reference_length(seqid)
+            if any(b > length for _, b in model['exons']):
                 raise ValueError('OrionGeno model outside target genome')
             cds = sorted(model['cds'], reverse=model['strand'] == '-')
             if any(p not in {0, 1, 2} for _, _, p in cds):
@@ -354,26 +440,53 @@ def confirm_transferred_structure(native_models, transferred):
         donor, query = key(model)[1:3]
         return {**model, 'problems': [], 'support': [],
                 'evidence': {**model.get('evidence', {}), 'donor': donor, 'query': query}}
-    allowed = {'missing_start', 'missing_stop', 'unanchored_genome_search'}
+    native_models = list(native_models)
+    if not native_models:
+        return
+    needed = {key(model) for model in native_models}
     by_query = defaultdict(list)
+    allowed = {'missing_start', 'missing_stop', 'unanchored_genome_search'}
     for model in transferred:
-        if (not any(model.get('evidence', {}).get(e) for e in ('annevo', 'oriongeno', 'retained_annotation_candidate'))
-                and model.get('sequence') and model.get('cds')
-                and not set(model.get('problems', [])) - allowed):
-            by_query[key(model)].append(model)
+        if (not model.get('sequence') or not model.get('cds')
+                or any(model.get('evidence', {}).get(e) for e in
+                       ('annevo', 'oriongeno', 'retained_annotation_candidate'))
+                or set(model.get('problems', ())) - allowed):
+            continue
+        query = key(model)
+        if query in needed:
+            by_query[query].append(model)
+    junction_index = {}
     for model in native_models:
         engine = next(e for e in ('annevo', 'oriongeno') if model.get('evidence', {}).get(e))
         model['problems'] = [p for p in model['problems'] if p != engine + '_unconfirmed_coding_structure']
-        matches = [other for other in by_query[key(model)] if junctions(other) == junctions(model)
-                   and compatible_paths(checked_support(model), checked_support(other))]
-        if model.get('evidence', {}).get('genome_only'):
-            # No existing target model corroborates either terminus here.
-            # Do not turn a partial/paralog placement into a new complete gene.
-            matches = [other for other in matches if coding_shape(other) == coding_shape(model)
-                       and not {'missing_start', 'missing_stop'} & set(other.get('problems', []))]
+        whole_path = model.get('evidence', {}).get('genome_only')
+        query = key(model)
+        matches_by_query = by_query.get(query, ())
+        if len(matches_by_query) < 2:
+            # A lookup miss or a single transfer needs no junction index.
+            same_junctions = (other for other in matches_by_query if junctions(other) == junctions(model))
+        else:
+            if query not in junction_index:
+                groups = defaultdict(list)
+                for other in matches_by_query:
+                    groups[junctions(other)].append(other)
+                junction_index[query] = groups
+            same_junctions = junction_index[query].get(junctions(model), ())
+        if whole_path:
+            # An unanchored candidate requires a mapping of both termini.
+            shape = coding_shape(model)
+            same_junctions = (other for other in same_junctions if coding_shape(other) == shape
+                              and not {'missing_start', 'missing_stop'}.intersection(other.get('problems', ())))
+        support = None
+        matches = []
+        for other in same_junctions:
+            if support is None:
+                support = checked_support(model)
+            if compatible_paths(support, checked_support(other)):
+                matches.append(other)
         model['evidence'][engine]['genomic_structure_transfer'] = {
             'confirmed': bool(matches), 'counting_unit': 'same_donor_query_genomic_mapping',
-            'scope': 'whole_coding_path' if model.get('evidence', {}).get('genome_only') else 'internal_junctions',
+            'scope': 'whole_coding_path' if whole_path else 'internal_junctions',
             'matching_paths': [{'query': row['query'], 'cds': row['cds']} for row in matches]}
         if not matches:
             model['problems'] = sorted(set(model['problems']) | {engine + '_unconfirmed_coding_structure'})

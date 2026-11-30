@@ -17,7 +17,7 @@ preserves the default exclusion of duplicated species/marker cells. Opt-in
 `"best-score"` with `strictly_single_copy_only=0` retains one candidate per
 species/marker, ranked by BUSCO HMM score, aligned length, then gene ID. The
 original proteins and BUSCO tables remain unchanged; all candidates and the
-selection are recorded in `output/species_tree/busco_representative_selection.tsv`
+selection are recorded in `output/species_tree/busco_representative_selection.tsv.gz`
 and bound to the extraction provenance. This can recover marker coverage for
 duplicated assemblies, but HMM ranking does not establish orthology or distinguish
 alleles from paralogs. Review duplication patterns and tree sensitivity before
@@ -900,13 +900,27 @@ Notes:
 - GFACS/TreeGenes-style GTF rows whose ninth column is a lone model ID are
   interpreted as authoritative gene boundaries and emitted as standard
   `ID`/`Parent` plus `gene_id` attributes,
+- the genome FASTA reader can restore a missing newline before an inline
+  header when it has the next ID in the same numbered contig series, as in
+  `ACGT>001518F` immediately after contig `001517F`. Genome formatting,
+  GFF reference matching, and CDS extraction use the recovered boundary.
+  Ambiguous inline headers or duplicate IDs after repair cause an error.
+  The hidden `.<formatted FASTA>.fasta-boundary-repair.json` records the
+  source and output SHA256 hashes and insertion offsets in the decoded
+  input stream. Downloaded and curated source files are retained.
+- ordinary genome formatting (FASTA or GenBank/EMBL) uppercases IUPAC DNA
+  bases and replaces each other sequence character (such as `-`, `.`, `?`,
+  `X`, or `U`) with one `N` after stripping whitespace. Coordinates and raw
+  source files are preserved. CDS reconstructed from a FASTA and GFF uses
+  the same normalized genomic bases. Explicit byte-preserving paired-curation
+  inputs are unchanged,
 - with a paired GFF and genome, ordinary formatting automatically repairs
   evidenced UTR contamination and incorrectly exported partial-CDS frames before
   selecting the longest isoform. It uses the same transcript's genomic CDS,
   exon boundaries and coherent phase recurrence; a stop-free alternative frame
   alone cannot establish a correction. Partial-frame corrections trim the
-  corresponding GFF CDS boundaries and recompute standard GFF3 phases. Genome
-  sequence and downloaded sources remain unchanged. This runs independently of
+  corresponding GFF CDS boundaries and recompute standard GFF3 phases. These
+  CDS repairs do not edit the genome or source files. This runs independently of
   `GG_INPUT_RUN_GENE_MODEL_RESCUE`, including provided and GFF-derived CDS,
 - a uniquely bound CDS model with complementary or inconsistent numeric phase
   fields is converted to standard GFF3 phases under the genomic sequence and
@@ -1364,6 +1378,13 @@ Latest template distribution:
   through an exact sequence ID, strand, and CDS interval match against the paired
   GFF. This recovers anonymous pseudogene CDS without editing source headers.
   Conflicting or inexact matches remain mapping failures,
+- For `Arabidopsis_thaliana` TAIR12 GFF input, `safe` and `strict` GFF repair
+  use the AGI locus ID for declared genes with a `TAIR12_`-prefixed AGI ID.
+  The formatter applies the same mapping to the GFF feature IDs and their
+  references and to the paired CDS grouping. For example, the GFF gene becomes
+  `AT1G68290` and the CDS becomes `Arabidopsis_thaliana_AT1G68290`. Original
+  identifiers remain in the GFF aliases and repair audit. Target ID collisions
+  stop formatting,
 - can optionally generate `workspace/input/species_trait/species_trait.tsv`
   from configured trait databases. See [public plant trait sources](public-plant-traits.md)
   for BROT, CPT, AlgaeTraits and BIEN acquisition and source-specific limits.

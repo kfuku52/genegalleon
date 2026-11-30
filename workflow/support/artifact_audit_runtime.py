@@ -127,11 +127,12 @@ class AuditDigests:
     """Reuse one hash per source, rehash unique sources before publication.
 
     File/ZIP identities are checked on every reuse; directory membership and all
-    source identities are rechecked before accepting the complete audit. No
-    digest from an earlier audit is accepted instead of reading a file here.
+    source identities are rechecked before accepting the complete audit.
+    Published ZIP evidence is opt-in and distinct from the transient hash cache.
     """
-    def __init__(self, limit=250000, *, spill_guards=False, spill_digests=False):
+    def __init__(self, limit=250000, *, spill_guards=False, spill_digests=False, trust_published_zip=False):
         self.limit = limit
+        self.trust_published_zip = trust_published_zip
         self.spill_guards = spill_guards
         self.spill_digests = spill_digests
         self.digest_memory_limit = min(limit, 16384) if spill_digests else limit
@@ -231,6 +232,15 @@ class AuditDigests:
                 if len(self.sources) > self.digest_memory_limit:
                     self.sources.popitem(last=False)
             return value
+
+    def validate_guards(self):
+        """Check the exact logically resolved sources against a fresh index."""
+        spilled = self.guard_spill is not None
+        guards = self.guard_spill.values() if spilled else self.guards.values()
+        for identity, reader in guards:
+            actual = reader()
+            if (encode_guard(actual) if spilled else actual) != identity:
+                raise ValueError("Logical audit source changed before publication")
 
     def validate(self, workers=1, progress=None):
         with self.lock:

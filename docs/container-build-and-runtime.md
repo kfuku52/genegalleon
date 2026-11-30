@@ -85,7 +85,12 @@ This repository now includes CI workflows that publish container images to GHCR:
     security-refresh epoch with both published platform images
   - the new daily epoch forces a small final Ubuntu package refresh even when
     the earlier, expensive image layers remain cached
-  - tags: `YYYYMMDD-<sha7>-<source-hash12>`, `sha-<sha7>`, `latest`
+  - computes the shared build and runtime fingerprints in the preparation job
+  - publishes `YYYYMMDD-<sha7>-<source-hash12>`, `sha-<sha7>`, and `latest` after both
+    platform runtime suites pass against the built image digests. Each platform
+    stops its suite at the first failure while the other platform continues.
+  - passes digests as build job outputs so `Re-run failed jobs` can reuse
+    successful builds and retry a failed platform validation
   - after publication, validates an amd64 SIF from the immutable tag and primes
     the exact SIF cache used by subsequent commit checks
 - release publish + SIF build/upload workflow: `.github/workflows/release-sif.yml`
@@ -123,11 +128,12 @@ IMAGE=ghcr.io/<your-org>/genegalleon TAG=dev MODE=push ./container/buildx.sh
 
 By default, upstream source installs follow the moving branches in
 `container/source_branches.env` (`amalgkit`, `cdskit`, `csubst`, `nwkit`,
-`BUSCO`, `paml`, `iqtree3`, `kfFractBias`, `kftools`, `rkftools`). The wrapper resolves
+`BUSCO`, `paml`, `iqtree3`, `LOCUSKIT`, `kftools`, `rkftools`). The wrapper resolves
 each branch once, concurrently, at build start so all architectures use one internally
 consistent snapshot, without writing those commits back as repository
 defaults. Downloaded `BioPP/testnh` and `CAFE5` tarballs are still verified by
-SHA-256.
+SHA-256. The LOCUSKIT wheel provides the FractBias Python modules and the
+`locuskit fractbias` command.
 
 Docker builds each moving source in an independent stage and transfers only
 its wheel, R package, or binary into the shared runtime. The separate IQ-TREE

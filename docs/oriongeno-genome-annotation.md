@@ -23,6 +23,13 @@ OrionGeno and ANNEVO detect gzip inputs by their bytes as well as the `.gz`
 suffix, and unpack them only in temporary prediction storage. This also handles
 compressed public files named `.fa`; original source bytes and hashes are retained.
 
+The frozen-cohort acquisition step checks the downloaded or local source hash,
+then repairs [unambiguous missing FASTA record separators](input-conventions.md)
+on its private input copy. Healthy genomes are copied byte for byte. For a
+repair, `genome.acquired.json` includes the source and repaired hashes and
+insertion offsets from the original decoded stream. Use a fresh acquisition
+workspace to repair a malformed genome already bound in an older cohort.
+
 ## Native prediction
 
 Run the genome annotation entrypoint in an explicitly allocated CUDA GPU job.
@@ -200,11 +207,14 @@ hashes/sizes and record counts. Version-1 receipts remain readable with their
 original output scope; new runs require both audits.
 
 Gene GFF, native GFF, enabled repeat GFF, both audit logs and receipt publish
-together, with the receipt last and restoration of the previous complete set on failure. Missing
-or modified declared companions invalidate reuse and candidate import. Repeat
-files with zero predictions are valid GFF3 files containing their header.
-Companion verification fences the complete file set before and after hashing,
-so a file changed while another companion is read cannot pass verification.
+together, with the receipt last and restoration of the previous complete set
+on failure. Prediction reuse requires every declared companion. Rescue,
+refinement and UTR reassessment can import a prediction with its repeat GFF
+stored separately because they use the gene annotation. The receipt retains
+the repeat GFF checksum. Import verifies all required companions and any local
+repeat GFF. Repeat files with zero predictions are valid GFF3 files containing
+their header. Companion verification checks each local file's identity before
+and after hashing.
 
 Historical receipts retain their historical scope. Earlier GG predictions did
 not request/save repeats, and did not add explicit UTR rows. Their exon/CDS paths
@@ -321,6 +331,11 @@ Refinement inherits a verified OrionGeno table from a rescue publication.
 Each row binds `species`, native `gff`, and its native execution `receipt`.
 The target assembly, GFF and receipt are checked at plan/execution/publication
 boundaries. Old `gene_model_annevo_inputs` / `--annevo-inputs` remain supported.
+For a curated haplotype FASTA, an OrionGeno table may append `parent_genome`
+and `parent_gff` after `receipt`. Point `receipt` to the original native run
+and `gff` to its rows on the selected contigs. The planner checks exact contig
+sequence identity and verifies the filtered GFF against the original prediction.
+Use assembly metadata to select contigs and supply matching target GFF/CDS inputs.
 Native coding candidates pass the same independent donor, genomic, ownership
 and representative-adoption gates as existing candidates. A predictor cannot
 provide its own independent structural confirmation.
@@ -371,7 +386,7 @@ The representative bundle adds:
 - updated selected/full/analysis GFF views with consistent exon and UTR parents;
 - `species_transcript/SPECIES.fa`, spliced sequences keyed by selected transcript
   IDs, separate from unchanged CDS/protein FASTAs;
-- `utr_audit/SPECIES.json`, per-side candidates, source identities, adjusted
+- `utr_audit/SPECIES.json.gz`, per-side candidates, source identities, adjusted
   blocks/lengths, boundary shifts and newly inferred junctions;
 - `utr_summary.tsv`, cohort denominators and 5-prime/3-prime/both-side coverage;
 - transcript paths/hashes in `effective/inputs.tsv` and all new files in the

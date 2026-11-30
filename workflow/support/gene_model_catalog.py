@@ -12,6 +12,7 @@ import contextlib
 import gzip
 import hashlib
 import inspect
+import io
 import json
 import os
 import shutil
@@ -37,6 +38,7 @@ from gff_attribute_syntax import validate_gff
 
 SCHEMA_VERSION = 1
 SOURCE_RESCUE_LOCUS_ATTRIBUTES = (
+    ('source_rescue_admission', 'admission'),
     ('source_rescue_representative_status', 'representative_status'),
     ('source_rescue_representative_selection_policy', 'selection_policy'),
     ('source_rescue_locus_independent_donor_species_count', 'locus_independent_donor_species_count'),
@@ -234,20 +236,21 @@ def validate_candidate(candidate, genetic_code=1):
 
     Partial source models remain partial. Only their known first-phase offset
     and incomplete final codon are ignored when translating; CDS itself stays
-    intact. ``usable`` is comparative eligibility, not a claim of a complete
-    or experimentally confirmed ORF.
+    intact. A sequence-only CDS starts at its supplied ORF frame and carries
+    no genomic structure. ``usable`` is comparative eligibility.
     """
     code = int(genetic_code)
     if code not in CodonTable.unambiguous_dna_by_id:
         raise ValueError("Unsupported genetic code: " + str(code))
     sequence = str(candidate.get("cds", "")).upper()
     blocks = candidate.get("blocks", [])
+    sequence_only = candidate.get("sequence_only", False)
     previous = candidate.get("quality", {})
     structure_problem = previous.get("structure_problem", "")
     if not _source_phase_interpretation_valid(candidate, code):
         structure_problem = "source_phase_interpretation_mismatch"
     ascending = sorted(blocks)
-    if not structure_problem:
+    if not structure_problem and not sequence_only:
         if candidate.get("strand", "+") not in {"+", "-"}:
             structure_problem = "invalid_strand"
         elif any(block[0] < 0 or block[1] <= block[0] for block in blocks):
@@ -265,7 +268,7 @@ def validate_candidate(candidate, genetic_code=1):
         if str(block[2]) in {"0", "1", "2"}:
             allowed_first.intersection_update({(int(block[2]) + cumulative) % 3})
         cumulative += block[1] - block[0]
-    phase_conflict = not blocks or not allowed_first
+    phase_conflict = not sequence_only and (not blocks or not allowed_first)
     phase_offset = first if not phase_conflict else 0
     coding = sequence[phase_offset:]
     codon_table = get_codon_table_components(code)
@@ -289,7 +292,7 @@ def validate_candidate(candidate, genetic_code=1):
     ambiguous = any(base not in "ACGT" for base in sequence)
     sequence_mismatch = bool(previous.get("sequence_mismatch", False))
     exception = previous.get("annotated_exception", "")
-    usable = bool(translated) and not any((phase_conflict, unknown, internal_stop, ambiguous, invalid_base,
+    usable = bool(translated.removesuffix("*") if sequence_only else translated) and not any((phase_conflict, unknown, internal_stop, ambiguous, invalid_base,
                                          sequence_mismatch, structure_problem, exception, translation_uncertain))
     quality = {**previous, "structure_problem": structure_problem,
                "valid_orf": usable and not partial, "internal_stop": internal_stop,
@@ -445,6 +448,41 @@ def _attribute_parser(text):
     return {key: ",".join(dict.fromkeys(values)) for key, values in parsed.items()}
 
 
+def _coge_feature_identity(fields, parsed):
+    if fields[1] == "CoGe" and parsed.get("coge_fid"):
+        return (*fields[:8], tuple(sorted((key, value) for key, value in parsed.items() if key != "coge_fid")))
+    return None
+
+
+def collapse_coge_export_copies(text):
+    """Keep the first CoGe copy of each otherwise identical GFF feature."""
+    if "\tCoGe\t" not in text or "coge_fid=" not in text:
+        return text
+    seen = set()
+
+    def rows():
+        stream = io.StringIO(text)
+        for row in stream:
+            if row.rstrip("\r\n") == "##FASTA":
+                yield row
+                yield from stream
+                break
+            if row.startswith("#") or "\tCoGe\t" not in row or "coge_fid=" not in row:
+                yield row
+                continue
+            fields = row.rstrip("\r\n").split("\t", 8)
+            if len(fields) != 9:
+                yield row  # The usual GFF parser diagnoses malformed records.
+                continue
+            identity = _coge_feature_identity(fields, parse_gff_attributes(fields[8]))
+            if identity is None or identity not in seen:
+                yield row
+                if identity is not None:
+                    seen.add(identity)
+
+    return "".join(rows())
+
+
 class _CatalogNormaliser(CdsModelNormaliser):
     """Use typed source graph edges before percent decoding can erase commas.
 
@@ -459,8 +497,15 @@ class _CatalogNormaliser(CdsModelNormaliser):
         self.exons.clear()
         self.nodes.clear()
         self.parent_ids = defaultdict(set)
+        coge_features = set()
         for row in self.features:
-            parsed = parse_gff_attributes(row["source_line"].split("\t", 8)[8])
+            fields = row["source_line"].split("\t", 8)
+            parsed = parse_gff_attributes(fields[8])
+            identity = _coge_feature_identity(fields, parsed)
+            if identity is not None:
+                if identity in coge_features:
+                    continue
+                coge_features.add(identity)
             tid, gid = row["attributes"].get("transcript_id"), row["attributes"].get("gene_id")
             identifier = row["attributes"].get("ID")
             if not identifier and row["feature"] in {"mRNA", "transcript", "pseudogenic_transcript"}:
@@ -636,6 +681,7 @@ def build_catalog(species, cds_path, gff_path, genome_path, genetic_code=1):
                     if row['source'] != 'genegalleon_rescue':
                         continue
                     for attribute, name in (
+                            ('rescue_admission', 'admission'),
                             ('representative_status', 'representative_status'),
                             ('representative_selection_policy', 'selection_policy'),
                             ('locus_independent_donor_species_count', 'locus_independent_donor_species_count'),

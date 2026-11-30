@@ -55,6 +55,83 @@ def native_fixture(tmp_path, *, strand='+'):
     return genome, gff, receipt, table, sources, coding, blocks
 
 
+def test_freeze_hashes_each_input_once(tmp_path, monkeypatch):
+    genome, gff, receipt, table, sources, *_ = native_fixture(tmp_path)
+    state = importlib.import_module('input_generation_array_state')
+    original = state.digest
+    hashed = []
+
+    def track(path):
+        hashed.append(Path(path))
+        return original(path)
+
+    monkeypatch.setattr(state, 'digest', track)
+    annevo.freeze_inputs(table, sources)
+    assert hashed == [table, genome, receipt, gff]
+
+
+@pytest.mark.parametrize('role', ['genome', 'gff', 'receipt', 'table'])
+def test_freeze_rejects_replacement_after_prediction_verification(tmp_path, monkeypatch, role):
+    genome, gff, receipt, table, sources, *_ = native_fixture(tmp_path)
+    path = dict(genome=genome, gff=gff, receipt=receipt, table=table)[role]
+    original = annevo.prediction_identity
+
+    def replace_after_verification(*args, **kwargs):
+        identity = original(*args, **kwargs)
+        replacement = tmp_path / 'replacement'
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+        return identity
+
+    monkeypatch.setattr(annevo, 'prediction_identity', replace_after_verification)
+    with pytest.raises(ValueError, match='inputs changed during planning'):
+        annevo.freeze_inputs(table, sources)
+
+
+@pytest.mark.parametrize('changed', [None, 'sequence', 'prediction', 'parent'])
+def test_scope_oriongeno_to_exact_haplotype(tmp_path, changed):
+    parent, parent_gff, receipt, table, sources, _, blocks = native_fixture(tmp_path)
+    target = tmp_path / 'hap1.fa'
+    sequence = parent.read_text()
+    target.write_text(sequence.replace('>chr\nC', '>chr\nG', 1) if changed == 'sequence' else sequence)
+    with parent.open('a') as stream:
+        stream.write('>hap2\nATGC\n')
+    original = parent_gff.read_text()
+    target_gff = tmp_path / 'hap1.gff3'
+    target_gff.write_text(original.replace('ID=native', 'ID=altered') if changed == 'prediction' else original)
+    with parent_gff.open('a') as stream:
+        stream.write('##sequence-region hap2 1 4\nhap2\tOrionGeno\tgene\t1\t4\t.\t+\t.\tID=other\n')
+    value = json.loads(receipt.read_text())
+    value.update(kind='genegalleon-oriongeno-native-prediction', model_profile='plants',
+                 inference_settings={'lineage': 'plants'}, genome_sha256=annevo.digest(parent),
+                 GFF_sha256=annevo.digest(parent_gff), GFF_bytes=parent_gff.stat().st_size)
+    receipt.write_text(json.dumps(value))
+    if changed == 'parent':
+        with parent_gff.open('a') as stream:
+            stream.write('# unrelated output modified\n')
+    table.write_text('species\tgff\treceipt\tparent_genome\tparent_gff\n'
+                     'Target_species\thap1.gff3\tnative.json\tgenome.fa\tnative.gff3\n')
+    sources['Target_species']['genome'] = str(target)
+    if changed is not None:
+        with pytest.raises(ValueError, match={'sequence': 'exact contig subset', 'prediction': 'differs from the selected',
+                                              'parent': 'differs from its native receipt'}[changed]):
+            annevo.freeze_inputs(table, sources, engine='oriongeno')
+        return
+    frozen = annevo.freeze_inputs(table, sources, engine='oriongeno')
+    identity = frozen['predictions']['Target_species']['identity']
+    assert identity['genome_match'] == 'contig_subset_identity'
+    assert identity['selected_contigs'] == ['chr']
+    assert identity['GFF_sha256'] == annevo.digest(target_gff)
+    assert identity['parent_prediction']['GFF_sha256'] == annevo.digest(parent_gff)
+    annevo.verify_inputs(frozen, ['Target_species'])
+    with catalog_module.indexed_genome(target) as genome:
+        assert annevo.read_paths(target_gff, genome, engine='oriongeno')[0]['cds'] == list(map(tuple, blocks))
+    with parent_gff.open('a') as stream:
+        stream.write('# parent GFF changed after freeze\n')
+    with pytest.raises(ValueError, match='candidate input changed'):
+        annevo.verify_inputs(frozen, ['Target_species'])
+
+
 @pytest.mark.parametrize('engine', ['annevo', 'oriongeno'])
 @pytest.mark.parametrize('strand', ['+', '-'])
 def test_actual_native_path_coordinates_and_real_donor_alignment(tmp_path, strand, engine):
@@ -326,6 +403,22 @@ def test_transfer_confirmation_needs_actual_same_query_and_junctions(tmp_path, s
         negative = copy.deepcopy(checked)
         annevo.confirm_transferred_structure([negative], [bad])
         assert 'annevo_unconfirmed_coding_structure' in negative['problems']
+
+
+def test_transfer_confirmation_keeps_order_and_duplicates_in_the_audit():
+    region = {'target': 'Target', 'donor': 'Donor', 'query': 'p'}
+    coding = {'seqid': 'chr', 'strand': '+', 'cds': [[1, 7, 0], [20, 26, 0]],
+              'coverage': 1., 'identity': 1., 'sequence': 'ATGAAACCCTAA', 'problems': []}
+    native = {**copy.deepcopy(coding), 'evidence': {**region, 'oriongeno': {'native_transcript_id': 'native.t'}}}
+    first = {**copy.deepcopy(coding), 'query': 'first', 'evidence': region}
+    other = {**copy.deepcopy(first), 'query': 'other'}
+    other['cds'][1] = [23, 29, 0]
+    last = {**copy.deepcopy(first), 'query': 'last'}
+    last['cds'][0][0] = 4
+    annevo.confirm_transferred_structure(iter([native]), iter([first, other, last, first]))
+    assert native['evidence']['oriongeno']['genomic_structure_transfer']['matching_paths'] == [
+        {'query': model['query'], 'cds': model['cds']} for model in (first, last, first)
+    ]
 
 
 @pytest.mark.parametrize('strand', ['+', '-'])

@@ -51,6 +51,7 @@ native_ou_max_shifts="${native_ou_max_shifts:-auto}"
 native_ou_calibration_replicates="${native_ou_calibration_replicates:-199}"
 native_ou_calibration_level="${native_ou_calibration_level:-0.05}"
 native_ou_bootstrap="${native_ou_bootstrap:-0}"
+native_ou_bootstrap_workers="${native_ou_bootstrap_workers:-1}"
 native_ou_seed="${native_ou_seed:-1}"
 native_ou_bootstrap_seed="${native_ou_bootstrap_seed:-2}"
 native_ou_convergence="${native_ou_convergence:-1}"
@@ -63,11 +64,11 @@ native_ou_replicate_separator="${native_ou_replicate_separator-_}"
 treevis_query_marker="${treevis_query_marker:-1}"
 # Older project entrypoint blocks can predate the pairwise tree panels. Match
 # current entrypoint defaults without overriding explicit disabled/custom values.
-treevis_sequence_similarity="${treevis_sequence_similarity:-1}"
+treevis_sequence_similarity="${treevis_sequence_similarity:-0}"
 treevis_sequence_similarity_width_mm="${treevis_sequence_similarity_width_mm:-15}"
 treevis_cis_similarity="${treevis_cis_similarity:-1}"
 treevis_cis_similarity_width_mm="${treevis_cis_similarity_width_mm:-15}"
-treevis_synteny_similarity="${treevis_synteny_similarity:-1}"
+treevis_synteny_similarity="${treevis_synteny_similarity:-0}"
 treevis_synteny_similarity_width_mm="${treevis_synteny_similarity_width_mm:-15}"
 synteny_search_window="${synteny_search_window:-20}"
 synteny_nonlocal_gene_policy="${synteny_nonlocal_gene_policy:-error}"
@@ -93,6 +94,7 @@ radte_gamma_categories="${radte_gamma_categories:-4}"
 radte_inference="${radte_inference:-auto}"
 radte_likelihood="${radte_likelihood:-auto}"
 radte_uncertainty="${radte_uncertainty:-profile}"
+radte_bootstrap_workers="${radte_bootstrap_workers:-1}"
 radte_interval_level="${radte_interval_level:-0.95}"
 radte_rate_sd="${radte_rate_sd:-}"
 radte_maxiter="${radte_maxiter:-1000}"
@@ -120,6 +122,7 @@ rsc_species_evolution_model="${rsc_species_evolution_model:-brownian}"
 rsc_species_evolution_parameter="${rsc_species_evolution_parameter:-auto}"
 rsc_inference="${rsc_inference:-wald}"
 rsc_bootstrap_replicates="${rsc_bootstrap_replicates:-1000}"
+rsc_bootstrap_workers="${rsc_bootstrap_workers:-1}"
 rsc_seed="${rsc_seed:-1}"
 rsc_confidence_level="${rsc_confidence_level:-0.95}"
 rsc_reml="${rsc_reml:-yes}"
@@ -152,9 +155,9 @@ rsc_origin_min_posterior="${rsc_origin_min_posterior:-0.5}"
 rsc_origin_leave_one_out="${rsc_origin_leave_one_out:-no}"
 rsc_allow_large_dense="${rsc_allow_large_dense:-no}"
 
-# Substitution model in CSUBST and mapdNdS
+# Codon substitution model for the IQ-TREE fit used by CSUBST
 if [[ ${genetic_code} -eq 1 ]]; then
-  codon_model="ECMK07+F+R4" # Standard genetic code
+  codon_model="ECMK07_GY0K+F+R4" # Standard genetic code
 else
   codon_model="GY+F+R4" # Non-standard genetic code
 fi
@@ -763,6 +766,14 @@ translate_orthogroup_cds_to_protein_fasta() {
 }
 
 prepare_species_tree_pruned() (
+  if [[ -n "${frozen_plot_runtime:-}" ]]; then
+    if [[ ! -f "${species_tree_pruned}" || ! -s "${species_tree_pruned}" ]]; then
+      echo "Prepared species tree is missing: ${species_tree_pruned}" >&2
+      return 2
+    fi
+    return 0
+  fi
+
   local task_local="Species tree pruning"
   local species_sequence_dir="${dir_sp_cds}"
   if [[ ! -s "${species_tree}" ]]; then
@@ -775,36 +786,23 @@ prepare_species_tree_pruned() (
     return 0
   fi
 
-  ensure_parent_dir "${species_tree_pruned}" || return $?
-  local lock_file="${species_tree_pruned}.lock"
-  gg_shared_lock_acquire "${lock_file}" "Species tree pruning" || return $?
-  trap 'gg_shared_lock_release "${lock_file}"' EXIT
-
   if [[ "${input_sequence_mode}" == "protein" ]] && species_protein_input_has_files; then
     species_sequence_dir="${dir_sp_protein_input}"
   fi
 
-  local sequence_files=()
-  mapfile -t sequence_files < <(gg_find_fasta_files "${species_sequence_dir}" 1)
-  local cds_spp=()
-  local sequence_file
-  for sequence_file in "${sequence_files[@]}"; do
-    cds_spp+=("$(gg_species_name_from_path "${sequence_file}")")
-  done
-  if [[ ${#cds_spp[@]} -gt 0 ]]; then
-    mapfile -t cds_spp < <(printf '%s\n' "${cds_spp[@]}" | sed -e '/^[[:space:]]*$/d' | sort -u)
-  fi
-  local keep_pattern=""
-  if [[ ${#cds_spp[@]} -gt 0 ]]; then
-    keep_pattern=$(
-      printf '%s\n' "${cds_spp[@]}" |
-        sed -e 's/[][(){}.^$+*?|\\-]/\\&/g' |
-        paste -sd'|' -
-    )
-  fi
+  selected_tip_pattern() {
+    local sequence_files=()
+    local sequence_file
+    mapfile -t sequence_files < <(gg_find_fasta_files "${species_sequence_dir}" 1)
+    for sequence_file in "${sequence_files[@]}"; do
+      gg_species_name_from_path "${sequence_file}" || return $?
+    done | sed -e '/^[[:space:]]*$/d' | sort -u |
+      sed -e 's/[][(){}.^$+*?|\\-]/\\&/g' | paste -sd'|' -
+  }
 
   # Sequence contents do not affect pruning; the selected tip labels do.
   # Never adopt a legacy cache whose source root/tip selection is unknown.
+  local keep_pattern
   local artifact_legacy_policy=rebuild
   local pruned_needs_update=0
   local pruned_provenance_args=(
@@ -815,9 +813,32 @@ prepare_species_tree_pruned() (
     --workspace-root "${gg_workspace_dir}"
     --input "source_tree=${species_tree}"
     --output "pruned_tree=${species_tree_pruned}"
-    --parameter "keep_pattern=${keep_pattern}"
     --parameter "input_sequence_mode=${input_sequence_mode}"
   )
+  # A matching source, tip selection and output can be read concurrently.
+  # Dry-run forbids provenance writes, and the probe must never accept stale
+  # artifacts even when the caller's write-path policy is reuse.
+  case "${artifact_stale_policy:-stop}" in
+    stop|rebuild|reuse)
+      if [[ -s "${species_tree_pruned}" && -s "${species_tree_pruned}.provenance.json" ]] &&
+        keep_pattern=$(selected_tip_pattern) &&
+        artifact_stale_policy=rebuild gg_artifact_set_needs_update pruned_needs_update \
+          --dry-run "${pruned_provenance_args[@]}" \
+          --parameter "keep_pattern=${keep_pattern}" >/dev/null 2>&1 &&
+        [[ ${pruned_needs_update} -eq 0 ]]; then
+        return 0
+      fi
+      ;;
+  esac
+
+  ensure_parent_dir "${species_tree_pruned}" || return $?
+  local lock_file="${species_tree_pruned}.lock"
+  gg_shared_lock_acquire "${lock_file}" "Species tree pruning" || return $?
+  trap 'gg_shared_lock_release "${lock_file}"' EXIT
+
+  # A writer may have refreshed the cache while this process waited.
+  keep_pattern=$(selected_tip_pattern) || return $?
+  pruned_provenance_args+=(--parameter "keep_pattern=${keep_pattern}")
   gg_artifact_set_needs_update pruned_needs_update "${pruned_provenance_args[@]}" || return $?
   if [[ ${pruned_needs_update} -eq 0 ]]; then
     return 0
@@ -1223,6 +1244,31 @@ rsc_origin_leave_one_out=$(printf '%s' "${rsc_origin_leave_one_out}" | tr '[:upp
 rsc_allow_large_dense=$(printf '%s' "${rsc_allow_large_dense}" | tr '[:upper:]' '[:lower:]')
 apply_gene_evolution_profile
 gene_evolution_plot_only=${gene_evolution_plot_only:-0}
+gene_evolution_plot_frozen_summary=${gene_evolution_plot_frozen_summary:-0}
+gene_evolution_plot_producer_support=${gene_evolution_plot_producer_support:-}
+if [[ -n "${gene_evolution_plot_producer_support}" && "${gene_evolution_plot_frozen_summary}" != 1 ]]; then
+  echo "gene_evolution_plot_producer_support requires frozen-summary plotting." >&2
+  exit 3
+fi
+case "${gene_evolution_plot_frozen_summary}" in
+  0) ;;
+  1)
+    if [[ "${gene_evolution_plot_only}" != 1 ]]; then
+      echo "gene_evolution_plot_frozen_summary requires gene_evolution_plot_only=1." >&2
+      exit 3
+    fi
+    ;;
+  *) echo "gene_evolution_plot_frozen_summary must be 0 or 1." >&2; exit 3 ;;
+esac
+frozen_plot_runtime=${GG_FROZEN_PLOT_RUNTIME:-}
+if [[ -n "${frozen_plot_runtime}" ]]; then
+  if [[ "${gene_evolution_plot_frozen_summary}" != 1 ||
+        "${frozen_plot_runtime}" != /* ||
+        ! "${frozen_plot_runtime##*/}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "GG_FROZEN_PLOT_RUNTIME requires frozen-summary plotting and an absolute, content-addressed runtime." >&2
+    exit 3
+  fi
+fi
 gene_evolution_statistics_only=${gene_evolution_statistics_only:-0}
 statistics_reuse_generax=0
 case "${gene_evolution_statistics_only}" in
@@ -1779,6 +1825,9 @@ else
 fi
 species_tree_generax="${file_og_parameters_dir}/${species_tree_basename}.generax.nwk" # generated later
 species_tree_pruned="${file_og_parameters_dir}/${species_tree_basename}.pruned.nwk"
+if [[ -n "${frozen_plot_runtime}" ]]; then
+  species_tree_pruned="${frozen_plot_runtime}/${species_tree_basename}.pruned.nwk"
+fi
 ensure_dir "${file_og_parameters_dir}"
 if [[ -n "${radte_species_intervals_tsv}" && "${radte_species_intervals_tsv}" != /* ]]; then
   radte_species_intervals_tsv="${gg_workspace_dir}/${radte_species_intervals_tsv}"
@@ -1869,9 +1918,8 @@ file_og_gene_pgls_plot="${dir_output_active}/pgls_gene_tree_plot/${og_id}_gene_P
 file_og_species_nwkit_pgls="${dir_output_active}/pgls_species_nwkit/${og_id}_species_nwkit.pgls.tsv"
 file_og_pgls_comparison="${dir_output_active}/pgls_comparison/${og_id}_pgls.comparison.tsv"
 file_og_pgls_method_status="${dir_output_active}/pgls_method_status/${og_id}_pgls.method-status.tsv"
-file_og_pgls_method_audit="${dir_output_active}/pgls_method_audit/${og_id}_pgls.method-audit.jsonl"
+file_og_expression_trait_audit="${dir_output_active}/expression_trait_audit/${og_id}_expression_trait_audit.zip"
 file_og_species_expression_summary="${dir_output_active}/pgls_species_expression_summary/${og_id}_species_expression.tsv"
-file_og_species_expression_audit="${dir_output_active}/pgls_species_expression_audit/${og_id}_species_expression.audit.tsv"
 file_og_species_response_tip_summary="${dir_output_active}/pgls_species_response_tip_summary/${og_id}_response-tip-summary.tsv"
 file_og_species_response_sampling_covariance="${dir_output_active}/pgls_species_response_sampling_covariance/${og_id}_response-sampling-covariance.tsv"
 file_og_species_predictor_tip_summary="${dir_output_active}/pgls_species_predictor_tip_summary/${og_id}_predictor-tip-summary.tsv"
@@ -1888,7 +1936,6 @@ file_og_rsc_predictor_tip_summary="${dir_output_active}/rsc_predictor_tip_summar
 file_og_rsc_random_effects="${dir_output_active}/rsc_random_effects/${og_id}_rsc.random-effects.tsv"
 file_og_rsc_sensitivity="${dir_output_active}/rsc_sensitivity/${og_id}_rsc.sensitivity.tsv"
 file_og_rsc_trait_origins="${dir_output_active}/rsc_trait_origins/${og_id}_rsc.trait-origins.tsv"
-file_og_rsc_audit="${dir_output_active}/rsc_audit/${og_id}_rsc.audit.jsonl"
 file_og_rsc_log="${dir_output_active}/rsc_log/${og_id}_rsc.log"
 file_og_expression_trait_pgls_log="${dir_output_active}/pgls_log/${og_id}_expression_trait_pgls.log"
 file_og_expression_trait_pgls_provenance="${dir_output_active}/artifact_provenance/${og_id}.expression_trait_pgls.json"
@@ -2185,6 +2232,22 @@ else
 fi
 
 task="In-frame query BLAST (${query_blast_method})"
+query_diamond_sensitivity="${query_blast_diamond_sensitivity:-default}"
+query_diamond_sensitivity_args=()
+case "${query_diamond_sensitivity}" in
+  default) ;;
+  ultra-sensitive)
+    if [[ "${query_blast_method}" != diamond ]]; then
+      echo 'query_blast_diamond_sensitivity=ultra-sensitive requires DIAMOND.' >&2
+      exit 1
+    fi
+    query_diamond_sensitivity_args+=(--ultra-sensitive)
+    ;;
+  *)
+    echo 'query_blast_diamond_sensitivity must be default or ultra-sensitive.' >&2
+    exit 1
+    ;;
+esac
 query_blast_needs_update=0
 query_blast_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.query_blast.json"
@@ -2199,6 +2262,9 @@ query_blast_provenance_args=(
   --parameter "evalue=${query_blast_evalue}"
   --parameter "auto_evalue_cutoffs=${query_blast_auto_evalue_maxlen_cutoffs}"
 )
+if [[ "${query_diamond_sensitivity}" != default ]]; then
+  query_blast_provenance_args+=(--parameter "diamond_sensitivity=${query_diamond_sensitivity}")
+fi
 if [[ "${mode_gene_evolution}" == "query2family" ]]; then
   query_reference_kind=cds
   query_reference_dir="${dir_sp_cds}"
@@ -2551,7 +2617,7 @@ PY
       tmp_diamond_out="$(basename "${db_file}").diamond.out.tsv"
       wait_until_jobn_le "${diamond_search_jobs}"
       (
-        if ! diamond blastp \
+        if ! diamond blastp "${query_diamond_sensitivity_args[@]}" \
           --query "${query_aa_local}" \
           --db "${db_file}" \
           --out "${tmp_diamond_out}" \
@@ -2590,13 +2656,17 @@ PY
     echo "No query BLAST hits were detected after in-frame filtering. Exiting."
     exit 1
   fi
-  gg_artifact_record "${query_blast_provenance_args[@]}"
+  gg_artifact_record "${query_blast_provenance_args[@]}" \
+    --diagnostic "effective_evalue=${effective_query_blast_evalue}" \
+    --diagnostic "max_query_aa_length=${query_blast_query_max_aa_len}"
 else
   gg_step_skip "${task}"
 fi
 
 task="Fasta generation"
 primary_fasta_needs_update=0
+query_family_filter="${query_family_filter:-off}"
+query_family_filter_report="${dir_output_active}/query_family_filter/${og_id}_query_family_filter.tsv"
 primary_fasta_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.primary_fasta.json"
   --step "primary_fasta"
@@ -2614,7 +2684,47 @@ if [[ "${mode_gene_evolution}" == "orthogroup" ]]; then
   primary_fasta_provenance_args+=(--input "orthogroups=${file_og}")
 else
   primary_fasta_provenance_args+=(--input "query_blast=${file_og_query_blast}")
+  primary_fasta_provenance_args+=(--parameter "query_subject_ids=literal")
 fi
+case "${query_family_filter}" in
+  off) ;;
+  swissprot_interpro)
+    if [[ "${mode_gene_evolution}" != query2family || "${input_sequence_mode}" != protein ||
+          "${query_blast_method}" != diamond ]] || ! species_protein_input_has_files; then
+      echo 'Swiss-Prot family screening requires query2family DIAMOND blastp against species protein FASTAs.' >&2
+      exit 1
+    fi
+    for interpro_input in "${query_family_interpro_entries:-}" "${query_family_interpro_tree:-}" "${query_family_interpro_targets:-}"; do
+      if [[ ! -s "${interpro_input}" ]]; then
+        echo "Missing InterPro family screening input: ${interpro_input}" >&2
+        exit 1
+      fi
+    done
+    family_swissprot_prefix="${query_family_swissprot_prefix:-}"
+    if [[ -n "${family_swissprot_prefix}" ]]; then
+      family_swissprot_meta="${family_swissprot_prefix}.meta.tsv.gz"
+    else
+      family_swissprot_prefix=$(ensure_uniprot_sprot_mmseqs_db "${gg_workspace_dir}") || exit $?
+      family_swissprot_meta=$(ensure_uniprot_sprot_metadata_tsv "${gg_workspace_dir}" "${family_swissprot_prefix}") || exit $?
+    fi
+    primary_fasta_provenance_args+=(
+      --parameter "query_family_filter=swissprot_interpro"
+      --input "query_family_filter_implementation=${gg_support_dir}/query_family_filter.py"
+      --input "query_family_swissprot_metadata=${family_swissprot_meta}"
+      --input "query_family_interpro_entries=${query_family_interpro_entries}"
+      --input "query_family_interpro_tree=${query_family_interpro_tree}"
+      --input "query_family_interpro_targets=${query_family_interpro_targets}"
+      --output "query_family_filter=${query_family_filter_report}"
+    )
+    for mmseqs_suffix in .mmseqs .mmseqs.dbtype .mmseqs.index .mmseqs_h .mmseqs_h.dbtype .mmseqs_h.index; do
+      primary_fasta_provenance_args+=(--input "query_family_swissprot${mmseqs_suffix}=${family_swissprot_prefix}${mmseqs_suffix}")
+    done
+    ;;
+  *)
+    echo 'query_family_filter must be off or swissprot_interpro.' >&2
+    exit 1
+    ;;
+esac
 if [[ "${input_sequence_mode}" == "protein" ]] && species_protein_input_has_files; then
   ensure_species_fasta_sequence_store protein || exit 1
   primary_fasta_provenance_args+=(--input "species_protein_index=${file_species_protein_store_manifest}")
@@ -2637,11 +2747,31 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
     genes=()
     read -r -a genes <<< "$(awk -v og="${og_id}" '$1==og {$1=""; sub(/^[[:space:]]+/, "", $0); gsub(",", "", $0); gsub(/\t/, " ", $0); sub(/[[:space:]]*$/, "", $0); gsub(/\047|"/, "", $0); print; exit}' "${file_og}")"
   elif [[ "${mode_gene_evolution}" == "query2family" ]]; then
+    query_family_hit_args=(--max_num_gene_blast_hit_retrieval "${max_num_gene_blast_hit_retrieval}")
+    if [[ "${query_family_filter}" == swissprot_interpro ]]; then
+      query_family_hit_args=(--all-hits)
+    fi
     python "${gg_support_dir}/extract_gene_id_from_blast_table.py" \
       --infile "${file_og_query_blast}" \
       --outfile gene_id_list.txt \
       --min_query_blast_coverage "${query_blast_coverage}" \
-      --max_num_gene_blast_hit_retrieval "${max_num_gene_blast_hit_retrieval}"
+      "${query_family_hit_args[@]}"
+    if [[ "${query_family_filter}" == swissprot_interpro ]]; then
+      python "${gg_support_dir}/query_family_filter.py" \
+        --entries "${query_family_interpro_entries}" --tree "${query_family_interpro_tree}" \
+        --mapping "${query_family_interpro_targets}" --query "${og_id}" \
+        --metadata "${family_swissprot_meta}" --swissprot-db "${family_swissprot_prefix}.mmseqs" \
+        --genes gene_id_list.txt --discovery "${file_og_query_blast}" --sequence-store "${file_species_protein_store_db}" \
+        --min-coverage "${query_blast_coverage}" --cap "${max_num_gene_blast_hit_retrieval}" \
+        --memory-limit "$(gg_memory_fraction_gb "${GG_MEM_TOOL_GB:-3}" 3 4)G" \
+        --threads "${GG_TASK_CPUS}" --audit query_family_filter.tsv --selected query_family_selected.txt
+      if [[ ! -s query_family_selected.txt ]]; then
+        cp_out query_family_filter.tsv "${query_family_filter_report}"
+        echo "No candidates remain after Swiss-Prot/InterPro screening for ${og_id}. See the screening report." >&2
+        exit 1
+      fi
+      mv -- query_family_selected.txt gene_id_list.txt
+    fi
     mapfile -t genes < gene_id_list.txt
   fi
   if [[ -e pattern.txt ]]; then
@@ -2734,12 +2864,25 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
       translate_orthogroup_cds_to_protein_fasta "${file_og_cds_fasta}" "${file_og_pep_fasta}" "${file_species_genetic_code_resolved}"
     fi
   fi
+  if [[ "${query_family_filter}" == swissprot_interpro ]]; then
+    cp_out query_family_filter.tsv "${query_family_filter_report}"
+  fi
   gg_artifact_record "${primary_fasta_provenance_args[@]}"
 else
   gg_step_skip "${task}"
 fi
 # shellcheck shell=bash
 # Sourced by gg_gene_evolution_core.sh.
+
+prepare_gene_family_rpsblast_options() {
+  local cache_dir
+  cache_dir=$(workspace_pfam_root "${gg_workspace_dir}") || return $?
+  rpsblast_database_args=(--db_cache "${cache_dir}/cdskit"
+    --db_preferred "$(workspace_pfam_le_dir "${gg_workspace_dir}")/Pfam")
+  if [[ -n "${GG_PFAM_LE_URL:-}" ]]; then
+    rpsblast_database_args+=(--db_url "${GG_PFAM_LE_URL}")
+  fi
+}
 
 task="Protein RPS-BLAST"
 disable_if_no_input_file "run_rps_blast" "${file_og_primary_fasta}"
@@ -2759,80 +2902,22 @@ rpsblast_provenance_args=(
 gg_artifact_prepare_stage rpsblast_needs_update run_rps_blast "${rpsblast_provenance_args[@]}" || exit $?
 if [[ ${rpsblast_needs_update} -eq 1 && ${run_rps_blast} -eq 1 ]]; then
   gg_step_start "${task}"
-  if ! dir_rpsblastdb=$(ensure_pfam_le_db "${gg_workspace_dir}"); then
-    echo "Failed to prepare Pfam_LE DB. Exiting."
-    exit 1
+  prepare_gene_family_rpsblast_options || exit $?
+  rpsblast_input="${file_og_primary_fasta}"
+  if [[ "${input_sequence_mode}" == cds ]]; then
+    # Retain the historical interpretation of preexisting CDS inputs for search.
+    seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" "${rpsblast_input}" |
+      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" \
+        --threads "${GG_TASK_CPUS}" > "${og_id}.rpsblast.pep.fa"
+    rpsblast_input="${og_id}.rpsblast.pep.fa"
   fi
-  if [[ -s "${dir_rpsblastdb}/Pfam.pal" ]]; then
-    db_rpsblast="${dir_rpsblastdb}/Pfam"
-  else
-    rps_db_candidates=()
-    mapfile -t rps_db_candidates < <(find "${dir_rpsblastdb}" -maxdepth 1 -type f -name "*.loo" | sort)
-    if [[ ${#rps_db_candidates[@]} -eq 0 ]]; then
-      echo "No RPS-BLAST DB index (*.loo) was found in: ${dir_rpsblastdb}. Exiting."
-      exit 1
-    fi
-    if [[ ${#rps_db_candidates[@]} -gt 1 ]]; then
-      echo "Multiple RPS-BLAST DB indices were found. Using the first sorted entry: ${rps_db_candidates[0]}"
-    fi
-    db_rpsblast="${rps_db_candidates[0]%.loo}"
-  fi
-  echo "db_rpsblast: ${db_rpsblast}"
-
-  if [[ -e "${og_id}.rpsblast.tmp.tsv" ]]; then
-    rm -f -- "${og_id}.rpsblast.tmp.tsv"
-  fi
-
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" "${file_og_pep_fasta}" > ungapped_translated_cds.fas
-  else
-    seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" "${file_og_cds_fasta}" |
-      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" \
-        > ungapped_translated_cds.fas
-  fi
-
-  if [[ "$(head -c 1 ungapped_translated_cds.fas)" != '>' ]]; then
-    sed -e "1d" ungapped_translated_cds.fas > ungapped_translated_cds2.fas
-    mv_out ungapped_translated_cds2.fas ungapped_translated_cds.fas
-  fi
-
-  outfmt="qacc sacc pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen stitle"
-
-  if ! rpsblast \
-    -query ungapped_translated_cds.fas \
-    -db "${db_rpsblast}" \
-    -out "${og_id}.rpsblast.tmp.tsv" \
-    -evalue 0.01 \
-    -outfmt "6 ${outfmt}" \
-    -num_threads "${GG_TASK_CPUS}"; then
-    echo "RPS-BLAST failed. Exiting."
-    exit 1
-  fi
-
-  # Complete query coverage with one FASTA conversion and one hit-table scan.
-  seqkit fx2tab --length ungapped_translated_cds.fas > "${og_id}.rpsblast.lengths.tsv"
-  awk -F '\t' -v output="${og_id}.rpsblast.tmp.tsv" '
-    FILENAME == ARGV[1] {seen[$1]=1; next}
-    {
-      gene=$1
-      sub(/^[[:space:]]*/, "", gene)
-      sub(/[[:space:]].*$/, "", gene)
-      if (!(gene in seen)) {
-        print gene ": no hit in RPS-BLAST. Appending qlen to output tsv."
-        qlen=($1 == gene ? $NF : "")
-        printf "%s\t\t\t\t\t\t\t\t\t\t\t\t%s\t\t\n", gene, qlen >> output
-        seen[gene]=1
-      } else {
-        print gene ": RPS-BLAST hit found."
-      }
-    }
-  ' "${og_id}.rpsblast.tmp.tsv" "${og_id}.rpsblast.lengths.tsv"
-  {
-    printf '%s\n' "${outfmt}" | tr ' ' '\t'
-    cat "${og_id}.rpsblast.tmp.tsv"
-  } > "${og_id}.rpsblast.tsv"
-
-  cp_out "${og_id}.rpsblast.tsv" "${file_og_rpsblast}"
+  cdskit rpsblast --seq_file "${rpsblast_input}" --seq_type aa \
+    --codon_table "${genetic_code}" --threads "${GG_TASK_CPUS}" --evalue 0.01 \
+    "${rpsblast_database_args[@]}" --out_file "${og_id}.rpsblast.tsv" \
+    --manifest "${og_id}.rpsblast.search.json"
+  mv_out "${og_id}.rpsblast.tsv" "${file_og_rpsblast}"
+  mv_out "${og_id}.rpsblast.search.json" "${dir_output_active}/rpsblast/${og_id}_rpsblast.search.json"
+  rm -f -- "${og_id}.rpsblast.pep.fa"
   gg_artifact_record "${rpsblast_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3015,6 +3100,9 @@ mafft_needs_update=0
 # MAFFT iterative refinement is non-deterministic when multithreaded. Keep the
 # other alignment stages parallel while running iterative refinement serially.
 mafft_threadit=0
+mafft_strategy="${mafft_strategy:-standard}"
+mafft_backbone_size="${mafft_backbone_size:-100}"
+mafft_legacy_policy="${artifact_legacy_policy:-adopt}"
 mafft_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.mafft.json"
   --step "mafft"
@@ -3028,55 +3116,116 @@ mafft_provenance_args=(
   --parameter "mafft_threads=${GG_TASK_CPUS}"
   --parameter "mafft_threadit=${mafft_threadit}"
 )
+case "${mafft_strategy}" in
+  standard) ;;
+  query_backbone)
+    if [[ "${mode_gene_evolution}" != query2family ||
+          ! "${mafft_backbone_size}" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
+      echo 'mafft_strategy=query_backbone requires query2family and mafft_backbone_size >= 2.' >&2
+      exit 1
+    fi
+    if [[ ${run_mafft} -eq 1 || -e "${file_og_mafft}" || -e "${file_og_mafft}.zip" ||
+          -s "${dir_output_active}/artifact_provenance/${og_id}.mafft.json" ]]; then
+      if [[ ! -s "${file_og_query_aa_fasta}" || ! -s "${file_og_rpsblast}" ]]; then
+        echo 'mafft_strategy=query_backbone requires the query protein FASTA and family RPS-BLAST results.' >&2
+        exit 1
+      fi
+      backbone_report="${dir_output_active}/mafft_backbone/${og_id}_mafft_backbone.tsv"
+      backbone_columns="${dir_output_active}/mafft_backbone/${og_id}_mafft_backbone_columns.tsv"
+      backbone_metadata_args=(--species-parser "${species_label_parser}")
+      mafft_provenance_args+=(
+        --parameter "mafft_strategy=${mafft_strategy}"
+        --parameter "mafft_backbone_size=${mafft_backbone_size}"
+        --parameter "backbone_species_parser=${species_label_parser}"
+        --parameter "backbone_species_regex=${species_label_regex}"
+        --parameter "backbone_engine=cdskit"
+        --input "backbone_query=${file_og_query_aa_fasta}"
+        --input "backbone_domains=${file_og_rpsblast}"
+        --input "backbone_metadata_implementation=${gg_support_dir}/gene_backbone_metadata.py"
+        --output "backbone_selection=${backbone_report}"
+        --output "backbone_columns=${backbone_columns}"
+      )
+      backbone_search_manifest="${dir_output_active}/rpsblast/${og_id}_rpsblast.search.json"
+      backbone_manifest_args=()
+      # CDS search and alignment can use different ambiguity/stop masking.
+      if [[ "${input_sequence_mode}" == protein && -s "${backbone_search_manifest}" ]]; then
+        backbone_manifest_args=(--domain_manifest "${backbone_search_manifest}")
+        mafft_provenance_args+=(--input "backbone_search_manifest=${backbone_search_manifest}")
+      fi
+      if [[ -n "${species_label_regex}" ]]; then
+        backbone_metadata_args+=(--species-regex "${species_label_regex}")
+      fi
+      if [[ -n "${species_label_map_tsv}" ]]; then
+        backbone_metadata_args+=(--species-map-tsv "${species_label_map_tsv}")
+        mafft_provenance_args+=(--input "backbone_species_map=${species_label_map_tsv}")
+      fi
+      if [[ "${query_family_filter}" == swissprot_interpro ]]; then
+        backbone_metadata_args+=(--family-screen "${query_family_filter_report}")
+        mafft_provenance_args+=(--input "backbone_family_screen=${query_family_filter_report}")
+      fi
+      if [[ "${mafft_legacy_policy}" == adopt ]]; then mafft_legacy_policy=stop; fi
+    fi
+    ;;
+  *)
+    echo 'mafft_strategy must be standard or query_backbone.' >&2
+    exit 1
+    ;;
+esac
 mafft_output_fasta_type="codon"
 if [[ "${input_sequence_mode}" == "protein" ]]; then
   mafft_output_fasta_type="protein"
 fi
 mafft_provenance_args+=(--output-fasta-type "mafft=${mafft_output_fasta_type}")
-gg_artifact_prepare_stage mafft_needs_update run_mafft "${mafft_provenance_args[@]}" || exit $?
+artifact_legacy_policy="${mafft_legacy_policy}" gg_artifact_prepare_stage mafft_needs_update run_mafft "${mafft_provenance_args[@]}" || exit $?
 if [[ ${mafft_needs_update} -eq 1 && ${run_mafft} -eq 1 ]]; then
   gg_step_start "${task}"
 
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_pep_fasta}" --out-file tmp.pep.input.fasta
-    mafft \
-      --auto \
-      --amino \
-      --thread "${GG_TASK_CPUS}" \
-      --threadit "${mafft_threadit}" \
-      --quiet \
-      tmp.pep.input.fasta \
-      > "${og_id}.cds.aln.fasta"
+  mafft_output_gzip="${og_id}.cds.aln.out.fa.gz"
+  if [[ "${mafft_strategy}" == query_backbone ]]; then
+    prepare_gene_family_rpsblast_options || exit $?
+    backbone_input="${file_og_pep_fasta}"
+    backbone_type=aa
+    if [[ "${input_sequence_mode}" == cds ]]; then
+      cdskit mask --seq_file "${file_og_cds_fasta}" --codon_table "${genetic_code}" --out_file tmp.cds.fasta
+      backbone_input=tmp.cds.fasta
+      backbone_type=codon
+    fi
+    python "${gg_support_dir}/gene_backbone_metadata.py" prepare \
+      --fasta "${backbone_input}" --output tmp.backbone_metadata.tsv "${backbone_metadata_args[@]}"
+    cdskit align --strategy query_backbone --seq_type "${backbone_type}" \
+      --codon_table "${genetic_code}" --seq_file "${backbone_input}" --query_type aa \
+      --query_file "${file_og_query_aa_fasta}" --rpsblast_tsv "${file_og_rpsblast}" --search_missing_domains \
+      "${backbone_manifest_args[@]}" "${rpsblast_database_args[@]}" \
+      --threads "${GG_TASK_CPUS}" --backbone_size "${mafft_backbone_size}" \
+      --priority_tsv tmp.backbone_metadata.tsv --species_tsv tmp.backbone_metadata.tsv \
+      --backbone_report tmp.cdskit_backbone.tsv --column_map tmp.mafft_backbone_columns.tsv \
+      --out_file "${mafft_output_gzip}"
+    python "${gg_support_dir}/gene_backbone_metadata.py" report \
+      --metadata tmp.backbone_metadata.tsv --report tmp.cdskit_backbone.tsv --output tmp.mafft_backbone.tsv
+    mv_out tmp.mafft_backbone.tsv "${backbone_report}"
+    mv_out tmp.mafft_backbone_columns.tsv "${backbone_columns}"
+    rm -f -- tmp.backbone_metadata.tsv tmp.cdskit_backbone.tsv
   else
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_cds_fasta}" --out-file tmp.cds.input.fasta
-    cdskit mask --seq_file tmp.cds.input.fasta --codon_table "${genetic_code}" --out_file tmp.cds.fasta
-
-    seqkit translate \
-      --allow-unknown-codon \
-      --transl-table "${genetic_code}" \
-      --threads "${GG_TASK_CPUS}" \
-      tmp.cds.fasta \
-      > tmp.pep.fasta
-
-    mafft \
-      --auto \
-      --amino \
-      --thread "${GG_TASK_CPUS}" \
-      --threadit "${mafft_threadit}" \
-      --quiet \
-      tmp.pep.fasta \
-      > tmp.pep.aln.fasta
-
-    cdskit backalign \
-      --seq_file tmp.cds.fasta \
-      --aa_aln tmp.pep.aln.fasta \
-      --codon_table "${genetic_code}" \
-      --out_file "${og_id}.cds.aln.fasta"
+    if [[ "${input_sequence_mode}" == protein ]]; then
+      seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_pep_fasta}" --out-file tmp.pep.fasta
+    else
+      seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_cds_fasta}" --out-file tmp.cds.input.fasta
+      cdskit mask --seq_file tmp.cds.input.fasta --codon_table "${genetic_code}" --out_file tmp.cds.fasta
+      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" \
+        --threads "${GG_TASK_CPUS}" tmp.cds.fasta > tmp.pep.fasta
+    fi
+    mafft --auto --amino --thread "${GG_TASK_CPUS}" --threadit "${mafft_threadit}" \
+      --quiet tmp.pep.fasta > tmp.pep.aln.fasta
+    if [[ "${input_sequence_mode}" == cds ]]; then
+      cdskit backalign --seq_file tmp.cds.fasta --aa_aln tmp.pep.aln.fasta \
+        --codon_table "${genetic_code}" --out_file "${og_id}.cds.aln.fasta"
+      seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.cds.aln.fasta" --out-file "${mafft_output_gzip}"
+    else
+      seqkit seq --threads "${GG_TASK_CPUS}" tmp.pep.aln.fasta --out-file "${mafft_output_gzip}"
+    fi
   fi
-
-  seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.cds.aln.fasta" --out-file "${og_id}.cds.aln.out.fa.gz"
-  mv_out "${og_id}.cds.aln.out.fa.gz" "${file_og_mafft}"
-  rm -f -- tmp.cds.input.fasta tmp.cds.fasta tmp.pep.fasta tmp.pep.aln.fasta tmp.pep.input.fasta
+  mv_out "${mafft_output_gzip}" "${file_og_mafft}"
+  rm -f -- tmp.cds.input.fasta tmp.cds.fasta tmp.pep.fasta tmp.pep.aln.fasta
   gg_artifact_record "${mafft_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3273,8 +3422,14 @@ fi
 task="ClipKIT"
 clipkit_binary="${clipkit_binary:-clipkit}"
 clipkit_source_manifest="${clipkit_source_manifest:-}"
+clipkit_mode="${clipkit_mode:-gappy}"
+clipkit_gaps="${clipkit_gaps:-0.90}"
 disable_if_no_input_file "run_clipkit" "${file_og_untrimmed_aln_analysis}"
 clipkit_needs_update=0
+clipkit_args=(--mode "${clipkit_mode}")
+clipkit_trimmed_alignment="${og_id}.cds.clipkit.hammer.fasta"
+clipkit_excluded_rows=""
+clipkit_legacy_policy="${artifact_legacy_policy:-adopt}"
 clipkit_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.clipkit.json"
   --step "clipkit"
@@ -3286,8 +3441,34 @@ clipkit_provenance_args=(
   --optional-output "clipkit_log=${file_og_clipkit_log}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
-  --parameter "mode=smart-gap"
+  --parameter "mode=${clipkit_mode}"
 )
+if [[ "${input_sequence_mode}" == protein && "${mafft_strategy}" == query_backbone ]]; then
+  clipkit_excluded_rows="${dir_output_active}/clipkit_log/${og_id}_clipkit_empty_rows.tsv"
+  clipkit_provenance_args+=(
+    --input "empty_row_filter=${gg_support_dir}/filter_empty_protein_alignment.py"
+    --output "clipkit_empty_rows=${clipkit_excluded_rows}"
+  )
+fi
+if [[ ${run_clipkit} -eq 1 ]]; then
+  case "${clipkit_mode}" in
+    gappy)
+      if [[ ! "${clipkit_gaps}" =~ ^(0|0?\.[0-9]+|1(\.0+)?)$ ]]; then
+        echo "clipkit_gaps must be a decimal fraction between 0 and 1: ${clipkit_gaps}" >&2
+        exit 1
+      fi
+      clipkit_args+=(--gaps "${clipkit_gaps}")
+      clipkit_provenance_args+=(--parameter "gaps=${clipkit_gaps}")
+      # An untracked alignment cannot establish which fixed cutoff generated it.
+      if [[ "${clipkit_legacy_policy}" == adopt ]]; then clipkit_legacy_policy=stop; fi
+      ;;
+    smart-gap) ;;
+    *)
+      echo "clipkit_mode must be gappy or smart-gap: ${clipkit_mode}" >&2
+      exit 1
+      ;;
+  esac
+fi
 if [[ ${run_clipkit} -eq 1 && ( "${clipkit_binary}" != "clipkit" || -n "${clipkit_source_manifest}" ) ]]; then
   clipkit_executable=$(command -v -- "${clipkit_binary}" || true)
   if [[ ! -f "${clipkit_executable}" || ! -s "${clipkit_executable}" || ! -x "${clipkit_executable}" ]]; then
@@ -3303,7 +3484,7 @@ if [[ ${run_clipkit} -eq 1 && ( "${clipkit_binary}" != "clipkit" || -n "${clipki
     clipkit_provenance_args+=(--input "clipkit_source_manifest=${clipkit_source_manifest}")
   fi
 fi
-gg_artifact_prepare_stage clipkit_needs_update run_clipkit "${clipkit_provenance_args[@]}" || exit $?
+artifact_legacy_policy="${clipkit_legacy_policy}" gg_artifact_prepare_stage clipkit_needs_update run_clipkit "${clipkit_provenance_args[@]}" || exit $?
 if [[ ${clipkit_needs_update} -eq 1 && ${run_clipkit} -eq 1 ]]; then
   gg_step_start "${task}"
   rm -f -- "${file_og_clipkit}" "${file_og_clipkit_log}"
@@ -3314,16 +3495,22 @@ if [[ ${clipkit_needs_update} -eq 1 && ${run_clipkit} -eq 1 ]]; then
   if [[ "${input_sequence_mode}" == "protein" ]]; then
     "${clipkit_binary}" \
       "${og_id}.cds.clipkit.input.fasta" \
-      --mode smart-gap \
+      "${clipkit_args[@]}" \
       --sequence_type aa \
       --input_file_format "fasta" \
       --output_file_format "fasta" \
       --output "${og_id}.cds.clipkit.hammer.fasta" \
       --log
+    if [[ -n "${clipkit_excluded_rows}" ]]; then
+      clipkit_trimmed_alignment="${og_id}.protein.clipkit.filtered.fasta"
+      python "${gg_support_dir}/filter_empty_protein_alignment.py" \
+        "${og_id}.cds.clipkit.hammer.fasta" "${clipkit_trimmed_alignment}" "${og_id}.clipkit_empty_rows.tsv"
+      cp_out "${og_id}.clipkit_empty_rows.tsv" "${clipkit_excluded_rows}"
+    fi
   else
     "${clipkit_binary}" \
       "${og_id}.cds.clipkit.input.fasta" \
-      --mode smart-gap \
+      "${clipkit_args[@]}" \
       --sequence_type nt \
       --codon \
       --input_file_format "fasta" \
@@ -3340,9 +3527,9 @@ if [[ ${clipkit_needs_update} -eq 1 && ${run_clipkit} -eq 1 ]]; then
         --out_file "${og_id}.cds.clipkit.hammer.fasta"
   fi
 
-  if [[ -s "${og_id}.cds.clipkit.hammer.fasta" ]]; then
+  if [[ -s "${clipkit_trimmed_alignment}" ]]; then
     echo "Copying. Output file detected for the task: ${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.cds.clipkit.hammer.fasta" --out-file "${og_id}.cds.clipkit.out.fa.gz"
+    seqkit seq --threads "${GG_TASK_CPUS}" "${clipkit_trimmed_alignment}" --out-file "${og_id}.cds.clipkit.out.fa.gz"
     mv_out "${og_id}.cds.clipkit.out.fa.gz" "${file_og_clipkit}"
     if [[ -s "${og_id}.cds.clipkit.tmp.fasta.log" ]]; then
       cp_out "${og_id}.cds.clipkit.tmp.fasta.log" "${file_og_clipkit_log}"
@@ -3476,22 +3663,31 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
   fi
   echo "IQ-TREE starting..."
 
-  iqtree_model_string=${generax_model}
   build_iqtree_mem_args
+  iqtree_search_args=(
+    -m "${generax_model}" -T AUTO --threads-max "${GG_TASK_CPUS}"
+    "${IQTREE_MEM_ARGS[@]}" --seed 12345 "${other_iqtree_params[@]}"
+  )
 
-  iqtree \
-    -s iqtree_input.fa \
-    -m "${iqtree_model_string}" \
-    -T AUTO \
-    --threads-max "${GG_TASK_CPUS}" \
-    --prefix "${og_id}" \
-    "${IQTREE_MEM_ARGS[@]}" \
-    --seed 12345 \
-    --redo \
-    "${other_iqtree_params[@]}"
+  iqtree_checkpoint_dir=""
+  if [[ ${num_seq} -gt ${iqtree_fast_mode_gt} && ${gg_debug_mode:-0} -eq 0 ]]; then
+    # Task indices and node-local scratch may change on a retry. Index 0 is
+    # reserved here so the existing family tmp retention applies by family ID.
+    iqtree_checkpoint_dir="${dir_output_active}/tmp/0_${og_id}/iqtree"
+    python "${gg_support_dir}/resume_iqtree_search.py" \
+      --state "${iqtree_checkpoint_dir}" --alignment iqtree_input.fa \
+      -- "${iqtree_search_args[@]}" || exit $?
+    file_tree="${iqtree_checkpoint_dir}/search.treefile"
+  else
+    iqtree -s iqtree_input.fa --prefix "${og_id}" --redo "${iqtree_search_args[@]}" || exit $?
+  fi
 
-  cp_out "${file_tree}" "${file_og_iqtree_tree}"
-  gg_artifact_record "${iqtree_provenance_args[@]}"
+  cp_out "${file_tree}" "${file_og_iqtree_tree}" || exit $?
+  gg_artifact_record "${iqtree_provenance_args[@]}" || exit $?
+  if [[ -n "${iqtree_checkpoint_dir}" ]]; then
+    rm -rf -- "${iqtree_checkpoint_dir}"
+    rmdir -- "${iqtree_checkpoint_dir%/*}" 2>/dev/null || true
+  fi
 else
   gg_step_skip "${task}"
 fi
@@ -3964,13 +4160,14 @@ if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
 
   generate_generax_mapfile() {
     # https://github.com/BenoitMorel/GeneRax/wiki/Gene-to-species-mapping
-    my_aln_file=$1
-    awk '/^>/ {sub(/^>/, "", $0); print}' "${my_aln_file}" > tmp.gene_names.txt
-    while IFS= read -r gene_name; do gg_species_name_from_path "${gene_name}"; done < tmp.gene_names.txt > tmp.species_names.txt
-    paste tmp.gene_names.txt tmp.species_names.txt > generax_map.txt
-    rm -f -- tmp.gene_names.txt tmp.species_names.txt
+    local gene_name species
+    awk '/^>/ {print substr($0, 2)}' "$1" |
+      while IFS= read -r gene_name; do
+        gg_species_name_from_path "${gene_name}" species || return $?
+        printf '%s\t%s\n' "${gene_name}" "${species}" || return $?
+      done > generax_map.txt
   }
-  generate_generax_mapfile generax_input_alignment.fas
+  generate_generax_mapfile generax_input_alignment.fas || exit $?
 
   printf '%s\n' \
     '[FAMILIES]' \
@@ -4242,6 +4439,7 @@ if [[ ${run_wgd_ssd_classification} -eq 1 ]]; then
     --input "rooted_tree=${file_og_rooted_tree_analysis}" --input "full_species_tree=${species_tree}"
     --input "genome_evidence=${wgd_evidence_dir}" --input "implementation=${gg_support_dir}/wgd_ssd.py"
     --input "evidence_rules=${gg_support_dir}/wgd_evidence.py"
+    --input "cross_node_evidence=${gg_support_dir}/wgd_cross_node.py"
     --output "classification=${file_og_wgd_ssd}"
     --parameter "species_parser=${species_label_parser}" --parameter "species_regex=${species_label_regex}"
     --parameter "proximal_distance=${wgd_proximal_distance}" --parameter "nwkit_identity=${gene_nwkit_identity}"
@@ -4389,6 +4587,13 @@ if [[ ${tree_dating_needs_update} -eq 1 && ${run_tree_dating} -eq 1 ]]; then
     exit 1
   fi
   radte_args=("--species-tree=${species_tree_pruned}")
+  radte_workers=1
+  if [[ "${radte_uncertainty}" == "bootstrap" ]]; then
+    radte_workers=$(gg_resolve_bootstrap_workers radte_bootstrap_workers "${radte_bootstrap_workers:-1}") || exit $?
+    if (( radte_workers > 1 )); then
+      radte_args+=("--bootstrap-workers=${radte_workers}")
+    fi
+  fi
   if [[ ${run_generax} -eq 1 ]]; then
     radte_args+=("--reconciliation-species-tree=${species_tree_generax}")
     radte_args+=("--generax-nhx=${file_og_generax_nhx}")
@@ -4435,7 +4640,7 @@ PY
   esac
   radte_args+=("--sequence-engine=${radte_sequence_engine}")
   if [[ "${radte_sequence_engine}" == "iqtree" ]]; then
-    radte_args+=("--iqtree-threads=${GG_TASK_CPUS}" "--iqtree-interface=${radte_iqtree_interface}")
+    radte_args+=("--iqtree-threads=$((GG_TASK_CPUS / radte_workers))" "--iqtree-interface=${radte_iqtree_interface}")
     if [[ -n "${radte_iqtree_worker}" ]]; then
       radte_args+=("--iqtree-worker=${radte_iqtree_worker}")
     fi
@@ -4446,7 +4651,7 @@ PY
     radte_args+=("--gamma-categories=${radte_gamma_categories}")
   fi
   seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file radte.alignment.fasta
-  nwkit radte \
+  gg_run_with_bootstrap_threads "${radte_workers}" nwkit radte \
     "${radte_args[@]}" \
     --backend native \
     --alignment radte.alignment.fasta \
@@ -4806,9 +5011,8 @@ if [[ ${check_pruned} -eq 1 ]]; then
     "${file_og_species_nwkit_pgls}"
     "${file_og_pgls_comparison}"
     "${file_og_pgls_method_status}"
-    "${file_og_pgls_method_audit}"
+    "${file_og_expression_trait_audit}"
     "${file_og_species_expression_summary}"
-    "${file_og_species_expression_audit}"
     "${file_og_species_response_tip_summary}"
     "${file_og_species_response_sampling_covariance}"
     "${file_og_species_predictor_tip_summary}"
@@ -4825,7 +5029,6 @@ if [[ ${check_pruned} -eq 1 ]]; then
     "${file_og_rsc_random_effects}"
     "${file_og_rsc_sensitivity}"
     "${file_og_rsc_trait_origins}"
-    "${file_og_rsc_audit}"
     "${file_og_rsc_log}"
     "${file_og_expression_trait_pgls_log}"
   )
@@ -5324,7 +5527,11 @@ fi
 task="NWKIT OU shift detection"
 disable_if_no_input_file "run_native_ou" "${file_og_expression}" "${file_og_dated_tree_analysis}"
 if [[ ${run_native_ou} -eq 1 ]]; then
-  native_ou_identity=$(python -c 'from nwkit.shift_native_provenance import native_implementation_sha256; print(native_implementation_sha256())') || exit $?
+  native_ou_workers=1
+  if [[ "${native_ou_criterion}" == "bootstrap" || "${native_ou_bootstrap}" =~ ^[+]?0*[1-9][0-9]*$ ]]; then
+    native_ou_workers=$(gg_resolve_bootstrap_workers native_ou_bootstrap_workers "${native_ou_bootstrap_workers:-1}") || exit $?
+  fi
+  native_ou_identity=$(gg_run_with_bootstrap_threads "${native_ou_workers}" python -c 'from nwkit.shift_native_provenance import native_implementation_sha256; print(native_implementation_sha256())') || exit $?
   native_ou_provenance_args=(
     --manifest "${dir_output_active}/artifact_provenance/${og_id}.ou_native.json"
     --step "ou_native" --family-id "${og_id}"
@@ -5337,6 +5544,9 @@ if [[ ${run_native_ou} -eq 1 ]]; then
     --tree "${file_og_dated_tree_analysis}" --traits "${file_og_expression}"
     --output-prefix "native_ou"
   )
+  if (( native_ou_workers > 1 )); then
+    native_ou_cmd+=(--bootstrap-workers "${native_ou_workers}")
+  fi
   for native_ou_option in criterion max_shifts calibration_replicates calibration_level bootstrap seed bootstrap_seed root_model trait_covariance alpha_model estimate_measurement_error search_strategy replicate_separator; do
     native_ou_variable="native_ou_${native_ou_option}"
     native_ou_cmd+=("--${native_ou_option//_/-}" "${!native_ou_variable}")
@@ -5354,7 +5564,7 @@ if [[ ${run_native_ou} -eq 1 ]]; then
   gg_artifact_prepare_stage native_ou_needs_update run_native_ou "${native_ou_provenance_args[@]}" || exit $?
   if [[ ${native_ou_needs_update} -eq 1 && ${run_native_ou} -eq 1 ]]; then
     gg_step_start "${task}"
-    "${native_ou_cmd[@]}" || exit $?
+    gg_run_with_bootstrap_threads "${native_ou_workers}" "${native_ou_cmd[@]}" || exit $?
     native_ou_bundle=()
     for native_ou_suffix in "${native_ou_outputs[@]}"; do
       native_ou_bundle+=("native_ou.${native_ou_suffix}" "${file_og_native_ou_prefix}.${native_ou_suffix}")
@@ -5467,14 +5677,11 @@ rsc_provenance_args=(
   --output "random_effects=${file_og_rsc_random_effects}"
   --output "sensitivity=${file_og_rsc_sensitivity}"
   --output "trait_origins=${file_og_rsc_trait_origins}"
-  --output "audit=${file_og_rsc_audit}"
   --output "log=${file_og_rsc_log}"
   --output "species_nwkit=${file_og_species_nwkit_pgls}"
   --output "comparison=${file_og_pgls_comparison}"
   --output "method_status=${file_og_pgls_method_status}"
-  --output "method_audit=${file_og_pgls_method_audit}"
   --output "species_expression_summary=${file_og_species_expression_summary}"
-  --output "species_expression_audit=${file_og_species_expression_audit}"
   --output "species_response_tip_summary=${file_og_species_response_tip_summary}"
   --output "species_response_sampling_covariance=${file_og_species_response_sampling_covariance}"
   --output "species_predictor_tip_summary=${file_og_species_predictor_tip_summary}"
@@ -5558,10 +5765,35 @@ if [[ -s "${file_og_expression}" && -n "${species_label_map_tsv}" ]]; then
 fi
 gg_artifact_add_input_if_present rsc_provenance_args "species_trait_metadata" "${file_sp_trait}.metadata.json"
 rsc_provenance_args+=(--input "species_trait_contract=${gg_support_dir}/species_trait_contract.py" --input "gbif_contract=${gg_support_dir}/gbif_observations.py")
-gg_artifact_prepare_stage rsc_needs_update run_expression_trait_pgls "${rsc_provenance_args[@]}" || exit $?
+rsc_audit_output="diagnostic_archive=${file_og_expression_trait_audit}"
+legacy_rsc_audit="${dir_output_active}/rsc_audit/${og_id}_rsc.audit.jsonl"
+if [[ ! -e "${file_og_expression_trait_audit}" && -e "${legacy_rsc_audit}" ]]; then
+  # Provenance compares output lists in declaration order.
+  rsc_check_args=()
+  for rsc_contract_arg in "${rsc_provenance_args[@]}"; do
+    rsc_check_args+=("${rsc_contract_arg}")
+    case "${rsc_contract_arg}" in
+      trait_origins=*) rsc_check_args+=(--output "audit=${legacy_rsc_audit}") ;;
+      method_status=*) rsc_check_args+=(--output "method_audit=${dir_output_active}/pgls_method_audit/${og_id}_pgls.method-audit.jsonl") ;;
+      species_expression_summary=*) rsc_check_args+=(--output "species_expression_audit=${dir_output_active}/pgls_species_expression_audit/${og_id}_species_expression.audit.tsv") ;;
+    esac
+  done
+else
+  rsc_check_args=("${rsc_provenance_args[@]}" --output "${rsc_audit_output}")
+fi
+gg_artifact_prepare_stage rsc_needs_update run_expression_trait_pgls "${rsc_check_args[@]}" || exit $?
 if [[ ${rsc_needs_update} -eq 1 && ${run_expression_trait_pgls} -eq 1 ]]; then
   gg_step_start "${task}"
+  rsc_workers=1
+  species_pgls_workers=1
+  if [[ "${rsc_inference}" == "parametric-bootstrap" || ( ${pgls_run_rsc} -eq 1 && "${rsc_lineage_inference}" == "parametric-bootstrap" ) ]]; then
+    rsc_workers=$(gg_resolve_bootstrap_workers rsc_bootstrap_workers "${rsc_bootstrap_workers:-1}") || exit $?
+    if [[ "${rsc_inference}" == "parametric-bootstrap" && ",${pgls_methods}," == *,species-nwkit,* ]]; then
+      species_pgls_workers=${rsc_workers}
+    fi
+  fi
   rsc_work_dir="${og_id}.rsc"
+  expression_trait_audit_tmp="${og_id}.expression_trait_audit.zip"
   rsc_prepared_expression="${rsc_work_dir}/expression.tsv"
   rsc_prepared_traits="${rsc_work_dir}/species_traits.tsv"
   rsc_analysis_plan="${rsc_work_dir}/analysis_plan.tsv"
@@ -5762,6 +5994,9 @@ if [[ ${rsc_needs_update} -eq 1 && ${run_expression_trait_pgls} -eq 1 ]]; then
         --lineage-leave-one-out "${rsc_lineage_leave_one_out}"
         --allow-large-dense "${rsc_allow_large_dense}"
       )
+      if (( rsc_workers > 1 )); then
+        rsc_regress_args+=(--bootstrap-workers "${rsc_workers}")
+      fi
       if [[ ! "${rsc_gene_evolution_model}" =~ ^(brownian|independent)$ ]]; then
         rsc_regress_args+=(--gene-evolution-parameter "${rsc_gene_evolution_parameter}")
       fi
@@ -5836,7 +6071,7 @@ if [[ ${rsc_needs_update} -eq 1 && ${run_expression_trait_pgls} -eq 1 ]]; then
       else
         rsc_regress_args+=(--categorical-origin-diagnostics none)
       fi
-      if nwkit "${rsc_regress_args[@]}" 2>&1 | tee -a "${rsc_log_tmp}"; then
+      if gg_run_with_bootstrap_threads "${rsc_workers}" nwkit "${rsc_regress_args[@]}" 2>&1 | tee -a "${rsc_log_tmp}"; then
         rsc_analysis_result="ready"
       else
         rsc_nwkit_status=${PIPESTATUS[0]}
@@ -5928,10 +6163,20 @@ if [[ ${rsc_needs_update} -eq 1 && ${run_expression_trait_pgls} -eq 1 ]]; then
   if [[ "${rsc_preparation_status}" != "ready" || ! -s "${rsc_preflight_reconciliation}" ]]; then
     species_pgls_args+=(--empty-reason "${rsc_not_estimable_reason:-expression_trait_inputs_not_estimable}")
   fi
-  python "${gg_support_dir}/species_tree_pgls.py" "${species_pgls_args[@]}" \
+  if (( species_pgls_workers > 1 )); then
+    species_pgls_args+=(--bootstrap-workers "${species_pgls_workers}")
+  fi
+  gg_run_with_bootstrap_threads "${species_pgls_workers}" python "${gg_support_dir}/species_tree_pgls.py" "${species_pgls_args[@]}" \
     2>&1 | tee -a "${pgls_log_tmp}"
 
+  python "${gg_support_dir}/diagnostic_archive.py" pack \
+    --root "${rsc_work_dir}" --destination "${expression_trait_audit_tmp}" \
+    --member "${rsc_combined_audit##*/}" \
+    --member "${pgls_method_audit_tmp##*/}" \
+    --member "${species_expression_audit_tmp##*/}" || exit $?
+
   mv_out_bundle \
+    "${expression_trait_audit_tmp}" "${file_og_expression_trait_audit}" \
     "${rsc_combined_status}" "${file_og_rsc_status}" \
     "${rsc_combined_prefix}.regression.tsv" "${file_og_rsc_regression}" \
     "${rsc_combined_prefix}.reconciliation.tsv" "${file_og_rsc_reconciliation}" \
@@ -5944,22 +6189,20 @@ if [[ ${rsc_needs_update} -eq 1 && ${run_expression_trait_pgls} -eq 1 ]]; then
     "${rsc_combined_prefix}.random-effects.tsv" "${file_og_rsc_random_effects}" \
     "${rsc_combined_prefix}.sensitivity.tsv" "${file_og_rsc_sensitivity}" \
     "${rsc_combined_prefix}.trait-origins.tsv" "${file_og_rsc_trait_origins}" \
-    "${rsc_combined_audit}" "${file_og_rsc_audit}" \
     "${rsc_log_tmp}" "${file_og_rsc_log}" \
     "${species_nwkit_tmp}" "${file_og_species_nwkit_pgls}" \
     "${pgls_comparison_tmp}" "${file_og_pgls_comparison}" \
     "${pgls_method_status_tmp}" "${file_og_pgls_method_status}" \
-    "${pgls_method_audit_tmp}" "${file_og_pgls_method_audit}" \
     "${species_expression_summary_tmp}" "${file_og_species_expression_summary}" \
-    "${species_expression_audit_tmp}" "${file_og_species_expression_audit}" \
     "${species_response_tip_summary_tmp}" "${file_og_species_response_tip_summary}" \
     "${species_response_sampling_covariance_tmp}" "${file_og_species_response_sampling_covariance}" \
     "${species_predictor_tip_summary_tmp}" "${file_og_species_predictor_tip_summary}" \
     "${species_predictor_sampling_covariance_tmp}" "${file_og_species_predictor_sampling_covariance}" \
-    "${pgls_log_tmp}" "${file_og_expression_trait_pgls_log}"
+    "${pgls_log_tmp}" "${file_og_expression_trait_pgls_log}" || exit $?
   nwkit_version_text=$(nwkit --version 2>&1 | tail -n 1 || true)
   gg_artifact_record \
     "${rsc_provenance_args[@]}" \
+    --output "${rsc_audit_output}" \
     --diagnostic "nwkit_version=${nwkit_version_text:-unknown}"
   rm -rf -- "${rsc_work_dir}"
 else
@@ -6016,7 +6259,7 @@ if [[ ${iqtree_anc_needs_update} -eq 1 && ${run_iqtree_anc} -eq 1 ]]; then
     --seqtype "CODON${genetic_code}" \
     --prefix csubst \
     --ancestral \
-    --rate \
+    --rate -v \
     "${IQTREE_MEM_ARGS[@]}" \
     --seed 12345 \
     --redo
@@ -6031,7 +6274,7 @@ if [[ ${iqtree_anc_needs_update} -eq 1 && ${run_iqtree_anc} -eq 1 ]]; then
       iqtree -s csubst.3di/csubst.fasta -te csubst.3di/csubst.nwk \
         -m "${codon_model}" -T AUTO --threads-max "${GG_TASK_CPUS}" \
         --seqtype "CODON${genetic_code}" --prefix csubst.3di/csubst \
-        --ancestral --rate "${IQTREE_MEM_ARGS[@]}" --seed 12345 --redo
+        --ancestral --rate -v "${IQTREE_MEM_ARGS[@]}" --seed 12345 --redo
       (
         cd csubst.3di
         csubst inspect --full_cds_alignment_file csubst.fasta --rooted_tree_file csubst.nwk \
@@ -6375,21 +6618,20 @@ if [[ ${csubst_scan_needs_update} -eq 1 && ${run_csubst_scan} -eq 1 ]]; then
       echo "CSUBST scan inference records are missing. Rebuild the runtime with current CSUBST and rerun scan." >&2
       exit 1
     fi
-    mkdir -p "${csubst_scan_dir}/inputs"
-    cp "${csubst_input_base}.fasta" "${csubst_scan_dir}/inputs/alignment.fasta"
-    cp "${csubst_input_base}.nwk" "${csubst_scan_dir}/inputs/rooted_tree.nwk"
-    cp foreground.tsv "${csubst_scan_dir}/inputs/foreground.tsv"
-    # Preserve the complete run before moving tables or removing scratch files.
-    # This includes empty scans, diagnostic definitions and the disabled-calibration record.
-    python -m zipfile -c "${og_id}.csubst_scan_audit.zip" "${csubst_scan_dir}" || exit $?
-    python "${gg_support_dir}/atomic_zip_publish.py" \
-      --source "${og_id}.csubst_scan_audit.zip" \
-      --destination "${file_og_csubst_scan_audit}" \
-      --expected-prefix "${csubst_scan_dir}" \
-      --remove-source
+    # The two public tables are already kept with their own provenance.
+    python "${gg_support_dir}/diagnostic_archive.py" pack \
+      --root "${csubst_scan_dir}" \
+      --input inputs/alignment.fasta "${csubst_input_base}.fasta" \
+      --input inputs/rooted_tree.nwk "${csubst_input_base}.nwk" \
+      --input inputs/foreground.tsv foreground.tsv \
+      --external csubst_scan.tsv "${file_og_csubst_scan#"${dir_output_active}"/}" \
+      --external csubst_scan_units.tsv "${file_og_csubst_scan_units#"${dir_output_active}"/}" \
+      --destination "${og_id}.csubst_scan_audit.zip" || exit $?
     echo "CSUBST scan was successful."
-    mv_out "${csubst_scan_dir}/csubst_scan.tsv" "${file_og_csubst_scan}"
-    mv_out "${csubst_scan_dir}/csubst_scan_units.tsv" "${file_og_csubst_scan_units}"
+    mv_out_bundle \
+      "${csubst_scan_dir}/csubst_scan.tsv" "${file_og_csubst_scan}" \
+      "${csubst_scan_dir}/csubst_scan_units.tsv" "${file_og_csubst_scan_units}" \
+      "${og_id}.csubst_scan_audit.zip" "${file_og_csubst_scan_audit}" || exit $?
     shopt -s nullglob
     csubst_scan_foreground_branch_files=("${csubst_scan_dir}"/csubst_foreground_branch*.txt)
     shopt -u nullglob
@@ -6600,6 +6842,7 @@ summary_provenance_args=(
   --output "stat_tree=${file_og_stat_tree}"
   --optional-output "stat_species_branch=${file_og_stat_species_branch}"
   --optional-output "reconciliation_events=${file_og_reconciliation_events}"
+  --input "orthogroup_statistics_script=${gg_support_dir}/orthogroup_statistics.py"
   --input "species_branch_statistics_script=${gg_support_dir}/species_branch_statistics.py"
   --input "reconciliation_parser_script=${gg_support_dir}/reconciliation_database.py"
   --parameter "species_branch_statistics_contract=species_reconciliation_v1"
@@ -6631,7 +6874,16 @@ fi
 summary_legacy_policy=${artifact_legacy_policy:-adopt}
 # Legacy tables may assign an arbitrary sister at a multifurcation.
 if [[ "${summary_legacy_policy}" == "adopt" ]]; then summary_legacy_policy=rebuild; fi
-artifact_legacy_policy="${summary_legacy_policy}" gg_artifact_prepare_stage summary_needs_update run_summary "${summary_provenance_args[@]}" || exit $?
+if [[ "${gene_evolution_plot_frozen_summary:-0}" == 1 ]]; then
+  summary_legacy_policy=stop
+  summary_provenance_args+=(--frozen-family-summary)
+  if [[ -n "${gene_evolution_plot_producer_support}" ]]; then
+    summary_provenance_args+=(--producer-support-dir "${gene_evolution_plot_producer_support}")
+  fi
+  artifact_legacy_policy="${summary_legacy_policy}" gg_artifact_set_needs_update summary_needs_update "${summary_provenance_args[@]}" || exit $?
+else
+  artifact_legacy_policy="${summary_legacy_policy}" gg_artifact_prepare_stage summary_needs_update run_summary "${summary_provenance_args[@]}" || exit $?
+fi
 disable_if_no_input_file "run_summary" "${file_og_rooted_tree_analysis}"
 if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
   gg_step_start "${task}"
@@ -6836,8 +7088,10 @@ tree_plot_provenance_args=(
   --output "tree_plot_arguments=${file_og_tree_plot_args}"
   --input "tree_plot_argument_recorder=${gg_support_dir}/gene_tree_plot_config.py"
   --parameter "renderer_argument_contract=1"
+  --parameter "alignment_panel_coordinates=typed-clipkit-v1"
   --parameter "column_layout=physical-mm-v3-square-expression"
-  --parameter "localization_layout=paired-squares-v3-black-labels"
+  --parameter "tip_label_layout=compact-species-v1"
+  --parameter "localization_layout=multilabel-vector-heatmap-v5-legacy-squares"
   --parameter "domain_intron_marks=no"
   --parameter "branch_length=${treevis_branch_length}"
   --parameter "support_value_requested=${treevis_support_value}"
@@ -6881,6 +7135,11 @@ tree_plot_provenance_args=(
   --parameter "promoter_motif_axis_unit=kb"
   --parameter "species_label_parser=${species_label_parser}"
 )
+tree_plot_r_library=""
+if [[ -n "${frozen_plot_runtime}" ]]; then
+  tree_plot_r_library="${frozen_plot_runtime}/library"
+  tree_plot_provenance_args+=(--parameter "prepared_plot_runtime=${frozen_plot_runtime##*/}")
+fi
 tree_plot_input_files=(
   "${file_og_stat_branch}"
   "${file_og_stat_tree}"
@@ -6898,6 +7157,7 @@ tree_plot_input_files=(
   "${file_og_fimo}"
   "${file_og_promoter_fasta}"
 )
+gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_clipkit_log" "${file_og_clipkit_log}"
 for ((i = 2; i <= csubst_max_arity; i++)); do
   csubst_cb_varname="file_og_csubst_cb_${i}"
   if [[ -n "${!csubst_cb_varname:-}" ]]; then
@@ -7008,8 +7268,14 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
     "--panel${panel_index}=domain,${file_og_rpsblast}"
   )
   panel_index=$((panel_index + 1))
+  alignment_clipkit_log=""
+  if [[ "${panel11_trimmed_aln}" == "${file_og_clipkit}" &&
+        "${panel11_untrimmed_aln}" == "${file_og_untrimmed_aln_analysis}" &&
+        -s "${file_og_clipkit_log}" ]]; then
+    alignment_clipkit_log="${file_og_clipkit_log}"
+  fi
   tree_plot_panel_args+=(
-    "--panel${panel_index}=alignment,${panel11_trimmed_aln},${panel11_untrimmed_aln}"
+    "--panel${panel_index}=alignment,${panel11_trimmed_aln},${panel11_untrimmed_aln},${input_sequence_mode},${alignment_clipkit_log}"
   )
   panel_index=$((panel_index + 1))
   tree_plot_panel_args+=(
@@ -7056,7 +7322,7 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   python "${gg_support_dir}/gene_tree_plot_config.py" \
     --output "${file_og_tree_plot_args}" --family-root "${dir_output_active}" \
     --species-parser "${species_label_parser}" -- "${tree_plot_render_args[@]}"
-  if GG_TREE_PLOT_CHECK_GGIMAGE=1 TREEVIS_SPECIES_PARSER="${species_label_parser}" \
+  if GG_TREEVIS_LIBRARY="${tree_plot_r_library}" GG_TREE_PLOT_CHECK_GGIMAGE=1 TREEVIS_SPECIES_PARSER="${species_label_parser}" \
   Rscript "${gg_support_dir}/stat_branch2tree_plot.r" "${tree_plot_render_args[@]}"; then
 
     if [[ -e "df_fimo.tsv" ]]; then
@@ -7082,14 +7348,13 @@ fi
 
 # Copy parameter files and codes to ${file_og_parameters_dir} for record
 mkdir -p "${file_og_parameters_dir}"
-file_params=(
-  "${file_sp_trait}"
-  "${species_tree}"
-  "${species_tree_pruned}"
-)
+file_params=("${file_sp_trait}")
+if [[ -z "${frozen_plot_runtime:-}" ]]; then
+  file_params+=("${species_tree}" "${species_tree_pruned}")
+fi
 for file_from in "${file_params[@]}"; do
   file_to="${file_og_parameters_dir}/$(basename "${file_from}")"
-  if [[ ! -e "${file_from}" ]]; then
+  if [[ ! -e "${file_from}" || "${file_from}" -ef "${file_to}" ]]; then
     continue
   fi
   lock_file="${file_to}.lock"

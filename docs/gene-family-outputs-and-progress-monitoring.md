@@ -34,6 +34,18 @@ lockfiles cannot abort a selected family's restoration. Archived records retain
 their explicit family identity; corruption or unreadability of a selected
 artifact remains an error rather than being silently skipped.
 
+## Resuming a large gene-tree search
+
+For an initial gene-tree search above `iqtree_fast_mode_gt`, a normal run
+keeps IQ-TREE's native checkpoint in `tmp/0_<family>/iqtree` under the active
+gene-family output directory. Submit the same family through the usual entry
+point after an interruption. GeneGalleon checks the prepared alignment,
+IQ-TREE executable and search arguments before reusing the checkpoint. This
+works across task indices and local scratch directories when the search inputs
+and arguments match. The workflow removes the checkpoint after publishing the
+ML tree and its provenance. Existing family temporary-file retention limits
+also apply to interrupted searches.
+
 ## Main per-family outputs
 
 If the input file is `workspace/input/query_gene/2_WOX`, the main outputs are
@@ -43,6 +55,15 @@ typically written under `workspace/output/query2family/` as:
 - `query_aa_fasta/2_WOX_query.aa.fa.gz`
 - `cds_fasta/2_WOX_cds.fa.gz`
 - `mafft/`, `clipkit/`, and/or `trimal/` alignment products depending on the enabled cleaning steps
+- `mafft_backbone/` contains the per-candidate representative decisions and
+  the one-based final-to-backbone amino-acid column map when
+  `mafft_strategy=query_backbone` is enabled. An empty backbone column marks
+  an insertion from the added sequences. In codon mode one mapped column
+  corresponds to three alignment bases.
+- With the protein backbone strategy, `clipkit_log/<family>_clipkit_empty_rows.tsv`
+  lists sequences whose trimmed alignment contains only gaps or missing data.
+  Those rows remain in the original MAFFT alignment and are excluded from the
+  trimmed alignment used for tree inference.
 - `iqtree_tree/2_WOX_iqtree.nwk`
 - `rooted_tree/2_WOX_root.nwk`
 - `dated_tree/2_WOX_dated.nwk` and `dated_tree_log/2_WOX_dated.log.txt` when `run_tree_dating=1`
@@ -63,6 +84,42 @@ FASTA are written below `orthogroup_extraction_nwk/`,
 then used as the GeneRax inputs in the same run when `run_generax=1`. A missing
 required extraction input is an error rather than a silently skipped
 refinement.
+
+### Optional Swiss-Prot/InterPro family screening
+
+For `query2family` with DIAMOND against supplied species protein FASTAs, set
+`query_family_filter=swissprot_interpro` to screen candidates before alignment.
+The default `off` uses the usual coverage and hit cap. Set
+`query_blast_coverage=0` to admit every discovery hit with valid coverage.
+`query_blast_diamond_sensitivity=ultra-sensitive` selects DIAMOND's more
+sensitive search mode independently of the coverage and E-value settings.
+In the enabled screening mode, use container-visible absolute input paths.
+
+| Setting | Input |
+| --- | --- |
+| `query_family_interpro_targets` | TSV with `query` and `interpro_family_id` columns, one `Family` ID or explicit `unmapped` value per query. Optional `broader_interpro_family_ids` lists semicolon-separated broader `Family` IDs missing from the explicit hierarchy. |
+| `query_family_interpro_entries` | InterPro `entry.list` |
+| `query_family_interpro_tree` | InterPro `ParentChildTreeFile.txt` from the same release |
+| `query_family_swissprot_prefix` | Optional prefix of a prepared Swiss-Prot MMseqs2 database (`.mmseqs`) with its matching metadata (`.meta.tsv.gz`). |
+
+The screen uses the existing Swiss-Prot MMseqs2 database and accession-to-InterPro
+metadata. InterPro descendants of the target family are compatible.
+Broader ancestors, domains and other entry types do not count as competing
+families. It uses up to 200 prefilter hits, an E-value limit of `1e-5`, at
+least 50% overlap with one discovery alignment segment on the candidate, and a
+near-best window of 90% of the best comparable bit score. Competing hits on a
+separate part of a protein do not decide the target-region assignment.
+
+Candidates supported only as another family are excluded. The hit cap first
+admits candidates supported as the target family, then candidates with
+insufficient or conflicting evidence. Each tier uses the original discovery
+rank. An explicitly unmapped query skips the secondary search and uses
+discovery rank up to the cap; every candidate is marked `unmapped_query`.
+The file
+`query_family_filter/<query>_query_family_filter.tsv` records the decision,
+matching accessions, IDs, coordinates and whether each candidate entered the
+analysis. Retention in this file is a candidate selection result. Use the
+rooted gene tree to assess orthology.
 
 When `run_expression_trait_pgls=1`, the same family receives the methods named
 by `pgls_methods` plus common comparison and audit files. RSC members are:
@@ -142,6 +199,23 @@ written under `workspace/output/orthogroup/`.
 
 ### Database audit scope and scale
 
+Set `orthogroup_summary_selection` in `gg_gene_summary` to an explicit file
+with one completed orthogroup ID per line. Use the orthogroup database and HGT
+stages with the other summary stages disabled. The list must be a subset of
+the selected catalog. The database builder checks that each listed family has
+current statistics and tree-plot provenance and verifies its terminal tables
+and PDF. GeneGalleon writes the database and HGT results under
+`workspace/output/gene_summary/scoped_orthogroups/<selection-sha256>/`.
+Leave the setting empty for the ordinary summary.
+
+A scoped summary can verify historical producer implementations retained under
+`workspace/output/.gg_producer_inputs/`. Store the original
+bytes in regular files named by their recorded lowercase SHA-256. This only
+resolves recorded inputs under `/script/support/` or
+`/script/runtime_dependencies/`. The audit verifies the original size and
+digest, retains the original provenance manifest, and records the archive in the
+database's own inputs. The scientific input and output checks still apply.
+
 When the selected orthogroup count table is present, `gg_gene_summary` binds it
 as a database input and uses those exact, unique family IDs for both the audit
 and database import. Both statistics tables must cover every selected family.
@@ -184,6 +258,41 @@ sources and changes during a read snapshot remain errors.
 
 ## ZIP-backed storage
 
+The workflow API's `verify --archive-verification tracked` accepts a member
+digest recorded by the archive publisher when the resolved ZIP has the same
+device, inode, size, modification time and change time. It still checks the
+logical member, producing attempt and live overrides, and revalidates the
+source identities before returning. Legacy ZIP indexes and a changed physical
+ZIP take the full content-read path. `--archive-verification sha256` requests
+full content reads and remains the standalone default.
+
+A scoped orthogroup summary uses tracked archive verification. It reuses only
+publisher-verified member digests for the same physical ZIP, retains its archive
+snapshot and terminal artifact checks, and fully reads raw or untracked data.
+Set `orthogroup_summary_archive_verification=sha256` to re-read all ZIP members
+in the summary audit.
+
+An external job controller can reserve exact, publisher-verified members with
+`reserve-archive-versions --consumer ID --versions-jsonl FILE --max-bytes N`.
+Each JSONL record contains `logical_path`, `generation` and `sha256` from the
+published member. The command returns the digest of the selection. The
+controller records this digest with its job and supplies it with the same
+consumer ID to `read-archive-version` and `release-archive-versions`. Release
+requires the controller to establish that every consuming task has terminated.
+
+For frozen plot retries the managed launcher can reserve only the archived
+dependencies declared in each retained summary provenance manifest. The action
+identity owns those references until the consuming jobs end. Family validation
+rechecks the exact source identities if another publication advances the
+archive index. The full-project audit retains its global snapshot fence.
+
+Registration stores references in the archive metadata and counts each active
+version once against the limit on logical bytes. Compaction rebinds a reference
+when it has moved the same member version. When compaction retires an archive
+containing an older referenced member, it copies just that member into retained
+storage. The last release removes unreferenced retained ZIPs. Destructive store
+conversions and purges require active references to be released first.
+
 `workflow/gg_common_params.sh` defaults
 `GG_COMMON_GENE_FAMILY_OUTPUT_STORAGE` to `zip`. The alternative value
 `files` preserves the historical one-file-per-artifact layout for newly
@@ -217,6 +326,13 @@ It requires orthogroup mode and debug mode off. A missing or stale summary is
 an error; regenerate that summary through the normal workflow before plotting.
 The plot stage still honors `artifact_stale_policy`, so a deliberate `rebuild`
 can replace a stale PDF without rerunning the earlier scientific analyses.
+For retained statistics generated by an older workflow, set
+`gene_evolution_plot_frozen_summary=1` with plot-only mode. It checks the
+original statistics manifest and its inputs and outputs, including exact
+historical producer files when they are needed, and retains that manifest.
+Set `gene_evolution_plot_producer_support` to the producer's absolute support
+directory on the host. The entrypoint mounts the historical workflow read-only,
+and the recorded hashes verify its inputs.
 
 Storage conversion and controlled failed-run cleanup may archive an incomplete
 family without marking it complete. Before a rerun starts, GeneGalleon
@@ -760,6 +876,14 @@ command when logical deletion is intended.
 
 ## How to read `tree_plot`
 
+Tip labels condense repeated species prefixes and remove a redundant 1KP
+species suffix while retaining the scaffold and sample identifiers.
+`stat_branch2tree_plot.r --tip_label_table=PATH` can also display explicit
+labels for reference accessions. Supply a tab-separated table with the header
+`tip_id	display_label` and one row per tip to override. Use the exact
+analysis ID in `tip_id`. The tree, panel joins, and result tables continue
+to use that ID. When display labels collide, the original IDs are printed.
+
 Column widths are physical minima in millimetres. Each column reserves its data
 panel plus axes, legends, and margins; the PDF width is their sum. At the
 default figure height, adding or omitting a column does not resize the
@@ -817,6 +941,11 @@ Practical interpretation:
   expansions or expression shifts,
 - structural panels summarize domains, introns, signal peptides, and membrane
   predictions on the same row order as the tree tips,
+- the alignment panel uses amino-acid columns in protein mode and nucleotide
+  columns in CDS mode. Domain hits are projected through the retained columns
+  in the ClipKIT log. If an exact column map is unavailable for a changed
+  alignment, for example after `cdskit hammer` removes additional CDS columns,
+  the affected rows show alignment coverage without domain colors,
 - if an upstream analysis was disabled, or the corresponding inputs were not
   available, the associated panel may be blank or minimally populated.
 
@@ -928,7 +1057,13 @@ without rerunning candidate scoring with
 then atomically replaces each individual file. The three replacements are not
 a single filesystem transaction; retain a backup when migrating valuable outputs.
 
-The default `localization` panel combines two adjacent square bars per tip:
+The `localization` panel shows current CDSKIT multilabel scores as a heatmap,
+with one column per compartment and a common 0–1 color scale. Each score is
+shown independently, and missing values are gray. The heatmap uses one raster
+cell per tip and compartment while keeping text and tree branches in vector
+form.
+
+For legacy CDSKIT output, the panel combines two adjacent square bars per tip:
 targeting probabilities on the left and independent peroxisome probability on
 the right. The gap is 40% of one square's width. Both use a 0-1 scale; the
 peroxisome probability is never added to the targeting stack. Colors and a
@@ -991,8 +1126,8 @@ synteny TSV's `evalue_cutoff` column, including the effective value when
 `query_blast_evalue=auto`. Older tables without this metadata display
 `E-value cutoff: unavailable`; regenerate the synteny input to record it.
 
-The **Syntenic similarity** triangle appears to the right of the ortholog panel
-by default (`treevis_synteny_similarity=1`). Its fixed width is 15 mm
+Enable the **Syntenic similarity** triangle with `treevis_synteny_similarity=1`.
+Its fixed width is 15 mm
 (`treevis_synteny_similarity_width_mm`), added to the PDF width so existing
 columns are not squeezed. It uses viridis on a fixed 0–1 scale without cell
 numbers. Each cell compares a pair of tips; its vertical position is their
@@ -1032,12 +1167,12 @@ Missing, nonnumeric, or out-of-range q-values in hit rows are errors, not
 evidence of no hits. Motif and synteny-group IDs are retained as exact strings,
 including numeric-looking IDs with leading zeroes.
 
-Both columns are enabled by default (`treevis_sequence_similarity=1` and
-`treevis_cis_similarity=1`). Each adds 15 mm to the PDF, controlled by
-`treevis_sequence_similarity_width_mm` and `treevis_cis_similarity_width_mm`.
-Like syntenic similarity, they use viridis from 0 to 1 and no cell numbers.
-The default order after ortholog is synteny, promoter cis similarity, then
-amino-acid sequence identity. Set the respective flag to zero to omit a column.
+Enable the sequence identity triangle with `treevis_sequence_similarity=1`.
+Promoter cis similarity is enabled by default (`treevis_cis_similarity=1`).
+Each adds 15 mm to the PDF, controlled by `treevis_sequence_similarity_width_mm`
+and `treevis_cis_similarity_width_mm`. Like syntenic similarity, they use
+viridis from 0 to 1 and no cell numbers. When enabled and available, the order
+after ortholog is synteny, promoter cis similarity, then amino-acid sequence identity.
 An 8 mm label column appears immediately before the first available triangle,
 showing each tip as `...` plus the literal last three characters of its gene ID.
 It appears only once, even when several triangles are shown, and follows the
@@ -1120,6 +1255,17 @@ under `workspace/output/query2family/`. It also appends cdskit-derived alignment
 statistics when `alignment_stats_original` or `alignment_stats_cleaned` outputs are present.
 See [alignment statistics](alignment-statistics.md) for the cdskit migration,
 updated output names, and DNA/protein semantics.
+
+`gg gene summary` also writes
+`workspace/output/gene_summary/query2family/query2family_search_settings.tsv`
+with one row per query, in the same array order. It records the search method,
+DIAMOND sensitivity, requested and effective E-value, maximum query length
+used for automatic E-values, cutoff table, minimum joint query coverage and
+hit cap. The settings come from the saved search and FASTA-generation
+provenance. For older searches, the effective value is reconstructed only
+when the recorded fixed value or the matching original query FASTA is
+available. Unavailable settings are `NA`; `evalue_source` identifies how the
+effective value was obtained. The report reads both raw and archived results.
 
 For large query2family runs, inspect late-stage completion markers such as
 `tree_plot`, `stat_branch`, or `stat_tree`.

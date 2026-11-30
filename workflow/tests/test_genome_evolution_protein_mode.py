@@ -451,10 +451,10 @@ from functools import cmp_to_key
 from pathlib import Path
 import sys
 
-if len(sys.argv) > 1 and (sys.argv[1] in ("convert", "validate") or (sys.argv[1] == "label" and "s" in sys.argv)):
+if len(sys.argv) > 1 and (sys.argv[1] in ("convert", "validate", "mcmctree-run") or (sys.argv[1] == "label" and "s" in sys.argv)):
     from nwkit.cli import main
-    main(sys.argv[1:])
-    sys.exit(0)
+    status = main(sys.argv[1:])
+    sys.exit(status if sys.argv[1] == "mcmctree-run" else 0)
 
 capture_dir = {str(capture_dir)!r}
 
@@ -615,9 +615,19 @@ if __name__ == "__main__":
 
     _write_executable(
         bin_dir / "Rscript",
-        """#!/usr/bin/env bash
-set -euo pipefail
-exit 0
+        """#!/usr/bin/env python3
+from pathlib import Path
+import sys
+
+if len(sys.argv) > 1 and Path(sys.argv[1]).name == "mcmctree_diagnostics.R":
+    jobs, count, destination, *chains = sys.argv[2:]
+    assert jobs == "--jobs" and count == "1" and len(chains) == 4
+    for chain in chains:
+        rows = Path(chain).read_text().splitlines()
+        assert rows[0].split() == ["Gen", "t_n4", "t_n5"]
+        assert [int(row.split()[0]) for row in rows[1:]] == list(range(1, 11))
+    Path(destination).write_text("parameter\\trhat\\tess_bulk\\tess_tail\\n"
+                                 "t_n4\\t1.1\\t10\\t10\\nt_n5\\t1.1\\t10\\t10\\n")
 """,
     )
 
@@ -627,8 +637,8 @@ exit 0
 set -euo pipefail
 outfile=$(sed -n 's/^[[:space:]]*outfile[[:space:]]*=[[:space:]]*//p' "$1" | head -n 1)
 if [[ ! -s mcmc.txt ]]; then
-  printf 'Gen\\ttime\\n' > mcmc.txt
-  for i in {1..10}; do printf '%s\\t0.1\\n' "$i" >> mcmc.txt; done
+  printf 'Gen\\tt_n4\\tt_n5\\n' > mcmc.txt
+  for i in {1..10}; do printf '%s\\t0.1%s\\t0.2%s\\n' "$i" "$i" "$i" >> mcmc.txt; done
 fi
 cat > "${outfile:-mcmctree.out}" <<'EOF'
 MCMCtree test output
@@ -1437,7 +1447,7 @@ def test_busco_copy_policy_changes_rebuild_extraction_and_refresh_persistent_aud
     assert first.returncode == 0, first.stdout + first.stderr
     tree = workspace / "output/species_tree"
     fasta = tree / "single_copy_cds_fasta"
-    report = tree / "busco_summary_table/busco_copy_selection.tsv"
+    report = tree / "busco_summary_table/busco_copy_selection.tsv.gz"
     summary = tree / "busco_summary_table/busco_summary.tsv"
 
     def marker_text(marker):
@@ -1450,7 +1460,7 @@ def test_busco_copy_policy_changes_rebuild_extraction_and_refresh_persistent_aud
         return gzip.decompress(path.read_bytes()).decode() if path.exists() else None
 
     assert marker_text("b1") is not None and marker_text("b2") is None
-    assert len(report.read_text().splitlines()) == 1
+    assert not report.exists()
     shared = summary.read_bytes()
 
     best = {**config, "species_tree_busco_duplicate_policy": "best_score"}
@@ -1467,6 +1477,21 @@ def test_busco_copy_policy_changes_rebuild_extraction_and_refresh_persistent_aud
     assert reused.returncode == 0, reused.stdout + reused.stderr
     assert report.stat().st_mtime_ns == report_mtime
 
+    if storage == "files":
+        receipt_path = workspace / "output/artifact_provenance/genome_evolution/species_tree.extract_fasta.json"
+        receipt = json.loads(receipt_path.read_text())
+        legacy_report = report.with_suffix("")
+        legacy_bytes = gzip.decompress(report.read_bytes())
+        legacy_report.write_bytes(legacy_bytes)
+        report.unlink()
+        audit_entry = next(row for row in receipt["outputs"] if row["label"] == "copy_selection")
+        audit_entry.update(path=audit_entry["path"].removesuffix(".gz"), size_bytes=len(legacy_bytes),
+                           sha256=hashlib.sha256(legacy_bytes).hexdigest())
+        receipt_path.write_text(json.dumps(receipt))
+        reused = _run_core(tmp_path, {**best, "artifact_stale_policy": "stop"})
+        assert reused.returncode == 0, reused.stdout + reused.stderr
+        assert legacy_report.read_bytes() == legacy_bytes and not report.exists()
+
     table = full / "Oryza_sativa.busco.full.tsv"
     table.write_text(table.read_text().replace("_d2\t100", "_d2\t120"))
     rescored = _run_core(tmp_path, best)
@@ -1479,7 +1504,7 @@ def test_busco_copy_policy_changes_rebuild_extraction_and_refresh_persistent_aud
     restored = _run_core(tmp_path, config)
     assert restored.returncode == 0, restored.stdout + restored.stderr
     assert marker_text("b2") is None
-    assert len(report.read_text().splitlines()) == 1
+    assert not report.exists()
 
 
 @pytest.mark.skipif(SYSTEM_BASH_MAJOR < 4, reason="requires bash 4+")
@@ -1495,7 +1520,7 @@ def test_busco_copy_species_labels_use_input_species_even_for_shared_external_id
             text = gzip.decompress(archive.read(f"single_copy_cds_fasta/{marker}.pep.fa.gz")).decode()
             assert {line for line in text.splitlines() if line.startswith(">")} == {
                 ">Arabidopsis_thaliana", ">Oryza_sativa"}
-    audit = pandas.read_csv(tree / "busco_summary_table/busco_copy_selection.tsv", sep="\t")
+    audit = pandas.read_csv(tree / "busco_summary_table/busco_copy_selection.tsv.gz", sep="\t")
     assert set(audit.loc[audit["selected"] == 1, "gene_id"]) == {"external_d1"}
 
 
@@ -1513,7 +1538,7 @@ def test_busco_copy_failed_regeneration_preserves_previous_fastas_audit_and_rece
     tree = workspace / "output/species_tree"
     fasta = tree / "single_copy_cds_fasta"
     paths = [fasta.with_suffix(".zip")] if storage == "zip" else list(fasta.iterdir())
-    paths += [tree / "busco_summary_table/busco_copy_selection.tsv",
+    paths += [tree / "busco_summary_table/busco_copy_selection.tsv.gz",
               workspace / "output/artifact_provenance/genome_evolution/species_tree.extract_fasta.json"]
     saved = {path: path.read_bytes() for path in paths}
     table = full / "Oryza_sativa.busco.full.tsv"
@@ -1615,8 +1640,8 @@ def test_species_tree_best_score_selection_is_provenance_bound(tmp_path):
     completed = _run_core(tmp_path, {"run_orthofinder": "0", "run_extract_species_tree_fasta": "1",
                                      "species_tree_busco_copy_policy": "best-score"})
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    audit = output / "species_tree/busco_representative_selection.tsv"
-    assert "Arabidopsis_thaliana_high\t20.0\t8\tDuplicated\t1" in audit.read_text()
+    audit = output / "species_tree/busco_representative_selection.tsv.gz"
+    assert b"Arabidopsis_thaliana_high\t20.0\t8\tDuplicated\t1" in gzip.decompress(audit.read_bytes())
     receipt = json.loads((output / "artifact_provenance/genome_evolution/species_tree.extract_fasta.json").read_text())
     assert receipt["parameters"]["copy_policy"] == "best-score"
     assert any(row["label"] == "busco_full_tables" for row in receipt["inputs"])
@@ -1956,7 +1981,11 @@ def test_genome_evolution_rebuilds_only_invalid_cached_mcmctree_stage(tmp_path: 
         ">Arabidopsis_thaliana_gene1\nATGAAA\n", encoding="utf-8"
     )
     inputs = {
-        "iq2mc.mcmctree.ctl": "outfile = iq2mc.mcmctree.out\nRootAge = <1\nBDparas = 1 1 0.5\nnsample = 10\nsampfreq = 1\n",
+        "iq2mc.mcmctree.ctl": (
+            "outfile = iq2mc.mcmctree.out\nRootAge = <1\nBDparas = 1 1 0.5\n"
+            "seqfile = iq2mc.dummy.phy\ntreefile = iq2mc.rooted.nwk\n"
+            "usedata = 2 iq2mc.mcmctree.hessian\nburnin = 0\nnsample = 10\nsampfreq = 1\n"
+        ),
         "iq2mc.mcmctree.hessian": "verified hessian\n",
         "iq2mc.rooted.nwk": "((a,b)'B(0.1,0.2,0.025,0.025)',c);\n",
         "iq2mc.dummy.phy": "3 4\na ACGT\nb ACGT\nc ACGT\n",
@@ -1977,14 +2006,15 @@ def test_genome_evolution_rebuilds_only_invalid_cached_mcmctree_stage(tmp_path: 
             "input_sequence_mode": "cds",
             "run_orthofinder": "0",
             "species_tree_output_storage": "files",
+            "mcmc_max_generations": "10",
         },
     )
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "Regenerating only the invalid MCMCtree stage" in completed.stdout
     # Ordinary scratch cleanup must not remove retained samples or controls.
-    assert len(list((mcmctree_dir / "runs").glob("*/chain-*/attempt-*/mcmc.txt"))) == 4
-    assert len(list((mcmctree_dir / "runs").glob("*/chain-*/attempt-*/run.ctl"))) == 4
+    assert len(list((mcmctree_dir / "runs").glob("*/round-001/chain-*/attempt-*/mcmc.txt"))) == 4
+    assert len(list((mcmctree_dir / "runs").glob("*/round-001/chain-*/attempt-*/run.ctl"))) == 4
     assert (mcmctree_dir / "convergence.json").is_file()
     assert "WARNING" in completed.stderr
     assert "(a:0.1,(b:0.2,c:0.3):0.4);" in (
@@ -2001,7 +2031,8 @@ def test_genome_evolution_rebuilds_only_invalid_cached_mcmctree_stage(tmp_path: 
     ctl = iq2mc_dir / "iq2mc.mcmctree.ctl"
     ctl.write_text(ctl.read_text().replace("nsample = 10", "nsample = 20"))
     failed = _run_core(tmp_path, {"artifact_stale_policy": "rebuild", "input_sequence_mode": "cds",
-                                  "run_orthofinder": "0", "species_tree_output_storage": "files"})
+                                  "run_orthofinder": "0", "species_tree_output_storage": "files",
+                                  "mcmc_max_generations": "20"})
     assert failed.returncode != 0
     assert "Error: IQ2MC step 3 failed." in failed.stdout
     assert all((mcmctree_dir / name).read_bytes() == content for name, content in published.items())
@@ -2535,6 +2566,12 @@ def test_omark_failure_retains_query_scratch(tmp_path, failed_tool):
     query = Path((tmp_path / "capture/omamer_queries.txt").read_text().strip())
     assert query.read_text().startswith(">Arabidopsis_thaliana_gene1\n")
     assert not (tmp_path / "workspace/output/artifact_provenance/genome_evolution/omark.species.json").exists()
+    output = tmp_path / "workspace/output/genome_evolution"
+    assert not (output / ".omark-inputs.json").exists()
+    retry = _run_core(tmp_path, {"run_species_omark": "1", "run_orthofinder": "0", "GG_OMARK_DB_URL": db.as_uri()})
+    assert retry.returncode == 0, retry.stdout + retry.stderr
+    assert (output / "omark/Arabidopsis_thaliana/Arabidopsis_thaliana.sum").stat().st_size > 0
+
 
 
 @pytest.mark.parametrize("link_target", ["directory", "file"])

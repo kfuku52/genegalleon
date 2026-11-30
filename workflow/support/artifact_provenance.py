@@ -30,20 +30,22 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Iterable
 
-from metadata_store import archived_bytes, archived_exists, archived_info
-from metadata_store import read_snapshot as metadata_read_snapshot
-from metadata_store import writer as metadata_writer
-from shared_namespace_lock import NamespaceLockError, namespace_lock
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from artifact_audit_runtime import AuditCapacityError, AuditDigests, AuditProgress, source_identity
+from artifact_audit_runtime import (
+    AuditCapacityError,
+    AuditDigests,
+    AuditProgress,
+    _validation_results,
+    source_identity,
+)
 from artifact_audit_runtime import signature as physical_audit_signature
 from content_digest_cache import cache as digest_cache
 from content_digest_cache import cached_sha256_file
 from content_digest_cache import configure as configure_digest_cache
+from directory_storage_policy import is_transcriptome_quant_species
 from gene_family_output_store import (
     ArchiveStoreError,
     GeneFamilyOutputStore,
@@ -51,14 +53,19 @@ from gene_family_output_store import (
     query_id_from_name,
     query_id_matchers,
     read_only_observation,
+    read_orthogroup_selection,
     record_family_output_inventory,
 )
+from metadata_store import archived_bytes, archived_exists, archived_info
+from metadata_store import read_snapshot as metadata_read_snapshot
+from metadata_store import writer as metadata_writer
 from orthofinder_output_store import logical_directory_exists as managed_directory_exists
 from orthofinder_output_store import logical_directory_records as orthofinder_directory_records
 from orthofinder_output_store import logical_file_location as managed_file_location
 from orthofinder_output_store import logical_records as orthofinder_logical_records
 from orthofinder_output_store import open_binary as open_managed_binary
 from safe_zip_extract import extract_expected_prefix, validated_members
+from shared_namespace_lock import NamespaceLockError, namespace_lock
 from workflow_observation import observe_path, observing_files, strict_json_loads
 
 SCHEMA_VERSION = 1
@@ -124,17 +131,19 @@ def _runtime_path(path: Path) -> Path:
 
 
 @contextlib.contextmanager
-def digest_observation(*, workers=1, progress=None, spill_guards=False):
-    """Share content reads within one query, then rehash every unique source.
+def digest_observation(*, workers=1, progress=None, spill_guards=False, trust_published_zip=None):
+    """Share verification work and finish all content and source guards.
 
-    Never reuse persistent digests as read-only verification evidence. Nested
-    preflights share the outer query's final content fence, not an older result.
+    A tracked audit may trust only the digest published for the same ZIP inode
+    and timestamps. All other content is rehashed. An explicit strict audit
+    must retain its own digest scope inside a tracked audit.
     """
     existing = _DIGEST_OBSERVATION.get()
-    if existing is not None:
+    if existing is not None and (not existing.trust_published_zip or trust_published_zip is not False):
         yield existing
         return
-    memo = AuditDigests(spill_guards=spill_guards, spill_digests=spill_guards)
+    memo = AuditDigests(spill_guards=spill_guards, spill_digests=spill_guards,
+                        trust_published_zip=trust_published_zip is True)
     previous = digest_cache()
     configure_digest_cache(None)
     token = _DIGEST_OBSERVATION.set(memo)
@@ -218,7 +227,8 @@ def declared_path_exists(path):
     observe_path(path)
     if os.path.lexists(path) or observation_artifact(path) is not None:
         return True
-    return (_metadata_visible(path)
+    return (transcriptome_quant_archive_exists(path)
+            or _metadata_visible(path)
             or managed_directory_exists(path, observe=observe_path)
             or managed_file_location(path, observe=observe_path) is not None)
 
@@ -334,11 +344,22 @@ def sha256_stream(handle: BinaryIO) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def transcriptome_quant_archive_exists(path: Path) -> bool:
+    if not is_transcriptome_quant_species(path):
+        return False
+    archive = path.with_name(path.name + ".zip")
+    observe_path(archive)
+    return os.path.lexists(archive)
+
+
 def sha256_path(path: Path) -> tuple[str, int, str]:
     path = _runtime_path(path)
     observe_path(path)
     if path.is_symlink():
         raise ProvenanceError(f"Symlinked provenance inputs and outputs are unsupported: {path}")
+    if transcriptome_quant_archive_exists(path):
+        digest, size, _count = raw_or_zip_directory_digest(path)
+        return digest, size, "directory"
     if not path.exists() and archived_exists(path, observe=observe_path):
         with open_declared_binary(path) as handle:
             digest, size = sha256_stream(handle)
@@ -533,7 +554,8 @@ def describe_optional_paths(
     return entries
 
 
-def gene_family_store_digest(root: Path, *, workers: int | None = None) -> tuple[str, int, int]:
+def gene_family_store_digest(root: Path, *, workers: int | None = None,
+                             orthogroups: frozenset[str] | None = None) -> tuple[str, int, int]:
     """Hash every logical member in canonical order with bounded I/O workers.
 
     Workflow calls use at most their allocated CPUs (capped at four). Small
@@ -542,7 +564,7 @@ def gene_family_store_digest(root: Path, *, workers: int | None = None) -> tuple
     requested = int(os.environ.get("GG_TASK_CPUS", "1")) if workers is None else workers
     if type(requested) is not int or requested < 1:
         raise ValueError("store digest workers must be a positive integer")
-    return _gene_family_collection_digest(root, workers=min(4, requested))
+    return _gene_family_collection_digest(root, workers=min(4, requested), orthogroups=orthogroups)
 
 
 def _store_artifact_digest(store, artifact):
@@ -575,26 +597,46 @@ def _store_member_digest(store, subdir, name):
     return artifact.logical_path, digest, size
 
 
-def _gene_family_collection_digest(root, subdir=None, *, workers=1):
+def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=None):
     store = GeneFamilyOutputStore(root)
     digest = hashlib.sha256()
     total_size = 0
     member_count = 0
     pool = (concurrent.futures.ThreadPoolExecutor(max_workers=workers)
             if workers > 1 else contextlib.nullcontext(None))
+    selection_key = (hashlib.sha256("\n".join(sorted(orthogroups)).encode()).hexdigest()
+                     if orthogroups is not None else None)
+
+    def collection_subdirs():
+        if subdir is not None:
+            return (subdir,)
+        return tuple(s for s in store.logical_subdirs() if s != MANIFEST_SUBDIR)
+
+    def names_in(selected):
+        if orthogroups is None:
+            return tuple(store.file_names(selected))
+        return tuple(store.orthogroup_file_names(selected, orthogroups))
+
     # Join every worker before the store closes its snapshot ZIP readers,
     # including exceptions while the coordinator combines member digests.
     with store.read_snapshot(), pool as executor:
-        subdirs = [subdir] if subdir is not None else [s for s in store.logical_subdirs() if s != MANIFEST_SUBDIR]
+        subdirs = collection_subdirs()
         memo = _DIGEST_OBSERVATION.get()
         if memo is not None:
-            memo.guard((str(store.root), "collection_subdirs", subdir), tuple(subdirs),
-                       scoped_digest_reader(lambda: tuple([subdir] if subdir is not None else [s for s in store.logical_subdirs() if s != MANIFEST_SUBDIR])))
+            if orthogroups is None:
+                memo.guard((str(store.root), "collection_subdirs", subdir), subdirs,
+                           scoped_digest_reader(collection_subdirs))
+            else:
+                # Each known subdirectory has its own member guard, including
+                # empty ones. Detect selected files in newly created directories.
+                memo.guard((str(store.root), "selection_new_subdirs", selection_key), (),
+                           scoped_digest_reader(lambda: tuple(
+                               s for s in collection_subdirs() if s not in subdirs and names_in(s))))
         for selected in subdirs:
-            names = store.file_names(selected)
+            names = names_in(selected)
             if memo is not None:
-                memo.guard((str(store.root), "collection_inventory", selected), tuple(names),
-                           scoped_digest_reader(lambda selected=selected: tuple(store.file_names(selected))))
+                memo.guard((str(store.root), "collection_inventory", selected, selection_key), names,
+                           scoped_digest_reader(lambda selected=selected: names_in(selected)))
             context = contextvars.copy_context()
             def read_member(name, selected=selected, context=context):
                 return context.copy().run(_store_member_digest, store, selected, name)
@@ -694,15 +736,30 @@ def parse_gene_family_artifact_pairs(
     return parsed
 
 
+def describe_orthogroup_selection(path: Path, logical_root: Path, workspace_root: Path) -> dict[str, object]:
+    entry, = describe_paths([("orthogroup_selection", str(path))], logical_root, workspace_root)
+    return entry
+
+
 def describe_gene_family_stores(
-    pairs: list[tuple[str, str]], logical_root: Path, workspace_root: Path
+    pairs: list[tuple[str, str]], logical_root: Path, workspace_root: Path,
+    *, orthogroup_selection: Path | None = None,
 ) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for label, raw_path in pairs:
         path = Path(raw_path)
         if not path.is_dir() or path.is_symlink():
             raise FileNotFoundError(path)
-        digest, size, member_count = gene_family_store_digest(path)
+        scope = {}
+        if orthogroup_selection is None:
+            digest, size, member_count = gene_family_store_digest(path)
+        else:
+            selection_entry = describe_orthogroup_selection(orthogroup_selection, logical_root, workspace_root)
+            orthogroups = read_orthogroup_selection(orthogroup_selection)
+            digest, size, member_count = gene_family_store_digest(path, orthogroups=orthogroups)
+            if describe_orthogroup_selection(orthogroup_selection, logical_root, workspace_root) != selection_entry:
+                raise ProvenanceError("Orthogroup selection changed while hashing the store")
+            scope["orthogroup_selection"] = selection_entry
         entries.append(
             {
                 "label": label,
@@ -711,6 +768,7 @@ def describe_gene_family_stores(
                 "sha256": digest,
                 "size_bytes": size,
                 "member_count": member_count,
+                **scope,
             }
         )
     return entries
@@ -758,6 +816,30 @@ def describe_gene_family_artifacts(
     return entries
 
 
+def zip_directory_digest(
+    archive_path: Path, prefix: str, *, by_parts: bool = False,
+) -> tuple[str, int, int]:
+    digest = hashlib.sha256()
+    total_size = 0
+    with zipfile.ZipFile(archive_path) as archive:
+        infos, _directories = validated_members(archive, archive_path, prefix)
+        members = [(PurePosixPath(info.filename).relative_to(prefix), info) for info in infos]
+        if by_parts:
+            members.sort(key=lambda item: item[0].parts)
+        else:
+            members.sort(key=lambda item: item[0].as_posix())
+        for relative, info in members:
+            relative_bytes = relative.as_posix().encode("utf-8")
+            with archive.open(info) as handle:
+                member_digest, member_size = sha256_stream(handle)
+            digest.update(len(relative_bytes).to_bytes(8, "big"))
+            digest.update(relative_bytes)
+            digest.update(bytes.fromhex(member_digest))
+            digest.update(member_size.to_bytes(8, "big"))
+            total_size += member_size
+    return digest.hexdigest(), total_size, len(members)
+
+
 def raw_or_zip_directory_digest(path: Path) -> tuple[str, int, int]:
     archive_path = path.with_name(f"{path.name}.zip")
     observe_path(archive_path)
@@ -800,36 +882,13 @@ def raw_or_zip_directory_digest(path: Path) -> tuple[str, int, int]:
                         total_size += row["size"]
                         member_count += 1
                 else:
-                    with zipfile.ZipFile(archive_path, "r") as archive:
-                        infos, _directories = validated_members(archive, archive_path, path.name)
-                        prefix = PurePosixPath(path.name)
-                        members: list[tuple[PurePosixPath, zipfile.ZipInfo]] = []
-                        for info in infos:
-                            member = PurePosixPath(info.filename)
-                            if member.is_absolute() or ".." in member.parts:
-                                raise ProvenanceError(f"Unsafe logical directory ZIP member: {info.filename!r}")
-                            try:
-                                relative = member.relative_to(prefix)
-                            except ValueError as exc:
-                                raise ProvenanceError(
-                                    f"Logical directory ZIP member is outside {path.name}/: {info.filename!r}"
-                                ) from exc
-                            if not relative.parts:
-                                continue
-                            members.append((relative, info))
-                        for relative, info in sorted(members, key=lambda item: item[0].as_posix()):
-                            relative_bytes = relative.as_posix().encode("utf-8")
-                            with archive.open(info, "r") as handle:
-                                member_digest, member_size = sha256_stream(handle)
-                            digest.update(len(relative_bytes).to_bytes(8, "big"))
-                            digest.update(relative_bytes)
-                            digest.update(bytes.fromhex(member_digest))
-                            digest.update(member_size.to_bytes(8, "big"))
-                            total_size += member_size
-                            member_count += 1
+                    archive_result = zip_directory_digest(
+                        archive_path, path.name, by_parts=is_transcriptome_quant_species(path),
+                    )
             except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
                 raise ProvenanceError(f"Failed to read logical directory ZIP {archive_path}: {exc}") from exc
-            archive_result = (digest.hexdigest(), total_size, member_count)
+            if archive_result is None:
+                archive_result = (digest.hexdigest(), total_size, member_count)
             if current_cache is not None and archive_signature is not None:
                 current_cache.put(
                     "logical_zip_directory",
@@ -884,6 +943,9 @@ def build_contract(
     workspace_root = args.workspace_root.absolute()
     input_pairs = parse_path_pairs(args.input, "--input")
     store_pairs = parse_path_pairs(args.input_gene_family_store, "--input-gene-family-store")
+    orthogroup_selection = getattr(args, "orthogroup_store_selection", None)
+    if orthogroup_selection is not None and not store_pairs:
+        raise ProvenanceError("An orthogroup selection requires a gene-family store input")
     store_subdir_pairs = parse_gene_family_subdir_pairs(
         args.input_gene_family_subdir, "--input-gene-family-subdir"
     )
@@ -907,7 +969,8 @@ def build_contract(
     parameters = normalized_parameters(args.parameter)
     described_inputs = (
         [] if skip_input_digests else describe_paths(input_pairs, logical_root, workspace_root)
-        + describe_gene_family_stores(store_pairs, logical_root, workspace_root)
+        + describe_gene_family_stores(store_pairs, logical_root, workspace_root,
+                                      orthogroup_selection=orthogroup_selection)
         + describe_gene_family_subdirs(store_subdir_pairs, logical_root, workspace_root)
         + describe_gene_family_artifacts(store_artifact_pairs, logical_root, workspace_root)
         + describe_logical_directories(logical_input_pairs, logical_root, workspace_root)
@@ -1317,7 +1380,66 @@ def frozen_tree_output_current(args: argparse.Namespace) -> int:
     return CURRENT
 
 
+def frozen_family_summary_current(args: argparse.Namespace) -> int:
+    """Validate the recorded summary as a plot input without replacing its recipe."""
+    if (args.step != "summary_statistics" or infer_orthogroup_id(args.family_id) != args.family_id
+            or args.legacy_policy != "stop" or args.stale_policy != "stop"
+            or args.recover_output or args.output_fasta_type
+            or getattr(args, "frozen_plot", False) or getattr(args, "frozen_tree_output", False)):
+        raise ProvenanceError("Frozen family statistics require a named orthogroup and strict stop policies")
+    logical_root = args.logical_root.absolute()
+    workspace_root = args.workspace_root.absolute()
+    archive = workspace_root / "output/.gg_producer_inputs"
+    if not os.path.lexists(archive):
+        archive = None
+    elif archive.is_symlink() or not archive.is_dir():
+        raise ProvenanceError("Historical producer input archive is not a regular directory")
+    name = args.family_id + ".summary_statistics.json"
+    if args.manifest.absolute() != logical_root / MANIFEST_SUBDIR / name:
+        raise ProvenanceError("Frozen family statistics require the canonical manifest path")
+    store = GeneFamilyOutputStore(logical_root, family_filter=args.family_id)
+    producer = (runtime_support_root(args.producer_support_dir) if args.producer_support_dir
+                else contextlib.nullcontext())
+    consumer = os.environ.get("GG_FROZEN_PLOT_ARCHIVE_CONSUMER")
+    with (producer, digest_observation(trust_published_zip=bool(consumer)) as memo,
+          store.read_snapshot(validate_changed=memo.validate_guards)):
+        artifact = store.source_artifact(MANIFEST_SUBDIR, name)
+        recorded = read_manifest_from_store(store, name, artifact)
+        identity = (_audit_artifact_identity(artifact),
+                    hashlib.sha256(json.dumps(recorded, sort_keys=True).encode()).hexdigest())
+        memo.guard((str(logical_root), MANIFEST_SUBDIR, name), identity,
+                   lambda: _audit_manifest_identity(store, name))
+        if (recorded.get("step") != args.step or recorded.get("family_id") != args.family_id
+                or not recorded.get("inputs")):
+            raise ProvenanceError("Frozen family statistics lack their original input provenance")
+        if consumer:
+            from archive_version_references import ArchiveReferenceError
+            from frozen_plot_archives import verify_reserved_family
+            try:
+                verify_reserved_family(store, consumer, name, recorded, memo)
+            except ArchiveReferenceError as exc:
+                raise ProvenanceError(str(exc)) from exc
+        declared = dict(parse_unique_pairs(args.output, "--output"))
+        outputs = entries_by_label(recorded, "outputs")
+        if set(declared) != {"stat_branch", "stat_tree"}:
+            raise ProvenanceError("Frozen family statistics require exact branch and tree outputs")
+        for label, path in declared.items():
+            reference = path_reference(Path(path), logical_root, workspace_root)
+            if any(outputs.get(label, {}).get(key) != value for key, value in reference.items()):
+                raise ProvenanceError("Frozen family statistics output identity changed: " + label)
+        status, label = audit_manifest(recorded, store, logical_root, workspace_root, memo,
+                                       producer_archive=archive)
+        if status != "current":
+            return stale_policy_result(args, f"frozen family statistics: {status}: {label}", reusable=False)
+    print(f"Frozen family statistics verified; historical producer retained: {args.manifest}")
+    return CURRENT
+
+
 def needs_run(args: argparse.Namespace) -> int:
+    if getattr(args, "frozen_family_summary", False):
+        return frozen_family_summary_current(args)
+    if getattr(args, "producer_support_dir", None):
+        raise ProvenanceError("Producer support directory requires frozen family statistics")
     if getattr(args, "frozen_tree_output", False):
         if (args.step not in {"species_tree_concat_iqtree_pep", "species_tree_concat_iqtree_dna"}
                 or args.family_id != "all_buscos" or args.stale_policy != "stop" or args.legacy_policy != "stop"
@@ -1544,7 +1666,17 @@ def _audit_artifact_identity(artifact):
     if artifact is None:
         return None
     path = artifact.live_path or artifact.zip_path or artifact.metadata_path
-    return (str(path), audit_signature(path), artifact.member_name, artifact.generation)
+    return (str(path), audit_signature(path), artifact.member_name, artifact.generation,
+            artifact.sha256, artifact.size, artifact.zip_signature)
+
+
+def _published_zip_digest(artifact, identity):
+    if artifact.zip_signature is None or artifact.zip_path is None or artifact.sha256 is None:
+        return None
+    dev, inode, mode, size, mtime, ctime = identity[1]
+    if stat.S_ISREG(mode) and (dev, inode, size, mtime, ctime) == artifact.zip_signature:
+        return artifact.sha256, artifact.size
+    return None
 
 
 def _audit_manifest_identity(store, name):
@@ -1579,6 +1711,8 @@ def audit_entry_digest(entry, store, logical_root, workspace_root, memo=None):
                        scoped_digest_reader(lambda: _audit_artifact_identity(store.source_artifact(*pure.parts))))
             if artifact is None:
                 raise FileNotFoundError(logical_root / raw)
+            if memo.trust_published_zip and (published := _published_zip_digest(artifact, identity)) is not None:
+                return published
             return memo.read(artifact.live_path or artifact.zip_path or artifact.metadata_path,
                              scoped_digest_reader(lambda: audit_entry_digest(entry, store, logical_root, workspace_root)),
                              member=artifact.member_name)
@@ -1612,12 +1746,30 @@ def audit_entry_digest(entry, store, logical_root, workspace_root, memo=None):
         return sha256_stream(handle)
 
 
+def archived_producer_digest(entry, archive, store, logical_root, workspace_root, memo):
+    """Resolve a historical runtime input by the exact content it declared."""
+    if (archive is not None and entry.get("scope") == "absolute"
+            and entry.get("artifact_type", "file") == "file"):
+        path = PurePosixPath(str(entry.get("path", "")))
+        digest = str(entry.get("sha256", ""))
+        if (path.parts[:3] in {("/", "script", "support"), ("/", "script", "runtime_dependencies")}
+                and len(path.parts) > 3 and ".." not in path.parts
+                and re.fullmatch(r"[a-f0-9]{64}", digest)):
+            member = archive / digest
+            if os.path.lexists(member):
+                return audit_entry_digest({"scope": "absolute", "path": str(member)},
+                                          store, logical_root, workspace_root, memo)
+    return audit_entry_digest(entry, store, logical_root, workspace_root, memo)
+
+
 def audit_manifest(
     payload: dict[str, object],
     store: GeneFamilyOutputStore,
     logical_root: Path,
     workspace_root: Path,
     memo=None,
+    *,
+    producer_archive=None,
 ) -> tuple[str, str]:
     if type(payload.get("schema_version")) is not int or payload["schema_version"] != SCHEMA_VERSION:
         return "invalid_manifest", f"unsupported schema_version={payload.get('schema_version')!r}"
@@ -1647,6 +1799,15 @@ def audit_manifest(
                         digest, size, member_count = gene_family_subdir_digest(
                             store_path, str(entry.get("subdir", ""))
                         )
+                    elif "orthogroup_selection" in entry:
+                        selection = entry["orthogroup_selection"]
+                        selection_path = resolve_reference(selection, logical_root, workspace_root)
+                        if describe_orthogroup_selection(selection_path, logical_root, workspace_root) != selection:
+                            return "stale_input", "orthogroup_selection"
+                        digest, size, member_count = gene_family_store_digest(
+                            store_path, orthogroups=read_orthogroup_selection(selection_path))
+                        if describe_orthogroup_selection(selection_path, logical_root, workspace_root) != selection:
+                            return "stale_input", "orthogroup_selection"
                     else:
                         digest, size, member_count = gene_family_store_digest(store_path)
                 except FileNotFoundError:
@@ -1666,7 +1827,8 @@ def audit_manifest(
                     return "changed_input", label
                 continue
             try:
-                digest, size = audit_entry_digest(entry, store, logical_root, workspace_root, memo)
+                archive = producer_archive if collection_name == "inputs" else None
+                digest, size = archived_producer_digest(entry, archive, store, logical_root, workspace_root, memo)
             except FileNotFoundError:
                 return f"missing_{collection_name[:-1]}", label
             except AuditCapacityError:
@@ -1822,7 +1984,8 @@ def branch_identity_rows(
 def audit(args: argparse.Namespace) -> int:
     workers = getattr(args, "workers", 1)
     interval = getattr(args, "progress_interval", 10)
-    memo = AuditDigests(spill_guards=True, spill_digests=True)
+    memo = AuditDigests(spill_guards=True, spill_digests=True,
+                        trust_published_zip=getattr(args, "archive_verification", "sha256") == "tracked")
     source_sha256 = source_identity(SCRIPT_DIR)
     previous_cache = digest_cache()
     previous_path = previous_cache.database if previous_cache is not None else None
@@ -1851,7 +2014,8 @@ def _audit(args, memo, progress, workers):
     return _publish_audit(args, memo, progress, rows, inventory_digest)
 
 
-def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_digest, *, revalidate=True):
+def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_digest, *,
+                        revalidate=True, producer_archive=None):
     logical_root = args.logical_root.absolute()
     workspace_root = args.workspace_root.absolute()
     query_matcher_list = None
@@ -1863,6 +2027,8 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
         )
     query_extractor = query_id_extractor(query_matcher_list) if query_matcher_list else None
     manifested_steps: set[tuple[str, str]] = set()
+    audit_options = {"producer_archive": producer_archive} if producer_archive is not None else {}
+
     def inspect_manifest(name):
         family_id = infer_orthogroup_id(name) or "-"
         step = "unknown"
@@ -1879,7 +2045,7 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
             step = str(payload.get("step", ""))
             if not family_id or not step:
                 raise ProvenanceError("family_id and step are required")
-            status, reason = audit_manifest(payload, store, logical_root, workspace_root, memo)
+            status, reason = audit_manifest(payload, store, logical_root, workspace_root, memo, **audit_options)
         except AuditCapacityError:
             raise
         except Exception as exc:
@@ -1907,14 +2073,13 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
             # as the metadata fence. Each joined worker needs its own copy.
             return context.copy().run(inspect_manifest, name)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            for offset in range(0, len(names), workers * 8):
-                batch = names[offset:offset + workers * 8]
-                for name, (row, payload_hash) in zip(batch, executor.map(inspect_in_context, batch), strict=True):
-                    rows.append(row)
-                    if row["step"] != "unknown":
-                        manifested_steps.add((row["family_id"], row["step"]))
-                    inventory_digest.update(name.encode() + b"\0" + payload_hash.encode())
-                    progress.advance(metrics=memo.metrics())
+            inspected = _validation_results(executor, inspect_in_context, names, workers * 8)
+            for name, (row, payload_hash) in zip(names, inspected, strict=True):
+                rows.append(row)
+                if row["step"] != "unknown":
+                    manifested_steps.add((row["family_id"], row["step"]))
+                inventory_digest.update(name.encode() + b"\0" + payload_hash.encode())
+                progress.advance(metrics=memo.metrics())
 
     progress.phase("legacy_inventory")
     for step, subdir in parse_required_step_subdirs(args.require_step_for_subdir).items():
@@ -1952,6 +2117,14 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
 def _publish_audit(args, memo, progress, rows, inventory_digest):
     progress.phase("report", len(rows))
     rows.sort(key=lambda row: (row["family_id"], row["step"], row["status"]))
+    report_rows = rows
+    if getattr(args, "report_detail", "full") == "exceptions":
+        counts = Counter(row["step"] for row in rows if row["status"] == "current")
+        report_rows = [
+            {"family_id": "-", "step": step, "status": "current", "reason": f"count={count}", "manifest": ""}
+            for step, count in sorted(counts.items())
+        ]
+        report_rows.extend(row for row in rows if row["status"] != "current")
     args.output_tsv.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output_tsv.with_name(f".{args.output_tsv.name}.tmp-{os.getpid()}")
     try:
@@ -1963,7 +2136,7 @@ def _publish_audit(args, memo, progress, rows, inventory_digest):
                 lineterminator="\n",
             )
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows(report_rows)
         os.replace(temporary, args.output_tsv)
     finally:
         temporary.unlink(missing_ok=True)
@@ -2011,6 +2184,8 @@ def add_contract_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="LABEL=ROOT",
         help="Hash logical gene-family artifacts while ignoring ZIP/raw storage layout and provenance manifests",
     )
+    parser.add_argument("--orthogroup-store-selection", type=Path,
+                        help="Hash only the listed orthogroups in every gene-family store input")
     parser.add_argument(
         "--input-gene-family-subdir",
         action="append",
@@ -2071,6 +2246,10 @@ def build_parser() -> argparse.ArgumentParser:
                               help="Inspect without writing outputs, manifests, or the digest cache")
     needs_parser.add_argument("--frozen-plot", action="store_true",
                               help="Verify an unrequested species-tree plot while retaining its recorded rendering recipe")
+    needs_parser.add_argument("--frozen-family-summary", action="store_true",
+                              help="Verify the original statistics manifest for plot-only consumption.")
+    needs_parser.add_argument("--producer-support-dir", type=Path,
+                              help="Mounted support directory of the recorded statistics producer.")
     needs_parser.add_argument("--frozen-tree-output", action="store_true",
                               help="Verify a preserved concatenated species tree without changing its historical output selection")
     needs_parser.add_argument(
@@ -2092,6 +2271,8 @@ def build_parser() -> argparse.ArgumentParser:
     audit_parser.add_argument("--logical-root", required=True, type=Path)
     audit_parser.add_argument("--workspace-root", required=True, type=Path)
     audit_parser.add_argument("--output-tsv", required=True, type=Path)
+    audit_parser.add_argument("--report-detail", choices=("full", "exceptions"), default="full",
+                              help="Write each result, or aggregate current checks by step and retain exception details")
     audit_parser.add_argument("--mode", choices=("orthogroup", "query2family"), required=True)
     audit_parser.add_argument("--query-dir", type=Path)
     audit_parser.add_argument(
@@ -2102,6 +2283,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require a manifest for every family represented in the logical subdirectory",
     )
     audit_parser.add_argument("--check-csubst-branches", action="store_true")
+    audit_parser.add_argument("--archive-verification", choices=("sha256", "tracked"), default="sha256",
+                              help="Reuse member digests only for a verified, unchanged publisher ZIP")
     audit_parser.add_argument("--workers", type=int, choices=range(1, 65),
                               default=max(1, min(4, int(os.environ.get("GG_TASK_CPUS", "1")))))
     audit_parser.add_argument("--progress-interval", type=float, default=10,

@@ -1,5 +1,6 @@
 """Predictor inputs remain reproducible without repeated permanent FASTAs."""
 import gzip
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -116,7 +117,60 @@ def test_successful_interval_inputs_retained_only_on_request(tmp_path, monkeypat
     assert row["region_sha256"] == inputs.sequence_sha("ATGAAATAA")
 
 
-def test_failed_interval_retains_actual_inputs_and_reconstruction_record(tmp_path, monkeypatch):
+def test_compact_interval_work_is_bounded_and_archived(tmp_path, monkeypatch):
+    from workflow.support import rescue_gene_models as rescue
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    destination = tmp_path / "stage"
+    destination.mkdir()
+    monkeypatch.setattr(rescue.tempfile, "tempdir", str(scratch))
+    proteins = {"Self": {"g": "MK"}}
+    windows = {("chr1", i, i + 9): [{"id": f"q{i}", "donor": "Self", "query": "g"}] for i in range(1, 17)}
+
+    def predict(command, directory, label, stdout):
+        assert directory.is_relative_to(scratch)
+        assert len(list(directory.parent.iterdir())) <= 4
+        assert not (destination / "intervals").exists()
+        (directory / "logs").mkdir()
+        (directory / "logs/miniprot.log").write_text(directory.name)
+        Path(stdout).write_text("##gff-version 3\n")
+
+    monkeypatch.setattr(rescue, "run", predict)
+    assert rescue.search_intervals(destination, windows, proteins, Genome("A" * 32), 1, 20000, 2, compact=True) == []
+    assert not list(scratch.iterdir())
+    with zipfile.ZipFile(destination / rescue.INTERVAL_ARCHIVE) as archive:
+        assert archive.testzip() is None
+        assert archive.namelist() == [
+            f"intervals/{i}/{member}" for i in range(1, 17) for member in ("logs/miniprot.log", "models.gff")
+        ]
+        for i in range(1, 17):
+            assert archive.read(f"intervals/{i}/logs/miniprot.log") == str(i).encode()
+            assert archive.read(f"intervals/{i}/models.gff") == b"##gff-version 3\n"
+
+
+def test_archive_reports_unreadable_diagnostics(tmp_path, monkeypatch):
+    from workflow.support import rescue_gene_models as rescue
+
+    interval = tmp_path / "1"
+    logs = interval / "logs"
+    logs.mkdir(parents=True)
+    (interval / "models.gff").write_text("##gff-version 3\n")
+    scandir = rescue.os.scandir
+
+    def unreadable(path):
+        if isinstance(path, (str, Path)) and Path(path) == logs:
+            raise PermissionError("Cannot read predictor logs")
+        return scandir(path)
+
+    monkeypatch.setattr(rescue.os, "scandir", unreadable)
+    with zipfile.ZipFile(tmp_path / "intervals.zip", "w") as archive:
+        with pytest.raises(PermissionError, match="Cannot read predictor logs"):
+            rescue.archive_interval(archive, interval)
+    assert (interval / "models.gff").is_file()
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_failed_interval_retains_actual_inputs_and_reconstruction_record(tmp_path, monkeypatch, compact):
     from workflow.support import rescue_gene_models as rescue
     proteins = {"Self": {"g": "MK"}}
     regions = [{"id": "q1", "donor": "Self", "query": "g"}]
@@ -124,8 +178,14 @@ def test_failed_interval_retains_actual_inputs_and_reconstruction_record(tmp_pat
         raise RuntimeError("predictor failed")
     monkeypatch.setattr(rescue, "run", fail)
     with pytest.raises(RuntimeError, match="predictor failed"):
-        rescue.search_intervals(tmp_path, {("chr1", 2, 11): regions}, proteins, Genome(), 1, 20000, 1)
-    assert (tmp_path / "intervals/1/region.fa").read_text() == ">interval\nATGAAATAA\n"
+        rescue.search_intervals(tmp_path, {("chr1", 2, 11): regions}, proteins, Genome(), 1, 20000, 1,
+                                compact=compact)
+    if compact:
+        assert not (tmp_path / "intervals").exists()
+        with zipfile.ZipFile(tmp_path / rescue.INTERVAL_ARCHIVE) as archive:
+            assert archive.read("intervals/1/region.fa") == b">interval\nATGAAATAA\n"
+    else:
+        assert (tmp_path / "intervals/1/region.fa").read_text() == ">interval\nATGAAATAA\n"
     assert len(list(inputs.records(tmp_path / inputs.LOCAL_RECORDS))) == 1
 
 
@@ -144,6 +204,41 @@ def test_streamed_alias_expansion_preserves_full_legacy_gff_and_model_order(tmp_
     assert actual == expected
     assert [m["query"] for m in actual] == list(aliases)
     assert [m["id"] for m in actual] == ["MP000001", "MP000002"]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_expansion_preserves_disjoint_paf_blocks_and_multibyte_offsets(tmp_path, newline):
+    from workflow.support import rescue_gene_models as rescue
+
+    def aligned(query, model, comment=""):
+        return (f"##PAF\t{query}\t2\t0\t2\t+\tchrα\t9\t0\t6\t2\t2\t60\tcg:Z:2M\n"
+                f"chrα\tminiprot\tmRNA\t1\t6\t.\t+\t.\tID={model};Target={query} 1 2;Identity=1\n"
+                f"chrα\tminiprot\tCDS\t1\t6\t.\t+\t0\tParent={model}\n"
+                + comment)
+
+    source = tmp_path / "unique.gff"
+    header = "##gff-version 3\n# 入力\n"
+    unmapped = "##PAF\tother\t2\t0\t0\t*\t*\t0\t0\t0\t0\t0\t0\n"
+    original = header + aligned("q", "MP000001", "# 前\n") + unmapped + aligned("q", "MP000002")
+    source.write_bytes(original.replace("\n", newline).encode())
+    aliases = {"o": "other", "a": "q", "b": "q"}
+    expected = (header + unmapped.replace("other", "o") +
+                aligned("a", "MP000001", "# 前\n") + aligned("a", "MP000002") +
+                aligned("b", "MP000003", "# 前\n") + aligned("b", "MP000004"))
+    assert "".join(rescue.expand_miniprot_lines(source, aliases)) == expected
+
+
+def test_expansion_rejects_input_mutation_after_indexing(tmp_path):
+    from workflow.support import rescue_gene_models as rescue
+
+    source = tmp_path / "unique.gff"
+    source.write_text("##gff-version 3\n##PAF\tq\t2\t0\t0\t*\t*\t0\t0\t0\t0\t0\t0\n")
+    stream = rescue.expand_miniprot_lines(source, {"q": "q"})
+    assert next(stream) == "##gff-version 3\n"
+    with source.open("a") as output:
+        output.write("# modified\n")
+    with pytest.raises(OSError, match="changed during expansion"):
+        list(stream)
 
 
 @pytest.mark.parametrize("value", [None, [], {}, {"format": "future", "retain_search_inputs": False},

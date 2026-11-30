@@ -9,6 +9,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import contextmanager
+from functools import wraps
 from importlib import import_module
 from pathlib import Path
 
@@ -49,6 +51,121 @@ def tiny_inputs(tmp_path):
              for i, j in ((0, 1), (0, 2), (1, 2))]
     write_tsv(edges, list(links[0]), links)
     return inputs, edges, rows
+
+
+def test_sequence_only_pair_has_no_splice_junction_term():
+    protein = 'MAEDEKMF'
+    split = {'protein': protein, 'blocks': [[0, 12, 0], [24, 36, 0]]}
+    single = {'protein': protein, 'blocks': [[0, 24, 0]]}
+    assembly = {'protein': protein, 'blocks': [], 'sequence_only': True}
+    assert refinement.pair_score(single, split).score == 0.85
+    for known in (single, split):
+        score = refinement.pair_score(assembly, known)
+        assert (score.score, score.junction_similarity) == (1.0, 0.0)
+
+
+def test_parallel_refinement_nominations_preserve_edge_order():
+    known = {'protein': 'MAEDEKMF', 'blocks': [[0, 24, 0]],
+             'quality': {'valid_orf': True, 'usable': True}}
+    new = {**known, 'protein': 'W' * 18}
+    donor_paths = ([known], [known, new], [])
+    inputs = [(edge, ([known], 0, donor_paths[edge % 3]) if edge % 3 != 2 else None)
+              for edge in range(521)]
+    expected = [(edge, [1] if edge % 3 == 1 else []) for edge, _ in inputs]
+    assert list(refinement._ordered_nominations(iter(inputs), refinement.DEFAULTS, 1)) == expected
+    assert list(refinement._ordered_nominations(iter(inputs), refinement.DEFAULTS, 2)) == expected
+
+
+def test_parallel_flanked_scores_keep_block_order():
+    left = {'protein': 'M' * 12, 'blocks': [[0, 36, 0]]}
+    right = {'protein': 'W' * 12, 'blocks': [[0, 36, 0]]}
+    rows = [(i, None if i % 3 == 0 else (left, left if i % 3 == 1 else right)) for i in range(521)]
+    one = list(refinement._ordered_scores(iter(rows), refinement.pair_score, (), 1))
+    two = list(refinement._ordered_scores(iter(rows), refinement.pair_score, (), 2))
+    assert one == two
+    assert [i for i, _ in two] == list(range(len(rows)))
+    assert two[0][1] is None
+    assert two[1][1].identity == 1
+    assert two[2][1].identity == 0
+
+
+def test_parallel_cold_catalog_cli_preserves_restart_and_qc(tmp_path, monkeypatch):
+    inputs, edges, rows = tiny_inputs(tmp_path)
+    rows.extend({**rows[0], 'species': f'Species_donor{i}'} for i in range(3, 8))
+    write_tsv(inputs, list(rows[0]), rows)
+    root = tmp_path / 'parallel'
+    refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    monkeypatch.setenv('GG_MEM_TOOL_GB', '36')
+
+    def run(command):
+        return subprocess.check_output([sys.executable, '-B', refinement.__file__, command,
+                                        '--output', str(root), '--cpus', '8'], text=True)
+
+    assert run('catalog').count('Completed catalog/') == len(rows)
+    receipts = {path: path.read_bytes() for path in root.glob('catalog/*/receipt.json')}
+    assert len(receipts) == len(rows)
+    assert run('catalog').count('Reused catalog/') == len(rows)
+    assert receipts == {path: path.read_bytes() for path in receipts}
+    run('run')
+    assert all(json.loads(run('qc'))['stages'].values())
+
+
+def test_initial_assembly_cds_preserves_baselines_and_rejects_unmapped_candidates(tmp_path):
+    species = 'Species_assembly'
+    fasta = tmp_path / 'cds.fa'
+    mapping = tmp_path / 'map.tsv'
+    fasta.write_text('>z\nATGCCCTAA\n>a\natgaaataa\n>picked\nATGGGGTAA\n'
+                     '>longer\nATGAAAGGGTAA\n>usable\nATGAAATAA\n>bad\nATGNNNGGGTAA\n')
+    mapping.write_text(f'transcript_id\tgene_id\tbaseline\nz\t{species}_tie\t0\na\t{species}_tie\t0\n'
+                       f'picked\t{species}_marked\t1\nlonger\t{species}_marked\t0\n'
+                       f'usable\t{species}_excluded\t0\nbad\t{species}_excluded\t0\n')
+    source = {'fasta': fasta, 'transcript_gene_map': mapping, 'genetic_code': 1}
+    output = tmp_path / 'initial.fa'
+    refinement.transcriptome.write_initial_cds(species, source, output)
+    assert output.read_text() == f'>{species}_marked\nATGGGGTAA\n>{species}_tie\nATGAAATAA\n'
+    with fasta.open('a') as stream:
+        stream.write('>unmapped\nATGTAA\n')
+    with pytest.raises(ValueError, match='Unmapped or duplicate transcriptome CDS ID: unmapped'):
+        refinement.transcriptome.write_initial_cds(species, source, output)
+
+
+@pytest.mark.parametrize("with_transcripts", [False, True])
+def test_transcriptome_only_refinement_retains_explicit_baseline_and_verifies_outputs(tmp_path, with_transcripts):
+    species, gene = 'Species_assembly', 'Species_assembly_gene'
+    cds, mapping = tmp_path / 'cds.fa', tmp_path / 'map.tsv'
+    cds.write_text('>short\nATGAAATAA\n>long\nATGAAAAAATAA\n')
+    mapping.write_text(f'transcript_id\tgene_id\tbaseline\nshort\t{gene}\t1\nlong\t{gene}\t0\n')
+    inputs, edges = tmp_path / 'assemblies.tsv', tmp_path / 'edges.tsv'
+    fields = 'species\tcds\ttranscript_gene_map'
+    record = f'{species}\t{cds.name}\t{mapping.name}'
+    if with_transcripts:
+        assembly = tmp_path / 'assembly.fa'
+        assembly.write_text('>long\nATGAAAAAATAA\n>short\nCGCATGAAATAAGGG\n')
+        fields += '\ttranscript'
+        record += f'\t{assembly.name}'
+    inputs.write_text(fields + '\n' + record + '\n')
+    edges.write_text('species_a\tgene_a\tspecies_b\tgene_b\n')
+    output = tmp_path / 'run'
+    value = refinement.plan(output, transcriptome_inputs=inputs, edges=edges)
+    effective = refinement.finalize(output, value)
+    assert all(refinement.inspect_stages(output, value).values())
+    choices = refinement.read_table(effective / 'sequence/representative_map.tsv')
+    assert len(choices) == 1 and choices[0]['source_transcript_id'] == 'short'
+    assert choices[0]['reason'] == 'no_trusted_crossspecies_correspondence'
+    assert not (effective / 'inputs.tsv').exists()
+    if with_transcripts:
+        manifest = effective / 'sequence' / 'inputs.tsv'
+        quant_map = tmp_path / 'quant_target_gene.tsv'
+        reference = Path(refinement.verify_quant_transcripts(manifest, species, quant_map))
+        assert reference.read_text() == '>short\nCGCATGAAATAAGGG\n'
+        assert refinement.read_table(quant_map) == [
+            {'target_id': 'short', 'gene_id': gene, 'source_transcript_id': 'short'}]
+        reference.write_text('>short\nATGAAATAA\n')
+        with pytest.raises(ValueError, match='hash mismatch'):
+            refinement.verify_quant_transcripts(manifest, species, quant_map)
+    protein = effective / 'sequence/species_protein' / f'{species}.fa'
+    protein.write_text('damaged\n')
+    assert not refinement.inspect_stages(output, value)['effective']
 
 
 def classification_fixture(*, valid_original=False, other_locus=False):
@@ -97,6 +214,23 @@ def test_weak_donor_cannot_supply_independent_support():
     assert result["status"] == "proposal"
     assert result["donors"] == ["Species_donor1"]
     assert result["problems"] == ["insufficient_independent_support"]
+
+
+def test_classification_reuses_quality_only_for_identical_sequences(monkeypatch):
+    catalog, models, edges = classification_fixture()
+    changed = {**models[1], 'sequence': models[1]['sequence'][:-3] + 'AAA'}
+    original, checked = refinement.validate_candidate, []
+
+    def record(candidate, genetic_code):
+        checked.append(candidate['cds'])
+        return original(candidate, genetic_code)
+
+    monkeypatch.setattr(refinement, 'validate_candidate', record)
+    result, = classify(catalog, [*models, changed], edges)
+    assert checked == [models[0]['sequence'], changed['sequence']]
+    assert result['candidate']['cds'] == models[0]['sequence']
+    assert result['status'] == 'proposal'
+    assert 'invalid_predicted_coding_path' in result['problems']
 
 
 @pytest.mark.parametrize("problem", ["frameshift", "noncanonical_splice", "assembly_gap", "outside_search_window"])
@@ -180,7 +314,7 @@ def test_explained_formatter_difference_retains_dna_with_separate_translation_ad
     assert (effective / "species_cds" / (species + ".fa")).read_text() == f">{species}_g\n{coding}\n"
     assert (effective / "source_annotation" / (species + ".gff3")).read_text() == Path(target["gff"]).read_text()
     assert not [r for r in refinement.read_table(effective / "effective_exclusions.tsv") if r["species"] == species]
-    admitted = next(r for r in refinement.read_table(effective / "translation_admission.tsv") if r["species"] == species)
+    admitted = next(r for r in refinement.read_table(effective / "translation_admission.tsv.gz") if r["species"] == species)
     quality = json.loads(admitted["quality"])
     assert not quality["sequence_mismatch"]
     assert quality["partial"] is partial
@@ -242,7 +376,7 @@ def test_effective_withholds_dual_context_protein_and_analysis_but_preserves_dna
         assert (effective / 'source_cds' / (name + '.fa')).read_bytes() == before[row['cds']]
         assert (effective / 'source_annotation' / (name + '.gff3')).read_bytes() == before[row['gff']]
         assert '\tCDS\t1\t9\t' in (effective / 'full_annotation' / (name + '.gff3')).read_text()
-    audit = refinement.read_table(effective / 'translation_admission.tsv')
+    audit = refinement.read_table(effective / 'translation_admission.tsv.gz')
     assert all(row['status'] == 'excluded' and json.loads(row['quality'])['translation_uncertain']
                and json.loads(row['quality'])['rna_supported'] for row in audit)
     assert all(Path(path).read_bytes() == content for path, content in before.items())
@@ -752,6 +886,27 @@ def test_effective_verification_binds_parsing_before_the_hash_batch(tmp_path, mo
         refinement.verify_inputs(manifest)
 
 
+def test_effective_genome_preserves_original_gzip_and_uses_manifest_path(tmp_path):
+    import gzip
+
+    inputs, edges, rows = tiny_inputs(tmp_path)
+    for row in rows:
+        plain = Path(row['genome'])
+        compressed = plain.with_suffix('.fa.gz')
+        compressed.write_bytes(gzip.compress(plain.read_bytes()))
+        row['genome'] = str(compressed)
+    write_tsv(inputs, list(rows[0]), rows)
+    root = tmp_path / 'refinement'
+    effective = refinement.finalize(root, refinement.plan(root, inputs=inputs, edges=edges, mode='off'))
+    source = {row['species']: row['genome'] for row in rows}
+    for row in refinement.verify_inputs(effective / 'inputs.tsv'):
+        genome = Path(row['genome'])
+        assert genome.suffix == '.gz'
+        assert genome.read_bytes() == Path(source[row['species']]).read_bytes()
+        with refinement.indexed_genome(genome) as reference:
+            assert reference.references
+
+
 def test_effective_verification_retains_external_role_paths_and_checks_their_bytes(tmp_path):
     inputs, edges, _rows = tiny_inputs(tmp_path)
     root = tmp_path / 'run'
@@ -842,7 +997,7 @@ def test_qc_fails_on_corrupt_catalog_receipt_artifact(tmp_path):
     assert "Corrupt refinement stage" in result.stderr
 
 
-@pytest.mark.parametrize("damage", ["missing_catalog", "missing_index", "foreign_key", "upstream_key"])
+@pytest.mark.parametrize("damage", ["missing_catalog", "missing_index", "foreign_key", "upstream_key", "effective_key"])
 def test_qc_requires_every_stage_and_its_current_dependency_key(tmp_path, damage):
     inputs, edges, _rows = tiny_inputs(tmp_path)
     root = tmp_path / "run"
@@ -853,9 +1008,9 @@ def test_qc_requires_every_stage_and_its_current_dependency_key(tmp_path, damage
         directory = root / ("catalog/Species_target" if damage == "missing_catalog" else "catalog_index")
         shutil.rmtree(directory)
     else:
-        path = root / "selection_final/receipt.json"
+        path = root / ("effective/receipt.json" if damage == "effective_key" else "selection_final/receipt.json")
         receipt = json.loads(path.read_text())
-        if damage == "foreign_key":
+        if damage in {"foreign_key", "effective_key"}:
             receipt["key"]["plan"] = "other-run"
         else:
             receipt["key"]["dependencies"]["correspondence"] = "obsolete-stage"
@@ -1025,8 +1180,33 @@ def test_source_annotation_archive_preserves_decoded_crlf_bytes(tmp_path, compre
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("implicit", [False, True])
-def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changing_source(tmp_path, monkeypatch, implicit):
+def test_coge_export_copies_share_the_same_catalog_and_effective_graph(tmp_path):
+    inputs, edges, rows = tiny_inputs(tmp_path)
+    target = rows[0]
+    path = Path(target['gff'])
+    annotation = (
+        'chr1\tCoGe\tgene\t1\t12\t.\t+\t.\tID=g',
+        'chr1\tCoGe\tmRNA\t1\t12\t.\t+\t.\tID=t1;Parent=g',
+        'chr1\tCoGe\texon\t1\t12\t.\t+\t.\tID=e1;Parent=t1',
+        'chr1\tCoGe\tCDS\t1\t12\t.\t+\t0\tID=c1;Parent=t1',
+    )
+    text = '##gff-version 3\n' + ''.join(f'{line};coge_fid={copy * 4 + i}\n'
+                  for copy in range(1, 4) for i, line in enumerate(annotation))
+    path.write_text(text)
+    root = tmp_path / 'run'
+    plan = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    effective = refinement.finalize(root, plan)
+    species = target['species']
+    for view in ('species_gff', 'analysis_gff', 'full_annotation'):
+        output = (effective / view / (species + '.gff3')).read_text()
+        assert output.count('\tmRNA\t') == output.count('\tCDS\t') == 1
+    assert (effective / 'source_annotation' / (species + '.gff3')).read_text() == text
+    assert (effective / 'species_transcript' / (species + '.fa')).read_text().splitlines()[1] == 'ATGAAACCCTAA'
+    assert (effective / 'analysis_cds' / (species + '.fa')).read_text().splitlines()[1] == 'ATGAAACCCTAA'
+
+
+@pytest.mark.parametrize("implicit, grouped", [(False, False), (True, False), (False, True)])
+def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changing_source(tmp_path, monkeypatch, implicit, grouped):
     inputs, edges, rows = tiny_inputs(tmp_path)
     target = rows[0]
     genomic = "ATGGTACCCTAA" + "C" * 30 + "AGAAATAA" + "C" * 40
@@ -1042,6 +1222,8 @@ def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changin
               'chr1\tprovider\texon\t61\t72\t9.5\t+\t.\tgene_id "nc"; transcript_id "nct"; note "noncoding=kept";\n')
     if implicit:
         source = "".join(line for line in source.splitlines(keepends=True) if line.split("\t")[2] in {"CDS", "exon"})
+    if grouped:
+        source = source.replace('chr1\tprovider\texon\t61', '###\nchr1\tprovider\texon\t61')
     original = source.replace("\n", "\r\n").encode()
     Path(target["gff"]).write_bytes(original)
     for donor in rows[1:]:
@@ -1050,7 +1232,7 @@ def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changin
                                       "chr1\ts\tmRNA\t1\t50\t.\t+\t.\tID=t1;Parent=g\n"
                                       "chr1\ts\tCDS\t1\t3\t.\t+\t0\tParent=t1\n"
                                       "chr1\ts\tCDS\t45\t50\t.\t+\t0\tParent=t1\n")
-    def predicted_paths(_tmp, windows, _proteins, _genome, _code, _max_intron, _cpus):
+    def predicted_paths(_tmp, windows, _proteins, _genome, _code, _max_intron, _cpus, *, compact, executable):
         return [dict(query=region["id"], seqid=seqid, strand="+", cds=[[0 - start, 3 - start, 0], [44 - start, 50 - start, 0]],
                      frameshift=False, coverage=1.0, identity=1.0)
                 for (seqid, start, _end), regions in windows.items() for region in regions]
@@ -1074,6 +1256,11 @@ def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changin
     assert all(set(attrs.get("Parent", ())) <= identifiers for _, attrs in parsed)
     assert next(fields[3:5] for fields, attrs in parsed if attrs.get("ID") == ("g",)) == ["1", "50"]
     assert any(attrs.get("note") == ("noncoding=kept",) for _, attrs in parsed)
+    if grouped:
+        gene_group, _ = full.read_text().split('###\n', 1)
+        predicted_id = accepted[0]["candidate"]["source_transcript_id"]
+        assert f"ID={predicted_id};Parent=g;" in gene_group
+        assert f"Parent={predicted_id}" in gene_group
     if not implicit:
         assert any(attrs.get("gene_name") == ("coding=name",) for _, attrs in parsed)
     audit = json.loads((effective / "gene_bounds_changes.json").read_text())
@@ -1115,7 +1302,7 @@ def test_refined_representative_preserves_historical_rescue_locus_without_borrow
             if edge['species_' + side] == name:
                 edge['gene_' + side] = gene_id
     write_tsv(edges, list(links[0]), links)
-    def predicted_paths(_tmp, windows, _proteins, _genome, _code, _max_intron, _cpus):
+    def predicted_paths(_tmp, windows, _proteins, _genome, _code, _max_intron, _cpus, *, compact, executable):
         return [dict(query=region['id'], seqid=seqid, strand='+', cds=[[94 - start, 112 - start, 0]],
                      frameshift=False, coverage=1., identity=1.)
                 for (seqid, start, _end), regions in windows.items() for region in regions]
@@ -1281,6 +1468,65 @@ def test_selection_does_not_publish_when_dependency_changes_during_build(tmp_pat
     assert (root / 'selection_initial.failed/selection.json').exists()
 
 
+@pytest.mark.parametrize('predictions', [False, True])
+def test_catalog_index_scratch_build_and_checked_publication(tmp_path, monkeypatch, predictions):
+    inputs, edges, _rows = tiny_inputs(tmp_path)
+    root = tmp_path / 'run'
+    value = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    db = refinement.catalog_index(root, value, predictions=predictions)
+    expected = db.read_bytes()
+    receipt = json.loads((db.parent / 'receipt.json').read_text())
+    db.parent.rename(tmp_path / 'original-index')
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    built = []
+
+    @contextmanager
+    def scratch_directory(staging):
+        with refinement.tempfile.TemporaryDirectory(dir=scratch) as directory:
+            work = Path(directory)
+            yield work
+            built.append((work / 'loci.sqlite3').read_bytes())
+            assert not (work / 'loci.sqlite3-journal').exists()
+
+    monkeypatch.setattr(refinement, 'scratch_build_directory', scratch_directory)
+    if predictions:
+        # With no accepted predictions, copy the verified initial index
+        # directly into staging without importing or opening it for writes.
+        @wraps(refinement.build_store)
+        def unexpected_reimport(*args):
+            pytest.fail('Final index re-imported the locus catalogs')
+
+        monkeypatch.setattr(refinement, 'build_store', unexpected_reimport)
+    assert refinement.catalog_index(root, value, predictions=predictions) == db
+    assert built == ([] if predictions else [expected])
+    assert db.read_bytes() == expected
+    published = json.loads((db.parent / 'receipt.json').read_text())
+    assert published['key'] == receipt['key']
+    assert published['files']['loci.sqlite3'] == receipt['files']['loci.sqlite3']
+    assert published['files']['summary.json'] == receipt['files']['summary.json']
+    assert not any(scratch.iterdir())
+
+
+def test_final_catalog_index_rejects_catalog_receipt_change_after_initial_index(tmp_path, monkeypatch):
+    inputs, edges, _rows = tiny_inputs(tmp_path)
+    root = tmp_path / 'run'
+    value = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    refinement.catalog_index(root, value)
+    for name in value['species']:
+        refinement.predict_species(root, value, name)
+    receipt = root / 'catalog' / value['species'][0] / 'receipt.json'
+
+    def change_catalog(_root, _value, name, _cpus=1):
+        if name == value['species'][-1]:
+            receipt.write_bytes(receipt.read_bytes() + b'\n')
+
+    monkeypatch.setattr(refinement, 'predict_species', change_catalog)
+    with pytest.raises(ValueError, match='Initial refinement index catalog receipts changed'):
+        refinement.catalog_index(root, value, predictions=True)
+    assert not (root / 'catalog_index_final').exists()
+
+
 @pytest.mark.parametrize('consumer', ['correspondence', 'selection_initial', 'selection_final', 'prediction', 'effective'])
 @pytest.mark.parametrize('damage', ['receipt', 'content'])
 def test_all_index_consumers_refuse_changes_during_cached_invocation(tmp_path, monkeypatch, consumer, damage):
@@ -1327,14 +1573,25 @@ def test_all_index_consumers_refuse_changes_during_cached_invocation(tmp_path, m
             return refinement.correspondence(root, value)
         publication = root / 'correspondence'
     elif consumer.startswith('selection_'):
-        original = refinement.select_from_store
+        if final_index:
+            original_copy = refinement.shutil.copyfile
 
-        def changing_selection(*args, **kwargs):
-            result = original(*args, **kwargs)
-            change_index()
-            return result
+            def changing_selection_copy(source, destination):
+                result = original_copy(source, destination)
+                if Path(source) == root / 'selection_initial/selection.json':
+                    change_index()
+                return result
 
-        monkeypatch.setattr(refinement, 'select_from_store', changing_selection)
+            monkeypatch.setattr(refinement.shutil, 'copyfile', changing_selection_copy)
+        else:
+            original = refinement.select_from_store
+
+            def changing_selection(*args, **kwargs):
+                result = original(*args, **kwargs)
+                change_index()
+                return result
+
+            monkeypatch.setattr(refinement, 'select_from_store', changing_selection)
         def operation():
             return refinement.select(root, value, predictions=final_index)
         publication = root / consumer
@@ -1438,6 +1695,37 @@ def test_correspondence_binds_prepared_id_map_content_while_reading(tmp_path, mo
     assert not (root / 'correspondence' / 'receipt.json').exists()
 
 
+def test_refinement_reuses_verified_comparisons_from_an_older_rescue_backend(tmp_path, monkeypatch):
+    job = {'a': 'A', 'b': 'B', 'index': 1, 'id': 'comparison_000001'}
+    plan = {'request': {'tools': {'kfFractBias': 'legacy'}}, 'synteny_jobs': [job]}
+    refinement.atomic_json(tmp_path / 'plan.json', plan)
+    plan_hash = refinement.digest(tmp_path / 'plan.json')
+    for name in ('A', 'B'):
+        prepared = tmp_path / 'prepared' / name
+        prepared.mkdir(parents=True)
+        bed = prepared / 'genes.bed'
+        bed.write_text('chr1\t0\t3\tx\t0\t+\n')
+        refinement.atomic_json(prepared / 'receipt.json', {
+            'key': {'plan': plan_hash, 'species': name}, 'files': {'genes.bed': refinement.digest(bed)}})
+    comparison = tmp_path / 'synteny' / job['id']
+    comparison.mkdir(parents=True)
+    blocks = comparison / 'blocks.json'
+    refinement.atomic_json(blocks, [])
+    receipt = comparison / 'receipt.json'
+    refinement.atomic_json(receipt, {'key': refinement.rescue.comparison_key(tmp_path, job),
+                                     'files': {'blocks.json': refinement.digest(blocks)}})
+
+    def unexpected_search(*_args, **_kwargs):
+        pytest.fail('Refinement must consume the frozen comparison')
+
+    monkeypatch.setattr(refinement.rescue, 'synteny', unexpected_search)
+    with refinement.invocation_context(2):
+        assert refinement.refinement_comparison(tmp_path, plan, job, None, 2, None, rebuild=True) == refinement.digest(receipt)
+    refinement.atomic_json(blocks, [[['changed', 'payload']]])
+    with refinement.invocation_context(2), pytest.raises(ValueError, match='Restore it using the original rescue plan'):
+        refinement.refinement_comparison(tmp_path, plan, job, None, 2, None, rebuild=True)
+
+
 def test_analysis_view_clips_only_known_partial_bases_and_retains_raw_cds(tmp_path):
     inputs, edges, rows = tiny_inputs(tmp_path)
     target = rows[0]
@@ -1462,7 +1750,7 @@ def test_analysis_view_clips_only_known_partial_bases_and_retains_raw_cds(tmp_pa
     assert candidate['cds'] == 'ATGAAATAA' and candidate['protein'] == 'MK'
     assert candidate['quality']['usable']
     assert 'Note=original' in (effective / 'analysis_gff' / (name + '.gff3')).read_text()
-    admission = next(row for row in refinement.read_table(effective / 'coding_admission.tsv') if row['species'] == name)
+    admission = next(row for row in refinement.read_table(effective / 'coding_admission.tsv.gz') if row['species'] == name)
     assert (admission['head_bases_removed'], admission['tail_bases_removed']) == ('1', '0')
     layout = refinement.verify_inputs(effective / 'inputs.tsv', 'coding_layout').split('\t')
     assert Path(layout[0]) == effective / 'analysis_cds'
@@ -1690,3 +1978,371 @@ def test_flanking_anchors_nominate_only_unambiguous_existing_broken_locus(tmp_pa
         assert actual[0]["gene_b"] == "Species_donor_broken"
         assert actual[0]["evidence"]["kind"] == "two_flanking_anchors"
         assert not actual[0]["ambiguous"]
+
+
+def test_automatic_assembly_detection_rejects_input_changed_before_preparation(tmp_path, monkeypatch):
+    transcriptome = refinement.transcriptome
+    assembly_dir = tmp_path / 'assembled_transcripts_with_isoforms'
+    assembly_dir.mkdir()
+    assembly = assembly_dir / 'Plant_example_isoform.fa'
+    assembly.write_text('>TRINITY_DN1_c0_g1_i1\nATGAAATAA\n')
+    corset = tmp_path / 'corset_clusters' / 'Plant_example_corset.clusters.tsv'
+    corset.parent.mkdir()
+    corset.write_text('obsolete Corset output\n')
+    discover = transcriptome.discover_assemblies
+
+    def change_after_discovery(*args):
+        result = discover(*args)
+        assert result['Plant_example'][1:3] == ('trinity', None)
+        assembly.write_text('>TRINITY_DN1_c0_g1_i1\nATGCCCTAA\n')
+        return result
+
+    monkeypatch.setattr(transcriptome, 'discover_assemblies', change_after_discovery)
+    with pytest.raises(OSError, match='File changed while hashing'):
+        transcriptome.prepare_assemblies(tmp_path, set(), tmp_path / 'prepared', 1, None,
+                                        refinement.FreshDigestBatch())
+
+
+def test_rna_bam_discovery_rejects_cross_species_aliases_and_reindexes_stale_index(tmp_path):
+    first = tmp_path / 'Plant_first.bam'
+    first.write_bytes(b'bam')
+    index = first.with_suffix('.bam.bai')
+    index.touch()
+    old = first.stat().st_mtime - 10
+    import os
+    os.utime(index, (old, old))
+    aliases = tmp_path / 'Plant_first'
+    aliases.mkdir()
+    (aliases / 'copy.bam').hardlink_to(first)
+    assert refinement.refinement_rna.discover(tmp_path, ['Plant_first']) == {
+        'Plant_first': [{'bam': str(first), 'index': None}]}
+    alias_index = aliases / 'copy.bam.bai'
+    alias_index.touch()
+    assert refinement.refinement_rna.discover(tmp_path, ['Plant_first']) == {
+        'Plant_first': [{'bam': str(aliases / 'copy.bam'), 'index': str(alias_index)}]}
+    (tmp_path / 'Plant_second.bam').symlink_to(first)
+    with pytest.raises(ValueError, match='assigned to multiple species'):
+        refinement.refinement_rna.discover(tmp_path, ['Plant_first', 'Plant_second'])
+
+
+@pytest.mark.parametrize('same_locus', [False, True])
+def test_nearest_donor_fusion_uses_rna_from_a_qualifying_isoform_of_same_locus(tmp_path, monkeypatch, same_locus):
+    panel = {'sister_clades': {'target': [[['fusion'], ['split1']], [['split2']]]}}
+    search = refinement.refinement_native_splits.DonorSearch(
+        panel, None, tmp_path, 1, {('fusion', 'chr', '+', ((0, 12), (20, 32))): 2})
+    original, left, right = 'MMMMKKKK', 'MMMM', 'KKKK'
+    alignments = []
+    for donor, protein, identifier, score in [
+        ('fusion', original, 'best', 100), ('fusion', original, 'rna_isoform', 95),
+        ('split1', left, 'left', 90), ('split1', right, 'right', 90),
+        ('split2', left, 'left', 90), ('split2', right, 'right', 90),
+    ]:
+        alignments.append((protein, {'donor': donor, 'query': identifier, 'bitscore': score,
+                                     'identity': 1., 'coverage': 1.}, str(len(protein)), 0, len(protein)))
+    split_positions = {'left': ('left', 'chr', '+', 0, 12), 'right': ('right', 'chr', '+', 20, 32)}
+    search.positions = {'split1': split_positions, 'split2': split_positions,
+                        'fusion': {'best': ('old', 'chr', '+', 0, 32),
+                                   'rna_isoform': ('old' if same_locus else 'another_gene', 'chr', '+', 0, 32)}}
+    search.observed_fusions['fusion'] = {'rna_isoform': 2}
+    monkeypatch.setattr(search, 'alignments', lambda *args, **kwargs: iter(alignments))
+    decision, = search.fission_support('target', {'split': {
+        'source_protein': original, 'proteins': (left, right),
+        'source_windows': (set(range(4)), set(range(4, 8))),
+    }}, {'min_support': 2}).values()
+    assert decision['reason'] == ('closest_donor_fusion_supported_by_rna' if same_locus
+                                  else 'mixed_closest_donor_architectures')
+    assert decision['fusion_annotation_support'][0]['query'] == 'best'
+    assert decision['fusion_annotation_support'][0]['rna_witnesses'] == (2 if same_locus else 0)
+    assert decision['fusion_annotation_support'][0].get('rna_supported_query') == ('rna_isoform' if same_locus else None)
+
+
+@pytest.mark.parametrize('conflict', ['off_locus', 'off_locus_with_local_split', 'second_fusion_hit', 'duplicated_block'])
+def test_fission_resolves_only_a_uniquely_flanked_conflict(tmp_path, monkeypatch, conflict):
+    splits = refinement.refinement_native_splits
+    panel = {'sister_clades': {'target': [[['fusion', 'split1']], [['split2']]]}}
+    flanks = {'a': ('a', 'chr', '+', 0, 10), 'b': ('b', 'chr', '+', 100, 110)}
+    split_positions = {'left': ('left', 'chr', '+', 20, 32), 'right': ('right', 'chr', '+', 40, 52)}
+    fused_positions = {**flanks, 'best': ('best', 'other', '+', 20, 52),
+                       'alternative': ('alternative', 'chr', '+', 20, 52),
+                       'a2': ('a2', 'other', '+', 0, 10), 'b2': ('b2', 'other', '+', 100, 110)}
+    calls = []
+
+    def flanking_blocks(target, donor):
+        calls.append((target, donor))
+        blocks = [[('a', 'b'), ('b', 'a')]]
+        if conflict == 'duplicated_block':
+            blocks.append([('a', 'a2'), ('b', 'b2')])
+        return blocks, flanks
+
+    search = splits.DonorSearch(panel, None, tmp_path, 1,
+                               {('fusion', 'other', '+', ((20, 32), (40, 52))): 2},
+                               flanking_blocks=flanking_blocks)
+    search.observed_fusions['fusion'] = {'best': 2} if conflict.startswith('off_locus') else {}
+    search.positions = {'split1': split_positions, 'split2': split_positions, 'fusion': fused_positions}
+    original, left, right = 'MMMMKKKK', 'MMMM', 'KKKK'
+    hits = [('fusion', original, 'best', 100)]
+    if conflict == 'second_fusion_hit':
+        hits.append(('fusion', original, 'alternative', 90))
+    if conflict == 'off_locus_with_local_split':
+        search.positions['fusion'].update(split_positions)
+        hits.extend(('fusion', protein, gene, 100) for protein, gene in ((left, 'left'), (right, 'right')))
+    hits += [(donor, protein, gene, 100)
+             for donor in ('split1', 'split2') for protein, gene in ((left, 'left'), (right, 'right'))]
+    alignments = [(protein, {'donor': donor, 'query': identifier, 'bitscore': score,
+                             'identity': 1., 'coverage': 1.}, str(len(protein)), 0, len(protein))
+                  for donor, protein, identifier, score in hits]
+    monkeypatch.setattr(search, 'alignments', lambda *args, **kwargs: iter(alignments))
+    candidate = {'source_protein': original, 'proteins': (left, right),
+                 'source_windows': (set(range(4)), set(range(4, 8))),
+                 'source_span': {'seqid': 'chr', 'strand': '+', 'start': 20, 'end': 52}}
+    decisions = search.fission_support('target', {1: candidate, 2: candidate},
+                                       {'min_support': 2, 'max_interval': 1000})
+    assert calls == [('target', 'fusion')]
+    for decision in decisions.values():
+        if conflict.startswith('off_locus'):
+            assert decision['reason'] == 'supported_split'
+            assert decision['off_locus_fusion_donors'] == ['fusion']
+            assert ('fusion' in {hit['species'] for hit in decision['support']}) == (
+                conflict == 'off_locus_with_local_split')
+        else:
+            assert decision['reason'] == 'mixed_closest_donor_architectures'
+            assert 'off_locus_fusion_donors' not in decision
+
+
+def test_complete_orf_behind_partial_label_and_in_frame_splice():
+    splits = refinement.refinement_native_splits
+    quality = dict(valid_orf=False, usable=True, has_start=True, has_stop=True, annotated_partial=True)
+    assert splits.complete_source_orf({'quality': quality})
+    for key, value in [('usable', False), ('translation_offset', 1), ('incomplete_codon', True)]:
+        assert not splits.complete_source_orf({'quality': {**quality, key: value}})
+    for strand, blocks in [('+', [[0, 2, 0], [10, 20, 1]]), ('-', [[10, 12, 0], [0, 10, 1]])]:
+        path = {'strand': strand, 'cds': blocks}
+        assert splits._in_frame_codons({'blocks': blocks}, path, 3) == {0, 1, 2}
+        assert splits._in_frame_codons({'blocks': blocks[:1]}, path, 3) == set()
+    assert splits.bridges_paired({'left': {0, 1, 2}, 'right': {6, 7, 8}}, set(range(9)))
+    assert not splits.bridges_paired({'left': {0, 1, 2}, 'right': {6, 7, 8}}, {0, 1, 2, 6, 7, 8})
+
+
+def test_collinear_split_copies_and_lost_source_residues_veto_join(tmp_path, monkeypatch):
+    n = refinement.refinement_native_splits
+    search = n.DonorSearch({'donors': {'target': ['d1', 'd2']}},
+                           None, tmp_path/'diamond', 1)
+    keep = set(range(40))
+    candidates = {'join': {'source_fragments': [('a', 'A'*40, keep), ('b', 'B'*40, keep)]}}
+    separate = False
+    def alignments(*args, **kwargs):
+        for frag, offset, alternative in [('A'*40, 0, 'x'), ('B'*40, 40, 'y')]:
+            for donor in ('d1', 'd2'):
+                yield frag, {'donor': donor, 'query': 'joined', 'identity': 1., 'query_coverage': 1.,
+                             'coverage': .5, 'subject_start': offset, 'subject_end': offset+40}, '40', 0, 80
+            if separate:
+                yield frag, {'donor': 'd1', 'query': alternative, 'identity': 1., 'query_coverage': 1.,
+                             'coverage': 1., 'bitscore': 100., 'subject_start': 0, 'subject_end': 40}, '40', 0, 40
+    monkeypatch.setattr(search, 'alignments', alignments)
+    monkeypatch.setattr(search, '_positions', lambda donor: {'x': ('x','chr','+',0,40), 'y': ('y','chr','+',50,90)})
+    def supported():
+        best = {'join': {donor: {'query': 'joined'} for donor in ('d1','d2')}}
+        search._check_source_architecture('target', candidates, best, ())
+        return set(best['join'])
+    assert supported() == {'d1','d2'}
+    keep.difference_update(range(8))
+    assert not supported()
+    keep.update(range(8))
+    separate = True
+    assert not supported()
+
+
+def test_distant_syntenic_fusion_checks_minimal_support_and_rna():
+    decide = refinement.refinement_native_splits.fission_decision
+    tree = [[['a']], [['b']], [['c']], [['d']]]
+    fused = {'d': {'within_syntenic_flanks': True}}
+    assert decide(tree, {'a': {}, 'b': {}}, fused, 2)['reason'] == 'syntenic_fusion_with_minimal_split_support'
+    assert decide(tree, {'a': {}, 'b': {}, 'c': {}}, fused, 2)['reason'] == 'supported_split'
+    fused['d']['syntenic_rna_witnesses'] = 2
+    assert decide(tree, {'a': {}, 'b': {}, 'c': {}}, fused, 2)['reason'] == 'syntenic_donor_fusion_supported_by_rna'
+
+
+def test_internal_gap_requires_witness_for_each_new_splice(monkeypatch):
+    original = {'seqid': 'chr', 'strand': '+', 'blocks': [[0,30,0], [100,130,0], [200,230,0]]}
+    checked = {'seqid': 'chr', 'strand': '+', 'cds': [[0,30,0], [60,75,0], [100,130,0], [200,230,0]]}
+    candidates = {'owner': [({'kind':'coding_path','candidate_id':'new','basis':'conserved_internal_gap_with_target_rna'}, checked)]}
+    sites, whole = {}, {}
+    def counts(*args, bridge_witnesses):
+        for site in bridge_witnesses:
+            bridge_witnesses[site].update(dict.fromkeys(range(sites.get(site[2:],0))))
+        return whole
+    monkeypatch.setattr(refinement,'native_rna_counts',counts)
+    def held():
+        return refinement.terminal_rna_conflicts(candidates, {'owner':(original,original)}, {}, 'target',None,None,None)
+    assert held() == {'new'}
+    sites.update({(130,200):2,(30,60):2,(75,100):1})
+    assert held() == {'new'}
+    sites[75,100] = 2
+    assert not held()
+    sites[30,100] = 2
+    assert held() == {'new'}
+    sites.clear()
+    whole[refinement.rna_candidate_key({**checked, 'blocks': checked['cds']}, 'target')] = 2
+    assert not held()
+    whole[refinement.rna_candidate_key(original, 'target')] = 1
+    assert held() == {'new'}
+
+
+def test_anchored_accession_requires_unique_neighbors_and_no_competing_transcript(tmp_path):
+    rna = refinement.refinement_accession_rna
+    left, right, first, second, old = [letter * 70 for letter in 'ACDEK']
+    pep, bed, mapping = (tmp_path / name for name in ('target.fa', 'target.bed', 'target.map'))
+    pep.write_text(f'>left\n{left}\n>middle\n{old}\n>right\n{right}\n')
+    bed.write_text('one\t0\t210\tleft\t0\t+\none\t300\t750\tmiddle\t0\t+\none\t900\t1110\tright\t0\t+\n')
+    mapping.write_text('locus_id\tjcvi_id\tstatus\nsource\tmiddle\tselected\n')
+    panel = {k: {'target': str(v)} for k, v in [('proteins', pep), ('positions', bed), ('id_maps', mapping)]}
+    other, gtf = tmp_path/'other.fa', tmp_path/'other.gtf'
+    entry = dict(protein=other, gtf=gtf, rna_sources=['reads'], evidence_accession='other', target_accession='ref')
+    models = [('l', left, 1), ('a', first, 301), ('b', second, 601), ('r', right, 901)]
+    def exon(g, t, start):
+        return f'chr\treads\texon\t{start}\t{start+209}\t.\t+\t.\tgene_id "{g}"; transcript_id "{t}";\n'
+    other.write_text(''.join(f'>{g}\n{p}\n' for g,p,_ in models))
+    initial = ''.join(exon(g,g,x) for g,_,x in models)
+    gtf.write_text(initial)
+    queries = {'split': {'owners':['source'], 'old':(old,), 'new':(first,second)}}
+    def support():
+        return rna.anchored_support([entry], queries, panel, 'target')
+    assert support()['split'][0]['accession_flanks'] == ['l','r']
+    gtf.write_text(initial + exon('both','spanning',301) + exon('both','spanning',601))
+    assert support() == {}
+    gtf.write_text(initial)
+    pep.write_text(pep.read_text() + f'>another_left\n{left}\n')
+    assert support() == {}
+
+
+@pytest.mark.parametrize('rival,expected', [('outside',True), ('inside',False), (None,False)])
+def test_competing_joins_require_every_alternative_to_project_off_locus(rival, expected):
+    import types
+    shapes, automatic, published = {}, [], []
+    for i in (0,1):
+        checked = {'seqid':'chr', 'strand':'+', 'cds':[[0,150+i*3,0]], 'start':0, 'end':150+i*3}
+        hits = [{'donor':d, 'query':str(i), 'coverage':1., 'identity':1.} for d in ('a','b','c')]
+        row = {**checked, 'candidate_id':str(i), 'owner_overlap':[{'gene_id':g} for g in ('l','r')], 'support':hits}
+        shapes[refinement.coding_shape(row)] = {'source_fragments':True}
+        automatic.append((row,checked))
+        published.append(row)
+    search = types.SimpleNamespace(flanking_blocks=True,
+                                   relative_locus=lambda t,d,span,qs: 'inside' if qs=={'0'} else rival)
+    params = {'max_interval':100000,'minimum_coverage':.8,'minimum_identity':.5,'minimum_broad_coverage':.9}
+    selected = refinement.distinguish_projected_joins(automatic,shapes,published,search,'target',params)
+    assert bool(selected) == expected
+    if expected:
+        assert selected[frozenset(('l','r'))] == {refinement.coding_shape(published[0])}
+
+
+def test_outer_flanks_ignore_internal_anchor_and_preserve_inversion():
+    n = refinement.refinement_native_splits
+    target = {str(i):(str(i),'one','+',i*100,i*100+20) for i in range(3)}
+    donor = {str(i):(str(i),'two','-',i*200,i*200+30) for i in range(3)}
+    blocks = [[('0','2'),('1','1'),('2','0')]]
+    index = n.outer_anchor_blocks(blocks, target, donor)
+    query = dict(seqid='one',strand='+',start=95,end=135)
+    assert n.outer_regions(index, query, 1000) == {('two',30,400,'-')}
+    assert not n.outer_regions(index, query, 10)
+
+
+def test_transcript_pairing_shared_cds_and_ambiguous_paths(monkeypatch):
+    tx = refinement.transcript_repairs_module
+    def model(tid, blocks):
+        return dict(seqid='chr', strand='+', source_transcript_id=tid, blocks=blocks,
+                    quality={'usable':True})
+    a = model('a', [[0,60,0],[100,160,0],[200,260,0]])
+    b = model('b', [[100,160,0],[200,260,0]])
+    copy = {**a,'source_transcript_id':'copy'}
+    path = dict(seqid='chr',strand='+',cds=[[0,69,0],[100,160,0],[200,260,0]])
+    from unittest.mock import Mock
+    compare = Mock(wraps=tx.coding_overlap)
+    monkeypatch.setattr(tx, 'coding_overlap', compare)
+    assert [m['source_transcript_id'] for m in tx.TranscriptPaths([b,a,copy]).match(path)] == ['a','copy']
+    assert compare.call_count == 2
+    assert tx.TranscriptPaths([a,{**copy,'quality':{'usable':True,'annotated_exception':True}}]).match(path) is None
+    assert tx.TranscriptPaths([a]).match({**path,'cds':a['blocks']}) is None
+    left = model('left', [[0,60,0],[100,160,0]])
+    right = model('right', [[100,160,0],[200,260,0]])
+    assert tx.TranscriptPaths([left,right]).match({**path,'cds':a['blocks']}) is None
+
+
+def test_transcript_addition_and_representative_are_independent(monkeypatch):
+    g = refinement
+    old = dict(seqid='chr',strand='+',blocks=[[0,60,0]],cds='ATG'+'AAA'*18+'TAA',
+               source_gene_id='g',source_transcript_id='t',candidate_id='old',protein='M'+'K'*18,origin='original',
+               quality={'valid_orf':True,'usable':True})
+    alt = {**old,'source_transcript_id':'s','candidate_id':'other'}
+    gene = {'gene_id':'target_g','candidates':[old,alt]}
+    def suggestion(i):
+        seq='ATG'+'AAA'*(20+i)+'TAA'
+        end=len(seq)
+        ck=dict(seqid='chr',strand='+',start=0,end=end,cds=[[0,end,0]],sequence=seq)
+        row=dict(seqid='chr',strand='+',candidate_id=str(i),cds=ck['cds'],kind='coding_path',
+                 support=[dict(donor=d,syntenic_locus='g') for d in ('a','b')])
+        return g.coding_shape(ck),dict(checked=ck,review=row,models=[old],protein='M'+'K'*(20+i))
+    def run(chosen,ids,old_rna=False):
+        proposed=dict(suggestion(i) for i in ids)
+        evidence={('transcript',str(i)):[{'evidence_accession':'another'}] for i in ids}
+        selected={'target_g':{'candidate_id':chosen,'status':'original'}}
+        published, audit, repaired = {}, [], {}
+        g.publish_transcript_repairs(proposed,evidence,'target',1,dict(min_support=2),None,{},None,
+                                     {g.rna_candidate_key(old,'target'):int(old_rna)}, {'g':gene},
+                                     selected,repaired,audit,published,g.rescue.OwnershipIndex([]))
+        return [v['representative'] for v in audit],selected['target_g']['candidate_id'],set(published)
+    assert run('old',[1]) == ([True],'1',{'1.t1'})
+    assert run('other',[1]) == ([False],'other',{'1.t1'})
+    assert run('old',[1],True) == ([False],'old',{'1.t1'})
+    assert run('old',[1,2]) == ([False,False],'old',{'1.t1','2.t1'})
+
+
+def test_previously_withheld_prediction_keeps_its_transcript_id():
+    g = refinement
+    source = dict(origin='original',candidate_id='old',source_transcript_id='mRNA',source_gene_id='g',
+                  seqid='chr',strand='+',blocks=[[0,60,0]],cds='ATG'+'AAA'*18+'TAA',protein='M'+'K'*18,
+                  quality={'valid_orf':True,'usable':True})
+    seq = 'ATG'+'AAA'*28+'TAA'
+    checked = dict(seqid='chr',strand='+',cds=[[0,len(seq),0]],start=0,end=len(seq),sequence=seq)
+    predicted = {**source,'origin':'predicted','candidate_id':'p','source_transcript_id':'p.t1',
+                 'cds':seq,'blocks':checked['cds'],'protein':'M'+'K'*28}
+    gene = {'gene_id':'target_g','candidates':[source,predicted]}
+    shape = g.coding_shape(checked)
+    assert g.reusable_transcript_prediction(gene,shape,'p') == (False,None)
+    assert g.reusable_transcript_prediction(gene,shape,'old') == (True,predicted)
+    row = dict(checked,candidate_id='frozen',kind='coding_path',
+               support=[dict(donor=d,syntenic_locus='g') for d in ('d1','d2')])
+    item = dict(checked=checked,review=row,models=[source],protein=predicted['protein'],prediction=predicted)
+    selected = {'target_g':dict(candidate_id='old',status='ambiguous_correspondence')}
+    repaired, audit, added = {}, [], {}
+    g.publish_transcript_repairs({shape:item},{('transcript','frozen'):[{'evidence_accession':'a'}]},
+                                 'target',1,dict(min_support=2),None,{},None,{}, {'g':gene},
+                                 selected,repaired,audit,added,g.rescue.OwnershipIndex([]))
+    assert selected['target_g']['candidate_id'] == 'p'
+    assert set(added) == {'p.t1'} and audit[0]['rescue_or_native_candidate_id'] == 'frozen'
+
+
+def test_donor_scores_for_representative_switch_use_same_target_proteins():
+    from types import SimpleNamespace
+    search = SimpleNamespace(_proteins=lambda d: [('p', 'M'+'K'*110)])
+    old = {'protein':'M'+'K'*60,'cds':'A'*186}
+    new = {'protein':'M'+'K'*110,'cds':'A'*336}
+    support = [dict(donor=d,query='p',syntenic_locus='g') for d in ('a','b')]
+    params = dict(min_support=2, min_margin=.10)
+    check = refinement.better_transcript_representatives
+    assert check({'new':(new,old,support)},search,params) == {'new'}
+    assert not check({'new':(new,old,support[:1])},search,params)
+    assert not check({'new':(new,new,support)},search,params)
+
+
+def test_rescue_projection_uses_individual_cds_at_multi_isoform_locus():
+    r = refinement.rescue
+    one = 'chr\ts\t'
+    gff = [one+x+'\n' for x in (
+        'gene\t1\t2100\t.\t+\t.\tID=g', 'mRNA\t1\t300\t.\t+\t.\tID=short;Parent=g',
+        'mRNA\t1\t2100\t.\t+\t.\tID=long;Parent=g',
+        'CDS\t1\t90\t.\t+\t0\tParent=short,long', 'CDS\t201\t290\t.\t+\t0\tParent=short',
+        'CDS\t1001\t2000\t.\t+\t0\tParent=long')]
+    ownership = r.OwnershipIndex(r.original_ownership(gff,r.attributes))
+    path = dict(seqid='chr',strand='+',start=0,end=299,cds=[[0,90,0],[200,299,0]])
+    geo,exact = r.model_repair_geometry(path,ownership)
+    assert not exact and geo == [dict(gene_id='g',cds_bases=180,overlap_bases=180)]

@@ -231,6 +231,54 @@ def test_summary_input_changes_during_table_writes_abort_publication(weak_duplic
     assert mod._SUMMARY_SOURCES.get() is None
 
 
+def test_manifest_routes_longest_underscore_prefix_and_reuses_source_stores(tmp_path, monkeypatch):
+    mod = load_module("query_gene_orthologs.py")
+    constructed = []
+    initialize = mod.GeneFamilyOutputStore.__init__
+
+    def track(instance, path):
+        constructed.append(path)
+        initialize(instance, path)
+
+    monkeypatch.setattr(mod.GeneFamilyOutputStore, "__init__", track)
+    source_a, source_b = map(str, (tmp_path / "source_a", tmp_path / "source_b"))
+    store = mod.ManifestOutputStore([
+        {"family_id": "group", "source_dir": source_a, "source_family_id": "OG1"},
+        {"family_id": "group_nested", "source_dir": source_a, "source_family_id": "OG2"},
+        {"family_id": "group_nested.v2", "source_dir": source_b, "source_family_id": "OG3"},
+    ])
+
+    assert constructed == [source_a, source_b]
+    assert store._resolve("group_nested.v2_stat.branch.tsv") == (store.stores[source_b], "OG3_stat.branch.tsv")
+    assert store._resolve("group_nested_protein_fasta") == (store.stores[source_a], "OG2_protein_fasta")
+    assert store._resolve("group_nested") == (store.stores[source_a], "OG1_nested")
+    with pytest.raises(ValueError, match="No manifest source"):
+        store._resolve("group.tsv")
+
+
+def test_summary_snapshot_rejects_changed_archive_epoch_before_publication(weak_duplication_fixture, tmp_path, monkeypatch):
+    from workflow.support.gene_family_output_store import INDEX_EPOCH_FILE, ArchiveStoreError
+
+    fixture, output = weak_duplication_fixture, tmp_path / "result"
+    collect_weak_fixture(fixture, output, 0, "reference_species")
+    previous = {path: path.read_bytes() for path in output.iterdir()}
+    mod = load_module("query_gene_orthologs.py")
+    store = mod.GeneFamilyOutputStore(fixture["output_root"])
+    epoch = store.archive_root / INDEX_EPOCH_FILE
+    write_tsv = mod.write_tsv
+
+    def advance_epoch(path, fields, rows):
+        write_tsv(path, fields, rows)
+        if fields is mod.COLUMN_FIELDS:
+            epoch.parent.mkdir(parents=True, exist_ok=True)
+            epoch.write_text("concurrent-archive-generation\n")
+
+    monkeypatch.setattr(mod, "write_tsv", advance_epoch)
+    with pytest.raises(ArchiveStoreError, match="Archive changed"):
+        collect_weak_fixture(fixture, output, .05, "reference_species", mod)
+    assert {path: path.read_bytes() for path in previous} == previous
+
+
 def test_query_map_path_keeps_its_existing_whitespace_normalization(weak_duplication_fixture, tmp_path):
     output = tmp_path / 'result'
     collect_weak_fixture(weak_duplication_fixture, output, 0, 'query_gene',
@@ -1260,6 +1308,38 @@ def test_query_gene_basis_coalesces_shared_tips_and_retains_query_mapping():
     assert output_tree[0]["basis"] == "query_gene"
 
 
+def test_query_anchors_across_multiple_speciation_siblings_keep_tree_order():
+    mod = load_module("query_gene_orthologs.py")
+    rows = [
+        stat_row(24, 21, -1, -1, "L", "Species_target_gene", "Species_target"),
+        stat_row(30, 0, -1, -1, "L", "Species_right_gene", "Species_right", "direct:qright"),
+        stat_row(0, -1, -1, -1, "S", "root"),
+        stat_row(22, 20, -1, -1, "L", "Species_paralog_gene", "Species_paralog", "direct:qparalog"),
+        stat_row(20, 0, -1, -1, "D", "duplication"),
+        stat_row(23, 21, -1, -1, "L", "Species_middle_gene", "Species_middle", "direct:qmiddle"),
+        stat_row(21, 20, -1, -1, "S", "nested_speciation"),
+        stat_row(10, 0, -1, -1, "L", "Species_left_gene", "Species_left", "direct:qleft"),
+    ]
+    for row in rows:
+        del row["child1"], row["child2"]  # Use the saved parent-only format.
+    query_ids = ["qright", "qparalog", "qmiddle", "qleft"]
+
+    columns, glyphs, _, _ = mod.collect_family_query_anchor_orthologs(
+        rows=rows,
+        cds_fasta_ids=[row["node_name"] for row in rows if row["so_event"] == "L"],
+        query_definitions=[{"query_id": query_id, "query_label": query_id} for query_id in query_ids],
+        family_id="FAM",
+        family_order=1,
+        first_column_order=1,
+        first_query_order=1,
+    )
+
+    assert [column["query_ids"] for column in columns] == ["qleft", "qmiddle", "qparalog", "qright"]
+    assert [glyph["species"] for glyph in glyphs] == [row["spnode_coverage"] for row in rows if row["so_event"] == "L"]
+    assert glyphs[0]["anchor_query_ids"] == "qleft;qmiddle;qright"
+    assert glyphs[0]["relation"] == "ambiguous"
+
+
 def test_gene_summary_wires_query_gene_ortholog_tables_and_plot():
     text = CORE_SCRIPT.read_text(encoding="utf-8")
     entrypoint_text = ENTRYPOINT_SCRIPT.read_text(encoding="utf-8")
@@ -1360,7 +1440,10 @@ def batch_arguments(fixture, out_dir, basis):
     )
 
 
-def test_related_views_share_one_family_and_match_separate_publication(weak_duplication_fixture, tmp_path, monkeypatch):
+@pytest.mark.parametrize("numeric_support", [False, True])
+def test_related_views_share_one_family_and_match_separate_publication(
+    weak_duplication_fixture, tmp_path, monkeypatch, numeric_support,
+):
     fixture = weak_duplication_fixture
     # The cache must be released between families, while both views retain their own ordering.
     for subdir, suffix in [('stat_branch', '_stat.branch.tsv'), ('cds_fasta', '_cds.fasta')]:
@@ -1370,6 +1453,11 @@ def test_related_views_share_one_family_and_match_separate_publication(weak_dupl
     mod = load_module('query_gene_orthologs.py')
     bases = ('reference_species', 'query_gene')
     expected = [batch_arguments(fixture, tmp_path / ('separate_' + basis), basis) for basis in bases]
+    mapping_tree = fixture["species_tree"]
+    if numeric_support:
+        mapping_tree.write_text(mapping_tree.read_text().replace(")n0;", ")100;"))
+        for args in expected:
+            args.species_mapping_tree = str(mapping_tree)
     for args in expected:
         mod.run(args)
     counts = {}
@@ -1382,9 +1470,15 @@ def test_related_views_share_one_family_and_match_separate_publication(weak_dupl
 
         monkeypatch.setattr(mod, name, counted)
     actual = [batch_arguments(fixture, tmp_path / ('batch_' + basis), basis) for basis in bases]
+    if numeric_support:
+        for args in actual:
+            args.species_mapping_tree = str(mapping_tree)
     mod.run_many(actual)
     assert counts == dict.fromkeys(counts, 2)
     assert mod._FAMILY_INPUTS.get() is None
+    if numeric_support:
+        for args in actual:
+            assert "clade_" in Path(args.out_tree).read_text()
     for before, after in zip(expected, actual, strict=True):
         for name, path in vars(before).items():
             if name.startswith('out_') and Path(path).exists():
@@ -1421,3 +1515,72 @@ def test_batch_rejects_output_alias_between_views(weak_duplication_fixture, tmp_
     jobs[1].out_columns = jobs[0].out_columns
     with pytest.raises(ValueError):
         mod.run_many(jobs)
+
+
+def test_species_mapping_recovers_distinct_clades_with_identical_support(tmp_path):
+    from Bio import Phylo
+    from presence_absence_mapping import SpeciesBranchMapping
+    from reconciliation_database import branch_id
+
+    tree = tmp_path / "support.nwk"
+    tree.write_text("((A_a:1,B_b:1)100:1,(C_c:1,D_d:1)100:1);\n")
+    mapper = SpeciesBranchMapping(tree)
+    normalized = tmp_path / "mapping.nwk"
+    mapper.write(normalized)
+    mapped_tree = Phylo.read(normalized, "newick")
+    assert {node.name for node in mapped_tree.get_nonterminals()} == {
+        branch_id(("A_a", "B_b", "C_c", "D_d")),
+        branch_id(("A_a", "B_b")),
+        branch_id(("C_c", "D_d")),
+    }
+    assert [node.confidence for node in Phylo.read(tree, "newick").get_nonterminals()].count(100) == 2
+
+    source = {0: {}, 1: {}, 2: {}, 3: {"spnode_coverage": "A_a"}, 4: {"spnode_coverage": "B_b"},
+              5: {"spnode_coverage": "C_c"}, 6: {"spnode_coverage": "D_d"}}
+    children = {0: [1, 2], 1: [3, 4], 2: [5, 6]}
+    rows = [dict(node_id=node, event="D", mapped_species_node="100") for node in (1, 2)]
+    coverage = mapper.coverage_by_branch(source, children, root=0)
+    mapper.use_coverage(rows, source, coverage)
+    assert [row["mapped_species_node"] for row in rows] == [
+        branch_id(("A_a", "B_b")), branch_id(("C_c", "D_d")),
+    ]
+
+    source[6]["spnode_coverage"] = "Absent_species"
+    coverage = mapper.coverage_by_branch(source, children, root=0)
+    mapper.use_coverage(rows, source, coverage)
+    assert rows[1]["mapped_species_node"] == ""
+    assert coverage[0] is None
+
+
+def test_species_mapping_preserves_explicit_generax_ids(tmp_path):
+    from presence_absence_mapping import SpeciesBranchMapping
+
+    tree = tmp_path / "mixed.nwk"
+    tree.write_text("((A_a:1,B_b:1)sp1:1,(C_c:1,D_d:1)100:1);\n")
+    mapper = SpeciesBranchMapping(tree)
+    rows = [dict(node_id=0, event="D", mapped_species_node="sp1")]
+    mapper.use_coverage(rows, {0: {"spnode_generax": "sp1"}}, {0: None})
+    assert rows[0]["mapped_species_node"] == "sp1"
+    with pytest.raises(ValueError, match="GeneRax species-node identity"):
+        mapper.use_coverage(rows, {0: {"spnode_generax": "100"}}, {0: None})
+
+
+def test_native_summary_reads_branch_fields_over_csv_default(tmp_path):
+    import csv
+
+    orthologs = load_module("query_gene_orthologs.py")
+    presence = load_module("gene_family_presence_absence.py")
+    branch = tmp_path / "stat_branch/FAM_stat.branch.tsv"
+    branch.parent.mkdir()
+    limit = 128 * 1024
+    previous_limit = csv.field_size_limit(limit)
+    try:
+        gene_labels = "X" * (limit + 1)
+        branch.write_text("branch_id\tnode_name\tspnode_coverage\tso_event\tgene_labels\n"
+                          f"0\tGene\tA_a\tL\t{gene_labels}\n")
+        rows = orthologs.read_stat_branch(orthologs.GeneFamilyOutputStore(tmp_path), "FAM")
+        assert rows[0]["gene_labels"] == gene_labels
+        assert presence.read_stat_branch_copy_numbers(branch) == {"A_a": 1}
+        assert csv.field_size_limit() == limit
+    finally:
+        csv.field_size_limit(previous_limit)

@@ -1,6 +1,7 @@
 import argparse
 import csv
 import gc
+import json
 import math
 import sqlite3
 import subprocess
@@ -1476,7 +1477,9 @@ def test_selected_catalog_scopes_audit_and_database_without_removing_old_results
             '--input','alignment='+str(source),'--output','branch='+str(branch),'--output','tree='+str(tree)]) == 0
     sources['HOG0000'].write_text('>old\nCHANGED\n')
     if layout == 'zip':
-        archive_completed_outputs(root, 'orthogroup', {'OG0001', 'HOG0000'}, orthogroup_id_from_name)
+        archived = archive_completed_outputs(root, 'orthogroup', {'OG0001', 'HOG0000'},
+                                             orthogroup_id_from_name, include_incomplete=True)
+        assert archived
     preserved = {str(path): path.read_bytes() for path in root.rglob('*')
                  if path.is_file() and (path.suffix == '.zip' or 'HOG0000' in path.name)}
     catalog = tmp_path / 'selected.tsv'
@@ -1492,6 +1495,14 @@ def test_selected_catalog_scopes_audit_and_database_without_removing_old_results
               '--input-gene-family-store','families='+str(root),'--output','database='+str(database),
               '--input','family_catalog='+str(catalog),'--parameter','family_scope=selected_orthogroups_v1']
     assert pipeline.run(audit, db, record) == 0
+    strict_report = report.read_bytes()
+    strict = json.loads(report.with_suffix('.tsv.result.json').read_text())
+    assert pipeline.run([*audit, '--archive-verification', 'tracked'], db, record) == 0
+    tracked = json.loads(report.with_suffix('.tsv.result.json').read_text())
+    assert report.read_bytes() == strict_report
+    assert tracked['inventory_sha256'] == strict['inventory_sha256']
+    if layout == 'zip':
+        assert tracked['metrics']['digest_bytes_read'] < strict['metrics']['digest_bytes_read']
     with sqlite3.connect(database) as connection:
         for table, in connection.execute("SELECT name FROM sqlite_master WHERE type='table'"):
             columns = {row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')}
@@ -1517,6 +1528,87 @@ def test_selected_catalog_scopes_audit_and_database_without_removing_old_results
     catalog.write_text('Orthogroup\tsp\nOG0001\t2\nOG0001\t2\n')
     with pytest.raises(ValueError, match='duplicate family'):
         pipeline.run(audit, db, record)
+
+
+def test_completed_orthogroup_scope_fences_only_its_members_and_requires_a_plot(tmp_path, monkeypatch):
+    import hashlib
+
+    sys.path.insert(0, str(SCRIPT_PATH.parent))
+    import artifact_provenance as p
+    import gene_family_database_pipeline as pipeline
+    from gene_family_output_store import GeneFamilyOutputStore
+
+    root = tmp_path / 'output/orthogroup'
+    global_root = tmp_path / 'output/.gg_global_artifacts'
+    output = tmp_path / 'output/gene_summary/scoped'
+    output.mkdir(parents=True)
+    source = tmp_path / 'selected.tsv'
+    source.write_text('Orthogroup\tsp\nOG0001\t2\nOG0002\t3\n')
+    selection = tmp_path / 'completed.txt'
+    selection.write_text('OG0001\n')
+    scope_hash = hashlib.sha256(selection.read_bytes()).hexdigest()
+    branch = root / 'stat_branch/OG0001_stat.branch.tsv'
+    tree = root / 'stat_tree/OG0001_stat.tree.tsv'
+    plot = root / 'tree_plot/OG0001_tree_plot.pdf'
+    for target, body in ((branch, 'branch_id\tnode_name\tnum_sp\tso_event\n0\tg1\t1\tL\n'),
+                         (tree, 'num_branch\tnum_spe\tnum_dup\tnum_sp\n1\t2\t0\t1\n'),
+                         (plot, '%PDF-1.7\n%%EOF\n')):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body)
+    for step, files in (('summary_statistics', (branch, tree)), ('tree_plot', (plot,))):
+        assert p.dispatch(['record', '--workspace-root', str(tmp_path), '--logical-root', str(root),
+                           '--family-id', 'OG0001', '--step', step, '--manifest',
+                           str(root / 'artifact_provenance' / f'OG0001.{step}.json'),
+                           *(arg for file in files for arg in ('--output', f'{file.parent.name}={file}'))]) == 0
+    archive = tmp_path / 'output/.gg_producer_inputs'
+    archive.mkdir()
+    producer = b'original producer implementation\n'
+    producer_hash = hashlib.sha256(producer).hexdigest()
+    (archive / producer_hash).write_bytes(producer)
+    summary_manifest = root / 'artifact_provenance/OG0001.summary_statistics.json'
+    original_summary = p.load_manifest(summary_manifest)
+    original_summary['inputs'].append({
+        'label': 'producer', 'artifact_type': 'file', 'scope': 'absolute',
+        'path': '/script/support/historical-test-producer.py',
+        'sha256': producer_hash, 'size_bytes': len(producer),
+    })
+    p.write_manifest_atomic(summary_manifest, original_summary)
+    database, manifest, report = (output / name for name in ('database.db', 'database.json', 'audit.tsv'))
+    audit = ['--workspace-root', str(tmp_path), '--logical-root', str(root),
+             '--output-tsv', str(report), '--mode', 'orthogroup', '--progress-interval', '0']
+    db = ['--overwrite', '1', '--dbpath', str(database), '--dir_gene_family', str(root),
+          '--dir_stat_tree', str(tree.parent), '--dir_stat_branch', str(branch.parent)]
+    record = ['--workspace-root', str(tmp_path), '--logical-root', str(global_root),
+              '--family-id', 'orthogroup', '--step', 'gene_family_database', '--manifest', str(manifest),
+              '--input-gene-family-store', f'families={root}', '--output', f'database={database}',
+              '--input', f'family_catalog={source}', '--parameter', 'family_scope=selected_orthogroups_v1',
+              '--parameter', f'orthogroup_selection_sha256={scope_hash}',
+              '--orthogroup-store-selection', str(selection),
+              '--input', f'producer_input_archive={archive}']
+    assert pipeline.run(audit, db, record) == 0
+    assert p.load_manifest(summary_manifest) == original_summary
+    assert p.entries_by_label(p.load_manifest(manifest), 'inputs')['producer_input_archive']['scope'] == 'workspace'
+    assert not (root / 'gg_orthogroup.db').exists()
+    with sqlite3.connect(database) as conn:
+        assert conn.execute('SELECT DISTINCT orthogroup FROM tree').fetchall() == [('OG0001',)]
+    saved = p.load_manifest(manifest)
+    store = GeneFamilyOutputStore(root)
+    omitted = root / 'new_stage/OG0002.newick'
+    omitted.parent.mkdir()
+    omitted.write_text('(a,b);')
+    assert p.audit_manifest(saved, store, global_root, tmp_path)[0] == 'current'
+    selection.write_text('OG0002\n')
+    assert p.audit_manifest(saved, store, global_root, tmp_path)[0] == 'stale_input'
+    selection.write_text('OG0001\n')
+    plot.unlink()
+
+    def should_not_scan(*args, **kwargs):
+        pytest.fail('an incomplete terminal inventory must stop before content audit')
+
+    monkeypatch.setattr(p, '_collect_audit_rows', should_not_scan)
+    with pytest.raises(ValueError, match=r'tree_plot: 1 missing \(OG0001\)'):
+        pipeline.run(audit, db, record)
+    assert p.load_manifest(manifest) == saved
 
 
 def test_schema_specific_indexes_accept_empty_association_table(tmp_path, caplog):
@@ -1619,3 +1711,102 @@ def test_analytical_bh_shadowed_identity_precedes_invalid_probability_validation
         mod.add_analytical_aa_change_fdr(engine)
     engine.dispose()
     assert path.read_bytes() == before
+
+
+def test_scoped_summary_retains_exact_historical_producer_input(tmp_path):
+    import hashlib
+
+    sys.path.insert(0, str(SCRIPT_PATH.parent))
+    import artifact_provenance as p
+    from gene_family_output_store import GeneFamilyOutputStore
+
+    root = tmp_path / 'orthogroup'
+    root.mkdir()
+    archive = tmp_path / 'archive'
+    archive.mkdir()
+    support = tmp_path / 'runtime/support'
+    support.mkdir(parents=True)
+    old_code = b'original producer implementation\n'
+    old_digest = hashlib.sha256(old_code).hexdigest()
+    (support / 'producer.py').write_text('new consumer implementation\n')
+    (support.parent / 'runtime_dependencies').mkdir()
+    branch = root / 'branch.tsv'
+    branch.write_bytes(b'original branch table\n')
+    input_entry = {'label': 'producer', 'artifact_type': 'file',
+                   'scope': 'absolute', 'path': '/script/support/producer.py',
+                   'size_bytes': len(old_code), 'sha256': old_digest}
+    branch_entry = {'label': 'branch', 'artifact_type': 'file',
+                    'scope': 'logical', 'path': 'stat_branch/branch.tsv',
+                    'sha256': hashlib.sha256(branch.read_bytes()).hexdigest(),
+                    'size_bytes': branch.stat().st_size}
+    (root / 'stat_branch').mkdir()
+    branch.rename(root / branch_entry['path'])
+    store = GeneFamilyOutputStore(root)
+    manifest = {'schema_version': p.SCHEMA_VERSION, 'inputs': [input_entry], 'outputs': [branch_entry]}
+
+    with p.runtime_support_root(support):
+        assert p.audit_manifest(manifest, store, root, tmp_path) == ('changed_input', 'producer')
+        with (archive / old_digest).open('xb') as stream:
+            stream.write(old_code)
+        assert p.audit_manifest(manifest, store, root, tmp_path, producer_archive=archive) == ('current', '')
+        (archive / old_digest).write_bytes(b'mutated producer implementation\n')
+        assert p.audit_manifest(manifest, store, root, tmp_path, producer_archive=archive) == ('changed_input', 'producer')
+        (archive / old_digest).write_bytes(old_code)
+        (root / branch_entry['path']).write_text('mutated branch output\n')
+        assert p.audit_manifest(manifest, store, root, tmp_path, producer_archive=archive) == ('changed_output', 'branch')
+        dangerous = {**input_entry, 'path': '/script/support/../sequences.fasta'}
+        status, _ = p.audit_manifest({**manifest, 'inputs': [dangerous]}, store, root, tmp_path,
+                                     producer_archive=archive)
+        assert status == 'invalid_manifest'
+
+
+def test_scoped_summary_retry_retains_original_audit_and_rejects_unsafe_paths(tmp_path):
+    import hashlib
+
+    selection = tmp_path / 'selection'
+    selection.write_text('OG0000001\n')
+    sha = hashlib.sha256(selection.read_bytes()).hexdigest()
+    output = tmp_path / 'output'
+    first = output / 'gene_summary' / 'scoped_orthogroups' / sha
+    first.mkdir(parents=True)
+    previous = first / 'orthogroup_artifact_provenance_audit.tsv'
+    previous.write_bytes(b'failed audit retained\n')
+    core = SCRIPT_PATH.parents[1] / 'core' / 'gg_gene_summary_core.sh'
+    text = core.read_text()
+    start = text.index('orthogroup_summary_selection="${orthogroup_summary_selection:-}"')
+    stop = text.index('resolve_orthogroup_genecount_selected()', start)
+    script = r"""
+set -eu
+gg_workspace_output_dir=$1
+orthogroup_summary_selection=$2
+orthogroup_summary_attempt=$3
+orthogroup_summary_producer_inputs=$4
+gene_family_source=orthogroup
+run_gene_family_database_build=1
+run_family_completion_summary=0
+run_presence_absence_summary=0
+run_species_taxonomy=0
+run_gene_annotation_database=0
+run_reconciliation_summary=0
+run_csubst_scan_aa_change_summary=0
+run_csubst_scan_candidate_sites=0
+run_csubst_site_convergence_summary=0
+run_hgt_trait_focus=0
+""" + text[start:stop] + '\nprintf "%s\\n" "$summary_output_dir"\n'
+
+    def setup(attempt, archive='', select=selection):
+        return subprocess.run(['bash', '-c', script, '_', str(output), str(select), attempt, archive],
+                              text=True, capture_output=True)
+
+    assert setup('').stdout.strip() == str(first)
+    attempt = '1' * 32
+    staged = setup(attempt)
+    assert staged.returncode == 0, staged.stderr
+    assert staged.stdout.strip() == str(first / f'attempt-{attempt}')
+    assert previous.read_bytes() == b'failed audit retained\n'
+    assert setup(attempt, select='').returncode == 3
+    assert setup('../other').returncode == 3
+    assert setup(attempt, 'relative').returncode == 3
+    redirect = first / ('attempt-' + '2' * 32)
+    redirect.symlink_to(tmp_path, target_is_directory=True)
+    assert setup('2' * 32).returncode == 3

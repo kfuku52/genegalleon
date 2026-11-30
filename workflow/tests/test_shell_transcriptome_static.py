@@ -1,7 +1,9 @@
 # ruff: noqa: E501
 
 import re
+import subprocess
 
+import pytest
 from shell_static_helpers import CORE_DIR, WORKFLOW_DIR
 from shell_static_helpers import function_body as _function_body
 from shell_static_helpers import read_text as _read_text
@@ -205,6 +207,7 @@ def test_transcriptome_entrypoint_exposes_amalgkit_rrna_resource_limits():
     config_vars = _read_text(WORKFLOW_DIR / "support" / "gg_entrypoint_config_vars.sh")
 
     assert 'amalgkit_rrna_filter="no"' in entrypoint
+    assert 'amalgkit_rrna_filter="${amalgkit_rrna_filter:-no}"' in core
     assert 'amalgkit_rrna_filter_jobs="${amalgkit_rrna_filter_jobs:-1}"' in entrypoint
     assert 'amalgkit_rrna_filter_chunk_spots="${amalgkit_rrna_filter_chunk_spots:-5000000}"' in entrypoint
     assert 'amalgkit_rrna_filter_memory_limit="${amalgkit_rrna_filter_memory_limit:-32G}"' in entrypoint
@@ -251,14 +254,15 @@ def test_transcriptome_core_delegates_ncbi_parallelism_to_amalgkit():
     script = CORE_DIR / "gg_transcriptome_generation_core.sh"
     text = _read_text(script)
     normalize_body = _function_body(text, "normalize_amalgkit_download_limit_value")
-    require_body = _function_body(text, "require_amalgkit_supported_options")
+    runtime = _read_text(WORKFLOW_DIR / "support" / "gg_amalgkit_runtime.sh")
+    require_body = _function_body(runtime, "require_amalgkit_supported_options")
     metadata_body = _function_body(text, "run_amalgkit_metadata_query")
     getfastq_body = _function_body(text, "run_amalgkit_getfastq_attempt")
 
     assert "gg_run_with_shared_semaphore" not in text
     assert "dir_amalgkit_metadata_semaphore=" not in text
     assert "dir_amalgkit_getfastq_semaphore=" not in text
-    assert 'dir_amalgkit_download_lock_dir="${dir_amalgkit_download_dir}/locks"' in text
+    assert 'dir_amalgkit_download_lock_dir="${gg_workspace_downloads_dir}/locks"' in text
     assert (
         'amalgkit_ncbi_metadata_max_concurrency="$(normalize_amalgkit_download_limit_value "${amalgkit_ncbi_metadata_max_concurrency}" "amalgkit_ncbi_metadata_max_concurrency")"'
         in text
@@ -279,7 +283,7 @@ def test_transcriptome_core_delegates_ncbi_parallelism_to_amalgkit():
     assert "printf '0\\n'" in normalize_body
     assert "Use a non-negative integer or auto" in normalize_body
     assert (
-        "Installed amalgkit ${subcommand} does not support ${option_name}. Update amalgkit to a build with shared download throttling. Exiting."
+        "Installed amalgkit ${subcommand} does not support ${option_name}."
         in require_body
     )
     assert (
@@ -288,10 +292,12 @@ def test_transcriptome_core_delegates_ncbi_parallelism_to_amalgkit():
     )
     assert '--download_lock_dir "${dir_amalgkit_download_lock_dir}"' in metadata_body
     assert '--ncbi_metadata_max_concurrency "${amalgkit_ncbi_metadata_max_concurrency}"' in metadata_body
-    assert 'require_amalgkit_supported_options "getfastq" \\' in getfastq_body
+    assert 'require_amalgkit_supported_options "getfastq" "${required_options[@]}"' in getfastq_body
+    assert getfastq_body.count('require_amalgkit_supported_options') == 1
     assert '--ncbi_download_max_concurrency "${amalgkit_ncbi_download_max_concurrency}"' in getfastq_body
     assert '--aws_download_max_concurrency "${amalgkit_aws_download_max_concurrency}"' in getfastq_body
     assert '--gcp_download_max_concurrency "${amalgkit_gcp_download_max_concurrency}"' in getfastq_body
+    assert '--gsa_download_max_concurrency "${amalgkit_gsa_download_max_concurrency}"' in getfastq_body
 
 
 def test_transcriptome_core_applies_artifact_policy_to_mismatched_query_tables():
@@ -398,8 +404,51 @@ def test_transcriptome_core_uses_current_cdskit_longestorf_interface():
     assert '--seq_file "${sp_ub}.tmp.renamed.fa"' in text
     assert '--out_file "${longestcds_tmp}"' in text
     assert '--codon_table "${genetic_code}"' in text
+    assert 'longestcds_selection="longest"' in text
+    assert '--selection "${longestcds_selection}"' in text
+    assert '--parameter "orf_selection=${longestcds_selection}"' in text
     assert "--annotate_seq_name no" in text
     assert "cdskit longestcds" not in text
+
+
+def test_transcriptome_representative_selection_defaults_match_core():
+    entrypoint = _read_text(WORKFLOW_DIR / "gg_transcriptome_generation_entrypoint.sh")
+    core = _read_text(CORE_DIR / "gg_transcriptome_generation_core.sh")
+
+    assert 'orf_representative_mode="homology-orfs"' in entrypoint
+    assert 'orf_representative_mode="${orf_representative_mode:-homology-orfs}"' in core
+    assert 'orf_catalog_rescue="auto"' in entrypoint
+    assert 'orf_catalog_rescue="${orf_catalog_rescue:-auto}"' in core
+
+
+@pytest.mark.parametrize(("assembler", "policy", "level", "mode", "locus_table", "expected"), [
+    ("trinity", "auto", "i", "homology-orfs", "", "yes"),
+    ("trinity", "on", "i", "homology-orfs", "", "yes"),
+    ("trinity", "off", "i", "homology-orfs", "", "no"),
+    ("trinity", "auto", "g", "homology-orfs", "", "no"),
+    ("trinity", "auto", "i", "length", "", "no"),
+    ("rnaspades", "auto", "i", "homology-orfs", "", "yes"),
+    ("rnaspades", "auto", "i", "homology-orfs", "loci.tsv", "no"),
+    ("rna-bloom2", "auto", "i", "homology-orfs", "", "no"),
+])
+def test_transcriptome_catalog_rescue_policy(assembler, policy, level, mode, locus_table, expected):
+    core = _read_text(CORE_DIR / "gg_transcriptome_generation_core.sh")
+    policy_block = core[core.index("orf_catalog_rescue_enabled=no\n"):core.index("longestcds_needs_update=0\n")]
+    setup = """
+effective_assembly_method=$1
+orf_catalog_rescue=$2
+orf_aggregation_level=$3
+orf_representative_mode=$4
+rnaspades_locus_table=$5
+orf_homology_split=off
+"""
+    result = subprocess.run(
+        ["bash", "-c", setup + policy_block + 'printf "%s" "$orf_catalog_rescue_enabled"',
+         "catalog-rescue", assembler, policy, level, mode, locus_table],
+        check=True, text=True, capture_output=True,
+    )
+    assert result.stdout == expected
+    assert '--split-assembler "${effective_assembly_method}"' in core
 
 
 def test_transcriptome_core_uses_array_args_for_trinity_and_rnaspades_inputs():
@@ -503,7 +552,7 @@ def test_transcriptome_core_guards_array_task_id_range_before_array_indexing():
         in text
     )
     assert (
-        'native_fastq_listing=$(discover_native_fastq_files "${dir_species_fastq}") || exit 1'
+        'native_fastq_listing=$(discover_verified_native_fastq_files "${dir_species_fastq}") || exit 1'
         in text
     )
     assert 'mapfile -t files_fastq <<< "${native_fastq_listing}"' in text
@@ -565,7 +614,6 @@ def test_transcriptome_core_uses_type_f_for_fastq_find_patterns():
     expected_tokens = [
         'find "${dir_amalgkit_getfastq_sp}" -type f -name "*_2.amalgkit.fastq.gz"',
         'find "${dir_amalgkit_getfastq_sp}" -type f -name "*.amalgkit.fastq.gz"',
-        'find "${dir_amalgkit_getfastq_sp}" -type f -name "*_1.amalgkit.fastq.gz"',
         'find "${selected_fastq_dir}" -type f -name "*.amalgkit.fastq.gz"',
         'find "${selected_fastq_dir}" -type f -name "*_1.amalgkit.fastq.gz"',
         'find "${selected_fastq_dir}" -type f -name "*_2.amalgkit.fastq.gz"',
@@ -579,7 +627,6 @@ def test_transcriptome_core_uses_type_f_for_fastq_find_patterns():
     banned_tokens = [
         'find "${dir_amalgkit_getfastq_sp}" -name "*_2.amalgkit.fastq.gz"',
         'find "${dir_amalgkit_getfastq_sp}" -name "*.amalgkit.fastq.gz"',
-        'find "${dir_amalgkit_getfastq_sp}" -name "*_1.amalgkit.fastq.gz"',
         'find "${selected_fastq_dir}" -name "*.amalgkit.fastq.gz"',
         'find "${selected_fastq_dir}" -name "*_1.amalgkit.fastq.gz"',
         'find "${selected_fastq_dir}" -name "*_2.amalgkit.fastq.gz"',

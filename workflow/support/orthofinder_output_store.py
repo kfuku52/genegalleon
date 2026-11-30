@@ -66,6 +66,8 @@ def _physical(path):
 def lock_path(root, namespace="orthofinder"):
     if namespace == "orthofinder":
         return root.parent / ".gg_orthofinder_storage.lock"
+    if namespace == "cafe_plots":
+        return lock_path(root.parent, "genome_evolution")
     _require(namespace in DIRECTORY_SCOPES, "Invalid storage namespace")
     return root.parent / (".gg_" + root.name + "_directory_storage.lock")
 
@@ -152,6 +154,16 @@ def _hash(handle):
     return digest.hexdigest(), size
 
 
+def _same_inventory(first, second):
+    for before, after in zip(first, second, strict=True):
+        if len(before) != len(after):
+            return False
+        for (old_path, old_stat), (path, value) in zip(before, after, strict=True):
+            if old_path != path or _signature(old_stat) != _signature(value):
+                return False
+    return True
+
+
 @contextlib.contextmanager
 def _source(path, expected):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -176,6 +188,12 @@ def require_completed(root):
     )
 
 
+def _canonical_member_path(value):
+    return isinstance(value, str) and "\\" not in value and all(
+        part not in ("", ".", "..") for part in value.split("/")
+    )
+
+
 def _manifest(archive, path, name):
     marker, manifest_name = _format(name)
     _require(archive.comment == marker + name.encode(), f"Unmarked directory archive: {path}")
@@ -197,16 +215,13 @@ def _manifest(archive, path, name):
             type(row.get("mode")) is int and 0 <= row["mode"] <= 0o7777 and type(row.get("mtime_ns")) is int,
             "Invalid member metadata",
         )
+    files = set()
     expected = {manifest_name}
     prefix = Path(name).name
     for record in records:
-        relative = PurePosixPath(record["path"])
+        relative = record["path"]
         _require(
-            relative.parts
-            and not relative.is_absolute()
-            and ".." not in relative.parts
-            and relative.as_posix() == record["path"]
-            and "\\" not in record["path"],
+            _canonical_member_path(relative),
             f"Unsafe manifest path: {record['path']}",
         )
         _require(
@@ -217,9 +232,10 @@ def _manifest(archive, path, name):
             "Invalid manifest content",
         )
         bytes.fromhex(record["sha256"])
-        full = prefix + "/" + record["path"]
+        full = prefix + "/" + relative
         _require(full not in expected, f"Duplicate manifest member: {full}")
         expected.add(full)
+        files.add(relative)
         info = archive.getinfo(full)
         _require(
             not info.is_dir()
@@ -229,24 +245,18 @@ def _manifest(archive, path, name):
         )
     directory_names = set()
     for record in data["directories"]:
-        relative = PurePosixPath(record["path"])
+        relative = record["path"]
         _require(
-            not relative.is_absolute()
-            and ".." not in relative.parts
-            and relative.as_posix() == record["path"]
-            and "\\" not in record["path"],
+            relative == "." or _canonical_member_path(relative),
             "Unsafe directory metadata",
         )
-        _require(record["path"] not in directory_names, "Duplicate directory metadata")
-        directory_names.add(record["path"])
+        _require(relative not in directory_names, "Duplicate directory metadata")
+        directory_names.add(relative)
     _require("." in directory_names, "Missing root directory metadata")
-    files = {record["path"] for record in records}
-    for relative in [PurePosixPath(value) for value in files | directory_names]:
-        _require(
-            relative.as_posix() not in files or relative.as_posix() not in directory_names, "File/directory collision"
-        )
-        for parent in relative.parents:
-            _require(parent.as_posix() in directory_names, "Missing parent directory metadata")
+    _require(files.isdisjoint(directory_names), "File/directory collision")
+    # Checking the immediate parent of every directory also checks the full ancestor chain.
+    for relative in files | directory_names:
+        _require((relative.rpartition("/")[0] or ".") in directory_names, "Missing parent directory metadata")
     _require({info.filename for info in infos} == expected, f"Unexpected ZIP members: {path}")
     return data
 
@@ -258,26 +268,27 @@ def archive_records(root, name, *, deep=False, progress_callback=None):
     try:
         with zipfile.ZipFile(path) as archive:
             data = _manifest(archive, path, name)
-            for index, record in enumerate(data["files"]):
-                if deep:
-                    with archive.open(Path(name).name + "/" + record["path"]) as handle:
-                        actual = _hash(handle)
-                    _require(
-                        actual == (record["sha256"], record["size"]), f"SHA256 mismatch in {path}: {record['path']}"
-                    )
-                if progress_callback is not None:
-                    progress_callback(
-                        phase="verifying", directory=name, files_completed=index + 1, files_total=len(data["files"])
-                    )
+            if deep or progress_callback is not None:
+                prefix = Path(name).name + "/"
+                for index, record in enumerate(data["files"]):
+                    if deep:
+                        with archive.open(prefix + record["path"]) as handle:
+                            actual = _hash(handle)
+                        _require(
+                            actual == (record["sha256"], record["size"]), f"SHA256 mismatch in {path}: {record['path']}"
+                        )
+                    if progress_callback is not None:
+                        progress_callback(
+                            phase="verifying", directory=name, files_completed=index + 1, files_total=len(data["files"])
+                        )
     except (KeyError, ValueError, TypeError, OSError, zipfile.BadZipFile) as exc:
         raise OrthoFinderStorageError(f"Invalid OrthoFinder archive {path}: {exc}") from exc
     _require(before == _signature(path.stat()), f"Archive changed during read: {path}")
     return data
 
 
-def _retire(raw, data, *, recovery=None):
-    """Resume a partial deletion only if every remaining file matches the ZIP."""
-    directories, files = _inventory(raw)
+def _verify_remaining_sources(raw, data, directories, files):
+    """On restart, the only evidence of the original bytes is in the ZIP."""
     records = {row["path"]: row for row in data["files"]}
     known_directories = {row["path"]: row for row in data["directories"]}
     for path, value in directories:
@@ -294,9 +305,18 @@ def _retire(raw, data, *, recovery=None):
         )
         with _source(path, value) as handle:
             _require(_hash(handle) == (record["sha256"], record["size"]), f"Source differs from ZIP: {path}")
-    if recovery is not None:
-        archive, expected_signature = recovery
-        _require(_signature(archive.lstat()) == expected_signature, f"Recovery archive changed: {archive}")
+
+
+def _retire(raw, data, *, recovery, packed_inventory=None):
+    inventory = _inventory(raw)
+    directories, files = inventory
+    if packed_inventory is None:
+        _verify_remaining_sources(raw, data, directories, files)
+    else:
+        # These exact files were hashed during this pack and the ZIP was read back.
+        _require(_same_inventory(packed_inventory, inventory), f"Source inventory or metadata differs: {raw}")
+    archive, expected_signature = recovery
+    _require(_signature(archive.lstat()) == expected_signature, f"Recovery archive changed: {archive}")
     for path, value in files:
         _require(_signature(path.lstat()) == _signature(value), f"Source changed before deletion: {path}")
         path.unlink()
@@ -356,18 +376,13 @@ def _pack(
             for record in data["files"]:
                 with archive.open(raw.name + "/" + record["path"]) as handle:
                     _require(_hash(handle) == (record["sha256"], record["size"]), "New ZIP payload mismatch")
-        current_directories, current_files = _inventory(raw)
-        _require(
-            [(p, _signature(s)) for p, s in current_directories + current_files]
-            == [(p, _signature(s)) for p, s in directories + files],
-            f"Source inventory changed: {raw}",
-        )
+        _require(_same_inventory((directories, files), _inventory(raw)), f"Source inventory changed: {raw}")
         with partial.open("rb") as handle:
             os.fsync(handle.fileno())
         _require(not path.exists(), f"Archive appeared during conversion: {path}")
         os.replace(partial, path)
         _sync_directory(path.parent)
-        _retire(raw, data, recovery=(path, _signature(path.stat())))
+        _retire(raw, data, recovery=(path, _signature(path.stat())), packed_inventory=(directories, files))
         _sync_directory(path.parent)
     finally:
         partial.unlink(missing_ok=True)
@@ -396,6 +411,49 @@ def _restore_failure_cleanup(raw, data, *, was_raw):
                 except OSError:
                     pass
         raise
+
+
+def _extract_file(archive, member, record, target):
+    try:
+        with archive.open(member) as source, target.open("xb") as destination:
+            digest = hashlib.sha256()
+            copied = 0
+            while chunk := source.read(CHUNK):
+                destination.write(chunk)
+                digest.update(chunk)
+                copied += len(chunk)
+            _require((digest.hexdigest(), copied) == (record["sha256"], record["size"]),
+                     f"ZIP payload mismatch during restoration: {member}")
+            destination.flush()
+            os.fchmod(destination.fileno(), record["mode"])
+            os.utime(destination.fileno(), ns=(record["mtime_ns"], record["mtime_ns"]))
+    except zipfile.BadZipFile as exc:
+        raise OrthoFinderStorageError(f"Invalid ZIP payload during restoration: {member}: {exc}") from exc
+
+
+def _extract_tree(archive, raw, data, *, private):
+    for record in data["directories"]:
+        (raw / record["path"]).mkdir(parents=True, exist_ok=True)
+    for record in data["files"]:
+        target = raw / record["path"]
+        member = raw.name + "/" + record["path"]
+        if private:
+            _extract_file(archive, member, record, target)
+        elif not target.exists():
+            partial = raw.parent / ("." + raw.name + ".restore." + uuid.uuid4().hex)
+            try:
+                _extract_file(archive, member, record, partial)
+                # A concurrent producer's file must survive publication.
+                try:
+                    os.link(partial, target)
+                except FileExistsError as exc:
+                    raise OrthoFinderStorageError(f"Raw/ZIP publication conflict; target appeared: {target}") from exc
+            finally:
+                partial.unlink(missing_ok=True)
+    for record in reversed(data["directories"]):
+        target = raw / record["path"]
+        os.chmod(target, record["mode"])
+        os.utime(target, ns=(record["mtime_ns"], record["mtime_ns"]))
 
 
 def _materialize(root, name, *, available_bytes=None, progress_callback=None, **_unused):
@@ -434,40 +492,7 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
         raw.mkdir(parents=True)
     with _restore_failure_cleanup(raw, data, was_raw=was_raw):
         with zipfile.ZipFile(path) as archive:
-            for record in data["directories"]:
-                (raw / record["path"]).mkdir(parents=True, exist_ok=True)
-            for record in data["files"]:
-                target = raw / record["path"]
-                if target.exists():
-                    continue
-                partial = raw.parent / ("." + raw.name + ".restore." + uuid.uuid4().hex)
-                try:
-                    with archive.open(raw.name + "/" + record["path"]) as source, partial.open("xb") as destination:
-                        digest = hashlib.sha256()
-                        copied = 0
-                        while chunk := source.read(CHUNK):
-                            destination.write(chunk)
-                            digest.update(chunk)
-                            copied += len(chunk)
-                        _require((digest.hexdigest(), copied) == (record["sha256"], record["size"]),
-                                 f"ZIP payload mismatch during restoration: {target}")
-                        destination.flush()
-                        os.fchmod(destination.fileno(), record["mode"])
-                        os.utime(destination.fileno(), ns=(record["mtime_ns"], record["mtime_ns"]))
-                    # Unlike replace(), linking a verified temporary file cannot
-                    # overwrite a file another producer created after our inventory.
-                    try:
-                        os.link(partial, target)
-                    except FileExistsError as exc:
-                        raise OrthoFinderStorageError(f"Raw/ZIP publication conflict; target appeared: {target}") from exc
-                except zipfile.BadZipFile as exc:
-                    raise OrthoFinderStorageError(f"Invalid ZIP payload during restoration: {path}: {exc}") from exc
-                finally:
-                    partial.unlink(missing_ok=True)
-            for record in reversed(data["directories"]):
-                target = raw / record["path"]
-                os.chmod(target, record["mode"])
-                os.utime(target, ns=(record["mtime_ns"], record["mtime_ns"]))
+            _extract_tree(archive, raw, data, private=False)
         # Read every restored byte before removing its recovery ZIP.
         restored_directories, files = _inventory(raw)
         _require(
@@ -490,10 +515,8 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
         for directory, _ in sorted(restored_directories, key=lambda row: len(row[0].parts), reverse=True):
             _sync_directory(directory)
         _sync_directory(raw.parent)
-        final_directories, final_files = _inventory(raw)
         _require(
-            [(p, _signature(s)) for p, s in final_directories + final_files]
-            == [(p, _signature(s)) for p, s in restored_directories + files],
+            _same_inventory((restored_directories, files), _inventory(raw)),
             "Restored inventory changed before commit",
         )
         _require(_signature(path.stat()) == archive_signature, "Archive changed before restoration commit")
@@ -606,15 +629,17 @@ def _logical_members(archive, path, name):
     data = _manifest(archive, path, name)
     rows = []
     directories = {record["path"] for record in data["directories"]}
+    member_prefix = Path(name).name + "/"
     for record in data["files"]:
-        relative = PurePosixPath(record["path"])
-        member = Path(name).name + "/" + record["path"]
-        if relative.name not in ARCHIVE_BASENAMES:
+        relative = record["path"]
+        member = member_prefix + relative
+        if relative.rpartition("/")[2] not in ARCHIVE_BASENAMES:
             with archive.open(member) as handle:
                 actual = _hash(handle)
             _require(actual == (record["sha256"], record["size"]), f"SHA256 mismatch in {path}: {relative}")
             rows.append(record)
             continue
+        relative = PurePosixPath(relative)
         # Nested ZIPs need seeking. Spool only these members, with a bounded
         # in-memory buffer; large nested archives spill into caller-local scratch.
         with tempfile.SpooledTemporaryFile(max_size=8 * CHUNK) as spool:
@@ -741,14 +766,19 @@ def materialized_directory(root, name, scratch, *, namespace="orthofinder"):
             yield raw
             return
         _require(not raw.exists(), f"Incomplete conversion: {raw}")
-        archive_records(root, name)
+        _require(path.is_file(), f"Archive is not a regular file: {path}")
+        before = _signature(path.stat())
         with tempfile.TemporaryDirectory(prefix="gg-orthofinder-", dir=scratch) as temporary:
-            stage = Path(temporary)
-            target = stage / (name + ".zip")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-            _materialize(stage, name)
-            yield stage / name
+            native = Path(temporary) / name
+            _physical(native)
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    data = _manifest(archive, path, name)
+                    _extract_tree(archive, native, data, private=True)
+            except (KeyError, ValueError, TypeError, zipfile.BadZipFile) as exc:
+                raise OrthoFinderStorageError(f"Invalid OrthoFinder archive {path}: {exc}") from exc
+            _require(before == _signature(path.stat()), f"Archive changed during read: {path}")
+            yield native
 
 
 @contextlib.contextmanager

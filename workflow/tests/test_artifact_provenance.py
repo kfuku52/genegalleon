@@ -411,6 +411,32 @@ printf 'status=%s needs=%s run=%s\n' "${{stage_status}}" "${{needs_update}}" "${
     )
 
 
+def test_plot_only_mounts_historical_support_after_runtime_reset(tmp_path):
+    producer = tmp_path / "retained"
+    (producer / "support").mkdir(parents=True)
+    entrypoint = GG_UTIL.parent.parent / "gg_gene_evolution_entrypoint.sh"
+    code = entrypoint.read_text()
+    first = code.index("if ! gg_entrypoint_prepare_container_runtime 1;")
+    last = code.index("gg_entrypoint_activate_container_runtime", first)
+    shell = r"""
+gg_entrypoint_prepare_container_runtime() { unset GG_CONTAINER_BIND_MOUNTS; }
+gg_resolve_physical_path() { printf '%s\n' "$1"; }
+gg_add_container_bind_mount() { GG_CONTAINER_BIND_MOUNTS=$1; }
+gg_export_var_to_container_env_if_set() { printf '%s\n' "${!1}"; }
+gene_evolution_plot_only=$2
+gene_evolution_plot_frozen_summary=1
+gene_evolution_plot_producer_support=$1
+GG_CONTAINER_BIND_MOUNTS=stale
+""" + code[first:last] + '\nprintf "%s\\n" "$GG_CONTAINER_BIND_MOUNTS"\n'
+    valid = subprocess.run(["bash", "-c", shell, "_", str(producer / "support"), "1"],
+                           text=True, capture_output=True, check=True)
+    assert valid.stdout.splitlines() == ["/gg_historical_producer/support", f"{producer}:/gg_historical_producer:ro"]
+    invalid = subprocess.run(["bash", "-c", shell, "_", str(producer / "support"), "0"],
+                             text=True, capture_output=True, check=False)
+    assert invalid.returncode == 3
+    assert not invalid.stdout
+
+
 @pytest.mark.skipif(bash_major_version() < 4, reason="gg_util.sh requires Bash 4+")
 def test_plot_only_skips_frozen_stages_but_audits_summary_and_plot(tmp_path):
     workspace = tmp_path / "workspace"
@@ -910,7 +936,8 @@ def test_missing_manifest_still_requests_run_when_declared_output_is_missing(tmp
     assert not manifest.exists()
 
 
-def test_audit_reports_legacy_untracked_output_without_failing(tmp_path):
+@pytest.mark.parametrize('detail', ['full', 'exceptions'])
+def test_audit_reports_legacy_untracked_output_without_failing(tmp_path, detail):
     workspace = tmp_path / "workspace"
     logical_root = workspace / "output" / "orthogroup"
     input_path = logical_root / "rooted_tree" / "OG0001_root.nwk"
@@ -937,11 +964,18 @@ def test_audit_reports_legacy_untracked_output_without_failing(tmp_path):
         report,
         "--mode",
         "orthogroup",
+        "--report-detail",
+        detail,
     )
     assert audited.returncode == 0, audited.stderr
     frame = pd.read_csv(report, sep="\t", keep_default_na=False)
     legacy = frame.loc[frame["status"] == "legacy_untracked", :]
     assert legacy[["family_id", "step"]].to_dict(orient="records") == [{"family_id": "OG0002", "step": "csubst_scan"}]
+    current = frame.loc[frame["status"] == "current", :]
+    assert len(current) == 1
+    assert current.iloc[0]["family_id"] == ("OG0001" if detail == "full" else "-")
+    if detail == "exceptions":
+        assert current.iloc[0]["reason"] == "count=1"
 
 
 def test_audit_infers_raw_query2family_ids_from_query_directory(tmp_path):
@@ -1504,22 +1538,23 @@ def test_recovery_resumes_actual_partial_publication(tmp_path):
     args += ["--output", f"a={first}", "--output", f"b={second}",
              "--recover-output", f"a={output}", "--recover-output", f"b={output}"]
     worker = """
+from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv.pop(1))
+second = Path(sys.argv.pop(1))
 import artifact_provenance as p
 original = p.os.link
-count = 0
-def interrupt(source, target):
-    global count
-    count += 1
-    if count == 2:
+def interrupt(source, target, **kwargs):
+    if Path(target) == second:
         raise OSError('simulated publication interruption')
-    return original(source, target)
+    return original(source, target, **kwargs)
 p.os.link = interrupt
 sys.exit(p.dispatch(sys.argv[1:]))
 """
-    result = subprocess.run([sys.executable, "-c", worker, str(SCRIPT.parent), "needs-run", *map(str, args)],
-                            capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, "-c", worker, str(SCRIPT.parent), str(second), "needs-run", *map(str, args)],
+        capture_output=True, text=True,
+    )
     assert result.returncode == 2, result.stdout + result.stderr
     assert first.read_bytes() == output.read_bytes()
     assert not second.exists()

@@ -32,6 +32,9 @@ Notable defaults:
   parallelized via `validate_cds_gff_mapping.py --nthreads`,
 - `run_species_busco=1` runs BUSCO on formatted CDS inputs by default,
 - `run_gene_model_rescue=1` optionally adds [sparse multi-species/self-synteny gene-model rescue](gene-model-rescue.md), with five common references, nearest donors, augmented CDS/GFF and post-rescue BUSCO,
+- `run_species_omark=auto` compares representative proteomes at refinement
+  finalization when the runtime provides OMArk and OMAmer.
+  For an existing publication use [the OMArk-only mode](gene-model-refinement.md#comparing-representative-proteomes-with-omark).
 - `run_gene_model_refinement=1` optionally preserves all coding isoforms, selects conserved representatives, and adds supported existing-locus repairs/isoforms; see [refinement stages, arrays and downstream inputs](gene-model-refinement.md),
 - `run_multispecies_summary=1` generates BUSCO plots and `annotation_summary.tsv` under `workspace/output/input_generation/annotation_summary/`,
 - formatted outputs default to `workspace/output/input_generation/species_cds`, `workspace/output/input_generation/species_gff`, and `workspace/output/input_generation/species_genome`,
@@ -142,9 +145,86 @@ Purpose:
 - metadata retrieval (amalgkit),
 - FASTQ retrieval/preprocessing,
 - transcriptome assembly (`Trinity` or `rnaSPAdes`),
-- longest CDS extraction,
+- longest CDS extraction with CDSKIT `--selection longest`, including partial ORFs,
 - optional contamination filtering,
 - BUSCO and expression quantification summaries.
+
+The default `homology-orfs` ranks representatives within each assembly
+group using DIAMOND hits against UniProtKB/Swiss-Prot. It also searches
+CDSKIT's bounded set of alternative ORFs and considers alternatives with
+qualifying hits. Set `GG_TRANSCRIPTOME_ORF_REPRESENTATIVE_MODE=homology`
+to rank only the baseline ORFs or `length` to select by coding length
+without the Swiss-Prot search.
+The homology modes publish the baseline and selected candidates, replacement
+reason, alignment scores, and query/target coverage in
+`transcriptome_assembly/orf_representative_selection/`. The paired cDNA output
+uses the selected ORF's original transcript ID.
+
+The homology modes retain the longer CDS when the shorter CDS lies entirely
+inside it in-frame and both map uniquely to their source transcripts in the
+same orientation. They also retain a longer CDS when the shorter CDS has no
+start codon and shares at least 98% of its coding sequence as an exact
+codon-aligned suffix ending at the same stop codon. These checks use the
+genetic code selected for ORF extraction.
+
+Before replacing a length-based representative without a qualifying hit, the
+workflow also checks local hits to the selected Swiss-Prot accession. It keeps
+the longer ORF when its hit has at least as high a bit score and target coverage,
+with a strict advantage in either metric. The selection report records the
+retained hit and the reason `retain_dominant_baseline_hit`.
+
+For Trinity and rnaSPAdes with aggregation level `i` and `homology-orfs`,
+`GG_TRANSCRIPTOME_ORF_CATALOG_RESCUE=auto` enables rescue by default
+when the regular assembler groups are used. Rescue first checks that the
+provisional representatives support distinct Swiss-Prot families. It then
+compares their peptides to the complete representative catalogue and adds
+supported candidates that lack a match with at least 90% identity and 90%
+candidate coverage. Existing representatives are retained. Exact peptide
+extensions and candidates from an already represented transcript are reviewed
+in `transcriptome_assembly/orf_catalog_rescue/<species>.tsv`. Added CDS use
+the provisional `.splitN` identifier and the paired cDNA retains its source
+transcript ID, recorded in that table. Both FASTA outputs can feed quantification.
+
+Use `GG_TRANSCRIPTOME_ORF_CATALOG_RESCUE=off` for ordinary representative
+selection. For rnaSPAdes, the `auto` setting also respects explicit locus-table
+grouping and `orf_homology_split=report` or `apply`. To use an rnaSPAdes locus
+table as corroborating evidence during rescue, select `orf_catalog_rescue=on`
+and `orf_homology_split=off`.
+
+With rnaSPAdes, `orf_aggregation_level=i`, and `homology-orfs`, set
+`GG_TRANSCRIPTOME_ORF_HOMOLOGY_SPLIT=report` to flag multi-transcript groups
+that match different Swiss-Prot protein families. The review compares
+near-best hits spanning at least 80% of both proteins and aligns the matched
+Swiss-Prot proteins to recognize related accessions. `apply` splits a group
+only when all its transcripts have trusted locus assignments and each locus
+has support from a distinct set of protein families. Conflicting ORFs from
+one transcript are reported for review. With either setting, the locus
+table corroborates homology-based split candidates. Without a locus table,
+`apply` publishes the review and retains the original groups.
+The assignments and decisions are written under
+`transcriptome_assembly/orf_homology_split/`. The default is `off`.
+
+In `report` mode, the additional `*.preview.tsv` file shows the provisional
+representatives of each proposed family split. The preview checks whether the
+selected ORFs still match the expected distinct families over at least 80% of
+both proteins. A shared locus, a shared hit family, or near-identical peptides
+can flag a split for retention. Verified distinct loci provide independent
+support. The preview includes the proposed transcript assignments and leaves the
+published representatives intact. `apply` continues to use the locus-supported
+split policy documented above.
+
+New rnaSPAdes assemblies with the main `transcripts.fasta` archive their graph,
+paths, and final k-mer size under `transcriptome_assembly/rnaspades_graph/`.
+Set `GG_TRANSCRIPTOME_RNASPADES_GROUP_AUDIT=yes` to report weak connections
+within original groups at aggregation level `i`. The optional
+`GG_TRANSCRIPTOME_RNASPADES_JUNCTION_TABLE` adds externally measured
+paired-read support. Set `GG_TRANSCRIPTOME_RNASPADES_LOCUS_TABLE` to an
+absolute TSV path with original `transcript_id` and uniquely assigned
+`locus_id` columns to split groups supported by complete locus evidence
+when homology-based splitting is off.
+Assignments and the audit are published under
+`transcriptome_assembly/rnaspades_group_audit/`.
+[CDSKIT input and output formats](https://github.com/kfuku52/cdskit/wiki/cdskit-regroup)
 
 For SRA-derived inputs, schema-4 `getfastq_completion.json` binds every published FASTQ
 and its per-run `getfastq_stats.tsv` to relative paths, byte sizes, and SHA-256
@@ -156,33 +236,19 @@ that consumes the reads. Later consumers in the same invocation verify the
 manifest index and file identity (device, inode, size, mtime, and ctime); any
 identity change triggers another full byte/integrity validation.
 
-If amalgkit exhausts its configured download sources, GeneGalleon can recover
-the public original FASTQs from bounded ENA/SRA endpoints. That recovery is
-built in a directory isolated from any partially completed, filtered amalgkit
-files, so a published read set cannot mix filtered and original reads. The
-completion manifest records `read_source=amalgkit` or
-`read_source=public-original`; the latter means all runs use public originals
-and have not passed through amalgkit's rRNA/contamination filters. FASTQ files
-from public-original recovery are scanned once per filesystem identity to derive
-the bound spot/base statistics; repeated validation in the same recovery process
-reuses those metrics. Native amalgkit schema-3 completion manifests are converted
-to the bound GeneGalleon schema only after their exact run layouts, FASTQs, and
-statistics sidecars validate, avoiding a redundant all-run public download.
-Older schema-3 `public-original` manifests are migrated before quantification by
-validating and reusing their exact FASTQ byte contracts, deriving the missing
-statistics locally, and performing no network retrieval. FASTQ files not
-referenced by the current metadata are quarantined outside the
-`*.amalgkit.fastq.gz` namespace, and validation rejects any extra FASTQ that is
-not bound by the manifest.
+AMALGKIT chooses the initial public read format and retries its eligible
+sources per run. Legacy completion manifests with `read_source=public-original`
+are still reusable and can be migrated offline to bind their read counts and
+bases. The current workflow applies the normal getfastq filters after public
+acquisition.
 
-Interrupted public FASTQ downloads keep a `.download.part.json` sidecar next
-to the partial gzip. It records the source URL, expected checksum, remote
-validator (strong ETag or Last-Modified when available), and total byte size.
-Resumption requires matching identity and validated HTTP ranges; unidentifiable
-partials and changed objects restart from byte zero. A syntactically valid gzip
-prefix is never sufficient evidence that the remote file is complete. Publishing
-requires a verified complete transfer and gzip/FASTQ integrity, plus the expected
-MD5 when supplied. Partial plaintext downloads are restarted before recompression.
+The default `GG_TRANSCRIPTOME_AMALGKIT_READ_SOURCE_FORMAT=auto` selects an
+advertised SRA archive when available. Set it to `fastq` for original FASTQ
+first, or to `sra` to request an archive. To explicitly allow a failed run to
+switch between original FASTQ and SRA, set
+`GG_TRANSCRIPTOME_AMALGKIT_ALLOW_READ_FORMAT_FALLBACK=yes`. Allowing this
+switch can change stored read qualities or extraction details. The options also
+apply when genome annotation invokes transcript quantification.
 
 Main outputs:
 
@@ -196,6 +262,124 @@ Notable defaults:
 - `assembly_method="auto"` (selects an available supported assembler; set `rnaSPAdes` or `Trinity` to force one)
 - `kallisto_reference="longest_cds"`
 - staged FASTA outputs are written as `.fa.gz`.
+
+#### Quantify selected transcripts
+
+Use the genome-annotation entrypoint as a CPU-only quantification job for
+either genomic annotations or refined transcriptome assemblies:
+
+```bash
+GG_GENOME_ANNOTATION_RUN_TRANSCRIPT_QUANTIFICATION=1 \
+GG_GENOME_ANNOTATION_REPRESENTATIVE_INPUTS=/path/to/refinement/effective/inputs.tsv \
+  bash workflow/gg_genome_annotation_entrypoint.sh
+```
+
+Use `effective/sequence/inputs.tsv` for an assembly-only or mixed refinement
+view. The array indices select species from the sorted per-species metadata
+TSVs under `workspace/input/amalgkit_metadata` (or the configured metadata
+subdirectory). A single-species refinement manifest therefore needs a
+matching one-species metadata workspace or task selection.
+
+This mode invokes the shared transcriptome quantification workflow with
+`species_transcript` as the reference type. It verifies the selected
+transcript FASTA and gene mapping before taking reads. The reference directory
+is mounted read-only. Paths below are under
+`${gg_workspace_dir}/output/transcriptome_quantification/`:
+
+| Path | Contents |
+| --- | --- |
+| `amalgkit_quant/<species>/<run>/` | Per-run abundance and mapping statistics |
+| `amalgkit_quant/<species>/transcript_gene.tsv` | Quantification target IDs and their gene IDs |
+| `amalgkit_merge/<species>/` | `<species>_est_counts.tsv`, `<species>_tpm.tsv`, `<species>_eff_length.tsv` and `<species>_metadata.tsv` |
+| `amalgkit_getfastq/<species>/` | Read-acquisition receipt and diagnostics |
+| `artifact_provenance/` | Per-species read-acquisition, quantification and merge provenance |
+
+Set `GG_TRANSCRIPTOME_AMALGKIT_QUANT_STORAGE=zip` to publish a ZIP per species
+at `amalgkit_quant/<species>.zip`, containing the same `<species>/` directory
+tree. Existing provenance and merge TSVs keep their paths. A successful retry
+converts an existing directory after its archived bytes match the recorded
+quantification. When merge needs to rerun, only selected abundance TSVs and
+run-info JSON files are read from the archive. Runs with a published ZIP
+continue to use ZIP storage.
+
+Raw downloads use task scratch. Generated FASTQs live under
+`amalgkit_getfastq/<species>/` until the job verifies quantification and merge.
+Successful jobs remove their generated reads and retain the acquisition
+records. When task scratch persists, a retry also keeps its reference index
+and per-run abundance files. AMALGKIT checks the FASTQs, index and quantification
+settings before reusing each run. GSA quantification and merge use the published
+measured metadata when its source and snapshot hashes match. An unchanged
+successful job reuses the quantification without acquiring reads again. Use
+`artifact_stale_policy=rebuild` or a new output workspace to replace a reference
+or quantification settings intentionally.
+Persistent getfastq caches and assembly inputs stay separate.
+
+The merge stage includes the verified per-run getfastq QC statistics in its
+metadata output. It uses the retained statistics after FASTQ retirement, so an
+existing quantification can be reused when rebuilding the merge. Quantification
+jobs coordinate through a per-species lock under `.locks/` on shared storage.
+They retire their own scratch on success and retain their scratch on failure for
+retries. If a job is killed while holding a lock, reconcile its owner record
+after confirming the scheduler has ended the job. Use the same lock protocol
+for every quantification job that can write the same species.
+
+If the runtime supports AMALGKIT's separate read stages, prepare the raw cache
+in a download job using `amalgkit getfastq --read_stage prefetch --prefetch_dir
+<workspace-downloads>/amalgkit_prefetch` with the same reviewed metadata. Use
+`<workspace-downloads>/locks` for `--download_lock_dir` in the download job.
+Then set `GG_TRANSCRIPTOME_AMALGKIT_USE_PREFETCHED_READS=1` for the regular
+quantification job. Processing uses the existing cache and reports broken or
+missing inputs so the relevant download can be retried independently. Retain
+the raw cache until the matching work has passed verification. Pass
+`--read_source_format` and `--allow_read_format_fallback` directly to
+AMALGKIT in the download job to select the same acquisition policy.
+GeneGalleon defaults to `auto` for both options. When a full-quality SRA
+archive is definitively unavailable, AMALGKIT can use the matching ENA FASTQ
+after checking the run layout, file sizes, and checksums. Verified runs remain
+reusable on retry. Set `GG_TRANSCRIPTOME_AMALGKIT_ALLOW_READ_FORMAT_FALLBACK=no`
+to retain the initial acquisition policy or `yes` to allow broader format
+switching before processing.
+GeneGalleon passes the verified digests to AMALGKIT after freshly binding its
+getfastq outputs or revalidating them on a retry. If publishing the FASTQs
+changes their file identities, GeneGalleon checks the published bytes before
+handing off their digests. AMALGKIT rechecks file identities before and after
+quantification.
+
+The same profile is also available through
+`GG_TRANSCRIPTOME_QUANTIFICATION_ONLY=1` on the transcriptome-generation
+entrypoint.
+
+#### Check the quantification runtime
+
+Run `bash /script/support/gg_amalgkit_runtime.sh quantification` inside the
+selected container with the same `/script` bind and package environment the
+jobs will use. The check exercises the installed Amalgkit CLI and verifies the
+short- and long-read backend executables without opening any study data. On
+SHIROKANE, run it on a compute node before submitting the quantification array.
+
+#### Plot compact quantification QC
+
+The transcriptome multispecies summary writes `transcript_quantification_qc.pdf`
+and a reusable `transcript_quantification_qc.tsv` under `annotation_summary/`
+when merge results are available. For independent quantification jobs, generate
+the same 7.2-inch figure from one or more completed species with the command
+below. It only opens merged metadata and TPM tables.
+
+```bash
+python workflow/support/transcript_quantification_qc.py \
+  --merge-dir /path/to/output/transcriptome_quantification/amalgkit_merge \
+  --write-summary rna_qc.tsv --output rna_qc.pdf
+```
+
+Use `--summary rna_qc.tsv` in place of `--merge-dir` to regenerate the figure
+without rereading the TPM matrices. Regenerate the summary when the merge
+outputs change. The optional `--retained-runs` TSV takes a `run` column and
+limits the library layout, sequencing QC and tissue counts to those RUNs.
+Mean expression keeps the original quantified cohort for the displayed species
+and uses the per-RUN mean over transcripts with TPM greater than zero.
+Each library-layout pie uses the paired-end and single-end proportions for
+that species. The percentage axes span 0–100% and insert size starts at zero.
+Use `.svg` or `.png` for a vector or raster figure in place of PDF.
 
 ### `gg_genome_annotation_entrypoint.sh`
 
@@ -244,12 +428,12 @@ Notable defaults:
 
 Runs fully local pairwise fractionation-bias and within-genome self-synteny
 retention analyses with
-[`kfFractBias`](https://github.com/kfuku52/kfFractBias). Each scheduler array
+[`LOCUSKIT`](https://github.com/kfuku52/locuskit). Each scheduler array
 task selects one data row from
 `workspace/input/fractionation_bias_pairs.tsv`, resolves that row's target and
 query files from `workspace/input/species_cds` and
-`workspace/input/species_gff`. Rows with `mode=compare` run `kffractbias
-compare`; rows with `mode=self` run `kffractbias selfcompare`. The analysis
+`workspace/input/species_gff`. Rows with `mode=compare` run `locuskit fractbias
+compare`; rows with `mode=self` run `locuskit fractbias selfcompare`. The analysis
 uses local JCVI MCscan, LAST (or BLAST), and QUOTA-ALIGN; it does not contact
 CoGe or another analysis service at runtime.
 
@@ -457,12 +641,13 @@ Notable defaults:
 - species-tree substeps are enabled in the unified wrapper by default, including BUSCO extraction, ASTRAL tree inference, and the IQ2MC/mcmctree dating steps,
 - the same multi-species BUSCO run also feeds the BUSCO-based genome-evolution branch; BUSCO-based genome-evolution steps reuse the BUSCO outputs driven by `run_species_busco` and `run_build_species_busco_summary`,
 - OMArk is optional (`run_species_omark=0` by default) and runs after
-  OrthoFinder so it can reuse the current effective protein inputs,
+  OrthoFinder on the current effective proteins. Matching species results from the
+  [input-generation OMArk comparison](gene-model-refinement.md#comparing-representative-proteomes-with-omark) are reused automatically,
 - shared defaults such as `busco_lineage` and `genetic_code` are loaded from `workflow/gg_common_params.sh`,
 - duplicated BUSCOs are excluded from each species by default;
   [`species_tree_busco_duplicate_policy=best_score`](configuration-and-common-parameters.md#busco-duplicate-representatives-for-species-trees)
   selects one complete copy and saves candidate decisions in
-  `species_tree/busco_summary_table/busco_copy_selection.tsv`,
+  `species_tree/busco_summary_table/busco_copy_selection.tsv.gz`,
 - species-tree rooting is configured locally in `workflow/gg_genome_evolution_entrypoint.sh` via `species_tree_rooting`,
 - `run_plot_species_trees=1` plots whichever concatenated/ASTRAL candidate trees
   are available and independently builds the selected-tree BUSCO summary plot
@@ -514,8 +699,9 @@ Current behavior notes:
   never supplied as a fully resolved bootstrap constraint. The rooted GeneRax
   topology is also the branch-table topology, and mapped percentages are stored
   explicitly as `support_generax_ufboot`,
-- Pfam RPS-BLAST DB (`Pfam_LE`) is auto-prepared when missing, with lock-based
-  synchronization for array jobs,
+- CDSKIT runs RPS-BLAST and reuses an existing Pfam profile database when
+  available. A missing `Pfam_LE` is downloaded and validated once into the
+  workspace Pfam cache (`cdskit/`), with shared locking for array jobs,
 - expression-trait results are written to `rsc_regression`,
   `pgls_species_nwkit`, and `pgls_comparison`,
 - `run_expression_trait_pgls=1` runs the methods selected by `pgls_methods`
@@ -593,6 +779,10 @@ Notable defaults:
   plots while reusing the verified fit. The existing `cafe.json` aggregate
   contract is retained. Complete older fits follow `artifact_legacy_policy`;
   changed inputs or incomplete fits still obey the normal strict stale policy.
+  The default genome-evolution ZIP storage mode groups the family PDF and SVG
+  plots in `cafe/each_family_plot.zip`. Summary plots and the inference tables
+  remain directly accessible. Use the existing raw storage mode to work with
+  individual files at their original paths.
 - `orthogroup_copy_number/orthogroup_copy_number.tsv` is a shared
   species-by-orthogroup copy-number matrix used by CAFE and by trait PGLS,
 - `run_orthogroup_copy_number_trait_selection=1` optionally runs exploratory joint
@@ -792,7 +982,9 @@ Notable defaults:
   to 5), analyzes each unique candidate once, and writes a self-contained ZIP
   per threshold directly under `gene_summary/<source>`; every candidate entry
   contains its annotated row, raw `csubst sites` outputs, an exact-site tree
-  PDF, and a combined report; PDB search is disabled by default,
+  PDF, and a combined report. CSUBST shortens long branch-list directory names
+  with a SHA-256 digest and records the complete branch list in
+  `csubst.outputs.tsv`. PDB search is disabled by default,
 - `run_csubst_site_convergence_summary=1` runs site-level convergence screening with
   `csubst_site_wrapper.py`, combines orthogroup results with species traits,
   and writes convergence outputs under the selected source's `csubst_site`
@@ -866,9 +1058,9 @@ For dated-tree plots, root selection, and the copy-number regression model, see
 
 ### Reference-based fractionation reports
 
-Set `kffractbias_report_config` in `gg_fractionation_bias_entrypoint.sh` to a JSON file and run task 1 once. Pairwise/self mode remains unchanged when unset. The report delegates numerical aggregation and plotting to `kffractbias report` through its Python API. It requires the copy-aware report API in the current kfFractBias development version; rebuild the runtime after updating the dependency.
+Set `kffractbias_report_config` in `gg_fractionation_bias_entrypoint.sh` to a JSON file and run task 1 once. Pairwise/self mode remains unchanged when unset. The report delegates numerical aggregation and plotting to `locuskit fractbias report` through its Python API. It requires the copy-aware report API in the current LOCUSKIT development version; rebuild the runtime after updating the dependency.
 
-The JSON requires `manifest` (relative to the JSON file) and accepts `prefix`, `window_size`, `step_size`, `denominator`, `comparison_scope`, `minimum_callable_fraction`, `minimum_anchors`, `trim`, `raw`, `target_seqids`, and an inline `plot_config` object. Omit `plot_config` for tables only. Results are in `workspace/output/kffractbias_reports/`. See the [kfFractBias comparison format](https://github.com/kfuku52/kfFractBias/blob/master/docs/comparison.md) for assignment, missingness, fragment and plotting contracts. Copy labels are local and must be supplied independently of the outcome.
+The JSON requires `manifest` (relative to the JSON file) and accepts `prefix`, `window_size`, `step_size`, `denominator`, `comparison_scope`, `minimum_callable_fraction`, `minimum_anchors`, `trim`, `raw`, `target_seqids`, and an inline `plot_config` object. Omit `plot_config` for tables only. Results are in `workspace/output/kffractbias_reports/`. See the [LOCUSKIT comparison format](https://github.com/kfuku52/locuskit/blob/main/docs/comparison.md) for assignment, missingness, fragment and plotting contracts. Copy labels are local and must be supplied independently of the outcome.
 
 Set `comparison_scope` to `pairwise` to aggregate each reference/query pair independently. With `raw: true` and `denominator: "syntenic"`, each pair selects its own detected reference genes before building complete windows. Adding another species cannot change existing pairs. Scope defaults to `shared` for compatibility. Pairwise reports use schema 2, per-analysis counts, and `callable_genes` rather than common-mask columns; see the owning dependency's format guide. Coloured raw tracks use each local copy independently and break when native evidence segments change. A missing syntelog is a detection result, not a demonstrated ancestral loss.
 
@@ -887,6 +1079,6 @@ unmasked counting; `all_profiles_scale: "raw"` independently controls the
 all-reference figure's displayed total. The latter defaults to `normalised`
 for compatibility. Report window size, pair-specific denominator and total
 normalisation in the manuscript caption. These settings require the updated
-kfFractBias plotting API; rebuild the runtime after updating that dependency.
+LOCUSKIT plotting API; rebuild the runtime after updating that dependency.
 
 Optional `statistics` keys are `block_size` (100), `replicates` (2000), `permutations` (100000), and `seed` (1). Statistics use paired differences in fractions of expected copies at shared callable reference loci, with disjoint, chromosome-local reference-rank blocks, cluster bootstrap confidence intervals, block sign flips and BH correction across every species pair in the report. Overlapping plotting windows are never treated as independent observations. `.contrasts.json` records the table/configuration hashes and sampling parameters. Inference is conditional on the annotation, alignments and callable subset; it does not establish ancestral gene loss. Statistics require `comparison_scope: "shared"`, masked profiles and at least two species. A pairwise report with `statistics` is rejected before creating outputs. Sensitivity to window size, block size, denominator and reference must be assessed for scientific use.

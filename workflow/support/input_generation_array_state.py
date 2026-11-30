@@ -1,6 +1,7 @@
 """Immutable array plans and verified, atomic per-worker completion receipts."""
 import argparse
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -10,8 +11,10 @@ import tempfile
 from pathlib import Path
 
 if __package__:
+    from .filesystem_io import gzip_text_writer
     from .performance_metrics import count
 else:
+    from filesystem_io import gzip_text_writer
     from performance_metrics import count
 
 
@@ -43,31 +46,48 @@ class FreshDigestBatch:
     checksum. Call check before accepting/publishing any result from the batch.
     """
 
-    def __init__(self):
+    def __init__(self, *, scoped_reads=False):
         self.paths = {}
         self.hashes = {}
+        # Scoped callers explicitly check the full batch before accepting outputs.
+        self.scoped_reads = scoped_reads
 
-    def check(self):
-        for path, (identity, target) in self.paths.items():
+    def _check_paths(self, paths):
+        for path in paths:
+            identity, target = self.paths[path]
             if (_stat_identity(os.stat(path)) != identity
                     or str(Path(path).resolve(strict=True)) != target):
                 raise OSError("File changed while hashing: " + path)
 
+    def check(self):
+        self._check_paths(self.paths)
+
+    def _hash(self, path):
+        identity, target = self.paths[path]
+        if identity not in self.hashes:
+            self.hashes[identity] = digest(target)
+        return self.hashes[identity]
+
     def read(self, paths, *, expected=None):
-        """Hash current members together; expected hashes retain fail-fast reads."""
-        self.check()
+        """Hash requested members, stopping at the first incorrect expected hash."""
         paths = list(dict.fromkeys(str(path) for path in paths))
+        if self.scoped_reads:
+            self._check_paths(path for path in paths if path in self.paths)
+        else:
+            self.check()
         for path in paths:
             if path not in self.paths:
                 self.paths[path] = (_stat_identity(os.stat(path)), str(Path(path).resolve(strict=True)))
+        result = {}
         for path in paths:
-            identity, target = self.paths[path]
-            if identity not in self.hashes:
-                self.hashes[identity] = digest(target)
-            if expected is not None and self.hashes[identity] != expected[path]:
+            result[path] = self._hash(path)
+            if expected is not None and result[path] != expected[path]:
                 raise ValueError("File hash mismatch: " + path)
-        self.check()
-        return {path: self.hashes[self.paths[path][0]] for path in paths}
+        if self.scoped_reads:
+            self._check_paths(paths)
+        else:
+            self.check()
+        return result
 
 
 def digest_paths(paths):
@@ -95,10 +115,11 @@ def _write_json_stream(handle, value):
     handle.write("\n")
 
 
-def _same_text(left, right):
+def _same_text(left, right, compressed=False):
     # read_text previously accepted equivalent CRLF/CR input. Compare decoded
     # universal-newline text in bounded blocks to preserve that contract.
-    with Path(left).open() as a, Path(right).open() as b:
+    opener = gzip.open if compressed else open
+    with opener(left, 'rt', encoding='utf-8') as a, opener(right, 'rt', encoding='utf-8') as b:
         while True:
             first, second = a.read(1024 * 1024), b.read(1024 * 1024)
             if first != second:
@@ -109,17 +130,22 @@ def _same_text(left, right):
 
 def atomic_json(path, value, immutable=False):
     path = Path(path)
+    compressed = path.suffix == '.gz'
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as handle:
             temporary = Path(handle.name)
-            _write_json_stream(handle, value)
+            if compressed:
+                with gzip_text_writer(temporary) as gzip_handle:
+                    _write_json_stream(gzip_handle, value)
+            else:
+                _write_json_stream(handle, value)
         if immutable:
             try:
                 os.link(temporary, path)
             except FileExistsError:
-                if not _same_text(path, temporary):
+                if not _same_text(path, temporary, compressed=compressed):
                     raise ValueError("Plan already exists with different inputs; use a new output workspace: " + str(path)) from None
         else:
             os.replace(temporary, path)
@@ -135,7 +161,11 @@ def safe_component(value):
 
 
 def load_plan(path):
-    plan = json.loads(Path(path).read_text())
+    return parse_plan(Path(path).read_text())
+
+
+def parse_plan(payload):
+    plan = json.loads(payload)
     tasks = plan["tasks"]
     species = [task["species_prefix"] for task in tasks]
     if any(not safe_component(name) for name in species):
@@ -161,22 +191,22 @@ def namespace_path(path, namespace_root=None):
     return path
 
 
-def verify_receipt(plan, index, plan_sha256=None, *, namespace_root=None):
-    """Verify one fresh receipt boundary, hashing each physical member once."""
+def read_verified_receipt(plan, index, plan_sha256=None, *, namespace_root=None):
+    """Return the verified receipt, or None if any of its members changed."""
     try:
-        batch = FreshDigestBatch()
+        batch = FreshDigestBatch(scoped_reads=True)
         path = receipt_path(plan, index)
         metadata = batch.read([path] if plan_sha256 else [path, plan])
         receipt = json.loads(path.read_text())
         if receipt["plan_sha256"] != (plan_sha256 or metadata[str(plan)]) or receipt["task_index"] != index:
-            return False
+            return None
         if not isinstance(receipt["files"], dict) or not receipt["files"]:
-            return False
+            return None
         members = {}
         for name, value in receipt["files"].items():
             member = str(namespace_path(name, namespace_root))
             if member in members and members[member] != value:
-                return False
+                return None
             members[member] = value
         # Fence all names together instead of revisiting every earlier member
         # after each hash. Expected hashes still stop before later large reads.
@@ -184,9 +214,14 @@ def verify_receipt(plan, index, plan_sha256=None, *, namespace_root=None):
         # No saved digest survives this call. Fence metadata, all aliases and
         # earlier members until even the last output has been read.
         batch.check()
-        return True
+        return receipt
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
+        return None
+
+
+def verify_receipt(plan, index, plan_sha256=None, *, namespace_root=None):
+    """Verify one fresh receipt boundary, hashing each physical member once."""
+    return read_verified_receipt(plan, index, plan_sha256, namespace_root=namespace_root) is not None
 
 
 def frozen_input_hashes(plan_path, plan, index):
@@ -250,7 +285,7 @@ def export_staged_manifest(plan_path, outfile, donor_plans=()):
     from input_generation_staging_reuse import REUSE_FIELDS, StagedProofReader
 
     plan_path = Path(plan_path).resolve(strict=True)
-    batch = FreshDigestBatch()
+    batch = FreshDigestBatch(scoped_reads=True)
     sources = {}
     primary = None
     reader = StagedProofReader()
@@ -300,7 +335,6 @@ def export_staged_manifest(plan_path, outfile, donor_plans=()):
             # as planning. It reads only sealed metadata and stat identities.
             reader.resolve({**task, "manifest_row": row})
             sources[species] = {**selected[species], "manifest_row": row}
-        batch.check()
     batch.check()
     reader.check()
     output = Path(outfile).resolve()

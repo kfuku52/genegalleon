@@ -75,3 +75,29 @@ from nwkit.taxonomic_labels import (
 from nwkit.taxonomic_labels import (
     tokenize_taxonomic_name as tokenize_taxonomic_name,
 )
+
+
+def species_label_for_input(name, suffixes):
+    """Recognize a file role before parsing terminal ranks in a taxon label."""
+    stem = name.removesuffix('.gz')
+    for suffix in suffixes:
+        if stem.endswith(suffix):
+            return extract_species_label(stem.removesuffix(suffix), strip_extension=True)
+    return None
+
+
+def assembly_only_species(assembly_dir, gff_dir, genome_dir):
+    """Exclude known assemblies from genomic rescue only when both genomic inputs are absent."""
+    from pathlib import Path
+
+    if not assembly_dir:
+        return set()
+    assemblies = Path(assembly_dir) / 'assembled_transcripts_with_isoforms'
+    names = {path.name.removesuffix('.gz').removesuffix('_isoform.fa')
+             for path in assemblies.iterdir() if path.is_file()
+             and path.name.removesuffix('.gz').endswith('_isoform.fa')} if assemblies.is_dir() else set()
+    for directory, suffixes in ((gff_dir, ('.gff', '.gff3')), (genome_dir, ('.fa', '.fas', '.fasta', '.fna'))):
+        if directory and Path(directory).is_dir():
+            names.difference_update(species_label_for_input(path.name, suffixes)
+                                    for path in Path(directory).iterdir() if path.is_file())
+    return names

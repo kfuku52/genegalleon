@@ -153,7 +153,7 @@ RUN --mount=type=cache,target=/root/.cache/pip source /opt/pg/source_branches.en
 
 FROM source-builder AS paml-build
 
-ARG PAML_REPO_URL="https://github.com/iqtree/paml.git"
+ARG PAML_REPO_URL="https://github.com/abacus-gene/paml.git"
 ARG PAML_REPO_REF=""
 ARG PAML_REPO_SHA=""
 
@@ -198,16 +198,16 @@ RUN --mount=from=nwkit-build,source=/opt/pg/artifact,target=/tmp/nwkit-artifact 
  --mount=from=nwkit-build,source=/opt/conda,target=/opt/conda,rw \
  bash /opt/pg/scripts/build_iqtree_artifact.sh worker /opt/pg/artifact /tmp/nwkit-artifact
 
-FROM source-builder AS kffractbias-build
+FROM source-builder AS locuskit-build
 
-ARG KFFRACTBIAS_REPO_URL="https://github.com/kfuku52/kfFractBias.git"
-ARG KFFRACTBIAS_REPO_REF=""
-ARG KFFRACTBIAS_REPO_SHA=""
+ARG LOCUSKIT_REPO_URL="https://github.com/kfuku52/locuskit.git"
+ARG LOCUSKIT_REPO_REF=""
+ARG LOCUSKIT_REPO_SHA=""
 
 RUN --mount=type=cache,target=/root/.cache/pip source /opt/pg/source_branches.env \
- && bash /opt/pg/scripts/build_source_artifact.sh python kfFractBias \
-      "${KFFRACTBIAS_REPO_URL}" \
-      "${KFFRACTBIAS_REPO_SHA:-${KFFRACTBIAS_REPO_REF:-${GG_SOURCE_KFFRACTBIAS_REPO_REF}}}" \
+ && bash /opt/pg/scripts/build_source_artifact.sh python locuskit \
+      "${LOCUSKIT_REPO_URL}" \
+      "${LOCUSKIT_REPO_SHA:-${LOCUSKIT_REPO_REF:-${GG_SOURCE_LOCUSKIT_REPO_REF}}}" \
       /opt/pg/artifact
 
 FROM source-builder AS kftools-build
@@ -314,6 +314,12 @@ FROM system AS guide-kernel-build
 COPY workflow/support/busco_kmer_distance.cpp /tmp/busco_kmer_distance.cpp
 RUN g++ -std=c++17 -O3 -pthread /tmp/busco_kmer_distance.cpp -o /usr/local/bin/gg-kmer-distance
 
+FROM system AS rescue-kernel-build
+COPY workflow/support/rescue_protein_alignment.cpp /tmp/rescue_protein_alignment.cpp
+RUN source_sha="$(sha256sum /tmp/rescue_protein_alignment.cpp | cut -d' ' -f1)" \
+ && g++ -std=c++17 -O3 -fPIC -shared -DGG_RESCUE_ALIGNMENT_SOURCE_SHA="${source_sha}" \
+    /tmp/rescue_protein_alignment.cpp -o /usr/local/lib/libgg_rescue_protein_alignment.so
+
 FROM base AS runtime-system
 RUN bash /opt/pg/scripts/install_system_packages.sh runtime
 
@@ -341,7 +347,7 @@ RUN --mount=from=amalgkit-build,source=/opt/pg/artifact,target=/tmp/artifacts/am
  --mount=from=paml-build,source=/opt/pg/artifact,target=/tmp/artifacts/paml \
  --mount=from=iqtree-worker-build,source=/opt/pg/artifact,target=/tmp/artifacts/iqtree \
  --mount=from=aster-build,source=/opt/pg/artifact,target=/tmp/artifacts/ASTER \
- --mount=from=kffractbias-build,source=/opt/pg/artifact,target=/tmp/artifacts/kfFractBias \
+ --mount=from=locuskit-build,source=/opt/pg/artifact,target=/tmp/artifacts/locuskit \
  --mount=from=kftools-build,source=/opt/pg/artifact,target=/tmp/artifacts/kftools \
  --mount=from=rkftools-build,source=/opt/pg/artifact,target=/tmp/artifacts/rkftools \
  --mount=from=fastk-build,source=/opt/pg/artifact,target=/tmp/artifacts/fastk \
@@ -413,6 +419,8 @@ RUN chmod +x /opt/pg/scripts/validate_runtime.sh \
  && micromamba run -n base python -m pip check \
  && micromamba clean -i -l -y \
  && bash /opt/pg/scripts/post_install_notes.sh "${TARGETARCH}"
+
+COPY --from=rescue-kernel-build /usr/local/lib/libgg_rescue_protein_alignment.so /usr/local/lib/
 
 # Both profiles use the same scientific assembly and validation instructions.
 # Wrappers pass matching --target and BUILD_TARGET values. A direct Docker

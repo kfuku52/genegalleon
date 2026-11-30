@@ -1,5 +1,28 @@
 # Synteny-guided gene-model rescue
 
+## Admit OrionGeno models at uncovered loci
+
+The input-generation entrypoint enables this route when OrionGeno inputs
+are available. Set `GG_INPUT_GENE_MODEL_RESCUE_ORIONGENO_WITHOUT_DONOR=0`
+to disable it. With the independent CLI, pass
+`plan --oriongeno-without-donor --oriongeno-inputs native.tsv`.
+This adds a route after ordinary rescue. It reads the
+verified OrionGeno GFF on the target assembly and checks the genomic ORF,
+CDS phase, splice junctions, and assembly gaps. Existing and already rescued
+coding loci keep priority. The longest valid CDS per OrionGeno gene is selected
+with a stable transcript-ID tie break. Competing same-strand coding loci
+remain unresolved. A species without a native prediction retains ordinary rescue.
+
+The GFF marks these additions as `rescue_admission=oriongeno_without_donor`.
+`oriongeno_without_donor.json` records the decision for each native gene.
+These models contribute zero donor support and leave orthology and expected
+copy unassigned. Cross-species rescue and refinement retain their own gates.
+To extend a completed rescue with frozen OrionGeno inputs, run
+`rescue_gene_models.py oriongeno-extend --previous-output old --output new`.
+This keeps the audited donor-supported calls, copies the verified prepared and
+synteny stages, and appends the new rows to the compact model store. It does
+not repeat Miniprot, DIAMOND or OrionGeno. Use a separate output directory.
+
 ## Evaluate native predictions outside nominated regions
 
 The independent CLI's opt-in `plan --oriongeno-genomewide --oriongeno-inputs
@@ -14,8 +37,10 @@ cannot provide independent donor support.
 
 DIAMOND searches unique translated proteins with `--ultra-sensitive`, no masking
 or composition correction, E-value 1000 and no target cap. Exact protein matches
-are also included independently of seeding. All returned sequence pairs pass the
-existing global reciprocal-coverage alignment. Identical sequences share this
+are also included independently of seeding. The ratio of the shorter to the
+longer protein length bounds the reciprocal coverage. Search hits below the
+existing minimum on that bound are counted in the native audit. The remaining
+pairs pass the existing global alignment. Identical sequences share this
 computation, while donor identifiers, native isoforms and genomic copies remain
 distinct. No search hit means no hit under this declared search, not proof of
 biological absence or an exhaustive comparison of every possible alignment.
@@ -45,22 +70,42 @@ The original Miniprot binary must match for raw prediction-cache reuse. Native
 donor alignment, genomic QC and admission run freshly; no native GPU prediction
 is repeated. Complete all species before the ordinary `finalize` command.
 
-For large completed compact stores, add `--producer-source /archive/producer`
-to `native-genomewide-plan` to reuse already validated coding evidence. The
-archived source must match the producer plan and prove unchanged genomic,
-homology, terminal, boundary and native coding-structure decisions. A changed
-UTR parser must reconstruct identical coding paths from each actual frozen
-native GFF. Unknown or changed strict evidence stops this route. Prepared donor
-proteins and every old publication member are freshly byte-verified; strict
-rejections remain recorded. The genomewide donor search and Miniprot structure
-confirmation run freshly. Placement and locus admission run on the combined
-old and new evidence, and admitted CDS pass fresh genomic QC.
+When a `source/workflow/support` archive is available in or next to
+`--previous-output`, the extension tries to reuse previously validated coding
+evidence. The archive must match the producer plan and prove unchanged genomic,
+homology, terminal, boundary and native coding-structure decisions. An explicit
+`--producer-source /archive/producer` requires this proof. With automatic
+discovery, an unavailable or incompatible source uses ordinary raw prediction
+revalidation. A legacy worker, or a changed UTR parser that produces different
+coding paths from that species' frozen native GFF, also uses ordinary
+revalidation. The plan and existing worker audits report the reuse decision.
 
-Completed workers from an identical genomewide scope may be independently copied
-with `--completed-output /data/pilot --completed-producer-source /archive/pilot`.
-Their original plan, source contract and worker receipt remain explicit in
-`completed_native_worker_import.json`. Changed scientific scope, admission rules
-or worker bytes prevent import. Neither route edits its producer generation.
+Prepared inputs and previous worker members used as validated evidence are
+freshly byte-verified. Strict rejections remain recorded. Genomewide donor
+search, Miniprot structure confirmation, placement and admission on the
+combined evidence all run freshly. Admitted CDS pass fresh genomic QC. Appended candidates are written in bounded
+shards in ordinal order. Use `native-genomewide-plan --diagnostics summary` to
+convert retained legacy diagnostic tables into counters and exportable
+unresolved-query records.
+
+During raw prediction replay and selective scans of a verified compact store, the reader uses a private
+copy of the SQLite body database in the job's temporary directory when that
+directory is on a different filesystem and has enough free space. It compares
+the copied bytes to the frozen receipt before opening SQLite and removes the
+copy on close. Raw prediction replay shares its current input verification with the
+store reader so previously hashed source members need only identity checks during the replay.
+Refinement uses the same temporary-copy check for the compact `revision.sqlite`
+overlay before looking up its candidate bodies.
+If temporary storage fills, the reader continues from the
+verified source database. During admission patching, unchanged copied files
+are checked against their source digests as part of the final manifest scan.
+
+`--completed-output /data/pilot` imports the workers already complete when
+the plan is made, provided their genomewide scientific scope and decision
+rules match. Use `--completed-producer-source /archive/pilot` when the source
+archive is elsewhere. Later workers finishing in the producer do not change
+this set. Each import retains its exact producer plan and worker receipt in
+`completed_native_worker_import.json`. The producer outputs are read-only.
 
 Each worker publishes `oriongeno_genomewide.json`, accounting for every native
 transcript as original overlap, invalid translation, no protein-search hit,
@@ -149,9 +194,11 @@ If no usable anchors remain, preparation fails with its admission audit intact.
 New predictions still require the complete ORF and other checks below.
 
 Admission also recognises GeneGalleon's formatted NCBI `GeneID123` identifiers
-against `GeneID:123` in `Dbxref`, and GWH gene `Accession` identifiers. These
-exact aliases select the public annotation mapper's feature/attribute pair;
-full, unambiguous CDS-to-GFF mapping remains required. The general pairwise
+against `GeneID:123` in `Dbxref`, and GWH gene `Accession` identifiers. The
+rescue mapper can match a structural `Parent=gene-X` to CDS identifier `X`,
+while preserving exact identifier matches. Automatic selection excludes
+feature/attribute pairs whose matched identifiers span different parent loci,
+contigs or known strands. Full, unambiguous CDS-to-GFF mapping remains required. The general pairwise
 synteny command retains its existing strict translation and mapping behaviour.
 
 Admission JSON records the genomic transcript, phase decision, sequence hashes
@@ -250,10 +297,17 @@ tool identities (including executable and alignment/annotation source hashes)
 and comparison indices. Post-rescue BUSCO never changes this
 selection. Changed inputs/settings/tools require a new output directory.
 
+On supported Linux Lustre mounts, planning hashes each source genome, CDS and GFF
+and records its filesystem, FID and flushed data version in the existing plan.
+Workers reuse the SHA-256 while the same object, path and version match. A new
+generation triggers a fresh content hash. Older plans and other filesystems use
+fresh hashes in each worker. Publication checks cover all consumed inputs.
+This also applies to new plans derived from archived raw predictions.
+
 ## Candidate and model evidence
 
 Pair comparisons use JCVI/DIAMOND; self comparisons use JCVI/LAST alignment and
-raw `kffractbias.selfscan`, with no quota screening. Self alignment removes
+the LOCUSKIT self-scan with no quota screening. Self alignment removes
 same-ID hits, preserves high-identity paralogs and disables tandem collapsing.
 Pair alignment also disables tandem collapsing. The selfscan dependency uses
 four anchors and chaining distance 20; `--min-anchors` and `--distance` tune
@@ -348,8 +402,71 @@ Original ownership uses strand and coding overlap; intron-only or opposite-stran
 overlap does not by itself veto an intact coding model. A single existing owner
 receives revision nominations (direct compact access or legacy
 `revision_candidates.json`) for the refinement stage's normal donor,
-structure and representative-adoption checks. Multi-owner split/merge ambiguity
-is withheld. Same-locus alternative paths require shared coding bases in the
+structure and representative-adoption checks.
+
+For [reviewed single-locus repairs](gene-model-refinement.md#reviewed-single-locus-model-repairs),
+`rescued/<species>/model_repair_candidates.json` includes complete paths that
+cover at least two-thirds of the sole owner's coding bases and share at least
+three-quarters of their own coding bases with that owner. Paths with unchanged
+coordinates are included only when their declared phases conflict. These
+publications are available for review even when the prediction has an
+unresolved placement flag. At loci with multiple coding transcripts, rescue also
+checks overlap against individual transcript CDSs when the combined locus
+intervals dilute support. Refinement assigns the resulting candidate to its
+source transcript using splice and reading-frame evidence.
+
+Rescue also searches automatically at existing loci when two or more
+reference species have longer, unambiguous internal anchors in their syntenic
+blocks. The reference proteins must exceed the target by at least 15 amino acids
+and 10 percent. These local searches reuse the existing synteny comparisons.
+Their candidates enter the single-locus publication with the anchored owner
+recorded alongside the donor alignment. Where the target lacks a resolved
+syntenic anchor, reciprocal protein matches from the existing comparison can
+nominate the same search. These matches must cover at least 90% of the shorter
+target and 75% of the donor, and both proteins must have a unique best partner.
+Refinement can adopt a reciprocal-match extension only when it preserves the
+source CDS in full and in frame.
+
+Rescue also checks the same alignments for a shared N-terminal or C-terminal
+deficit, or a gap inside an otherwise aligned protein. Each donor protein must
+be a unique best hit for the target, with the same type of deficit in at least
+two species and a matching synteny anchor in at least one. Miniprot projects
+these proteins in the target gene window. An internal gap repair that relies
+on this evidence requires a partial source CDS, at least 90% in-frame retention,
+and target RNA supporting the revised path or each new splice. Replicated RNA
+for a conflicting original splice holds the repair. Admission replay revalidates
+archived projections and searches only newly nominated donor/locus pairs.
+
+To revisit a particular annotation even when donor screening considers it
+represented, supply `--model-repair-targets TARGETS.tsv` at rescue planning.
+Set `gene_model_rescue_model_repair_targets` for the input-generation workflow.
+The table contains `species`, `gene_id` (the original GFF locus ID), `donor`
+(a selected reference species) and `query` (its prepared protein ID). Multiple
+rows can support the same locus. Rescue aligns these proteins in the locus
+window with at least 2 kb of flanking sequence on each side where available,
+bounded by `--max-interval`. Results from this targeted search only enter the
+review publication. They never enter the automatic rescue model set.
+
+Rescue publishes candidates for
+[split-model merging](gene-model-refinement.md#automatic-split-model-merges)
+in `rescued/<species>/split_model_candidates.json`. A candidate is a validated
+donor-guided genomic coding path spanning two or more consecutive, same-strand
+coding owners. It must cover at least two-thirds of each owner's distinct
+coding bases. Together the owners must cover at least three-quarters of the
+predicted CDS. In a two-owner merge, each owner must also cover at least
+one-fifth of the predicted CDS. Source coding spans must be disjoint, and an
+intervening locus on the same or unknown strand blocks the merge.
+The publication records the predicted CDS blocks and phases, all owner IDs,
+overlap counts, the CDS checksum and donor alignment metrics and placement flags.
+If a predicted exon retains the entire interval between two fragment CDSs,
+rescue tests the splice at those exact boundaries. It uses a spliced path for
+that donor when genomic checks confirm a complete CDS with canonical splices
+and the full protein alignment improves by more than the configured terminal
+alignment margin while preserving donor coverage. The candidate records both
+alignment scores and the original path. Rescue retains the original prediction
+in its model audit.
+Rescue keeps the original models in its augmented outputs. Same-locus
+alternative paths require shared coding bases in the
 same frame. At least 80% overlap of the shorter CDS remains a sufficient
 structural condition. Lower overlap can qualify when a whole-protein alignment
 has at least 90% coverage on both sides and 50% identity, and every shared
@@ -398,8 +515,8 @@ verification batch across writes or subsequent commands.
 Finalization also retains independently verified prepared, synteny and rescue
 publications within that command. Repeated dependency guards check the observed
 generations instead of rescanning all their contents. Original and native inputs
-keep a separate fresh byte proof. Both scopes are fenced before publication and
-when reusing an existing export, and a later command starts from full verification.
+keep a separate verification scope with the source-generation policy above. Both scopes are fenced before publication and
+when reusing an existing export. A later command opens a new verification scope.
 They retain annotation position only after passing current genomic and homology
 checks with exactly the same CDS coordinates and nucleotide sequence. Old status
 never replaces these checks or adds donor support. A new conflicting prediction
@@ -447,6 +564,28 @@ standard genetic code 1 for this optional refinement. Ambiguous reference
 transcript mappings and references requiring complementary phase normalisation
 are recorded and skipped by GeMoMa; miniprot evidence remains.
 
+### Fixed donor panel
+
+Create a rescue plan using only the donor CDS, GFF, genome and comparable
+BUSCO inputs, then run `prepare --output /path/to/panel` once. This prepares
+the donor BED and proteins without running rescue or synteny. Target plans
+bind the receipts for those prepared donors. Keep the panel and its sources
+at their original paths.
+
+For each target, point `plan` at its own input directories and supply
+`--donor-plan /path/to/panel` and a tree containing the target and all donor
+tips. Set the same `--common-references` count as the panel. Rescue uses all
+panel members except the target itself; common references and the ranking of
+nearby donors remain available for the existing rescue evidence rules. The
+target and panel must use comparable BUSCO results. If the target itself is in
+the panel, use the same frozen input paths and settings for that species.
+
+Input generation exposes this as
+`GG_INPUT_GENE_MODEL_RESCUE_DONOR_PLAN=/path/to/panel`. Use an explicit
+`GG_INPUT_GENE_MODEL_RESCUE_TREE`, since the automatic guide only sees inputs
+in the target workspace. Use the resulting augmented publication directly in
+[fixed-panel refinement](gene-model-refinement.md#use-the-same-fixed-donors-for-rescue-and-refinement).
+
 ## Commands and outputs
 
 ```bash
@@ -490,12 +629,48 @@ audits. Readers also accept existing `models.json`, `partial_models.json` and
 three arrays explicitly. Input generation forwards these choices through
 `GG_INPUT_GENE_MODEL_RESCUE_MODEL_STORAGE=compact|legacy`.
 
+New compact publications write the already compressed JSONL shards into one
+`model_store/models.zip` per species, using ZIP STORE. The manifest retains
+individual shard paths, order and hashes, and the producer receipt binds the
+physical ZIP. SQLite bodies and overlays remain directly accessible. Current
+readers stream the ZIP or earlier loose shards, so existing results need no
+migration. Use a ZIP-aware GeneGalleon runtime for newer publications.
+
+For a closed worker with no consumers pinned to its receipt, convert its loose
+shards offline with:
+
+```bash
+python workflow/support/archive_rescue_model_store.py /path/to/rescued/Species \
+  --writers-and-receipt-consumers-stopped
+```
+
+This verifies the ZIP members against the original receipt before retiring the
+loose shards and publishes a new receipt generation. Repeat the same command
+to resume an interruption. For offline restoration, verify and restore the
+loose members from `models.zip`, then restore the exact `manifest` and `receipt`
+bytes (base64) saved in `model_store/.model-store-loose-layout.json`. Existing
+dependent publications require their original receipt generation.
+
+For a pinned historical worker, stop writers and readers using an older
+runtime, then run the same command with `--preserve-receipt RECEIPT_SHA256`.
+The command verifies every ZIP member against the original receipt and stores
+the shards in `model_store/legacy-models.zip`. The original receipt, manifest
+and frozen scope keys stay byte-identical. A compatible reader verifies the
+contents directly in the ZIP. To use the original runtime again, add
+`--restore-loose-shards` to the same command to restore the exact shard bytes
+before restarting it. OrionGeno admission can reuse that ZIP without
+expanding its shards, including when no models are admitted.
+
 Successful predictor input FASTAs and expanded genome GFF are omitted by
 default. Small records retain coordinates, input-sequence hashes, donor/query
-mappings and search flags. Raw predictor GFF and logs remain. Failed searches
-retain their actual inputs. `--retain-search-inputs` (input generation:
-`GG_INPUT_GENE_MODEL_RESCUE_RETAIN_SEARCH_INPUTS=1`) preserves successful inputs
-and the combined diagnostic FASTAs too. The following commands create new,
+mappings and search flags. Compact rescue writes interval GFF and logs into
+`intervals.zip`, and its receipt verifies the ZIP. Only the bounded set of
+pending windows uses directories in the process temporary area. On a cluster,
+place the temporary area on node-local storage. Failed searches retain the
+failed window's actual inputs with its diagnostics. `--retain-search-inputs`
+(input generation: `GG_INPUT_GENE_MODEL_RESCUE_RETAIN_SEARCH_INPUTS=1`) keeps the
+traditional interval directory layout, including successful inputs and the
+combined diagnostic FASTAs. Existing directory-based receipts remain valid. The following commands create new,
 verified exports without changing a completed producer or its receipt:
 
 ```bash
@@ -542,7 +717,8 @@ completion, placement and donor support are evaluated independently.
 | `prepared/SPECIES/genes.anchor_admission.json`, `.tsv` | Existing-model decisions, evidence and counts |
 | `synteny/comparison_NNNNNN/` | Raw anchors, all blocks, commands and logs |
 | `rescued/SPECIES/candidates.json` | Donor gene, flanks, interval, orientation and comparison |
-| `rescued/SPECIES/model_store/`, `audit.tsv` | Complete ordered models, direct accepted/revision access and partial references; legacy mode writes three JSON arrays |
+| `rescued/SPECIES/model_store/`, `diagnostics.json` | Complete ordered models, direct accepted/revision access, partial references and counts of statuses, rejection reasons and quality flags |
+| `rescued/SPECIES/unresolved_queries.tsv.gz` | Candidate IDs and donor queries for searches that returned no alignment, when present |
 | `rescued/SPECIES/local_search_inputs.jsonl.gz`, `genome_search_inputs.jsonl.gz`, `search_inputs.json` | Reversible successful-search input descriptions, source hashes and expanded GFF hash |
 | `rescued/SPECIES/genome_search_nomination.json`, `placement_audit.json`, `prediction_reuse.json` | Extra-query limits, unassigned placement decisions and verified search reuse |
 | `effective/SPECIES/` | Validated per-species augmented inputs, ready for BUSCO workers |
@@ -598,7 +774,7 @@ Completed comparisons additionally use a shared content cache, defaulting to
 Cache keys bind both BED/protein files, species/direction, pair/self mode,
 comparison settings, comparison implementation and relevant upstream sources
 and binaries, including both `lastdb` and `lastal`. The complete JCVI and
-kfFractBias Python implementation and compiled extensions are hashed, so an
+LOCUSKIT Python implementation and compiled extensions are hashed, so an
 editable support-module change invalidates reuse even without a version bump.
 Python and the numerical/sorting dependency versions also form part of the key.
 Plan IDs, reference-selection changes and unrelated rescue
@@ -606,8 +782,9 @@ thresholds do not invalidate identical comparisons. GFF metadata edits can reuse
 a comparison only after the new plan prepares and verifies identical BED/protein
 files. The full frozen input and per-plan dependency checks remain in force.
 Locked, verified cache outputs are copied and rehashed into each plan; writable
-files are never hard linked. Corrupted entries are recomputed with the usual
-atomic publication and failure diagnostics. Existing results without cache keys
+files are never hard linked. Cache writers on separate nodes coordinate using
+atomic shared-filesystem operations. Corrupted entries are recomputed with the
+usual atomic publication and failure diagnostics. Existing results without cache keys
 remain valid within their original plan and are not relabelled for another plan.
 Updating the implementation/tool identities requires a new rescue output plan;
 finish an active plan with its frozen source. Older shared cache entries remain
@@ -653,6 +830,106 @@ even when the container uses different mount paths. The rescue output location
 has its own phase lock, including when multiple workspaces share a custom path.
 The helper previews submissions without `--submit`. UGE/PBS users can submit
 these same core modes manually with their usual one-based task IDs.
+
+### Separate miniprot and postprocessing jobs
+
+Use `--rescue-split-miniprot` to schedule prediction and postprocessing
+separately. The existing `--rescue-cpus`, `--rescue-memory` and
+`--rescue-max-running` settings apply to postprocessing. Prediction defaults
+to those settings and accepts its own overrides:
+
+```bash
+python workflow/gg_input_generation_array.py --task-plan /path/to/task_plan.json \
+  --rescue --rescue-split-miniprot \
+  --rescue-predict-cpus 8 --rescue-predict-memory 64G \
+  --rescue-cpus 2 --rescue-memory 32G --submit
+```
+
+### Rescue diagnostic retention
+
+New compact-storage plans write a small diagnostic summary. Model-level
+diagnostics are already part of the model store, whose compressed shards now
+target 32 MiB of uncompressed model-envelope data. Requests for full tables
+can use `--diagnostics full` to write both TSVs with gzip compression, or
+`--diagnostics legacy` for the historical plain TSVs. Set
+`gene_model_rescue_diagnostics` for the same override in the input-generation
+entrypoint. Older frozen plans retain their original diagnostic scheme.
+
+Export detailed audit and quality tables from a completed worker with
+`rescue_gene_models.py export-diagnostics --output RESCUE_ROOT --task-index N
+--destination NEW_DIRECTORY`. Repeat `--candidate` to limit the export to
+particular candidate IDs. Reclassification reads old plain/compressed tables
+or updates the compact summary from the affected model records.
+
+Prediction evaluates local alignments to determine which queries still need
+a whole-genome search. It then saves the raw whole-genome GFF with embedded
+PAF, query mappings, validated local models and targeted repair evidence under
+`miniprot_predictions/SPECIES/`. It also saves a receipt for species without
+search work. The checkpoint excludes the temporary genome index. Its receipt
+binds the files to the frozen plan and prepared/comparison inputs.
+
+Fresh standard rescue with genome-wide OrionGeno evidence automatically writes
+the Miniprot checkpoint before validation. The native DIAMOND search publishes
+a separate `oriongeno_protein_search/SPECIES/` receipt before pair scoring.
+This also applies to the native search when extending previous validated
+rescue evidence.
+
+Protein scoring workers read the shared search FASTAs and receive only pair IDs.
+The runtime's SIMD global alignment uses the original affine scores and tie order.
+It uses eight-cell AVX2 vectors on capable x86 CPUs and the four-cell baseline on
+other supported CPUs.
+Scoring threads share read-only FASTA mappings, start the heavier tasks first, and
+keep two groups in flight while the parent validates genomic evidence. Legacy
+runtimes use the Biopython implementation in process workers.
+During scoring, completed groups are stored in a single compressed SQLite
+checkpoint at `oriongeno_scores/SPECIES.sqlite3`. A retry verifies the frozen
+inputs and pair IDs and resumes from the saved scores, even with a different
+CPU count. Genomic validation and final admission still run on retry.
+The score checkpoint is removed after the rescue result has been published.
+
+The native validator shares the genomic memo in the parent. With the SIMD
+kernel, scoring threads and donor-specific terminal or boundary repair jobs
+share the same child-worker slots. Scoring uses idle slots when there are no
+repairs pending. Results return in candidate order, with the same
+strict QC and evidence used for placement and admission.
+
+Compact model stores keep the same on-disk record format and indexed overlays.
+New stores group up to 128 MiB of uncompressed records per shard, batch exact
+body lookups and inserts, and overlap bounded compression with packing. Private
+packing batches can reuse the canonical bytes of identical native CDS bodies.
+Older stores remain readable. In a single `run` invocation, per-target and
+cohort exports share the first full-byte proof of unchanged rescue workers.
+
+Large immutable predictor files are shared as hard links on the same
+filesystem. The postprocessing and prediction paths both remain available
+with their own verified receipts. When the filesystem cannot link the files,
+postprocessing copies and verifies them as before. To retire separate copies
+from a closed run, use `rescue_checkpoint_storage.py --output RESCUE_ROOT`
+to inventory eligible duplicates and repeat with `--apply` after writers
+and dependent jobs are idle. Each replacement is checked against both
+receipts and keeps the original logical path. Exporting one stage copies
+ordinary file contents, including files shared by hard links.
+
+Postprocessing verifies the checkpoint and uses it for genome-wide model
+validation, placement, consolidation and effective CDS/GFF export. The array
+worker then runs post-rescue BUSCO. With `--retry --rescue-split-miniprot`,
+species with valid checkpoints can resume postprocessing without a prediction
+job. A missing or corrupt checkpoint fails a direct postprocessing request.
+On a mixed Slurm retry, species with valid checkpoints can start postprocessing
+while other species run prediction. The postprocessing arrays share the
+configured rescue concurrency limit.
+For UGE/PBS use `rescue_predict` and `rescue_postprocess` as the input-generation
+modes. The standalone CLI also exposes the two phases for one frozen species:
+
+```bash
+python workflow/support/rescue_gene_models.py predict --output /path/to/rescue --task-index 1 --cpus 8
+python workflow/support/rescue_gene_models.py postprocess --output /path/to/rescue --task-index 1 --cpus 2
+```
+
+The standalone commands stop at the effective CDS/GFF export. The array
+entrypoint also handles BUSCO and the worker completion receipt. The split
+applies to ordinary miniprot rescue. Use the existing routes for GeMoMa,
+native genome-wide structure transfer and admission replay.
 
 This stage recovers supported models and records unresolved evidence. Orthology,
 copy-specific loss and ancestral-copy reconciliation belong to downstream gene
@@ -795,3 +1072,25 @@ Separately declared annotation ancestors in older integration publications are
 retained through frozen plan/worker receipts and matching genome/code identity.
 Their accepted CDS nominate historical paths only; current QC, donor support and
 admission still apply. They cannot supply reusable native support or extra donors.
+
+### Rerun split candidate discovery
+
+For a completed rescue with OrionGeno predictions, rerun split candidate
+discovery separately when the missing-gene predictions and genomic annotation
+are already available.
+
+```bash
+python workflow/support/rescue_gene_models.py split-candidates \
+  --output /previous/rescue --cpus 4
+```
+
+Use `--task-index` for one species in the frozen plan order. The command
+reads the verified augmented annotation, or the completed per-species effective
+annotation, plus the frozen OrionGeno GFF and prepared donor proteins. It writes
+a restartable `native_split_candidates/SPECIES/` publication. A matching
+publication is reused on later calls. This step runs the split-specific
+protein search and does not rerun the original Miniprot mappings, synteny or
+OrionGeno prediction. The current `run` and `finalize` commands also publish
+these candidates. A newly created refinement plan for the same rescue uses the
+published protein evidence and rechecks the selected source models before
+adopting a merge.
