@@ -358,7 +358,7 @@ hgt_cleanup_on_exit() {
     wait "${worker_pid}" || cleanup_status=1
   done
   hgt_cleanup_materialization_run || cleanup_status=1
-  if [[ -n "${hgt_treevis_library}" ]]; then
+  if [[ -n "${hgt_treevis_library:-}" ]]; then
     rm -rf -- "${hgt_treevis_library}" || cleanup_status=1
   fi
   if [[ -n "${hgt_storage_lock_token:-}" ]]; then

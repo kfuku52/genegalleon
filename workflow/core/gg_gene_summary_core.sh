@@ -282,7 +282,10 @@ orthogroup_summary_attempt="${orthogroup_summary_attempt:-}"
 orthogroup_summary_producer_inputs="${orthogroup_summary_producer_inputs:-}"
 orthogroup_summary_database_source="${orthogroup_summary_database_source:-}"
 orthogroup_summary_resume_hgt="${orthogroup_summary_resume_hgt:-0}"
-validate_binary_flag "orthogroup_summary_resume_hgt" "${orthogroup_summary_resume_hgt}"
+case "${orthogroup_summary_resume_hgt}" in
+  0|1) ;;
+  *) echo "orthogroup_summary_resume_hgt must be 0 or 1." >&2; exit 3 ;;
+esac
 if [[ "${orthogroup_summary_resume_hgt}" == 1 &&
       ( -z "${orthogroup_summary_selection}" || -z "${orthogroup_summary_database_source}" || "${run_hgt_summary_plots}" != 1 ) ]]; then
   echo "HGT resume requires a scoped selection, an audited database and HGT plotting." >&2
