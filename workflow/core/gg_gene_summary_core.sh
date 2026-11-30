@@ -281,6 +281,13 @@ orthogroup_summary_selection="${orthogroup_summary_selection:-}"
 orthogroup_summary_attempt="${orthogroup_summary_attempt:-}"
 orthogroup_summary_producer_inputs="${orthogroup_summary_producer_inputs:-}"
 orthogroup_summary_database_source="${orthogroup_summary_database_source:-}"
+orthogroup_summary_resume_hgt="${orthogroup_summary_resume_hgt:-0}"
+validate_binary_flag "orthogroup_summary_resume_hgt" "${orthogroup_summary_resume_hgt}"
+if [[ "${orthogroup_summary_resume_hgt}" == 1 &&
+      ( -z "${orthogroup_summary_selection}" || -z "${orthogroup_summary_database_source}" || "${run_hgt_summary_plots}" != 1 ) ]]; then
+  echo "HGT resume requires a scoped selection, an audited database and HGT plotting." >&2
+  exit 3
+fi
 if [[ -n "${orthogroup_summary_attempt}${orthogroup_summary_producer_inputs}${orthogroup_summary_database_source}" && -z "${orthogroup_summary_selection}" ]]; then
   echo "A summary attempt, producer archive, or reusable database requires an explicit orthogroup selection." >&2
   exit 3
@@ -323,8 +330,17 @@ if [[ -n "${orthogroup_summary_selection}" ]]; then
     fi
   done
   if [[ -n "${orthogroup_summary_database_source}" ]]; then
-    if [[ "${run_hgt_candidate_summary}" != 1 || -z "${orthogroup_summary_attempt}" || -e "${summary_output_dir}" ]]; then
-      echo "Database reuse requires HGT scoring and a new scoped-summary attempt." >&2
+    if [[ "${run_hgt_candidate_summary}" != 1 || -z "${orthogroup_summary_attempt}" ]]; then
+      echo "Database reuse requires HGT scoring and a scoped-summary attempt." >&2
+      exit 3
+    fi
+    if [[ "${orthogroup_summary_resume_hgt}" == 1 ]]; then
+      if [[ ! -d "${hgt_summary_output_dir}" ]]; then
+        echo "HGT resume requires an existing HGT output directory for the scoped attempt." >&2
+        exit 3
+      fi
+    elif [[ -e "${summary_output_dir}" ]]; then
+      echo "Database reuse requires a new scoped-summary attempt or explicit HGT resume." >&2
       exit 3
     fi
     file_gene_family_db=$(python "${gg_support_dir}/scoped_summary_database.py" \

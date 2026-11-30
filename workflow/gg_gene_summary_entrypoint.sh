@@ -97,7 +97,8 @@ orthogroup_summary_selection="" # Optional file with one completed orthogroup ID
 orthogroup_summary_attempt="" # Optional 32-digit lowercase hexadecimal identity for a separate scoped attempt.
 orthogroup_summary_producer_inputs="" # Optional immutable historical producer input archive for a scoped summary.
 orthogroup_summary_archive_verification="tracked" # Scoped summary ZIP verification. Set sha256 to re-read all member bytes.
-orthogroup_summary_database_source="" # Reuse an audited DB for a new HGT attempt as previous-attempt:audit-result-sha256:database-manifest-sha256.
+orthogroup_summary_database_source="" # Audited database as previous-attempt:audit-result-sha256:database-manifest-sha256.
+orthogroup_summary_resume_hgt="0" # Reopen this scoped HGT attempt and reuse outputs that pass native provenance checks.
 gene_family_source="${gene_family_source:-query2family}" # query2family|orthogroup; selects which gene-family output source to summarize.
 
 # Workflow flags

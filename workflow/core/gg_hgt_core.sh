@@ -340,6 +340,7 @@ hgt_cleanup_family_materialization() {
 }
 
 hgt_storage_lock_token=""
+hgt_treevis_library=""
 hgt_storage_mode="${GG_COMMON_HGT_OUTPUT_STORAGE:-zip}"
 case "${hgt_storage_mode}" in
   zip|files|raw) ;;
@@ -357,6 +358,9 @@ hgt_cleanup_on_exit() {
     wait "${worker_pid}" || cleanup_status=1
   done
   hgt_cleanup_materialization_run || cleanup_status=1
+  if [[ -n "${hgt_treevis_library}" ]]; then
+    rm -rf -- "${hgt_treevis_library}" || cleanup_status=1
+  fi
   if [[ -n "${hgt_storage_lock_token:-}" ]]; then
     if [[ "${hgt_storage_mode}" == zip ]]; then
       python "${gg_support_dir}/directory_output_store.py" pack --kind hgt --root "${dir_hgt}" \
@@ -371,6 +375,13 @@ hgt_cleanup_on_exit() {
 
 hgt_plot_pids=()
 trap hgt_cleanup_on_exit EXIT
+if [[ "${run_hgt_plot}" == 1 ]]; then
+  # The mounted workflow can be newer than the package in the image.
+  # All HGT plot workers use one installation from the same owning source.
+  hgt_treevis_library=$(mktemp -d "${TMPDIR:-/tmp}/gg-hgt-treevis.XXXXXXXX")
+  R CMD INSTALL --no-multiarch --no-docs --no-html --library="${hgt_treevis_library}" "${gg_support_dir}/treevis"
+  export GG_TREEVIS_LIBRARY="${hgt_treevis_library}"
+fi
 hgt_storage_lock_file="$(dirname "${dir_hgt}")/.gg_$(basename "${dir_hgt}")_directory_storage.lock"
 hgt_storage_lock_token=$(python "${gg_support_dir}/shared_namespace_lock.py" acquire-exclusive \
   "${hgt_storage_lock_file}" --owner-pid "$$") || exit $?
@@ -819,6 +830,8 @@ hgt_plot_family() (
     --input "gene_candidates=${file_hgt_gene}"
     --output "annotated_stat_branch=${file_hgt_stat_branch}"
     --output "tree_plot=${file_hgt_tree_plot}"
+    --input "tree_plot_driver=${gg_support_dir}/stat_branch2tree_plot.r"
+    --input "tree_plot_package=${gg_support_dir}/treevis"
     --parameter "column_layout=physical-mm-v2-compact-legends"
     --parameter "tree_width_mm=${hgt_tree_width_mm}"
     --parameter "promoter_bp=${hgt_promoter_bp}"
