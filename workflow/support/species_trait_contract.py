@@ -223,9 +223,12 @@ def write_derived_contract(output: Path, audit: dict) -> None:
         schema_path(output).write_bytes(schema_payload(output.read_bytes(), {name: kind for name, kind in audit["trait_types"].items() if name in columns}))
 
 
-def trait_bundle_payloads(frame: pandas.DataFrame, path: Path, definitions: dict, gbif_bundle: dict | None) -> dict[Path, bytes]:
+def trait_bundle_payloads(frame: pandas.DataFrame, path: Path, definitions: dict, gbif_bundle: dict | None,
+                          *, binary_coverage: dict | None = None) -> dict[Path, bytes]:
     sidecars = sidecar_paths(path)
     metadata = {"schema_version": CONTRACT_VERSION, "traits": definitions}
+    if binary_coverage:
+        metadata["binary_coverage"] = binary_coverage
     quality_rows, observation_rows = [], []
     if gbif_bundle is not None:
         metadata["gbif"] = {key: value for key, value in gbif_bundle.items() if key not in {"analysis_rows", "observations"}}

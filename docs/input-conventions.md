@@ -1417,7 +1417,8 @@ Alternative runtime overrides (without editing files) via env vars:
 - trait generation:
   `GG_INPUT_TRAIT_PROFILE` (`none`, `gift_starter`, or `gbif_distribution`; default `none`),
   `GG_INPUT_RUN_GENERATE_SPECIES_TRAIT`,
-  `GG_INPUT_TRAIT_SPECIES_SOURCE` (`download_manifest` or `species_cds`; default `download_manifest`),
+  `GG_INPUT_TRAIT_SPECIES_SOURCE` (`download_manifest`, `species_cds`, or `species_tree`; default `download_manifest`),
+  `GG_INPUT_TRAIT_SPECIES_TREE` (Newick input for `species_tree`),
   `GG_INPUT_SPECIES_TRAIT_OUTPUT`,
   `GG_INPUT_TRAIT_PLAN`,
   `GG_INPUT_TRAIT_DATABASE_SOURCES`,
@@ -1451,6 +1452,10 @@ to absence. Strict mode rejects output traits with no observed values before
 replacing the output table. The optional stats JSON includes observed species
 counts per output trait (`num_observed_by_trait`). These counts do not by
 themselves establish sufficient coverage for downstream cross-validation.
+Binary trait metadata and stats also report positive, negative, and missing
+counts, and identify unresolved conflicts when consensus aggregation is used.
+See [public plant traits](public-plant-traits.md) for reviewed name mappings
+and replaying archived public source data.
 
 Quick preset example (enable trait stage with GIFT starter config):
 

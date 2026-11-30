@@ -196,7 +196,7 @@ dry_run=0 # Print planned downloads/formatting actions without writing formatted
 download_timeout=120 # Per-request timeout in seconds for remote downloads.
 gene_grouping_mode="rescue_overlap" # strict|rescue_overlap; strict keeps provider gene models as-is, while rescue_overlap merges likely fragmented/overlapping CDS records into a gene-level representative when possible.
 gff_repair_mode="safe" # off|safe|strict; safe repairs only unique collision-free GFF gene IDs against final CDS IDs, while strict rejects ambiguous repair candidates.
-trait_species_source="download_manifest" # download_manifest|species_cds; source used to decide which species are included during trait-table generation.
+trait_species_source="download_manifest" # download_manifest|species_cds|species_tree; target species for trait generation.
 trait_databases="auto" # auto|all|comma-separated IDs; trait databases queried by the selected trait_profile, with auto choosing profile defaults.
 
 # Request parameters
@@ -226,6 +226,7 @@ resume_fallback_task_plan="" # Optional second donor, tried only when the primar
 resume_fallback_task_plan_sha256="" # Required SHA-256 of the fallback donor plan.
 resume_fallback_input_generation_root="" # Required fallback output/input_generation directory; prepare verifies both inactive donors.
 trait_plan="" # Optional trait plan file describing requested traits.
+trait_species_tree="" # Newick tree used when trait_species_source=species_tree.
 trait_database_sources="" # Optional mapping file that defines trait database sources.
 trait_download_dir="" # Directory for cached or raw trait database downloads.
 trait_download_timeout=120 # Per-request timeout in seconds for trait database downloads.

@@ -816,6 +816,7 @@ trait_download_timeout
 trait_plan
 trait_profile
 trait_species_source
+trait_species_tree
 EOF
       ;;
     gg_progress_summary_entrypoint.sh)

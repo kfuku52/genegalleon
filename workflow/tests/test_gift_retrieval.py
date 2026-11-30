@@ -311,6 +311,8 @@ def test_workflow_output_cache_tracks_custom_mapping_contents(tmp_path):
             10,
         )
     output = workspace / "input/species_trait/species_trait.tsv"
+    tree = config_dir / "trait_cohort.nwk"
+    tree.write_text("(Arabidopsis_thaliana);\n")
     env = fixture._core_env(workspace, input_dir, fake_bin, "single")
     env.update({key: "0" for key in env if key.startswith("run_")})
     env.update(
@@ -323,6 +325,8 @@ def test_workflow_output_cache_tracks_custom_mapping_contents(tmp_path):
         trait_database_sources=str(sources),
         trait_download_dir=str(downloads),
         species_trait_output=str(output),
+        trait_species_source="species_tree",
+        trait_species_tree=str(tree),
         strict="1",
     )
 
@@ -338,7 +342,7 @@ def test_workflow_output_cache_tracks_custom_mapping_contents(tmp_path):
         assert result.returncode == 0, result.stdout + result.stderr
         return pd.read_csv(output, sep="\t").set_index("species").woodiness.to_dict()
 
-    assert run()["Arabidopsis_thaliana"] == "woody"
+    assert run() == {"Arabidopsis_thaliana": "woody"}
     reports = list((downloads / "gift/runs").glob("*.json"))
     assert run()["Arabidopsis_thaliana"] == "woody"
     assert len(list((downloads / "gift/runs").glob("*.json"))) == len(reports)
@@ -353,3 +357,5 @@ def test_workflow_output_cache_tracks_custom_mapping_contents(tmp_path):
     env["artifact_stale_policy"] = "rebuild"
     assert run()["Arabidopsis_thaliana"] == "non-woody"
     assert len(list((downloads / "gift/runs").glob("*.json"))) == len(reports) + 1
+    tree.write_text("(Arabidopsis_thaliana,Oryza_sativa);\n")
+    assert run() == {"Arabidopsis_thaliana": "non-woody", "Oryza_sativa": "non-woody"}

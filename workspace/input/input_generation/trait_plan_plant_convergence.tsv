@@ -1,0 +1,12 @@
+database	source_column	output_trait	value_type	aggregation	positive_values	negative_values	trait_key	trait_key_column
+stephens_pollination	value	wind_pollination	binary	consensus			wind_pollination	trait_key
+stephens_pollination	value	water_pollination	binary	consensus			water_pollination	trait_key
+stephens_pollination	value	vertebrate_pollination	binary	consensus			vertebrate_pollination	trait_key
+stephens_pollination	value	bird_pollination	binary	consensus			bird_pollination	trait_key
+stephens_pollination	value	bat_pollination	binary	consensus			bat_pollination	trait_key
+stephens_pollination	value	floral_nectar	binary	consensus			floral_nectar	trait_key
+meyer_mating	value	self_compatible	binary	consensus			self_compatible	trait_key
+brot	value	postfire_resprouting	binary	consensus	yes	no	RespFire|boolean|[2]	trait_key
+fungalroot	value	non_mycorrhizal	binary	consensus			non_mycorrhizal	trait_key
+fungalroot	value	arbuscular_mycorrhizal	binary	consensus			arbuscular_mycorrhizal	trait_key
+fungalroot	value	ectomycorrhizal	binary	consensus			ectomycorrhizal	trait_key

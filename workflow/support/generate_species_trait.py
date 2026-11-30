@@ -11,7 +11,7 @@ import shutil
 import sys
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import StringIO, TextIOWrapper
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -30,7 +30,8 @@ from gbif_observations import effective_config as gbif_effective_config
 from gbif_observations import fetch_gbif_distribution_table as _fetch_gbif_distribution_table
 from gbif_observations import input_identity as gbif_input_identity
 from gift_retrieval import GiftRetrieval, load_reviewed_mappings
-from public_plant_traits import load_public_traits
+from public_plant_traits import DATABASES as PUBLIC_PLANT_DATABASES
+from public_plant_traits import load_public_traits, public_trait_inputs
 from species_labeling import base_species_label, species_label_from_taxonomic_text
 from species_trait_contract import sidecar_paths, trait_bundle_payloads
 from species_trait_schema import schema_path, schema_payload
@@ -64,7 +65,7 @@ SUPPORTED_DATABASES = {
     },
     **{name: {"acquisition_mode": "public_plant_traits", "scope": "target_species_only",
               "notes": "Anonymous acquisition; normalized observations and source receipts."}
-       for name in ("brot", "cpt", "algaetraits")},
+       for name in PUBLIC_PLANT_DATABASES if name != "bien"},
     "eol_traitbank": {
         "acquisition_mode": "species_api",
         "scope": "target_species_only",
@@ -152,6 +153,7 @@ class TraitPlanRow:
     positive_values: Set[str]
     trait_key: str
     trait_key_column: str
+    negative_values: Set[str] = field(default_factory=set)
 
 
 def _log(message: str) -> None:
@@ -304,7 +306,7 @@ def read_config_rows(path: Path, required: Set[str]):
 
 def validate_trait_plan_row(row):
     allowed = {"numeric": {"median", "mean", "min", "max"},
-               "binary": {"any", "all", "min", "max", "sum", "mean"},
+               "binary": {"any", "all", "min", "max", "sum", "mean", "consensus"},
                "categorical": {"first", "mode"}, "text": {"unique", "first"}}
     if row.value_type not in allowed or row.aggregation not in allowed[row.value_type]:
         raise ValueError("Unsupported trait type/aggregation: {}/{}".format(row.value_type, row.aggregation))
@@ -314,6 +316,9 @@ def validate_trait_plan_row(row):
         raise ValueError("Reserved output trait name: " + row.output_trait)
     if row.positive_values and row.value_type != "binary":
         raise ValueError("positive_values requires a binary trait")
+    if row.negative_values and (row.value_type != "binary" or not row.positive_values
+                                or row.positive_values & row.negative_values):
+        raise ValueError("negative_values requires disjoint positive_values for a binary trait")
 
 
 def read_trait_plan(path: Path) -> List[TraitPlanRow]:
@@ -331,6 +336,7 @@ def read_trait_plan(path: Path) -> List[TraitPlanRow]:
             aggregation = {"binary": "any", "categorical": "mode", "text": "unique"}.get(value_type, "median")
         positive_raw = str(raw.get("positive_values", "") or "").strip()
         positive_values = {token.strip().lower() for token in positive_raw.split(",") if token.strip() != ""}
+        negative_values = {token.strip().lower() for token in (raw.get("negative_values") or "").split(",") if token.strip()}
         trait_key = str(raw.get("trait_key", "") or "").strip()
         trait_key_column = str(raw.get("trait_key_column", "") or "").strip()
         out.append(
@@ -343,6 +349,7 @@ def read_trait_plan(path: Path) -> List[TraitPlanRow]:
                 positive_values=positive_values,
                 trait_key=trait_key,
                 trait_key_column=trait_key_column,
+                negative_values=negative_values,
             )
         )
     for row in out:
@@ -365,10 +372,10 @@ def read_database_sources(path: Path) -> Dict[str, Dict[str, str]]:
             parsed = urlparse(uri)
             if parsed.scheme == "" and not Path(uri).is_absolute():
                 normalized["uri"] = str((path.parent / uri).resolve())
-        mapping_path = normalized.get("gift_species_mapping_file", "")
-        if mapping_path:
-            candidate = Path(mapping_path).expanduser()
-            normalized["gift_species_mapping_file"] = str((path.parent / candidate).resolve() if not candidate.is_absolute() else candidate.resolve())
+        for key in ("gift_species_mapping_file", "public_species_mapping_file", "public_trait_receipt"):
+            if normalized.get(key):
+                candidate = Path(normalized[key]).expanduser()
+                normalized[key] = str((path.parent / candidate).resolve())
         out[database] = normalized
     return out
 
@@ -1193,6 +1200,8 @@ def load_database_table(
         raise ValueError("GBIF observations require acquisition_mode=gbif_distribution; use gbif_occurrence_file for local exports")
     if acquisition_mode == "public_plant_traits":
         return load_public_traits(database, config, species, downloads_dir, timeout, dry_run)
+    if public_trait_inputs(config):
+        raise ValueError("Public trait mappings and receipts require acquisition_mode=public_plant_traits")
     if acquisition_mode == "bulk":
         return load_bulk_database(
             database=database,
@@ -1253,6 +1262,7 @@ def format_output_value(value: object) -> str:
 def aggregate_trait_column(
     db_df: pandas.DataFrame,
     plan_row: TraitPlanRow,
+    conflict_species: Optional[Set[str]] = None,
 ) -> pandas.Series:
     validate_trait_plan_row(plan_row)
     group_keys = db_df["__species_norm"]
@@ -1268,11 +1278,19 @@ def aggregate_trait_column(
         if plan_row.positive_values:
             normalized = strip_string_series(values, lower=True)
             missing = values.isna() | normalized.isin(["", "na", "nan", "n/a", "null", "none", "unknown"])
+            if plan_row.negative_values:
+                missing |= ~normalized.isin(plan_row.positive_values | plan_row.negative_values)
             mapped = normalized.isin(plan_row.positive_values).astype(float).mask(missing)
         else:
             numeric = finite_trait_values(values)
             mapped = (numeric > 0).astype(float).mask(numeric.isna())
         grouped = mapped.groupby(group_keys, observed=True, sort=False)
+        if plan_row.aggregation == "consensus":
+            limits = grouped.agg(["min", "max"])
+            discordant = limits["min"].notna() & limits["min"].ne(limits["max"])
+            if conflict_species is not None:
+                conflict_species.update(limits.index[discordant])
+            return limits["min"].mask(discordant)
         if plan_row.aggregation in ("all", "min"):
             return grouped.min()
         if plan_row.aggregation == "sum":
@@ -1313,6 +1331,7 @@ def validate_species_source(
     species_source: str,
     manifest_path: Path,
     species_cds_dir: Path,
+    species_tree: Optional[Path] = None,
 ) -> Set[str]:
     if species_source == "download_manifest":
         if not manifest_path.exists():
@@ -1328,6 +1347,13 @@ def validate_species_source(
         if len(species) == 0:
             raise ValueError("No species could be parsed from species_cds directory: {}".format(species_cds_dir))
         return species
+    if species_source == "species_tree":
+        from Bio import Phylo
+        from resolve_binary_trait_foregrounds import validate_tree
+
+        if species_tree is None:
+            raise ValueError("--species-source=species_tree requires --species-tree")
+        return validate_tree(Phylo.read(species_tree, "newick"))
     raise ValueError("Unsupported species-source: {}".format(species_source))
 
 
@@ -1349,12 +1375,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Generate workspace/input/species_trait/species_trait.tsv from selected species and trait sources. "
-            "Species can be resolved from download_plan manifest (default) or species_cds filenames."
+            "Species can be resolved from a download manifest, species_cds filenames, or a Newick tree."
         )
     )
     parser.add_argument(
         "--species-source",
-        choices=("download_manifest", "species_cds"),
+        choices=("download_manifest", "species_cds", "species_tree"),
         default="download_manifest",
         help="Source of target species set.",
     )
@@ -1367,6 +1393,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--species-cds-dir",
         default="workspace/output/input_generation/species_cds",
         help="species_cds directory used when --species-source=species_cds.",
+    )
+    parser.add_argument(
+        "--species-tree",
+        help="Newick tree whose tip labels define the cohort when --species-source=species_tree.",
     )
     parser.add_argument(
         "--trait-plan",
@@ -1401,6 +1431,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--print-gift-mapping-inputs", action="store_true",
                         help="Print configured reviewed mapping files for local provenance; no network requests.")
+    parser.add_argument("--print-public-trait-inputs", action="store_true",
+                        help="Print reviewed public-plant mappings and content-addressed replay receipts.")
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -1590,10 +1622,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if config.get("gift_species_mapping_file"):
                     print(config["gift_species_mapping_file"])
         return 0
-    if args.print_gbif_input_identity or args.print_gbif_input_files:
+    if args.print_gbif_input_identity or args.print_gbif_input_files or args.print_public_trait_inputs:
         sources = read_database_sources(Path(args.database_sources)) if Path(args.database_sources).exists() else {}
         plan = read_trait_plan(Path(args.trait_plan)) if Path(args.trait_plan).exists() else []
         requested = resolve_requested_databases(args.databases, plan, sources)
+        if args.print_public_trait_inputs:
+            for path in dict.fromkeys(path for database in requested for path in public_trait_inputs(sources.get(database, {}))):
+                print(path)
+            return 0
         if "gbif" not in requested:
             if args.print_gbif_input_identity:
                 print("not_requested")
@@ -1634,6 +1670,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     db_sources_path = Path(args.database_sources).expanduser().resolve()
     downloads_dir = Path(args.downloads_dir).expanduser().resolve()
     output_path = Path(args.output).expanduser().absolute()
+    species_tree = Path(args.species_tree).expanduser().absolute() if args.species_tree else None
     schema_output_path = schema_path(output_path)
     stats_output_path = Path(args.stats_output).expanduser().absolute() if args.stats_output else None
 
@@ -1645,6 +1682,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             species_source=args.species_source,
             manifest_path=manifest_path,
             species_cds_dir=species_cds_dir,
+            species_tree=species_tree,
         )
     except Exception as exc:
         parser.error(str(exc))
@@ -1666,9 +1704,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         source_rows = {}
         warnings.append("Database source map not found: {}".format(db_sources_path))
 
+    requested_databases = resolve_requested_databases(
+        databases_arg=args.databases, plan_rows=plan_rows, source_rows=source_rows,
+    )
     input_paths = [manifest_path, trait_plan_path, db_sources_path, Path(__file__),
                    SCRIPT_DIR / "gift_retrieval.py", SCRIPT_DIR / "gift_species_mappings.tsv",
                    SCRIPT_DIR / "species_trait_schema.py", SCRIPT_DIR / "public_plant_traits.py"]
+    if species_tree is not None:
+        input_paths.append(species_tree)
+    replay_directories = []
+    for database in requested_databases:
+        config = source_rows.get(database, {})
+        input_paths.extend(public_trait_inputs(config))
+        if config.get("public_trait_receipt"):
+            receipt_dir = Path(config["public_trait_receipt"]).parent
+            replay_directories.extend((receipt_dir, receipt_dir.parent / "raw"))
     for config in source_rows.values():
         if config.get("gift_species_mapping_file"):
             input_paths.append(Path(config["gift_species_mapping_file"]))
@@ -1679,7 +1729,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     gbif_config = apply_gbif_cli_overrides(source_rows.get("gbif", {}), args)
     input_paths.extend(Path(gbif_config[key]).expanduser() for key in ("gbif_occurrence_file", "gbif_taxon_map", "gbif_download_metadata") if gbif_config.get(key))
     input_paths.extend([SCRIPT_DIR / "gbif_observations.py", SCRIPT_DIR / "species_trait_contract.py"])
-    protected_directories = [downloads_dir / name for name in ("gift", "gbif", "bien", "brot", "cpt", "algaetraits")]
+    protected_directories = [downloads_dir / name for name in ("gift", "gbif", *PUBLIC_PLANT_DATABASES)]
+    protected_directories.extend(replay_directories)
     if args.species_source == "species_cds":
         protected_directories.append(species_cds_dir)
     try:
@@ -1687,11 +1738,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    requested_databases = resolve_requested_databases(
-        databases_arg=args.databases,
-        plan_rows=plan_rows,
-        source_rows=source_rows,
-    )
     if len(requested_databases) == 0 and len(plan_rows) > 0:
         requested_databases = sorted({row.database for row in plan_rows})
     plan_rows = add_builtin_trait_plan_rows(plan_rows=plan_rows, requested_databases=requested_databases)
@@ -1719,6 +1765,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     trait_key_series_cache: Dict[Tuple[str, str], pandas.Series] = {}
     gbif_bundle = None
     trait_definitions = {}
+    binary_conflicts: Dict[str, Set[str]] = {}
 
     for database in requested_databases:
         config = source_rows.get(database, {})
@@ -1863,7 +1910,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             continue
 
         try:
-            aggregated = aggregate_trait_column(db_df=db_filtered, plan_row=plan_row)
+            conflicts = (binary_conflicts.setdefault(plan_row.output_trait, set())
+                         if plan_row.aggregation == "consensus" else None)
+            aggregated = aggregate_trait_column(db_df=db_filtered, plan_row=plan_row, conflict_species=conflicts)
         except ValueError as exc:
             message = "[{}] invalid trait '{}': {}".format(plan_row.database, plan_row.output_trait, exc)
             (errors if args.strict else warnings).append(message)
@@ -1899,6 +1948,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _log("ERROR: No observed values for requested traits: {}".format(", ".join(empty_traits)))
         return 1
 
+    binary_coverage = {}
+    if not args.dry_run:
+        for trait, states in result.items():
+            if trait_types[trait] != "binary":
+                continue
+            counts = states.value_counts()
+            positive, negative, missing = (int(counts.get(state, 0)) for state in ("1", "0", ""))
+            conflicts = binary_conflicts.get(trait, set()).intersection(states.index[states.eq("")])
+            binary_coverage[trait] = {
+                "positive": positive, "negative": negative, "missing": missing,
+                "other_observed": len(states) - positive - negative - missing,
+                "unresolved_conflicts": sorted(conflicts),
+            }
     payloads = {}
     if args.dry_run:
         _log("[dry-run] trait schema would be written to: {}".format(schema_output_path))
@@ -1911,6 +1973,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "num_trait_columns": len(trait_columns),
             "num_species_with_any_trait": num_species_with_any_trait,
             "num_observed_by_trait": {col: int(output_df[col].ne("").sum()) for col in trait_columns},
+            "binary_coverage": binary_coverage,
             "num_requested_databases": len(requested_databases),
             "num_loaded_databases": len(db_frames),
             "output_path": str(output_path),
@@ -1924,7 +1987,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         validate_trait_output_paths([output_path, *sidecar_paths(output_path).values(), stats_output_path], input_paths, protected_directories)
         if gbif_bundle is not None:
             input_paths.append(Path(gbif_bundle["records_path"]))
-        bundle_payloads = trait_bundle_payloads(output_df, output_path, {key: value for key, value in trait_definitions.items() if key in trait_columns}, gbif_bundle)
+        bundle_payloads = trait_bundle_payloads(
+            output_df, output_path,
+            {key: value for key, value in trait_definitions.items() if key in trait_columns},
+            gbif_bundle, binary_coverage=binary_coverage,
+        )
         # Publish stats and all sidecars together, with metadata last.
         payloads = {**payloads, schema_output_path: schema_payload(bundle_payloads[output_path], trait_types), **bundle_payloads}
         validate_trait_output_paths(list(payloads), input_paths, protected_directories)

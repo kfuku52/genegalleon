@@ -115,6 +115,7 @@ trait_database_sources="${trait_database_sources:-}"
 trait_download_dir="${trait_download_dir:-}"
 trait_download_timeout="${trait_download_timeout:-120}"
 trait_species_source="${trait_species_source:-download_manifest}"
+trait_species_tree="${trait_species_tree:-}"
 trait_databases="${trait_databases:-auto}"
 gbif_api="${gbif_api:-}"
 gbif_page_size="${gbif_page_size:-}"
@@ -261,10 +262,19 @@ if ! [[ "${trait_download_timeout}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
   echo "Invalid trait_download_timeout: ${trait_download_timeout}"
   exit 1
 fi
-if [[ "${trait_species_source}" != "download_manifest" && "${trait_species_source}" != "species_cds" ]]; then
-  echo "Invalid trait_species_source: ${trait_species_source} (allowed: download_manifest|species_cds)"
-  exit 1
-fi
+case "${trait_species_source}" in
+  download_manifest|species_cds) ;;
+  species_tree)
+    if [[ -z "${trait_species_tree}" ]]; then
+      echo "trait_species_source=species_tree requires trait_species_tree."
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Invalid trait_species_source: ${trait_species_source} (allowed: download_manifest|species_cds|species_tree)"
+    exit 1
+    ;;
+esac
 case "${gene_grouping_mode}" in
   strict|rescue_overlap) ;;
   *)
@@ -2057,9 +2067,13 @@ run_trait_stage() {
   gbif_identity_cmd+=(--print-gbif-input-identity)
   gbif_source_identity=$("${gbif_identity_cmd[@]}") || return $?
   gg_artifact_contract_init trait_provenance_args "input_generation_species_trait" "all_species" "${input_generation_provenance_dir}/species_trait.json"
-  gg_artifact_add_input_if_present trait_provenance_args "download_manifest" "${trait_manifest_path}"
+  if [[ "${trait_species_source}" != "species_tree" ]]; then
+    gg_artifact_add_input_if_present trait_provenance_args "download_manifest" "${trait_manifest_path}"
+  fi
   if [[ "${trait_species_source}" == "species_cds" ]]; then
     gg_artifact_add_input_if_present trait_provenance_args "species_cds" "${species_cds_dir}"
+  elif [[ "${trait_species_source}" == "species_tree" ]]; then
+    trait_provenance_args+=(--input "species_tree=${trait_species_tree}")
   fi
   gg_artifact_add_input_if_present trait_provenance_args "trait_plan" "${trait_plan}"
   gg_artifact_add_input_if_present trait_provenance_args "database_sources" "${trait_database_sources}"
@@ -2079,6 +2093,13 @@ run_trait_stage() {
     trait_provenance_args+=(--input "gift_custom_mapping_${gift_mapping_index}=${gift_mapping_path}")
     gift_mapping_index=$((gift_mapping_index + 1))
   done <<< "${gift_mapping_inputs}"
+  local public_trait_inputs public_trait_path public_trait_index=0
+  public_trait_inputs=$(python "${gg_support_dir}/generate_species_trait.py" --print-public-trait-inputs --database-sources "${trait_database_sources}" --trait-plan "${trait_plan}" --databases "${trait_databases}") || return $?
+  while IFS= read -r public_trait_path; do
+    [[ -n "${public_trait_path}" ]] || continue
+    trait_provenance_args+=(--input "public_trait_${public_trait_index}=${public_trait_path}")
+    public_trait_index=$((public_trait_index + 1))
+  done <<< "${public_trait_inputs}"
   trait_provenance_args+=(
     --output "species_trait=${species_trait_output}"
     --output "species_trait_schema=${species_trait_output}.schema.json"
@@ -2133,6 +2154,7 @@ run_trait_stage() {
   rm -f -- "${trait_stats_file}"
   cmd=(python "${gg_support_dir}/generate_species_trait.py")
   cmd+=(--species-source "${trait_species_source}")
+  [[ "${trait_species_source}" != "species_tree" ]] || cmd+=(--species-tree "${trait_species_tree}")
   cmd+=(--species-cds-dir "${species_cds_dir}")
   cmd+=(--trait-plan "${trait_plan}")
   cmd+=(--database-sources "${trait_database_sources}")
@@ -2994,6 +3016,15 @@ if [[ "${input_generation_mode}" == array_* ]]; then
   fi
   if [[ ${run_generate_species_trait} -eq 1 ]]; then
     array_settings_cmd+=(--file "${trait_plan}" --file "${trait_database_sources}")
+    if [[ "${trait_species_source}" == "species_tree" ]]; then
+      array_settings_cmd+=(--setting "trait_species_tree=${trait_species_tree}" --file "${trait_species_tree}")
+    fi
+    public_trait_input_files=$(python "${gg_support_dir}/generate_species_trait.py" \
+      --database-sources "${trait_database_sources}" --trait-plan "${trait_plan}" --databases "${trait_databases}" \
+      --print-public-trait-inputs) || exit $?
+    while IFS= read -r public_trait_input_file; do
+      [[ -z "${public_trait_input_file}" ]] || array_settings_cmd+=(--file "${public_trait_input_file}")
+    done <<< "${public_trait_input_files}"
     gbif_input_files=$(python "${gg_support_dir}/generate_species_trait.py" \
       --database-sources "${trait_database_sources}" --trait-plan "${trait_plan}" --databases "${trait_databases}" \
       --gbif-occurrence-file "${gbif_occurrence_file}" --gbif-taxon-map "${gbif_taxon_map}" \
