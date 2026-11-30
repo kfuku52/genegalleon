@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy
 import pandas
@@ -321,24 +321,19 @@ def read_candidate_orthogroups(conn: sqlite3.Connection, branch_columns: Sequenc
     return [str(row[0]) for row in rows if row[0] not in (None, "")]
 
 
-def read_branch_subset(
+def iter_branch_subsets(
     conn: sqlite3.Connection,
     orthogroups: Sequence[str],
     columns: Sequence[str],
     chunk_size: int = 500,
-) -> pandas.DataFrame:
-    if len(orthogroups) == 0:
-        return empty_frame(columns)
-    frames = []
+) -> Iterator[pandas.DataFrame]:
+    """Read bounded batches without splitting an orthogroup between them."""
     select_cols = ", ".join(quote_ident(col) for col in columns)
     for start in range(0, len(orthogroups), chunk_size):
         chunk = orthogroups[start : start + chunk_size]
         placeholders = ", ".join("?" for _ in chunk)
         query = f"SELECT {select_cols} FROM branch WHERE orthogroup IN ({placeholders})"
-        frames.append(pandas.read_sql_query(query, conn, params=list(chunk)))
-    if len(frames) == 0:
-        return empty_frame(columns)
-    return pandas.concat(frames, ignore_index=True)
+        yield pandas.read_sql_query(query, conn, params=list(chunk))
 
 
 def split_gene_labels(value) -> List[str]:
@@ -1278,6 +1273,33 @@ def aggregate_orthogroup_records(branch_records: pandas.DataFrame, gene_records:
     return pandas.DataFrame(rows, columns=ORTHOGROUP_OUTPUT_COLUMNS)
 
 
+def score_branch_subset(branches, contamination_by_gene, taxonomy_resolver):
+    expression_cols = [col for col in branches.columns if col.startswith("expression_")]
+    candidate_mask = pandas.Series(False, index=branches.index)
+    if "generax_event" in branches:
+        candidate_mask |= branches["generax_event"].astype(str).eq("H")
+    if "generax_transfer" in branches:
+        candidate_mask |= branches["generax_transfer"].astype(str).str.startswith("Y")
+
+    leaf_mask = is_leaf_row(branches)
+    branch_records = []
+    gene_records = []
+    for _, group in branches.groupby("orthogroup", sort=False):
+        candidates = group.loc[candidate_mask.loc[group.index]]
+        if candidates.empty:
+            continue
+        leaves = group.loc[leaf_mask.loc[group.index]].copy()
+        leaves["node_name"] = leaves["node_name"].astype(str)
+        leaves = leaves.drop_duplicates(subset=["node_name"], keep="first")
+        for _, candidate in candidates.iterrows():
+            branch_record, branch_gene_records = summarize_candidate_branch(
+                candidate, leaves, contamination_by_gene, expression_cols, taxonomy_resolver,
+            )
+            branch_records.append(branch_record)
+            gene_records.extend(branch_gene_records)
+    return branch_records, aggregate_gene_records(pandas.DataFrame(gene_records))
+
+
 def main():
     parser = build_arg_parser()
     args = parser.parse_args()
@@ -1333,46 +1355,18 @@ def main():
             )
         )
         selected_columns = [col for col in selected_columns if col in set(branch_columns)]
-        branch_df = read_branch_subset(conn, orthogroups, selected_columns)
-
-    contamination_by_gene = read_contamination_dir(args.dir_contamination_tsv)
-
-    if branch_df.empty:
-        write_tsv(empty_frame(BRANCH_OUTPUT_COLUMNS), args.branch_out, BRANCH_OUTPUT_COLUMNS)
-        write_tsv(empty_frame(GENE_OUTPUT_COLUMNS), args.gene_out, GENE_OUTPUT_COLUMNS)
-        write_tsv(empty_frame(ORTHOGROUP_OUTPUT_COLUMNS), args.orthogroup_out, ORTHOGROUP_OUTPUT_COLUMNS)
-        return
-
-    expression_cols = [col for col in branch_df.columns if col.startswith("expression_")]
-
-    candidate_mask = pandas.Series(False, index=branch_df.index)
-    if "generax_event" in branch_df.columns:
-        candidate_mask = candidate_mask | branch_df["generax_event"].astype(str).eq("H")
-    if "generax_transfer" in branch_df.columns:
-        candidate_mask = candidate_mask | branch_df["generax_transfer"].astype(str).str.startswith("Y")
-
-    leaf_mask = is_leaf_row(branch_df)
-    branch_records = []
-    gene_records = []
-    for orthogroup, og_df in branch_df.groupby("orthogroup", sort=False):
-        candidate_rows = og_df.loc[candidate_mask.loc[og_df.index], :].copy()
-        if candidate_rows.empty:
-            continue
-        leaf_rows = og_df.loc[leaf_mask.loc[og_df.index], :].copy()
-        leaf_rows["node_name"] = leaf_rows["node_name"].astype(str)
-        leaf_rows = leaf_rows.drop_duplicates(subset=["node_name"], keep="first")
-        for _, branch_row in candidate_rows.iterrows():
-            branch_record, branch_gene_records = summarize_candidate_branch(
-                branch_row=branch_row,
-                leaf_rows=leaf_rows,
-                contamination_by_gene=contamination_by_gene,
-                expression_cols=expression_cols,
-                taxonomy_resolver=taxonomy_resolver,
-            )
-            branch_records.append(branch_record)
-            gene_records.extend(branch_gene_records)
+        contamination_by_gene = read_contamination_dir(args.dir_contamination_tsv)
+        branch_records = []
+        gene_frames = []
+        for branches in iter_branch_subsets(conn, orthogroups, selected_columns):
+            records, genes = score_branch_subset(branches, contamination_by_gene, taxonomy_resolver)
+            branch_records.extend(records)
+            if not genes.empty:
+                gene_frames.append(genes)
+        del branches, contamination_by_gene
 
     branch_out = pandas.DataFrame(branch_records, columns=BRANCH_OUTPUT_COLUMNS)
+    del branch_records
     if not branch_out.empty:
         branch_out = branch_out.sort_values(
             ["orthogroup", "branch_id"],
@@ -1382,7 +1376,10 @@ def main():
     else:
         branch_out = empty_frame(BRANCH_OUTPUT_COLUMNS)
 
-    gene_out = aggregate_gene_records(pandas.DataFrame(gene_records))
+    gene_out = (pandas.concat(gene_frames, ignore_index=True).sort_values(
+        ["orthogroup", "gene_id"], kind="mergesort", ignore_index=True,
+    ) if gene_frames else empty_frame(GENE_OUTPUT_COLUMNS))
+    del gene_frames
     branch_out, gene_out = attach_context(branch_out, gene_out, args.dir_scaffold_taxonomy, args.species_tree)
     orthogroup_out = aggregate_orthogroup_records(branch_out, gene_out)
 

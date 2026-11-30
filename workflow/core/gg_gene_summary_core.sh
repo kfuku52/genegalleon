@@ -280,8 +280,9 @@ file_gene_family_db="${dir_gene_family}/gg_orthogroup.db"
 orthogroup_summary_selection="${orthogroup_summary_selection:-}"
 orthogroup_summary_attempt="${orthogroup_summary_attempt:-}"
 orthogroup_summary_producer_inputs="${orthogroup_summary_producer_inputs:-}"
-if [[ -n "${orthogroup_summary_attempt}${orthogroup_summary_producer_inputs}" && -z "${orthogroup_summary_selection}" ]]; then
-  echo "A summary attempt or producer archive requires an explicit orthogroup selection." >&2
+orthogroup_summary_database_source="${orthogroup_summary_database_source:-}"
+if [[ -n "${orthogroup_summary_attempt}${orthogroup_summary_producer_inputs}${orthogroup_summary_database_source}" && -z "${orthogroup_summary_selection}" ]]; then
+  echo "A summary attempt, producer archive, or reusable database requires an explicit orthogroup selection." >&2
   exit 3
 fi
 if [[ -n "${orthogroup_summary_attempt}" && ! "${orthogroup_summary_attempt}" =~ ^[0-9a-f]{32}$ ]]; then
@@ -294,7 +295,9 @@ if [[ -n "${orthogroup_summary_producer_inputs}" && ( "${orthogroup_summary_prod
   exit 3
 fi
 if [[ -n "${orthogroup_summary_selection}" ]]; then
-  if [[ "${gene_family_source}" != orthogroup || "${run_gene_family_database_build}" != 1 ||
+  scoped_database_build=1
+  [[ -z "${orthogroup_summary_database_source}" ]] || scoped_database_build=0
+  if [[ "${gene_family_source}" != orthogroup || "${run_gene_family_database_build}" != "${scoped_database_build}" ||
         "${run_family_completion_summary}" != 0 || "${run_presence_absence_summary}" != 0 ||
         "${run_species_taxonomy}" != 0 || "${run_gene_annotation_database}" != 0 ||
         "${run_reconciliation_summary}" != 0 || "${run_csubst_scan_aa_change_summary}" != 0 ||
@@ -319,6 +322,16 @@ if [[ -n "${orthogroup_summary_selection}" ]]; then
       exit 3
     fi
   done
+  if [[ -n "${orthogroup_summary_database_source}" ]]; then
+    if [[ "${run_hgt_candidate_summary}" != 1 || -z "${orthogroup_summary_attempt}" || -e "${summary_output_dir}" ]]; then
+      echo "Database reuse requires HGT scoring and a new scoped-summary attempt." >&2
+      exit 3
+    fi
+    file_gene_family_db=$(python "${gg_support_dir}/scoped_summary_database.py" \
+      "${gg_workspace_dir}" "${orthogroup_summary_selection}" "${orthogroup_summary_attempt}" \
+      "${orthogroup_summary_database_source}") || exit $?
+    echo "Reusing audited orthogroup database: ${file_gene_family_db}"
+  fi
 fi
 mkdir -p "${summary_output_dir}"
 resolve_orthogroup_genecount_selected() {
@@ -1288,7 +1301,9 @@ fi
 
 run_family_completion_summary_for_source
 run_presence_absence_summary_for_source
-run_gene_family_database_for_source
+if [[ -z "${orthogroup_summary_database_source}" ]]; then
+  run_gene_family_database_for_source
+fi
 run_gene_annotation_database_for_source
 run_reconciliation_summary_for_source
 run_csubst_scan_aa_change_summary_for_source

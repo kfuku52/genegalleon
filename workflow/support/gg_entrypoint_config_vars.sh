@@ -48,6 +48,7 @@ orthogroup_summary_selection
 orthogroup_summary_attempt
 orthogroup_summary_producer_inputs
 orthogroup_summary_archive_verification
+orthogroup_summary_database_source
 hgt_summary_contamination_dir
 hgt_summary_fimo_qvalue
 hgt_summary_output_dir

@@ -216,6 +216,13 @@ resolves recorded inputs under `/script/support/` or
 digest, retains the original provenance manifest, and records the archive in the
 database's own inputs. The scientific input and output checks still apply.
 
+To continue HGT scoring after the scoped database was published, set
+`orthogroup_summary_database_source` to
+`previous-attempt:audit-result-sha256:database-manifest-sha256`. Use the same
+selection and a new `orthogroup_summary_attempt`, disable the database build,
+and enable HGT candidate scoring. GeneGalleon verifies the previous audit,
+catalog and database bytes before writing HGT outputs under the new attempt.
+
 When the selected orthogroup count table is present, `gg_gene_summary` binds it
 as a database input and uses those exact, unique family IDs for both the audit
 and database import. Both statistics tables must cover every selected family.
