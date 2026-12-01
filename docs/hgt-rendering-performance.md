@@ -142,3 +142,50 @@ The library is shared by the bounded batch and removed afterwards; the SIF,
 global R libraries, scientific inputs and previous outputs remain unchanged.
 Installation failure stops the batch instead of falling back to another package.
 The package source directory remains a declared focus-provenance input.
+
+### All-candidate HGT figures
+
+A plot worker prepares up to four families, checking each figure's existing
+provenance before scheduling a redraw. With one pending figure it launches
+the standalone renderer. With two or more it sends the same arguments to the
+existing R batch renderer. The worker keeps those families' materialized inputs
+in private scratch until publication. The CPU and worker-memory limits still
+apply per worker. The first worker that needs rendering installs treevis
+directly in the run's private library and checks the installed package before
+sharing it.
+
+The R worker restores the attached packages and random state between figures.
+This matters for seeded point panels because attaching ggtree consumes a random
+draw. A redraw stages the annotated TSV and PDF together before replacing the
+published files. After a batch with a mixture of successes and failures, the
+core records each successful family's provenance and reports a failed job. An
+invalid batch receipt stops publication for the batch.
+
+On 2026-12-01, SHIROKANE jobs `133866380` and `133866383` compared `8ca34294`
+with `810d1ef5`. Each used the project SIF, four allocated CPUs, four permitted
+workers and a private ZIP-backed projection of the production family inputs.
+Both variants started from the same prepared DB with external taxonomy and
+trait-focused rendering disabled. Each had one warmup, then three fresh runs
+in alternating order. The first sample reused the eight orthogroups in the
+[scoped summary benchmark](benchmarks/scoped-summary-2026-12-01.md); seven produced
+figures. The second took 16 evenly spaced orthogroups from the sorted candidate
+families with 25–250 branch rows and a recorded H event or transfer.
+
+| Median per job | 7 figures before | 7 figures after | 16 figures before | 16 figures after |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh HGT stage | 43.62 s | 41.82 s | 70.04 s | 64.23 s |
+| Time after the five HGT tables appeared | 34.41 s | 32.81 s | 57.83 s | 52.82 s |
+| Peak child-process RSS | 304.7 MiB | 355.9 MiB | 303.5 MiB | 368.1 MiB |
+
+All five scientific TSVs, all annotated branch TSVs and all PDFs matched across
+revisions. PDF comparison fixed the R seed and normalized creation and
+modification dates. One restart per variant preserved every PDF timestamp.
+Restart times were 5.80 s for both variants on seven figures and 8.61 versus
+8.41 s on 16. A separate trial of the private library installation measured
+6.89 versus 5.41 s (three-pair medians, job `133865700`).
+
+Job `133867737` ran the final `c49608d7` publication checks on the seven-figure
+sample. Replacing one PDF with damaged bytes triggered a redraw of that family.
+All seven PDFs matched the original comparison, the other six retained their
+timestamps and the five scientific TSVs matched. Measurements cover these
+samples; the full project has yet to be timed.
