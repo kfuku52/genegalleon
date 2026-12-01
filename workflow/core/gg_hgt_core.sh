@@ -340,7 +340,7 @@ hgt_cleanup_family_materialization() {
 }
 
 hgt_storage_lock_token=""
-hgt_treevis_library=""
+hgt_plot_runtime=""
 hgt_storage_mode="${GG_COMMON_HGT_OUTPUT_STORAGE:-zip}"
 case "${hgt_storage_mode}" in
   zip|files|raw) ;;
@@ -358,8 +358,8 @@ hgt_cleanup_on_exit() {
     wait "${worker_pid}" || cleanup_status=1
   done
   hgt_cleanup_materialization_run || cleanup_status=1
-  if [[ -n "${hgt_treevis_library:-}" ]]; then
-    rm -rf -- "${hgt_treevis_library}" || cleanup_status=1
+  if [[ -n "${hgt_plot_runtime:-}" ]]; then
+    rm -rf -- "${hgt_plot_runtime}" || cleanup_status=1
   fi
   if [[ -n "${hgt_storage_lock_token:-}" ]]; then
     if [[ "${hgt_storage_mode}" == zip ]]; then
@@ -379,13 +379,6 @@ hgt_cleanup_on_exit() {
 hgt_plot_pids=()
 hgt_completion_counts=()
 trap hgt_cleanup_on_exit EXIT
-if [[ "${run_hgt_plot}" == 1 ]]; then
-  # The mounted workflow can be newer than the package in the image.
-  # All HGT plot workers use one installation from the same owning source.
-  hgt_treevis_library=$(mktemp -d "${TMPDIR:-/tmp}/gg-hgt-treevis.XXXXXXXX")
-  R CMD INSTALL --no-multiarch --no-docs --no-html --library="${hgt_treevis_library}" "${gg_support_dir}/treevis"
-  export GG_TREEVIS_LIBRARY="${hgt_treevis_library}"
-fi
 hgt_storage_lock_file="$(dirname "${dir_hgt}")/.gg_$(basename "${dir_hgt}")_directory_storage.lock"
 hgt_storage_lock_token=$(python "${gg_support_dir}/shared_namespace_lock.py" acquire-exclusive \
   "${hgt_storage_lock_file}" --owner-pid "$$") || exit $?
@@ -921,15 +914,12 @@ hgt_plot_family() (
     hgt_materialize_plot_inputs || return $?
     [[ -s "${file_og_stat_branch}" ]] || { echo "Missing branch statistics for ${og_id}" >&2; return 1; }
   fi
-  if [[ ${hgt_ggimage_available} -lt 0 ]]; then
-    if Rscript -e "if (!requireNamespace('ggimage', quietly=TRUE)) quit(status=1)" > /dev/null 2>&1; then
-      hgt_ggimage_available=1
-    else
-      hgt_ggimage_available=0
-      echo "ggimage package is unavailable. Skipping HGT tree plots." >&2
-    fi
+  if [[ ! -f "${hgt_plot_runtime}/ready" && ! -f "${hgt_plot_runtime}/missing-ggimage" ]]; then
+    python "${gg_support_dir}/hgt_plot_inputs.py" --database "${hgt_candidate_index}" \
+      --branch-tsv "${file_hgt_branch}" --gene-tsv "${file_hgt_gene}" \
+      --render-runtime "${hgt_plot_runtime}" "${hgt_install_args[@]}"
   fi
-  if [[ ${hgt_ggimage_available} -eq 0 ]]; then
+  if [[ -f "${hgt_plot_runtime}/missing-ggimage" ]]; then
     hgt_cleanup_family_materialization "${hgt_current_materialized}"
     hgt_current_materialized=""
     if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_plot}" == 1 ]]; then return 1; fi
@@ -1075,23 +1065,16 @@ if [[ "${hgt_plot_scope}" == "all" && -s "${file_hgt_branch}" && -s "${file_hgt_
       ' "${file_hgt_branch}" | sort
   )
 
-  hgt_ggimage_available=-1
-  if [[ ${run_hgt_plot} -eq 1 ]]; then
-    hgt_ggimage_available=0
-    if Rscript -e "if (!requireNamespace('ggimage', quietly=TRUE)) quit(status=1)" > /dev/null 2>&1; then
-      hgt_ggimage_available=1
-    fi
-  fi
   hgt_plot_limit=$(hgt_plot_worker_limit)
   echo "HGT tree plots: families=${#hgt_orthogroups[@]}, workers=${hgt_plot_limit}, memory_per_worker_gib=8"
   hgt_candidate_index="${dir_hgt_tmp}/candidate-inputs.sqlite3"
   mkdir -p "${dir_hgt_tree_plot}" "${dir_hgt_tree_input}" "${dir_hgt_tmp}"
   hgt_prepare_materialization_run
-  if [[ ${run_hgt_plot} -eq 1 ]] || compgen -G "${dir_hgt_tree_plot}/*_hgt_tree_plot.pdf" > /dev/null \
-    || compgen -G "${dir_hgt_tree_input}/*_hgt_stat.branch.tsv" > /dev/null \
-    || compgen -G "${dir_hgt_provenance}/*.hgt_tree_plot.json" > /dev/null; then
-    python "${gg_support_dir}/hgt_plot_inputs.py" --database "${hgt_candidate_index}" \
-      --branch-tsv "${file_hgt_branch}" --gene-tsv "${file_hgt_gene}"
+  hgt_plot_runtime=$(mktemp -d "${TMPDIR:-/tmp}/gg-hgt-plot.XXXXXXXX")
+  hgt_install_args=()
+  if [[ ${run_hgt_plot} -eq 1 ]]; then
+    export GG_TREEVIS_LIBRARY="${hgt_plot_runtime}"
+    hgt_install_args+=(--install-treevis)
   fi
   hgt_plot_pids=()
   hgt_plot_failed=0

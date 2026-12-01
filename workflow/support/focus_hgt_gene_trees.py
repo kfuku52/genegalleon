@@ -223,7 +223,8 @@ def render_native_batch(requests, workspace):
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if installed.returncode:
             raise RuntimeError('Native focused gene-tree package installation failed:\n' + installed.stdout)
-        env = {**os.environ, 'R_LIBS': library + (os.pathsep + os.environ['R_LIBS'] if os.environ.get('R_LIBS') else '')}
+        env = {**os.environ, 'GG_TREEVIS_LIBRARY': library,
+               'R_LIBS': library + (os.pathsep + os.environ['R_LIBS'] if os.environ.get('R_LIBS') else '')}
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     receipt = Path(str(plan) + '.results.json')
     if not receipt.is_file():

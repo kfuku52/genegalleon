@@ -25,6 +25,35 @@ def candidates(tmp_path):
     return branch, gene
 
 
+@pytest.mark.parametrize('outcome', ['ready', 'missing-ggimage', 'failed'])
+def test_parallel_render_setup_runs_once_and_shares_its_outcome(tmp_path, monkeypatch, outcome):
+    from concurrent.futures import ThreadPoolExecutor
+
+    branch, gene = candidates(tmp_path)
+    runtime, db = tmp_path / 'runtime', tmp_path / 'index.db'
+    runtime.mkdir()
+    commands = []
+
+    def run(argv, **kwargs):
+        commands.append(argv[0])
+        if argv[0] == 'R' and outcome == 'failed':
+            raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, int(outcome == 'missing-ggimage'))
+
+    monkeypatch.setattr(index.subprocess, 'run', run)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        workers = [pool.submit(index.prepare_renderer, runtime, db, branch, gene, True) for _ in range(2)]
+        for worker in workers:
+            if outcome == 'failed':
+                with pytest.raises((subprocess.CalledProcessError, RuntimeError)):
+                    worker.result()
+            else:
+                worker.result()
+    assert commands == (['Rscript'] if outcome == 'missing-ggimage' else ['Rscript', 'R'])
+    assert (runtime / outcome).is_file()
+    assert db.exists() == (outcome == 'ready')
+
+
 def test_family_frames_preserve_whole_table_types_rows_and_prefixes(tmp_path):
     branch, gene = candidates(tmp_path)
     db = tmp_path / 'index.db'

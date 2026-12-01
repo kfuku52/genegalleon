@@ -679,6 +679,7 @@ def test_native_batch_rejects_missing_mismatched_and_failed_receipts(tmp_path, m
             return SimpleNamespace(returncode=0, stdout='complete owning package installed')
         assert Path(command[1]).name == 'tree_plot_batch.r'
         assert Path(kwargs['env']['R_LIBS'].split(':')[0]).is_dir()
+        assert kwargs['env']['GG_TREEVIS_LIBRARY'] == kwargs['env']['R_LIBS'].split(':')[0]
         rows = [dict(job, exit_code=0) for job in jobs]
         if problem == 'reordered':
             rows.reverse()

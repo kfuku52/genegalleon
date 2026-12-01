@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
 import math
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -176,13 +179,42 @@ def read_family(path, branch, gene, family):
         return *frames, prefix[0] if prefix else ''
 
 
+def prepare_renderer(runtime, database, branch, gene, install_treevis):
+    # Sibling workers on one node share this invocation's private temporary
+    # directory. A killed initializer releases the lock and leaves failure visible.
+    with (runtime / 'setup.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (runtime / 'ready').exists() or (runtime / 'missing-ggimage').exists():
+            return
+        failed = runtime / 'failed'
+        if failed.exists():
+            raise RuntimeError('HGT plot setup failed in another worker')
+        failed.touch()
+        probe = subprocess.run(['Rscript', '-e', "if (!requireNamespace('ggimage', quietly=TRUE)) quit(status=1)"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if probe.returncode:
+            print('ggimage package is unavailable. Skipping HGT tree plots.', file=sys.stderr)
+            failed.rename(runtime / 'missing-ggimage')
+            return
+        if install_treevis:
+            subprocess.run(['R', 'CMD', 'INSTALL', '--no-multiarch', '--no-docs', '--no-html',
+                            '--library=' + str(runtime), str(Path(__file__).resolve().parent / 'treevis')], check=True)
+        prepare(database, branch, gene)
+        failed.rename(runtime / 'ready')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', required=True)
     parser.add_argument('--branch-tsv', required=True)
     parser.add_argument('--gene-tsv', required=True)
+    parser.add_argument('--render-runtime', type=Path, help='Private directory shared by this run’s plot workers')
+    parser.add_argument('--install-treevis', action='store_true')
     args = parser.parse_args()
-    prepare(args.database, args.branch_tsv, args.gene_tsv)
+    if args.render_runtime is None:
+        prepare(args.database, args.branch_tsv, args.gene_tsv)
+    else:
+        prepare_renderer(args.render_runtime, args.database, args.branch_tsv, args.gene_tsv, args.install_treevis)
 
 
 if __name__ == '__main__':

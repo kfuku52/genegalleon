@@ -664,7 +664,11 @@ def test_hgt_parallel_family_plots_resume_without_rewriting_completed_results(tm
         tables = sorted(root.glob('hgt_*.tsv'))
         assert len(tables) == 5
         saved_tables = [(table.read_bytes(), table.stat().st_mtime_ns) for table in tables]
+    index = root / 'tmp/candidate-inputs.sqlite3'
+    assert index.is_file()
+    index.unlink()
     second = run()
+    assert not index.exists(), 'A completed plot should not need the candidate index'
     assert second.returncode == 0, second.stderr
     assert 'Artifact provenance is current:' in second.stderr
     assert _hgt_snapshot(root, paths) == before
@@ -681,6 +685,7 @@ def test_hgt_parallel_family_plots_resume_without_rewriting_completed_results(tm
         env['artifact_stale_policy'] = 'rebuild'
         repaired = run()
         assert repaired.returncode == 0, repaired.stderr
+        assert index.is_file()
         assert 'Reused HGT plot for OG0002 without extracting family inputs' in repaired.stdout
         assert _hgt_read(root, 'tree_plot/' + paths[0].name).startswith(b'%PDF')
         assert _hgt_snapshot(root, [paths[1]]) == {str(paths[1]): before[str(paths[1])]}
