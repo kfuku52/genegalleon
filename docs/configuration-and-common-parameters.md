@@ -963,6 +963,12 @@ With a positive per-orthogroup limit, result names include
 `_top<N>perOG_maxPerK<M>` so existing ZIPs from positional sampling cannot be
 reused as score-ranked results.
 
+The site wrapper shares its CPU allocation across the selected orthogroups.
+For example, eight CPUs run eight families with one CSUBST thread each, or
+one family with eight threads. Branch combinations in the same family run
+in sequence. They share one decompression of the ancestral ZIP and receive
+private writable files. [Benchmark protocol and results](benchmarks/csubst-site-workers.md)
+
 ## Genetic code in CSUBST sites
 
 New IQ-TREE ancestral-state bundles contain `csubst.input.json` with the integer

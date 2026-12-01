@@ -73,7 +73,8 @@ def _preflight_extraction(
         )
 
 
-def _validated_prefix(value: str) -> str:
+def validated_prefix(value: str) -> str:
+    """Require one canonical top-level ZIP directory name."""
     prefix = PurePosixPath(value)
     if (
         not value
@@ -96,7 +97,7 @@ def validated_members(
 ) -> tuple[list[zipfile.ZipInfo], list[zipfile.ZipInfo]]:
     """Return validated file and directory members below ``expected_prefix``."""
 
-    expected_prefix = _validated_prefix(expected_prefix)
+    expected_prefix = validated_prefix(expected_prefix)
     archive_path = Path(archive_path)
     prefix = f"{expected_prefix}/"
     seen: set[str] = set()
@@ -187,7 +188,7 @@ def extract_expected_prefix(
 ) -> Path:
     """Extract a validated prefix through a sibling temporary directory."""
 
-    expected_prefix = _validated_prefix(expected_prefix)
+    expected_prefix = validated_prefix(expected_prefix)
     archive_path = Path(archive_path)
     if archive_path.is_symlink() or not archive_path.is_file():
         raise SafeZipError(f"ZIP archive is not a regular file: {archive_path}")

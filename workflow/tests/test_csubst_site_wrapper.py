@@ -892,8 +892,10 @@ def test_process_og_batch_materializes_each_family_only_once(tmp_path, monkeypat
         ncpu,
         csubst_nonsyn_recode,
         annotation_text,
+        shared_anc_root,
     ):
         assert Path(effective_dir_og).is_dir()
+        assert shared_anc_root == effective_dir_og
         process_calls.append((og, branch_id_str, effective_dir_og, annotation_text))
         return og, None
 
@@ -919,6 +921,55 @@ def test_process_og_batch_materializes_each_family_only_once(tmp_path, monkeypat
     mod.cleanup_materialization_metadata(tmp_path / "out")
     assert not (tmp_path / "out" / ".gg_materialized.lock").exists()
     assert (tmp_path / ".gg_materialized.lock").is_file()
+
+
+def test_candidate_anc_shares_decompression_but_isolates_writes_and_retries(tmp_path, monkeypatch):
+    mod = load_module()
+    archive = tmp_path / "input.zip"
+    prefix = "OG1.iqtree.anc"
+    member = "full/csubst_3di_state_cache.npz"
+    with zipfile.ZipFile(archive, "w") as out:
+        out.writestr(f"{prefix}/{member}", b"original")
+    extracted = []
+    extract = mod.extract_expected_prefix
+
+    def track(*args):
+        extracted.append(args[1])
+        return extract(*args)
+
+    monkeypatch.setattr(mod, "extract_expected_prefix", track)
+    shared = tmp_path / "shared"
+    first, second = tmp_path / "candidates/first", tmp_path / "candidates/second"
+    first.mkdir(parents=True)
+    second.mkdir()
+    original = mod.prepare_candidate_anc(archive, first, prefix, shared)
+    (original / member).write_bytes(b"changed by an interrupted candidate")
+    other = mod.prepare_candidate_anc(archive, second, prefix, shared)
+    assert (other / member).read_bytes() == b"original"
+    assert extracted == [shared]
+    with pytest.raises(RuntimeError, match="safe top-level"):
+        mod.prepare_candidate_anc(archive, first, "../shared", shared)
+    restored = mod.prepare_candidate_anc(archive, first, prefix, shared)
+    assert (restored / member).read_bytes() == b"original"
+    assert (shared / prefix / member).read_bytes() == b"original"
+
+
+def test_site_worker_budget_and_child_library_limits(monkeypatch):
+    mod = load_module()
+    assert mod.site_worker_budget(8, 15) == (8, 1)
+    assert mod.site_worker_budget(8, 3) == (3, 2)
+    assert mod.site_worker_budget(8, 1) == (1, 8)
+    assert mod.site_worker_budget(1, 0) == (1, 1)
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
+    monkeypatch.setenv("NUMEXPR_NUM_THREADS", "8")
+    mod.limit_site_worker_threads(2)
+    assert [os.environ[k] for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                                    "NUMEXPR_NUM_THREADS")] == ["1", "2", "2", "2"]
+    monkeypatch.setenv("OMP_NUM_THREADS", " 1, 2")
+    mod.limit_site_worker_threads(4)
+    assert os.environ["OMP_NUM_THREADS"] == "1"
 
 
 def test_locked_materialization_directory_reclaims_stale_runs(tmp_path):

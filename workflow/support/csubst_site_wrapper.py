@@ -30,7 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from csubst_input_bundle import structural_directory, write_structural_tip_alignment
 from gene_family_output_store import GeneFamilyOutputStore
-from safe_zip_extract import extract_expected_prefix
+from safe_zip_extract import extract_expected_prefix, validated_prefix
 
 CSUBST_SITE_ARCHIVE_COMMENT = b"GeneGalleon csubst-site archive v1\n"
 
@@ -781,7 +781,23 @@ Annotation of the gene as being in the 5th, 25th, 50th, 75th, or 95th percentile
     return annotation_text
 
 
-def process_index(og, branch_id_str, dir_out, dir_og, file_trait_color, ncpu, csubst_nonsyn_recode, annotation_text):
+def prepare_candidate_anc(archive, output, prefix, shared_root):
+    destination = Path(output) / prefix
+    if shared_root is None or os.path.lexists(destination):
+        # The extractor also handles replacing an interrupted candidate's tree.
+        return extract_expected_prefix(archive, output, prefix)
+    source = Path(shared_root) / validated_prefix(prefix)
+    if not source.exists():
+        extract_expected_prefix(archive, shared_root, prefix)
+    # CSUBST can update its input-side 3Di cache. Each candidate needs its own
+    # writable files and the same relative paths in its published archive.
+    return shutil.copytree(source, destination)
+
+
+def process_index(
+    og, branch_id_str, dir_out, dir_og, file_trait_color, ncpu, csubst_nonsyn_recode, annotation_text,
+    shared_anc_root=None,
+):
     previous_cwd = os.getcwd()
     dir_out_og = os.path.join(dir_out, og + "_" + branch_id_str.replace(",", "_"))
     print("{}, --branch_ids {}: wd: {}".format(og, branch_id_str, dir_out_og), flush=True)
@@ -817,7 +833,7 @@ def process_index(og, branch_id_str, dir_out, dir_og, file_trait_color, ncpu, cs
                 destination_root=effective_dir_og,
             )
         path_iqtree_zip = get_iqtree_anc_zip_path(dir_og=effective_dir_og, og=og)
-        extract_expected_prefix(path_iqtree_zip, dir_out_og, f"{og}.iqtree.anc")
+        prepare_candidate_anc(path_iqtree_zip, dir_out_og, f"{og}.iqtree.anc", shared_anc_root)
         csubst_sites_cmd = build_csubst_sites_command(
             iqtree_anc_rel_dir=iqtree_anc_rel_dir,
             iqtree_anc_dir=iqtree_anc_dir,
@@ -905,12 +921,14 @@ def process_og_batch(
 ):
     materialized_input_context = None
     effective_dir_og = dir_og
+    shared_anc_root = None
     try:
-        if any(os.path.isdir(os.path.join(dir_og, name)) for name in (".gg_store", ".gg_archives")):
-            materialized_input_context = LockedMaterializationDirectory(
-                dir_out,
-                og,
-            )
+        archived = any(os.path.isdir(os.path.join(dir_og, name)) for name in (".gg_store", ".gg_archives"))
+        if archived or len(branch_id_strs) > 1:
+            materialized_input_context = LockedMaterializationDirectory(dir_out, og)
+            if len(branch_id_strs) > 1:
+                shared_anc_root = materialized_input_context.name
+        if archived:
             effective_dir_og = materialized_input_context.name
             materialize_csubst_site_inputs(
                 dir_og=dir_og,
@@ -927,6 +945,7 @@ def process_og_batch(
                 ncpu,
                 csubst_nonsyn_recode,
                 annotation_text,
+                shared_anc_root,
             )
             for branch_id_str, annotation_text in zip(
                 branch_id_strs,
@@ -937,6 +956,23 @@ def process_og_batch(
     finally:
         if materialized_input_context is not None:
             materialized_input_context.cleanup()
+
+
+def site_worker_budget(cpus, families):
+    workers = min(cpus, max(1, families))
+    return workers, cpus // workers
+
+
+def limit_site_worker_threads(threads):
+    # The scheduler exports the full allocation to each numerical library.
+    # Preserve a tighter caller limit when launching CSUBST or R from a worker.
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        value = os.environ.get(key, "")
+        if key == "OMP_NUM_THREADS":
+            value = value.partition(",")[0]  # Use the outer limit from an OpenMP nesting list.
+        value = value.strip()
+        limit = int(value) if value.isdecimal() else 0
+        os.environ[key] = str(min(threads, limit) if limit > 0 else threads)
 
 
 def skip_lower_order(cb_passed, arity, trait, already_analyzed_in_greater_K):
@@ -2049,7 +2085,10 @@ if __name__ == "__main__":
                     annotations_by_og[og] = []
                 branch_ids_by_og[og].append(branch_id_str)
                 annotations_by_og[og].append(annotation_text)
-            with ProcessPoolExecutor(max_workers=args.ncpu) as executor:
+            workers, threads = site_worker_budget(args.ncpu, len(batch_order))
+            with ProcessPoolExecutor(
+                max_workers=workers, initializer=limit_site_worker_threads, initargs=(threads,)
+            ) as executor:
                 results = executor.map(
                     process_og_batch,
                     batch_order,
@@ -2057,7 +2096,7 @@ if __name__ == "__main__":
                     repeat(dir_out),
                     repeat(dir_og),
                     repeat(file_trait_color),
-                    repeat(args.ncpu),
+                    repeat(threads),
                     repeat(args.csubst_nonsyn_recode),
                     [annotations_by_og[og] for og in batch_order],
                 )

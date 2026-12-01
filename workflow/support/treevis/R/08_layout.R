@@ -1,9 +1,14 @@
+treevis_build_panel = function(plot) {
+    built = ggplot2::ggplot_build(plot)
+    list(plot=plot, built=built, grob=ggplot2::ggplot_gtable(built))
+}
+
 # Limit only graphical keys, preserving the complete fill scale and plotted hits.
 # Occurrence counts are attached by the domain/FIMO producers before geometric
 # splitting or polygon expansion, so repeated drawing does not inflate ranks.
 treevis_fit_fill_legend = function(p, width_mm, name) {
     counts = attr(p, 'treevis_legend_counts')
-    if (is.null(counts) || length(counts) == 0) return(p)
+    if (is.null(counts) || length(counts) == 0) return(treevis_build_panel(p))
     keys = names(counts)[order(-as.numeric(counts), names(counts), method='radix')]
     candidate = function(n) {
         scale = p$scales$get_scales('fill')$clone()
@@ -18,11 +23,12 @@ treevis_fit_fill_legend = function(p, width_mm, name) {
     # With six rows, adding entries to this ranked prefix never reduces width.
     low = 0L
     high = length(keys)
-    result = candidate(0L)
+    result = NULL
+    # Many domains fit a single six-row legend column.
+    n = min(6L, high)
     while (low < high) {
-        n = ceiling((low + high + 1L) / 2)
-        trial = candidate(n)
-        legend = cowplot::get_legend(trial)
+        trial = treevis_build_panel(candidate(n))
+        legend = cowplot::get_legend(trial$grob)
         measured = if (is.null(legend)) 0 else grid::convertWidth(
             grid::grobWidth(legend), 'mm', valueOnly=TRUE)
         if (measured <= width_mm) {
@@ -31,8 +37,10 @@ treevis_fit_fill_legend = function(p, width_mm, name) {
         } else {
             high = n - 1L
         }
+        n = ceiling((low + high + 1L) / 2)
     }
-    attr(result, 'treevis_legend_visible') = keys[seq_len(low)]
+    if (is.null(result)) result = treevis_build_panel(candidate(0L))
+    attr(result$plot, 'treevis_legend_visible') = keys[seq_len(low)]
     cat(name, 'legend:', low, 'of', length(keys), 'entries fit; omitted',
         length(keys)-low, 'lower-frequency keys.\n')
     result
@@ -90,10 +98,6 @@ treevis_layout_mm = function(g, panel_widths_mm = NULL, height_mm = NULL) {
         g[[name]] = g[[name]] + ggplot2::labs(x=annotation_titles[[name]]) +
             ggplot2::guides(x=ggplot2::guide_axis(check.overlap=TRUE))
     }
-    for (name in intersect(c('domain', 'fimo'), names(g))) {
-        g[[name]] = treevis_fit_fill_legend(g[[name]],
-            minimum_width(name, domain_width) - 2, name)
-    }
     # Thin annotation columns use vertical, single-line axis titles.
     for (name in names(g)) {
         if (!grepl('^(localization$|signal_peptide$|peroxisome$|tm$|intron$|categorical,|pairwise_tip_suffix$)', name)) next
@@ -102,8 +106,15 @@ treevis_layout_mm = function(g, panel_widths_mm = NULL, height_mm = NULL) {
         g[[name]] = g[[name]] + ggplot2::theme(
             axis.title.x=ggplot2::element_text(angle=90, hjust=1, vjust=0.5))
     }
-    built_plots = lapply(g, ggplot2::ggplot_build)
-    grobs = lapply(built_plots, ggplot2::ggplot_gtable)
+    panels = lapply(names(g), function(name) {
+        if (name %in% c('domain', 'fimo'))
+            return(treevis_fit_fill_legend(g[[name]], minimum_width(name, domain_width) - 2, name))
+        treevis_build_panel(g[[name]])
+    })
+    names(panels) = names(g)
+    g = lapply(panels, `[[`, 'plot')
+    built_plots = lapply(panels, `[[`, 'built')
+    grobs = lapply(panels, `[[`, 'grob')
     grobs = cowplot::align_plots(plotlist=grobs, align='h', axis='bt')
     names(grobs) = names(g)
     if (is.null(height_mm)) {

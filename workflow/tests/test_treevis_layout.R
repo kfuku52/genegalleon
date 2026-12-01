@@ -77,7 +77,7 @@ annotation <- ggplot(data.frame(x=seq_along(keys), y=1, key=factor(keys, levels=
     theme_minimal(base_size=6) + theme(legend.position='bottom')
 attr(annotation, 'treevis_legend_counts') <- setNames(30:1, keys)
 fit_legend <- getFromNamespace('treevis_fit_fill_legend', 'genegalleon.treevis')
-fitted <- fit_legend(annotation,20.5,'test')
+fitted <- fit_legend(annotation,20.5,'test')$plot
 visible <- attr(fitted,'treevis_legend_visible')
 stopifnot(length(visible)>0, length(visible)<length(keys),
           identical(visible, keys[seq_along(visible)]),
