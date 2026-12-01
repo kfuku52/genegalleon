@@ -1,16 +1,19 @@
 """Logical inputs and direct producer contracts of the native scoped family database."""
 from __future__ import annotations
 
+import hashlib
+
 from gene_family_output_store import canonical_output_path, orthogroup_id_from_name
 
 
 class DatabaseInputScope:
-    def __init__(self, profile, *, workspace_root=None, producer_archive=None):
+    def __init__(self, profile, *, workspace_root=None, producer_archive=None, snapshot_store=None):
         if profile not in {"statistics-v1", "reconciliation-v1"}:
             raise ValueError(f"Unknown database input profile: {profile}")
         self.profile = profile
         self.workspace_root = workspace_root
         self.producer_archive = producer_archive
+        self.snapshot_store = snapshot_store
         self.producers = {
             "stat_tree": "summary_statistics",
             "stat_branch": "summary_statistics",
@@ -56,18 +59,23 @@ class DatabaseInputScope:
             result[group] = [entry for entry in payload.get(group, []) if consumed(entry)]
         return result
 
+    @staticmethod
+    def selection_key(families):
+        return hashlib.sha256("\n".join(sorted(families)).encode()).hexdigest()
+
     def required_outputs(self, store, memo, scoped_reader):
         def subdirs():
             return tuple(s for s in store.logical_subdirs() if self.producer(s))
         def names(subdir):
             return tuple(n for n in store.file_names(subdir) if self.includes(subdir, n))
 
+        selection = self.selection_key(store.families)
         directories = subdirs()
         memo.guard((str(store.root), "database_directories"), directories, scoped_reader(subdirs))
         required = {}
         for subdir in directories:
             selected = names(subdir)
-            memo.guard((str(store.root), "database_inputs", subdir), selected,
+            memo.guard((str(store.root), "collection_inventory", subdir, selection), selected,
                        scoped_reader(lambda subdir=subdir: names(subdir)))
             for name in selected:
                 key = (orthogroup_id_from_name(name), self.producer(subdir))

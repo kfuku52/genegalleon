@@ -129,7 +129,7 @@ def test_render_resume_verifies_published_tables_without_enumerating_family_stor
 def test_historical_statistics_paths_match_native_database_inputs(tmp_path):
     import artifact_provenance as provenance
     from database_input_scope import DatabaseInputScope
-    from gene_family_output_store import GeneFamilyOutputStore
+    from gene_family_database_pipeline import CatalogStore
 
     root = tmp_path / "families"
     branch = root / "stat.branch/OG0001.stat.branch.tsv"
@@ -141,7 +141,7 @@ def test_historical_statistics_paths_match_native_database_inputs(tmp_path):
         "--output", f"branch={branch}"]) == 0
     scope = DatabaseInputScope("statistics-v1")
     payload = scope.producer_contract(provenance.load_manifest(manifest))
-    store = GeneFamilyOutputStore(root)
+    store = CatalogStore(root, {"OG0001"})
     with store.read_snapshot(), provenance.digest_observation() as memo:
         required = scope.required_outputs(store, memo, provenance.scoped_digest_reader)
         assert required["OG0001", "summary_statistics"] == {scope.logical_output(payload["outputs"][0])}

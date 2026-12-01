@@ -77,11 +77,14 @@ def catalog_store(root, record, mode):
     return CatalogStore(root, families), guards
 
 
-def require_selected_terminal_members(store, memo, members):
+def require_selected_terminal_members(store, memo, members, database_scope=None):
     missing = []
+    selection_key = database_scope.selection_key(store.families) if database_scope else None
     for subdir, suffix in members:
         names = tuple(store.file_names(subdir))
-        memo.guard((str(store.root), 'terminal_inventory', subdir), names,
+        key = ((str(store.root), 'collection_inventory', subdir, selection_key) if database_scope
+               else (str(store.root), 'terminal_inventory', subdir))
+        memo.guard(key, names,
                    provenance.scoped_digest_reader(lambda subdir=subdir: tuple(store.file_names(subdir))))
         present = {name[:-len(suffix)] for name in names if name.endswith(suffix)}
         absent = store.families - present
@@ -224,7 +227,7 @@ def run(audit_argv, database_argv, record_argv):
                     memo.guard(*guard)
                 if record.orthogroup_store_selection is not None:
                     progress.phase('terminal_inventory')
-                    require_selected_terminal_members(store, memo, members)
+                    require_selected_terminal_members(store, memo, members, database_scope)
                 provenance._collect_audit_rows(audit, memo, progress, audit.workers, store, rows, inventory,
                                                revalidate=False, producer_archive=producer_archive, database_scope=database_scope)
                 if isinstance(store, CatalogStore):
@@ -258,7 +261,7 @@ def run(audit_argv, database_argv, record_argv):
                     private, final, mode, publish = build
                     progress.phase("manifest_hash")
                     payload = provenance.build_contract(record, include_diagnostics=True,
-                        output_sources={outputs[0][0]: str(private)})
+                        output_sources={outputs[0][0]: str(private)}, database_snapshot=store if database_scope else None)
                     if os.environ.get('GG_OBSERVATION_ATTEMPT_DIR'):
                         payload['diagnostics']['observation_attempt_id'] = Path(os.environ['GG_OBSERVATION_ATTEMPT_DIR']).name
                 # Content and archive epoch fences both precede publication.

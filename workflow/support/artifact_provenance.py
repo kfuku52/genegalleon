@@ -604,14 +604,17 @@ def _store_member_digest(store, subdir, name):
 
 
 def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=None, database_scope=None, allowed_subdirs=None):
-    store = GeneFamilyOutputStore(root)
+    shared = database_scope.snapshot_store if database_scope else None
+    if shared is not None and (shared.root != root.resolve() or shared.families != orthogroups):
+        raise ProvenanceError("Database publication snapshot does not match the requested store and selection")
+    store = shared if shared is not None else GeneFamilyOutputStore(root)
+    snapshot = contextlib.nullcontext() if shared is not None else store.read_snapshot()
     digest = hashlib.sha256()
     total_size = 0
     member_count = 0
     pool = (concurrent.futures.ThreadPoolExecutor(max_workers=workers)
             if workers > 1 else contextlib.nullcontext(None))
-    selection_key = (hashlib.sha256("\n".join(sorted(orthogroups)).encode()).hexdigest()
-                     if orthogroups is not None else None)
+    selection_key = DatabaseInputScope.selection_key(orthogroups) if orthogroups is not None else None
 
     def collection_subdirs():
         if subdir is not None:
@@ -645,7 +648,7 @@ def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=
 
     # Join every worker before the store closes its snapshot ZIP readers,
     # including exceptions while the coordinator combines member digests.
-    with store.read_snapshot(), pool as executor:
+    with snapshot, pool as executor:
         subdirs = collection_subdirs()
         memo = _DIGEST_OBSERVATION.get()
         if memo is not None:
@@ -969,7 +972,7 @@ def normalized_diagnostics(values: Iterable[str]) -> dict[str, str]:
 
 def build_contract(
     args: argparse.Namespace, include_diagnostics: bool, *,
-    output_sources: dict[str, str] | None = None, skip_input_digests: bool = False,
+    output_sources: dict[str, str] | None = None, skip_input_digests: bool = False, database_snapshot=None,
 ) -> dict[str, object]:
     logical_root = args.logical_root.absolute()
     workspace_root = args.workspace_root.absolute()
@@ -1008,7 +1011,7 @@ def build_contract(
         raise ProvenanceError("HGT context inputs require a selected transfer-context contract")
     archive = dict(input_pairs).get("producer_input_archive")
     database_scope = (DatabaseInputScope(profile, workspace_root=workspace_root,
-                                         producer_archive=Path(archive) if archive else None)
+                                         producer_archive=Path(archive) if archive else None, snapshot_store=database_snapshot)
                       if profile is not None else None)
     described_inputs = (
         [] if skip_input_digests else describe_paths(input_pairs, logical_root, workspace_root)

@@ -1618,6 +1618,21 @@ def test_completed_orthogroup_scope_fences_its_declared_inputs(tmp_path, monkeyp
         assert counts['status_counts'] == {'current': 2}
         assert counts['metrics']['database_build_ns'] > 0
         assert 'tree_plot' not in report.read_text()
+        # An import and its manifest share an index, but final membership must
+        # still be live. Preserve the previous database if a table arrives late.
+        before_late = database.read_bytes(), manifest.read_bytes()
+        late = tree.with_name('OG0001.late.tsv')
+        populate = pipeline.database._populate_database
+        def add_late_table(*args):
+            built = populate(*args)
+            late.write_bytes(tree.read_bytes())
+            return built
+        with monkeypatch.context() as patch:
+            patch.setattr(pipeline.database, '_populate_database', add_late_table)
+            with pytest.raises(ValueError, match='changed'):
+                pipeline.run(audit, db, record)
+        assert (database.read_bytes(), manifest.read_bytes()) == before_late
+        late.unlink()
         # Direct producer inputs outside the table directories are still fenced.
         logical_input = root / 'mafft' / 'OG0001.fa'
         logical_input.parent.mkdir()
