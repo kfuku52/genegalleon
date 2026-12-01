@@ -784,8 +784,7 @@ hgt_materialize_plot_inputs() {
   python "${gg_support_dir}/gene_family_output_store.py" "${materialize_args[@]}"
 }
 
-# Each worker owns its render directory and provenance-server connection.
-# Function stays in this core script so stage order and public entrypoints stay intact.
+# Stage only families whose provenance requests a new plot.
 hgt_plot_family() (
   local og_id=$1
   export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
@@ -926,7 +925,7 @@ hgt_plot_family() (
     return 0
   fi
 
-  rm -f -- "${file_hgt_stat_branch}" "${file_hgt_tree_plot}"
+  staged_stat="${dir_hgt_materialized}/render/${og_id}_hgt_stat.branch.tsv"
   python "${gg_support_dir}/annotate_hgt_tree_plot.py" \
     --stat_branch "${file_og_stat_branch}" \
     --branch_tsv "${file_hgt_branch}" \
@@ -934,11 +933,11 @@ hgt_plot_family() (
     --orthogroup "${og_id}" \
     --candidate_index "${hgt_candidate_index}" \
     --ortholog_prefix_out "${dir_hgt_materialized}/ortholog-prefix.txt" \
-    --outfile "${file_hgt_stat_branch}"
+    --outfile "${staged_stat}"
   ortholog_prefix=$(cat "${dir_hgt_materialized}/ortholog-prefix.txt")
   [[ -n "${ortholog_prefix}" ]] || ortholog_prefix="HGT_UNRESOLVED_"
 
-  num_tip_treeplot=$(hgt_count_tree_tips "${file_hgt_stat_branch}")
+  num_tip_treeplot=$(hgt_count_tree_tips "${staged_stat}")
   panel_trimmed_aln=$(hgt_select_alignment_input "${num_tip_treeplot}" \
     "${file_og_clipkit}" \
     "${file_og_orthogroup_extraction_fasta}" \
@@ -952,11 +951,8 @@ hgt_plot_family() (
     "${file_og_pep_fasta}" \
     "${file_og_cds_fasta}")
 
-  (
-    cd "${dir_hgt_materialized}/render"
-    rm -f -- stat_branch2tree_plot.pdf
-    Rscript "${gg_support_dir}/stat_branch2tree_plot.r" \
-      --stat_branch="${file_hgt_stat_branch}" \
+  printf '%s\0' \
+      --stat_branch="${staged_stat}" \
       --max_delta_intron_present="-0.5" \
       --panel_widths_mm="tree:${hgt_tree_width_mm}" \
       --panel1="tree,bl_rooted,support_unrooted,species,L" \
@@ -984,21 +980,9 @@ hgt_plot_family() (
       --long_branch_detect_ratio="5" \
       --long_branch_cap_ratio="2.5" \
       --long_branch_tail_shrink="0.02" \
-      --long_branch_max_fraction="0.1"
-    if [[ -s "stat_branch2tree_plot.pdf" ]]; then
-      mv_out "stat_branch2tree_plot.pdf" "${file_hgt_tree_plot}"
-    else
-      echo "Warning: HGT tree plot was not generated for ${og_id}." >&2
-      exit 1
-    fi
-  )
-  if [[ -s "${file_hgt_stat_branch}" && -s "${file_hgt_tree_plot}" ]]; then
-    gg_artifact_record "${hgt_tree_plot_provenance_args[@]}"
-  else
-    echo "Warning: HGT tree plot outputs are incomplete for ${og_id}; provenance was not recorded." >&2
-    return 1
-  fi
-  hgt_cleanup_family_materialization "${hgt_current_materialized}"
+      --long_branch_max_fraction="0.1" > "${dir_hgt_materialized}/render/args"
+  printf '%s\0' "${hgt_tree_plot_provenance_args[@]}" > "${dir_hgt_materialized}/render/provenance"
+  # Leave inputs in this private run until the worker publishes the family's PDF.
   hgt_current_materialized=""
 )
 
@@ -1023,6 +1007,63 @@ hgt_plot_worker_limit() {
   printf '%s\n' "${limit}"
 }
 
+# Prepare at most four families per worker. A single pending redraw still uses
+# its normal R command, including when the other families in the batch are current.
+hgt_plot_batch() (
+  set -e
+  local family render_dir arg completed=0 failed=0
+  local -a pending=() args=() contract=()
+  export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+  trap 'printf "%s\n" "${completed}" > "${hgt_plot_runtime}/done.${hgt_offset}"' EXIT
+  for family in "$@"; do
+    hgt_plot_family "${family}"
+    render_dir="${hgt_materialization_run_dir}/${family}/render"
+    if [[ -s "${render_dir}/provenance" ]]; then
+      pending+=("${render_dir}")
+    else
+      completed=$((completed + 1))
+    fi
+  done
+  if ((${#pending[@]} == 0)); then return 0; fi
+  if ((${#pending[@]} == 1)); then
+    render_dir=${pending[0]}
+    while IFS= read -r -d '' arg; do args+=("${arg}"); done < "${render_dir}/args"
+    (cd "${render_dir}" && Rscript "${gg_support_dir}/stat_branch2tree_plot.r" "${args[@]}")
+  else
+    python "${gg_support_dir}/hgt_render_batch.py" "${pending[@]}"
+  fi
+  for render_dir in "${pending[@]}"; do
+    family=${render_dir%/render}
+    family=${family##*/}
+    if [[ -s "${render_dir}/stat_branch2tree_plot.pdf" ]]; then
+      mv_out "${render_dir}/${family}_hgt_stat.branch.tsv" "${dir_hgt_tree_input}/${family}_hgt_stat.branch.tsv"
+      mv_out "${render_dir}/stat_branch2tree_plot.pdf" "${dir_hgt_tree_plot}/${family}_hgt_tree_plot.pdf"
+      contract=()
+      while IFS= read -r -d '' arg; do contract+=("${arg}"); done < "${render_dir}/provenance"
+      gg_artifact_record "${contract[@]}"
+      completed=$((completed + 1))
+    else
+      echo "HGT tree plot was not generated for ${family}." >&2
+      failed=1
+    fi
+    hgt_cleanup_family_materialization "${render_dir%/render}"
+  done
+  return "${failed}"
+)
+
+hgt_finish_plot_worker() {
+  local pid=$1 count
+  local receipt="${hgt_plot_runtime}/done.${hgt_plot_offsets[pid]}"
+  wait "${pid}" || hgt_plot_failed=1
+  if [[ -f "${receipt}" ]] && read -r count < "${receipt}" && [[ ${count} =~ ^[0-9]+$ ]]; then
+    hgt_plot_done=$((hgt_plot_done + count))
+    rm -f -- "${receipt}"
+  else
+    hgt_plot_failed=1
+  fi
+  unset 'hgt_plot_offsets[pid]'
+}
+
 # Poll only owned workers; reap every launched child before cleanup or failure.
 # Unlike FIFO waiting, a slow first family cannot leave other slots idle.
 hgt_reap_plot_workers() {
@@ -1031,10 +1072,8 @@ hgt_reap_plot_workers() {
   for pid in "${hgt_plot_pids[@]}"; do
     if kill -0 "${pid}" 2>/dev/null; then
       active+=("${pid}")
-    elif wait "${pid}"; then
-      hgt_plot_done=$((hgt_plot_done + 1))
     else
-      hgt_plot_failed=1
+      hgt_finish_plot_worker "${pid}"
     fi
   done
   hgt_plot_pids=("${active[@]}")
@@ -1081,19 +1120,29 @@ if [[ "${hgt_plot_scope}" == "all" && -s "${file_hgt_branch}" && -s "${file_hgt_
   hgt_plot_done=0
   hgt_checkpoint_at=${SECONDS}
   if [[ "${run_hgt_plot}" == 1 ]]; then hgt_checkpoint rendering --total "${#hgt_orthogroups[@]}"; fi
-  for og_id in "${hgt_orthogroups[@]}"; do
+  hgt_plot_offsets=()
+  hgt_family_count=${#hgt_orthogroups[@]}
+  hgt_batches=$(((hgt_family_count + 3) / 4))
+  ((hgt_batches >= hgt_plot_limit)) || hgt_batches=${hgt_plot_limit}
+  hgt_offset=0
+  for ((i=0; hgt_offset<hgt_family_count; ++i)); do
+    hgt_batch_size=$((hgt_family_count / hgt_batches + (i < hgt_family_count % hgt_batches)))
     while ((${#hgt_plot_pids[@]} >= hgt_plot_limit)); do
       hgt_reap_plot_workers
       ((hgt_plot_failed == 0)) || break
       ((${#hgt_plot_pids[@]} < hgt_plot_limit)) || sleep 0.1
     done
     ((hgt_plot_failed == 0)) || break
-    hgt_plot_family "${og_id}" &
-    hgt_plot_pids+=("$!")
+    hgt_plot_batch "${hgt_orthogroups[@]:hgt_offset:hgt_batch_size}" &
+    hgt_pid=$!
+    hgt_plot_pids+=("${hgt_pid}")
+    hgt_plot_offsets[hgt_pid]=${hgt_offset}
+    hgt_offset=$((hgt_offset + hgt_batch_size))
   done
   for hgt_plot_pid in "${hgt_plot_pids[@]}"; do
-    if wait "${hgt_plot_pid}"; then hgt_plot_done=$((hgt_plot_done + 1)); else hgt_plot_failed=1; fi
+    hgt_finish_plot_worker "${hgt_plot_pid}"
   done
+  hgt_plot_pids=()
   if [[ "${run_hgt_plot}" == 1 ]]; then
     hgt_checkpoint rendering --total "${#hgt_orthogroups[@]}" --done "${hgt_plot_done}"
   fi

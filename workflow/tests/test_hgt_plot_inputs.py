@@ -191,17 +191,78 @@ def test_parallel_pool_reaps_failures_and_does_not_serialize_fast_workers(tmp_pa
     end = source.index('\nfi\n\nhgt_cleanup_materialization_run', start)
     pool = source[start:end]
     script = shell_functions() + '''
-hgt_plot_family() { sleep 0.15; echo "$1" >> "$RESULT"; [[ "$1" != bad ]]; }
+hgt_plot_family() { echo "$1" >> "$RESULT"; [[ "$1" != bad ]] || return 1; sleep 0.15; }
+hgt_plot_runtime=${RESULT%/*}
+hgt_materialization_run_dir=$hgt_plot_runtime
 hgt_plot_limit=3
-hgt_orthogroups=(one bad three four five)
+hgt_orthogroups=(bad two three four five six seven eight nine ten eleven twelve last)
 ''' + pool
     result = subprocess.run(['bash', '-c', script], env={**os.environ, 'RESULT': str(tmp_path / 'done')},
                             capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
     done = (tmp_path / 'done').read_text().splitlines()
-    assert {'one', 'bad', 'three'}.issubset(done)
+    assert {'bad', 'five', 'eight'}.issubset(done)
     assert len(done) == len(set(done))
-    assert 'five' not in done
+    assert 'last' not in done and 'two' not in done
+
+
+@pytest.mark.parametrize('receipt', ['partial', 'mismatched'])
+def test_worker_publishes_only_successful_family_receipts(tmp_path, receipt):
+    core = (ROOT / 'workflow/core/gg_hgt_core.sh').read_text()
+    batch = core[core.index('hgt_plot_batch()'):core.index('hgt_finish_plot_worker()')]
+    rscript = tmp_path / 'Rscript'
+    rscript.write_text("""#!/usr/bin/env python
+import json, os, sys
+from pathlib import Path
+plan = Path(sys.argv[2])
+jobs = json.loads(plan.read_text())
+rows = []
+for job in jobs:
+    Path(job['output']).write_bytes(b'%PDF-new')
+    rows.append(dict(id=job['id'], output=job['output'], exit_code=int(job['id'] == 'bad'), size_bytes=8))
+if os.environ['RECEIPT'] == 'mismatched':
+    rows.reverse()
+Path(str(plan) + '.results.json').write_text(json.dumps(dict(schema='genegalleon-plot-batch-result-v1', results=rows)))
+sys.exit(1)
+""")
+    rscript.chmod(0o755)
+    for family in ('good', 'bad'):
+        (tmp_path / f'{family}_hgt_tree_plot.pdf').write_bytes(b'old PDF')
+        (tmp_path / f'{family}_hgt_stat.branch.tsv').write_bytes(b'old table')
+    script = batch + r"""
+set -euo pipefail
+hgt_materialization_run_dir=$PWD
+hgt_plot_runtime=$PWD
+hgt_offset=0
+dir_hgt_tree_input=$PWD
+dir_hgt_tree_plot=$PWD
+hgt_plot_family() {
+  local dir="$PWD/$1/render"
+  mkdir -p "$dir"
+  printf '%s\0' "--stat_branch=$dir/$1.tsv" > "$dir/args"
+  printf '%s\0' "$1" > "$dir/provenance"
+  printf table > "$dir/${1}_hgt_stat.branch.tsv"
+}
+gg_artifact_record() { echo "$1" >> recorded; }
+mv_out() { mv "$1" "$2"; }
+hgt_cleanup_family_materialization() { :; }
+hgt_plot_batch good bad
+"""
+    result = subprocess.run(['bash', '-c', script], cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, 'gg_support_dir': str(SUPPORT), 'RECEIPT': receipt,
+                                 'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']})
+    assert result.returncode != 0
+    assert (tmp_path / 'bad_hgt_tree_plot.pdf').read_bytes() == b'old PDF'
+    assert (tmp_path / 'bad_hgt_stat.branch.tsv').read_bytes() == b'old table'
+    if receipt == 'partial':
+        assert (tmp_path / 'good_hgt_tree_plot.pdf').read_bytes() == b'%PDF-new'
+        assert (tmp_path / 'good_hgt_stat.branch.tsv').read_bytes() == b'table'
+        assert (tmp_path / 'recorded').read_text() == 'good\n'
+        assert (tmp_path / 'done.0').read_text().strip() == '1'
+    else:
+        assert (tmp_path / 'good_hgt_tree_plot.pdf').read_bytes() == b'old PDF'
+        assert not (tmp_path / 'recorded').exists()
+        assert (tmp_path / 'done.0').read_text().strip() == '0'
 
 
 def test_typed_index_roundtrip_retains_nonfinite_signs_and_object_boolean_nulls():
