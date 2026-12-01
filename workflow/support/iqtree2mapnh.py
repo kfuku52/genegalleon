@@ -21,9 +21,6 @@ def build_arg_parser():
     return parser
 
 
-VALID_NUCLEOTIDES = ('A', 'C', 'G', 'T')
-
-
 def parse_codon_freqs_from_iqtree(iqtree_path):
     # IQ-TREE2 writes codon pi(...) values, but IQ-TREE3 may not.
     pattern = re.compile(r'pi\(([ACGT]{3})\)\s*=\s*([0-9eE+\-\.]+)')
@@ -58,13 +55,6 @@ def safe_codon_freqs_to_nuc_freqs(codon_freqs, model):
         return kfseq.codon2nuc_freqs(codon_freqs=cleaned, model=model)
     except ZeroDivisionError:
         return None
-
-
-def normalize_nuc_counts(counts):
-    total = sum(counts.values())
-    if total <= 0:
-        return {nuc: 0.25 for nuc in VALID_NUCLEOTIDES}
-    return {nuc: counts[nuc] / total for nuc in VALID_NUCLEOTIDES}
 
 
 def read_fasta_sequences(alignment_file):

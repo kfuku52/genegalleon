@@ -54,7 +54,7 @@ Run commands from the repository root:
 
 - `bash ./dev lint`: shell syntax, Ruff, and configuration checks on the host;
   see the development guide for prerequisites and the macOS Bash limitation.
-- `bash ./dev config-check`: check entrypoint forwarding metadata (requires `python`).
+- `bash ./dev config-check`: check entrypoint forwarding metadata with Python 3.
 - `bash ./dev check smoke`: existing small container smoke lane.
 - `bash ./dev check fast workflow/tests/test_validation_runner.py -x`: example
   focused check; choose the actual file and lane from the development guide.

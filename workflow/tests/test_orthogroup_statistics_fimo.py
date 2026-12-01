@@ -1,7 +1,5 @@
-import os
 import subprocess
 import sys
-import types
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
@@ -12,25 +10,10 @@ SCRIPT_PATH = Path(__file__).resolve().parents[1] / "support" / "orthogroup_stat
 
 
 def load_module():
-    if "kftools" not in sys.modules:
-        pkg = types.ModuleType("kftools")
-        pkg.__path__ = []
-        sys.modules["kftools"] = pkg
-    if "kftools.kfog" not in sys.modules:
-        sys.modules["kftools.kfog"] = types.ModuleType("kftools.kfog")
-    if "kftools.kfphylo" not in sys.modules:
-        sys.modules["kftools.kfphylo"] = types.ModuleType("kftools.kfphylo")
     spec = spec_from_file_location("orthogroup_statistics", SCRIPT_PATH)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def write_kftools_stub(stub_root):
-    package_dir = stub_root / "kftools"
-    package_dir.mkdir(parents=True)
-    (package_dir / "__init__.py").write_text("", encoding="utf-8")
-    (package_dir / "kfog.py").write_text("", encoding="utf-8")
 
 
 @pytest.mark.parametrize("identifiers", [("001", "1"), ("NA", "NULL", "nan")])
@@ -40,13 +23,9 @@ def test_character_gff_literal_tip_names_join(tmp_path, identifiers):
     traits = tmp_path / "traits.tsv"
     traits.write_text("gene_id\tnum_intron\n" + "".join(
         f"{name}\t{i}" + "\n" for i, name in enumerate(identifiers)))
-    stub_root = tmp_path / "stub_packages"
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(stub_root), env.get("PYTHONPATH", ""))))
     proc = subprocess.run([
         sys.executable, str(SCRIPT_PATH), "--rooted_tree", str(tree), "--character_gff", str(traits),
-    ], cwd=tmp_path, capture_output=True, text=True, env=env)
+    ], cwd=tmp_path, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     branches = pandas.read_csv(tmp_path / "orthogroup.branch.tsv", sep="\t", converters={"node_name": str})
     tips = branches.set_index("node_name")
@@ -74,13 +53,9 @@ def test_branch_annotations_join_literal_tip_names(tmp_path, identifiers, source
             f"{name}\t{i + 1}\t{i + 3}\n" for i, name in enumerate(identifiers)))
         column = "expression_tissue1"
         expected = list(range(1, len(identifiers) + 1))
-    stub_root = tmp_path / "stub_packages"
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(stub_root), env.get("PYTHONPATH", ""))))
     proc = subprocess.run([
         sys.executable, str(SCRIPT_PATH), "--rooted_tree", str(tree), "--" + source, str(table),
-    ], cwd=tmp_path, capture_output=True, text=True, env=env)
+    ], cwd=tmp_path, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     branches = pandas.read_csv(tmp_path / "orthogroup.branch.tsv", sep="\t", converters={"node_name": str})
     tips = branches.set_index("node_name")
@@ -96,13 +71,9 @@ def test_expression_preserves_implicit_gene_index(tmp_path):
     table = tmp_path / "expression.tsv"
     # Sample-only headers already make pandas infer the leading gene index.
     table.write_text("tissue1\ttissue2\nGenus_species_gene1\t1\t3\nOther_species_gene2\t2\t4\n")
-    stub_root = tmp_path / "stub_packages"
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(stub_root), env.get("PYTHONPATH", ""))))
     proc = subprocess.run([
         sys.executable, str(SCRIPT_PATH), "--rooted_tree", str(tree), "--expression", str(table),
-    ], cwd=tmp_path, capture_output=True, text=True, env=env)
+    ], cwd=tmp_path, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     branches = pandas.read_csv(tmp_path / "orthogroup.branch.tsv", sep="\t").set_index("node_name")
     assert [branches.loc[name, "expression_tissue1"] for name in identifiers] == [1, 2]
@@ -120,16 +91,6 @@ def test_no_significant_pfam_hits_preserve_branch_table_schema(tmp_path):
         ]
     ).to_csv(rpsblast, sep="\t", index=False)
 
-    stub_root = tmp_path / "stub_packages"
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{stub_root}{os.pathsep}{existing_pythonpath}"
-        if existing_pythonpath
-        else str(stub_root)
-    )
-
     proc = subprocess.run(
         [
             sys.executable,
@@ -142,7 +103,6 @@ def test_no_significant_pfam_hits_preserve_branch_table_schema(tmp_path):
         cwd=str(tmp_path),
         capture_output=True,
         text=True,
-        env=env,
     )
 
     assert proc.returncode == 0, proc.stderr
@@ -162,11 +122,6 @@ def test_expression_gene_ids_join_to_tree_tips(tmp_path):
         encoding="utf-8",
     )
 
-    stub_root = tmp_path / "stub_packages"
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(stub_root), env.get("PYTHONPATH", ""))))
-
     proc = subprocess.run(
         [
             sys.executable,
@@ -179,7 +134,6 @@ def test_expression_gene_ids_join_to_tree_tips(tmp_path):
         cwd=str(tmp_path),
         capture_output=True,
         text=True,
-        env=env,
     )
 
     assert proc.returncode == 0, proc.stderr
@@ -233,13 +187,9 @@ def test_fimo_annotations_preserve_interleaved_hit_order_and_literal_singletons(
         "M6\tALT6\tNULL\t61\t66\t-\t0.06\n"
         "invalid\t.\tNA\tbad\t99\t.\t0.001\n"
     )
-    stub_root = tmp_path / "stub_packages"
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(stub_root), env.get("PYTHONPATH", ""))))
     proc = subprocess.run(
         [sys.executable, str(SCRIPT_PATH), "--rooted_tree", str(tree), "--fimo", str(fimo)],
-        cwd=tmp_path, capture_output=True, text=True, env=env,
+        cwd=tmp_path, capture_output=True, text=True,
     )
     assert proc.returncode == 0, proc.stderr
     branches = pandas.read_csv(
@@ -668,14 +618,10 @@ def test_promoter_coordinates_join_to_branch_annotations(tmp_path, compressed):
             handle.write(text)
     else:
         promoter.write_text(text)
-    stub_root = tmp_path / "stub_packages"
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(stub_root), env.get("PYTHONPATH", ""))))
     proc = subprocess.run([
         sys.executable, str(SCRIPT_PATH), "--rooted_tree", str(rooted_tree),
         "--promoter_fasta", str(promoter),
-    ], cwd=tmp_path, capture_output=True, text=True, env=env)
+    ], cwd=tmp_path, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     branches = pandas.read_csv(tmp_path / "orthogroup.branch.tsv", sep="\t", keep_default_na=False).set_index("node_name")
     expected = {"terminal": "3:6", "isolated": "1,3,5:6", "short": "1,1:6", "noNs": "3:6", "empty": "0:6"}
@@ -695,11 +641,7 @@ def test_species_mapping_accepts_unnamed_internal_nodes_without_renaming_tree(tm
     command = [sys.executable, str(SCRIPT_PATH), '--rooted_tree', str(gene), '--species_tree', str(species)]
     if dated:
         command += ['--dated_tree', str(gene)]
-    stub_root = tmp_path / 'stub_packages'
-    write_kftools_stub(stub_root)
-    env = os.environ.copy()
-    env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(stub_root), env.get('PYTHONPATH', ''))))
-    proc = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, env=env)
+    proc = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     table = pandas.read_csv(tmp_path / 'orthogroup.branch.tsv', sep='\t', keep_default_na=False).set_index('node_name')
     assert table.loc['geneAB', 'spnode_coverage'] == internal

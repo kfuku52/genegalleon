@@ -379,59 +379,6 @@ def normalize_taxonomy_rank(rank_name: object) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
 
 
-def serialize_taxonomy_ranks(rank_names: Dict[str, str]) -> str:
-    """Serialize every named rank returned by the taxonomy database."""
-    return "; ".join(f"{rank}:{name}" for rank, name in rank_names.items() if rank and name)
-
-
-def resolve_taxonomy_rank_name(
-    tax_name: str,
-    taxid_value,
-    resolver: "TaxonomyResolver",
-    rank_name: str = "phylum",
-) -> str:
-    """Resolve an exact taxonomy rank without falling back to a species label.
-
-    The taxonomy-flow plot has a presentation fallback for incomplete lineages.
-    Output columns used for filtering should instead be empty when the requested
-    rank cannot be resolved, so a name from another rank is never mislabeled as
-    the requested rank.
-    """
-    if resolver is None or not resolver.enabled or resolver.ncbi is None:
-        return ""
-    taxid = 0
-    if taxid_value not in ("", None):
-        try:
-            if not pandas.isna(taxid_value):
-                taxid = int(safe_float(taxid_value, default=0))
-        except (TypeError, ValueError):
-            taxid = 0
-    if taxid <= 0:
-        taxid = resolver.resolve_name_taxid(tax_name)
-    if taxid <= 0:
-        return ""
-    lineage = resolver.lineage(taxid)
-    if len(lineage) == 0:
-        return ""
-    normalized_rank_name = normalize_taxonomy_rank(rank_name)
-    target_ranks = TAXONOMIC_RANK_ALIASES.get(normalized_rank_name, (normalized_rank_name,))
-    chosen_taxid = resolver.rank_taxid_from_lineage(lineage, target_ranks)
-    if chosen_taxid <= 0:
-        return ""
-    cache = getattr(resolver, "rank_name_cache", None)
-    cache_key = (chosen_taxid, normalized_rank_name)
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
-    try:
-        names = resolver.ncbi.get_taxid_translator([chosen_taxid])
-    except Exception:
-        return ""
-    resolved_name = str(names.get(chosen_taxid, "")).strip()
-    if cache is not None:
-        cache[cache_key] = resolved_name
-    return resolved_name
-
-
 def resolve_taxonomy_annotation(
     tax_name: str,
     taxid_value,

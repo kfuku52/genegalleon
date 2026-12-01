@@ -10,7 +10,7 @@
 
 ## 調査対象と後続修正の照合
 
-- 元レビュー：[review.md](/Users/kf/repos/genegalleon/docs/reviews/2026-09-10-scientific-validity/review.md:97)。記載された基点は `15481838663118b1bb0ff4e456a0be46ab3c34eb`＋当時の未コミット変更。
+- 元レビュー：[review.md](review.md#11-p2確定した記述統計gbif由来の値は生物学的分布域の不偏推定ではない)。記載された基点は `15481838663118b1bb0ff4e456a0be46ab3c34eb`＋当時の未コミット変更。
 - 調査時点では元チェックアウトと本作業ツリーのHEADはいずれも `021c5b62c551d073016ce14676a56ec9768f75c8`。本作業ツリーは調査開始時にclean。元チェックアウトにはレビュー以外にも多数の未コミット変更があるため、読み取り専用で参照した。
 - 基点から現在HEADまで `generate_species_trait.py` の差分はない。元チェックアウトの未コミット差分は二値欠測の保持、strict時の全欠測列検出、形質別観測数statsの追加。GBIF取得・幾何・既定の形質一覧には差分がない。対応する追加テストも欠測処理が対象である。
 - 元チェックアウトのコピー数解析にはNWKITへのアダプター化、応答分布の拡張、nested CVによる同時選択がある。古い作業ツリーだけで下流を判定せず、これらを含む現在の実装を確認した。GBIF品質による入力選別は確認できない。
@@ -18,7 +18,7 @@
 
 ## コードで確定したこと、既存対策、残る不確実性
 
-主要な根拠は [集計・幾何](/Users/kf/repos/genegalleon/workflow/support/generate_species_trait.py:1236)、[取得・フィルタ](/Users/kf/repos/genegalleon/workflow/support/generate_species_trait.py:1398)、[キャッシュ](/Users/kf/repos/genegalleon/workflow/support/generate_species_trait.py:1504)、[既定形質一覧](/Users/kf/repos/genegalleon/workflow/support/generate_species_trait.py:137) にある。
+主要な根拠は [集計・幾何](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/support/generate_species_trait.py#L1236)、[取得・フィルタ](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/support/generate_species_trait.py#L1398)、[キャッシュ](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/support/generate_species_trait.py#L1504)、[既定形質一覧](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/support/generate_species_trait.py#L137) にある。
 
 | 論点 | 確認した現在の挙動 | 判断 |
 |---|---|---|
@@ -35,9 +35,9 @@
 | provenance | coreには入力・パラメータのartifact契約が既にある。GBIFキャッシュも種集合と設定をhash化 | metadata皆無ではない。しかしレコードのsnapshot、取得時刻、時期・除外内訳・格子定義などの科学的証跡が不足 |
 | 下流混入 | 件数・used・truncatedもspecies_trait.tsvに出る。コピー数解析のtrait=allはspecies以外を選ぶ | 数値化・変動条件を満たせば品質列も応答になる。生成もコピー数解析も既定offなので、全実行に自動混入するとの断定は誤り |
 
-下流の根拠：[列選択](/Users/kf/repos/genegalleon/workflow/support/orthogroup_copy_number_trait_pgls.r:220)、[既定off・trait指定](/Users/kf/repos/genegalleon/workflow/gg_genome_evolution_entrypoint.sh:141)、[入力生成provenance](/Users/kf/repos/genegalleon/workflow/core/gg_input_generation_core.sh:1655)。コピー数解析にはglobal補正も既存実装にあり、多重補正が全くないわけではない。
+下流の根拠：[列選択](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/support/orthogroup_copy_number_trait_pgls.r#L220)、[既定off・trait指定](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/gg_genome_evolution_entrypoint.sh#L141)、[入力生成provenance](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/core/gg_input_generation_core.sh#L1655)。コピー数解析にはglobal補正も既存実装にあり、多重補正が全くないわけではない。
 
-**追加で確認した修正候補：** `gbif_max_distance_from_centroid_m` は、[説明](/Users/kf/repos/genegalleon/workflow/gg_input_generation_entrypoint.sh:155)では「種の観測重心からの距離」だが、実装はGBIFの `distanceFromCentroidInMeters` が閾値より大きいレコードを除く。このフィールドは地理参照に使われる既知の中心点からの距離であり、種の観測重心ではない。[GBIF形式仕様](https://techdocs.gbif.org/en/data-use/download-formats)。中心点への誤配置を除く意図なら近すぎる点を識別すべきで、現実装と説明は整合しない。既定無効なので全実行への影響ではない。GeneGalleon側のフィールド解釈・命名の修正対象とする。
+**追加で確認した修正候補：** `gbif_max_distance_from_centroid_m` は、[説明](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/gg_input_generation_entrypoint.sh#L155)では「種の観測重心からの距離」だが、実装はGBIFの `distanceFromCentroidInMeters` が閾値より大きいレコードを除く。このフィールドは地理参照に使われる既知の中心点からの距離であり、種の観測重心ではない。[GBIF形式仕様](https://techdocs.gbif.org/en/data-use/download-formats)。中心点への誤配置を除く意図なら近すぎる点を識別すべきで、現実装と説明は整合しない。既定無効なので全実行への影響ではない。GeneGalleon側のフィールド解釈・命名の修正対象とする。
 
 コードから導かれる幾何の境界事例も試験対象にする。+180と−180が異なるセル番号になり得る、360を割り切らない格子幅で経度端セルの幅が切り詰められない、円平均の合成ベクトルがほぼゼロで経度重心が不安定になる、という経路がある。今回は実関数を動かした再現結果ではなく、静的に導いた試験仮説として扱う。
 
@@ -133,9 +133,9 @@ eventDateの期間/精度、dataset/eventに基づく重複候補、座標不確
 
 遺伝子関連試験では系統相関のある種別分布形質とコピー数をH0下で生成し、研究努力と注釈品質の共有交絡、種の欠測、上限超過を加える。raw観測、完全取得、同数化、努力調整、潜在真値のoracleを比較する。帰無条件ごとに最低2,000反復を初期計画とし、境界では追加する。名目0.05に対してType I errorの片側95%二項信頼上限が0.065以下を暫定基準とする。95%区間被覆率、失敗/NA率、全ファミリー×事前指定応答でのFDRと検出力も別に記録する。成功fitだけに条件付けて合格にしない。観測指標そのものとのH0と、生物学的H0を取り違えない。
 
-既存テストは [GBIF模擬取得](/Users/kf/repos/genegalleon/workflow/tests/test_generate_species_trait.py:797) と [日付変更線](/Users/kf/repos/genegalleon/workflow/tests/test_generate_species_trait.py:922) を保持・拡張する。前者は小標本の値と正の面積を確認するもので、面積精度・上限超過・偏り校正の証拠ではない。
+既存テストは [GBIF模擬取得](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/tests/test_generate_species_trait.py#L797) と [日付変更線](https://github.com/kfuku52/genegalleon/blob/021c5b62c551d073016ce14676a56ec9768f75c8/workflow/tests/test_generate_species_trait.py#L922) を保持・拡張する。前者は小標本の値と正の面積を確認するもので、面積精度・上限超過・偏り校正の証拠ではない。
 
-コンテナ検証は [runtime validation](/Users/kf/.codex/worktrees/1098/genegalleon/docs/agent-runtime-validation.md) に従い、変更した現行コードから作ったGeneGalleon DockerでPython/Rの局所試験と統合試験、リポジトリ必須検証を実行する。その後Linux/HPCのGeneGalleon SIFで同じ保存fixtureと最小end-to-endを確認する。Docker結果をSIF互換性と呼ばない。依存プログラムの既定branchを固定tag/SHAに書き換えない。テスト対象snapshotや実行時の依存解決結果は証跡として残す。
+コンテナ検証は [runtime validation](../../agent-runtime-validation.md) に従い、変更した現行コードから作ったGeneGalleon DockerでPython/Rの局所試験と統合試験、リポジトリ必須検証を実行する。その後Linux/HPCのGeneGalleon SIFで同じ保存fixtureと最小end-to-endを確認する。Docker結果をSIF互換性と呼ばない。依存プログラムの既定branchを固定tag/SHAに書き換えない。テスト対象snapshotや実行時の依存解決結果は証跡として残す。
 
 ## 計算量と予算の見積もり
 

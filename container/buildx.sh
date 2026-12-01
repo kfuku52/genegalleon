@@ -26,7 +26,6 @@ CACHE_DIR=${CACHE_DIR:-.buildx-cache}
 USE_LOCAL_CACHE=${USE_LOCAL_CACHE:-0}
 CACHE_FROM=${CACHE_FROM:-}
 CACHE_TO=${CACHE_TO:-}
-FORCE_LOAD_IN_CI=${FORCE_LOAD_IN_CI:-0}
 SKIP_UNCHANGED_LOAD=${SKIP_UNCHANGED_LOAD:-1}
 PRINT_BUILD_INPUT_HASH=${PRINT_BUILD_INPUT_HASH:-0}
 set +a
@@ -42,15 +41,6 @@ fi
 if [[ ! "${GG_BUILD_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "GG_BUILD_JOBS must be a positive integer."
   exit 1
-fi
-
-if [[ "${MODE}" == "load" ]]; then
-  echo "[buildx] MODE=load exports a local image tarball and is typically slower than MODE=push."
-  if [[ -n "${CI:-}" && "${FORCE_LOAD_IN_CI}" != "1" ]]; then
-    echo "[buildx] CI detected; switching MODE=push for faster non-interactive builds."
-    echo "[buildx] Set FORCE_LOAD_IN_CI=1 to keep MODE=load in CI."
-    MODE="push"
-  fi
 fi
 
 if [[ "${MODE}" == "load" && "${PLATFORMS}" == *","* ]]; then

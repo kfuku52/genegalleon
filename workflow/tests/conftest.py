@@ -26,6 +26,8 @@ INTEGRATION_WORKFLOW_FILES = {
 }
 VALIDATION_MANIFEST = json.loads(Path(__file__).with_name("validation_manifest.json").read_text())
 RUNTIME_FILES = set(VALIDATION_MANIFEST["runtime_python_files"])
+RUNTIME_EXTRA_TARGETS = VALIDATION_MANIFEST["runtime_extra_python"]
+RUNTIME_EXTRA_FILES = {Path(target.partition("::")[0]).name for target in RUNTIME_EXTRA_TARGETS}
 SMOKE_NODE_IDS = {
     "workflow/tests/test_busco_hmmsearch_wrapper.py::test_busco_output_exists_uses_canonical_path_without_directory_rescan",
     "workflow/tests/test_busco_hmmsearch_wrapper.py::test_hmmsearch_wrapper_creates_modified_fas_symlink_when_missing",
@@ -65,6 +67,7 @@ def pytest_addoption(parser):
             "integration-download",
             "integration-workflow",
             "runtime",
+            "runtime-filtered",
             "smoke",
             "static",
         ),
@@ -111,7 +114,7 @@ def pytest_configure(config):
         except ValueError as error:
             raise pytest.UsageError("--gg-shard must be INDEX/COUNT with 1 <= INDEX <= COUNT") from error
         config.gg_shard = (index - 1, count)
-    if config.getoption("--gg-strict-runtime") or config.getoption("--gg-suite") == "runtime":
+    if config.getoption("--gg-strict-runtime") or config.getoption("--gg-suite") in {"runtime", "runtime-filtered"}:
         os.environ.update(VALIDATION_MANIFEST["environment"])
         # Docker validation runs as the host UID, whose default HOME may not be
         # writable. Share model downloads across workers and repeated checks.
@@ -128,6 +131,8 @@ def pytest_ignore_collect(collection_path: Path, config):
         return None
     if suite == "smoke":
         excluded = filename not in SMOKE_FILES
+    elif suite == "runtime-filtered":
+        excluded = filename not in RUNTIME_FILES and filename not in RUNTIME_EXTRA_FILES
     else:
         excluded = _test_lane(filename) != suite
     # False would stop this first-result hook before pytest applies --ignore.
@@ -140,6 +145,14 @@ def pytest_collection_modifyitems(config, items):
     deselected = []
     for item in items:
         lane = _test_lane(item.path.name)
+        if suite == "runtime-filtered" and lane != "runtime":
+            # Pytest can collect an explicitly named file even if ignore_collect excluded it.
+            path = os.path.relpath(item.path, REPO_ROOT)
+            name = item.nodeid.partition("::")[2].split("[", 1)[0]
+            node = f"{path}::{name}"
+            if not any(node == target or node.startswith(target + "::") for target in RUNTIME_EXTRA_TARGETS):
+                deselected.append(item)
+                continue
         if lane.startswith("integration-"):
             item.add_marker(pytest.mark.integration)
             item.add_marker(pytest.mark.slow)

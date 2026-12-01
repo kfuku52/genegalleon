@@ -314,8 +314,3 @@ def _lavandula_view(source, models):
                 parts[8] = attributes_text(attrs)
                 dest.write("\t".join(parts) + "\n")
     return output
-
-
-def iter_source_gff_lines(path):
-    with open_text(source_annotation_path(path), "rt", errors="replace") as handle:
-        yield from handle

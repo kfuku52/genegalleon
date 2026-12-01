@@ -117,16 +117,6 @@ def resolve_binary_foregrounds(header, rows, tree):
     return resolved_traits
 
 
-def read_trait_table(path):
-    with Path(path).open("r", encoding="utf-8", errors="replace", newline="") as handle:
-        reader = csv.reader(handle, delimiter="\t")
-        try:
-            header = next(reader)
-        except StopIteration as exc:
-            raise ValueError("Trait table is empty.") from exc
-        return header, [row for row in reader if row]
-
-
 def write_trait_table(path, header, rows):
     with Path(path).open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")

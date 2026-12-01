@@ -78,9 +78,9 @@ the runtime being checked.
 Use `GG_RUNTIME_FRESHNESS=always` to force a new upstream resolution or
 `GG_RUNTIME_FRESHNESS=off` for an intentional offline check with a known older
 runtime. The latter is an explicit escape hatch and is not compatibility
-evidence. BUSCO, PAML, IQ-TREE and ASTER remain accepted at the revisions embedded in the
-runtime by default; set `GG_RUNTIME_FRESHNESS_SCOPE=all` to compare their
-branch tips as well. Scheduled publishing and CI runtime-cache keys always
+evidence. By default the check uses the embedded revisions for third-party
+programs. Set `GG_RUNTIME_FRESHNESS_SCOPE=all` to compare their branch tips
+as well. Scheduled publishing and CI runtime-cache keys always
 resolve all sources exactly.
 
 On Linux/HPC hosts with Apptainer or Singularity, the preferred wrapper is:
@@ -316,6 +316,11 @@ they retain strict integration/skip checks but do not append R commands. Use
 `runtime`, `full`, or the complete CI result as evidence for all required checks.
 Local `runtime` and `full` commands keep their existing complete coverage.
 
+When you pass a Python path, node ID, or pytest filter to `dev check runtime`,
+pytest applies it once across the main runtime files and the additional cases
+in the manifest. The declared R checks still follow. Parallel filtered runs group
+tests by file, keeping the HGT cases on one worker.
+
 For just the full Python suite, with the same mandatory integration policy:
 
 ```bash
@@ -345,6 +350,12 @@ Useful targeted commands:
 
 ```bash
 bash ./dev check fast workflow/tests/test_shared_namespace_lock.py -k release -x
+```
+
+Use `runtime-python` for a file in the main runtime Python lane. For example:
+
+```bash
+bash ./dev check runtime-python workflow/tests/test_iqtree_ml_outputs.py::test_summary_contract_invalidates_older_statistics
 ```
 
 Arguments after the suite are forwarded to pytest, including explicit paths,
@@ -479,7 +490,7 @@ bash ./dev config-schema markdown
 ```
 
 Use `bash ./dev bump patch` (or `minor`/`major`) for an atomic Semantic Version
-update; `python workflow/support/bump_version.py patch --dry-run` previews it.
+update. Preview it with `bash ./dev bump patch --dry-run`.
 
 `gg_gene_evolution_core.sh`, `gg_genome_annotation_core.sh` and `gg_transcriptome_generation_core.sh`
 support `GG_CORE_SOURCE_ONLY=1` when a
@@ -510,8 +521,7 @@ The syntax parser must be Bash 4+ because core scripts execute in the container.
 arguments to a container with the checkout mounted at the same working path;
 Git, Ruff and the configuration check still run on the host.
 
-The `config-check`, `config-schema`, and `bump` subcommands additionally expect
-`python` on PATH. For a new host, use an activated Python 3.12 virtual environment
+For a new host, use an activated Python 3.12 virtual environment
 outside the checkout and install Ruff there (`python -m pip install ruff`).
 Container test runs already include pytest and scientific dependencies; the full
 host test dependency installation above is not required for `dev check`.
@@ -824,8 +834,8 @@ This is useful when:
 
 A good local validation sequence after code changes is:
 
-1. run the most relevant focused pytest file through `workflow/tests/run_in_sif.sh`,
-2. run `bash workflow/tests/run_in_sif.sh Rscript workflow/tests/test_r_scripts_parse.R` if any R helper changed,
+1. run the most relevant focused pytest file through `workflow/tests/run_in_runtime.sh`,
+2. run `bash workflow/tests/run_in_runtime.sh Rscript workflow/tests/test_r_scripts_parse.R` if any R helper changed,
 3. run `GG_ENTRYPOINT_DRY_RUN=1 bash workflow/gg_all_entrypoints_debug.sh` for wrapper-level sanity,
 4. inspect `workspace/output/versions/` after a real stage run.
 

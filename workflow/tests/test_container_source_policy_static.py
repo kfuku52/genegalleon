@@ -119,7 +119,8 @@ def test_all_container_build_paths_resolve_one_snapshot_per_build():
     assert "install_source_artifacts.sh" in dockerfile
 
 
-def test_buildx_passes_each_external_cache_importer_as_one_argument(tmp_path):
+@pytest.mark.parametrize("mode", ["load", "push"])
+def test_buildx_honors_output_mode_and_external_cache_importers_in_ci(tmp_path, mode):
     docker = tmp_path / "docker"
     docker.write_text('''#!/bin/sh
 case "$1:$2" in
@@ -135,13 +136,14 @@ esac
     result = subprocess.run(
         ["bash", "container/buildx.sh"], cwd=REPO_ROOT,
         env=os.environ | {var: f"{index:040x}" for index, var in enumerate(PROGRAM_SHA_VARS, start=1)} | {
-            "PATH": f"{tmp_path}:{os.environ['PATH']}", "MODE": "push", "BUILD_ARGS": str(args_path),
+            "PATH": f"{tmp_path}:{os.environ['PATH']}", "CI": "1", "MODE": mode, "PLATFORMS": "linux/amd64", "BUILD_ARGS": str(args_path),
             "CACHE_FROM": "\n\n".join(cache_sources) + "\n", "CACHE_TO": "type=inline",
             "PRINT_BUILD_INPUT_HASH": "0",
         }, capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     args = args_path.read_text().splitlines()
+    assert [arg for arg in args if arg in ("--load", "--push")] == [f"--{mode}"]
     assert [args[index + 1] for index, arg in enumerate(args) if arg == "--cache-from"] == cache_sources
     assert args[args.index("--cache-to") + 1] == "type=inline"
 
@@ -163,7 +165,6 @@ def test_container_build_paths_share_python_compatibility_constraints():
     assert "python -m pip check" in dockerfile
     assert "python -m pip check" in apptainer_template
     for package in (
-        "pillow",
         "lxml",
         "ete4",
         "genomepy",
@@ -173,6 +174,8 @@ def test_container_build_paths_share_python_compatibility_constraints():
         "defusedxml",
     ):
         assert f"{package}==" in requirements
+    assert "reportlab" in requirements.splitlines()
+    assert "pillow>=13.0.0" in requirements
     assert "pypdf>=6.19.0" in requirements
     assert "setuptools<82" in requirements
 

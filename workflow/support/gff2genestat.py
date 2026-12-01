@@ -1127,19 +1127,6 @@ def add_intron_info(gff, df_all, id_col="gene_id"):
     return df_all
 
 
-def add_gene_delim(gff, df_all, id_col="gene_id"):
-    print("Adding gene location: {}".format(datetime.datetime.now()), flush=True)
-    seq_names = gff.loc[:, id_col].unique()
-    for seq_name in seq_names:
-        is_seqname = df_all.loc[:, id_col] == seq_name
-        gff_gene = gff.loc[(gff.loc[:, id_col] == seq_name), :].reset_index(drop=True)
-        df_all.loc[is_seqname, "chromosome"] = gff_gene.at[0, "sequence"]
-        df_all.loc[is_seqname, "strand"] = gff_gene.at[0, "strand"]
-        df_all.loc[is_seqname, "start"] = gff_gene.at[0, "start"]
-        df_all.loc[is_seqname, "end"] = gff_gene.loc[:, "end"].tail(1).values[0]
-    return df_all
-
-
 def filename2sciname(file_name):
     tmp = file_name.replace("_", "|", 1)
     tmp = re.sub(r"[-_.,].*", "", tmp)

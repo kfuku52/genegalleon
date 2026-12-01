@@ -447,17 +447,6 @@ def _subset_species_traits(frame: pandas.DataFrame, leaf_names: Sequence[str]) -
     return frame.loc[frame["leaf_name"].astype(str).isin(set(leaf_names))].copy()
 
 
-def _write_tree(tree: Any, path: Path) -> None:
-    from nwkit.util import write_tree
-
-    write_tree(
-        tree,
-        SimpleNamespace(outfile=str(path), name_quote="auto"),
-        format="auto",
-        quiet=True,
-    )
-
-
 def _usable_association_rows(frame: pandas.DataFrame) -> pandas.DataFrame:
     """Return converged, successful predictor-association rows."""
     selected = _association_rows(frame)

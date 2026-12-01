@@ -68,6 +68,7 @@ class ContextAnnotations:
         self._annotation_source = None
         self.uniprot_fasta = Path(uniprot_fasta).resolve() if uniprot_fasta else None
         self._reference_names = None
+        self._lineages = {}
         self.taxonomy_path = Path(taxonomy_dbfile).resolve() if taxonomy_dbfile else None
         if self.taxonomy_path is not None and not self.taxonomy_path.is_file():
             raise FileNotFoundError(self.taxonomy_path)
@@ -124,8 +125,13 @@ class ContextAnnotations:
                       swissprot_name_source=str(path), swissprot_name_source_sha256=self.sources[str(path)])
         return result
 
-    @lru_cache(maxsize=None)
     def query_lineage(self, assigned, saved_lineage):
+        key = (assigned, saved_lineage)
+        if key not in self._lineages:
+            self._lineages[key] = self._resolve_lineage(assigned, saved_lineage)
+        return self._lineages[key]
+
+    def _resolve_lineage(self, assigned, saved_lineage):
         result = dict.fromkeys((f'mmseqs2_{rank}' for rank in RANKS), '')
         result['mmseqs2_lineage_status'] = 'unclassified' if not assigned else 'taxonomy_source_unavailable'
         if not assigned or self.taxonomy_path is None:

@@ -1,4 +1,5 @@
 """Dispatch a bounded group of private HGT plot requests to one R process."""
+import argparse
 import json
 import os
 import subprocess
@@ -37,4 +38,7 @@ def render(directories):
 
 
 if __name__ == '__main__':
-    render([Path(directory).absolute() for directory in sys.argv[1:]])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directories', metavar='DIRECTORY', nargs='+', type=Path,
+                        help='Scratch directory containing a plot request')
+    render([directory.absolute() for directory in parser.parse_args().directories])

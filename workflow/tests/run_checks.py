@@ -24,18 +24,22 @@ def load_manifest():
 
 def commands_for(suite, workers, extra):
     manifest = load_manifest()
+    filtered_runtime = suite == "runtime" and bool(extra)
     commands = []
     if suite != "r":
         command = [sys.executable, "-m", "pytest", "-q"]
         if suite in {"fast", "integration-download", "integration-workflow", "runtime-python", "full"} or (
             suite == "runtime" and workers is not None
         ):
-            command += ["-n", workers or "2", "--dist", "load"]
+            # Keep all HGT cases on one worker in the combined selection.
+            command += ["-n", workers or "2", "--dist", "loadfile" if filtered_runtime else "load"]
         if suite not in {"full", "runtime-extra"}:
             # This option is defined in the test-directory conftest. Keeping
             # its value attached prevents pytest's initial parse from treating
             # it as a path before that conftest has been loaded via testpaths.
             lane = "runtime" if suite == "runtime-python" else suite
+            if filtered_runtime:
+                lane = "runtime-filtered"
             command += [f"--gg-suite={lane}"]
         if suite in {"runtime", "runtime-python", "runtime-extra", "full"}:
             command += ["--gg-strict-runtime"]
@@ -44,12 +48,12 @@ def commands_for(suite, workers, extra):
         # pytest's configured testpaths supplies the default; explicit file
         # paths and -k/-x/--lf retain their native meaning without a second root.
         commands.append(command + extra)
-    if suite == "runtime":
+    if suite == "runtime" and not filtered_runtime:
         extra_command = [sys.executable, "-m", "pytest", "-q", "--gg-strict-runtime"]
         # The HGT integration cases can each use two CPUs.
         if workers is not None and (workers == "auto" or int(workers) > 1):
             extra_command += ["-n", "2", "--dist", "load"]
-        commands.append(extra_command + manifest["runtime_extra_python"] + extra)
+        commands.append(extra_command + manifest["runtime_extra_python"])
     if suite in {"runtime", "full", "r"}:
         commands.extend(manifest["r_commands"])
     return commands

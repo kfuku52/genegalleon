@@ -24,6 +24,7 @@ taxonomy_taxid_map
 taxonomy_taxid_override
 csubst_site_arity_range
 csubst_site_max_candidates_per_arity
+csubst_site_max_candidates_per_orthogroup
 csubst_site_min_fg_stem_ratio
 csubst_site_min_ocn_any2spe
 csubst_site_min_ocn_cod

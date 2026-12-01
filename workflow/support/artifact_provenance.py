@@ -1649,7 +1649,6 @@ def needs_run(args: argparse.Namespace) -> int:
             describe_contract_difference(recorded, current),
             error_code=contract_difference_code(recorded, current),
         )
-        return NEEDS_RUN
     print(f"Artifact provenance is current: {args.manifest}")
     return CURRENT
 

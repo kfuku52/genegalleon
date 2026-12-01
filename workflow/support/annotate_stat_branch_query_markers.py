@@ -118,18 +118,6 @@ def parse_semicolon_max_float(value):
     return max(values)
 
 
-def node_matches_query(node_name, query_id, allow_suffix_match=False):
-    node = normalize_id(node_name)
-    query = normalize_id(query_id)
-    if not node or not query:
-        return False
-    if node == query:
-        return True
-    if allow_suffix_match:
-        return any(node.endswith(sep + query) for sep in ("_", "-", "."))
-    return False
-
-
 def direct_query_sources_by_node(tip_names, query_gene_path, query_aa_fasta_path=""):
     query_ids, query_gene_is_fasta = read_query_gene_ids(query_gene_path)
     query_aa_headers = read_fasta_headers(query_aa_fasta_path)

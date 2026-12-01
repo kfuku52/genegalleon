@@ -82,7 +82,7 @@ def quarantine_unverified_csubst_site_archive(path):
 def cleanup_quarantined_csubst_site_archives(path):
     path = Path(path)
     removed = False
-    for candidate in path.parent.glob(f".{path.name}.unverified.*"):
+    for candidate in path.parent.glob(f".{glob.escape(path.name)}.unverified.*"):
         if candidate.is_file() and not candidate.is_symlink():
             candidate.unlink()
             removed = True
@@ -91,7 +91,7 @@ def cleanup_quarantined_csubst_site_archives(path):
 
 
 def create_csubst_site_archive(directory):
-    directory = Path(directory).resolve()
+    directory = Path(directory).absolute()
     if directory.is_symlink() or not directory.is_dir():
         raise RuntimeError(f"CSUBST site archive source is not a directory: {directory}")
     final_path = Path(f"{directory}.zip")
@@ -402,8 +402,8 @@ pandas.set_option("display.max_columns", None)
 
 def _get_matplotlib():
     import matplotlib
+    import matplotlib.figure
     import matplotlib.patches
-    import matplotlib.pyplot
 
     matplotlib.rcParams["font.size"] = 8
     matplotlib.rcParams["font.family"] = "Helvetica"
@@ -426,27 +426,22 @@ def require_pdf_dependencies():
 def plot_scatter(cb, xcol, ycol, outbase, xmax=10, ymax=10, nbin=50, polygon_xmin=0, polygon_ymin=0):
     matplotlib = _get_matplotlib()
     axis_margin_rate = 1.02
-    cb_plot = cb.copy()
-    cb_plot[xcol] = cb_plot[xcol].clip(0, xmax)
-    cb_plot[ycol] = cb_plot[ycol].clip(0, ymax)
-    wr = (0.8, 0.2)
-    hr = (0.2, 0.8)
-    fig, axes = matplotlib.pyplot.subplots(
-        nrows=2, ncols=2, figsize=(3.2, 3.2), sharey=False, sharex=False, width_ratios=wr, height_ratios=hr
-    )
-    axes = axes.flat
+    x = cb[xcol].clip(0, xmax)
+    y = cb[ycol].clip(0, ymax)
+    fig = matplotlib.figure.Figure(figsize=(3.2, 3.2))
+    axes = fig.subplots(2, 2, width_ratios=(0.8, 0.2), height_ratios=(0.2, 0.8)).flat
     axes[1].axis("off")
     ax = axes[0]
-    ax.axvline(x=min_OCNany2spe, color="red", alpha=0.3)
-    ax.hist(x=cb_plot[xcol], bins=numpy.arange(0, 1.001 + (1 / nbin), 1 / nbin) * xmax, color="darkblue")
+    ax.axvline(x=polygon_xmin, color="red", alpha=0.3)
+    ax.hist(x=x, bins=numpy.arange(0, 1.001 + (1 / nbin), 1 / nbin) * xmax, color="darkblue")
     ax.set_xlim(0, xmax * axis_margin_rate)
     ax.set_xticks([])
     ax.set_yscale("log")
     ax.set_ylabel("Count")
     ax = axes[3]
-    ax.axhline(y=min_omegaCany2spe, color="red", alpha=0.3)
+    ax.axhline(y=polygon_ymin, color="red", alpha=0.3)
     ax.hist(
-        x=cb_plot[ycol],
+        x=y,
         bins=numpy.arange(0, 1.001 + (1 / nbin), 1 / nbin) * ymax,
         color="darkblue",
         orientation="horizontal",
@@ -460,8 +455,8 @@ def plot_scatter(cb, xcol, ycol, outbase, xmax=10, ymax=10, nbin=50, polygon_xmi
     polygon_coord = [[polygon_xmin, polygon_ymin], [xmax, polygon_ymin], [xmax, ymax], [polygon_xmin, ymax]]
     ax.add_patch(matplotlib.patches.Polygon(polygon_coord, color="red", alpha=0.3))
     ax.hexbin(
-        cb_plot[xcol].values,
-        cb_plot[ycol].values,
+        x.values,
+        y.values,
         gridsize=nbin,
         extent=plot_range,
         cmap="jet",
@@ -471,9 +466,7 @@ def plot_scatter(cb, xcol, ycol, outbase, xmax=10, ymax=10, nbin=50, polygon_xmi
     ax.set_ylim(0, ymax * axis_margin_rate)
     fig.tight_layout(pad=0.25, w_pad=1.5, h_pad=0.5)
     for ext in ["svg", "pdf"]:
-        outpath = os.path.join(outbase + "." + ext)
-        fig.savefig(outpath, format=ext)
-    return None
+        fig.savefig(f"{outbase}.{ext}", format=ext)
 
 
 def combine_pdfs(pdf_file_paths, output_path):
@@ -484,8 +477,7 @@ def combine_pdfs(pdf_file_paths, output_path):
     # Check that all PDF file paths exist
     for pdf_file_path in pdf_file_paths:
         if not os.path.exists(pdf_file_path):
-            raise Exception(f"PDF file not found: {pdf_file_path}")
-            return None
+            raise FileNotFoundError(f"PDF file not found: {pdf_file_path}")
 
     writer = PdfWriter()
 
@@ -1591,33 +1583,19 @@ def find_file_trait_color(trait):
 
 
 def filter_max_per_og(cb_passed, arity, args):
-    sampled_indices = []
-    num_before_filtering = cb_passed.shape[0]
     if args.max_per_og <= 0:
-        print(
-            f"K = {arity}: Skipped branch combinations that are not top {args.max_per_og} within individual orthogroups: {num_before_filtering} -> {num_before_filtering}",
-            flush=True,
-        )
         return cb_passed
-    for og, og_indices in cb_passed.groupby("orthogroup", sort=False).indices.items():
-        og_indices = numpy.asarray(og_indices, dtype=int)
-        if (og_indices.shape[0] > args.max_per_og) and (args.max_per_og > 0):
-            print(
-                f"K = {arity}, {og}: Number of branch combinations ({og_indices.shape[0]}) exceeded --max_per_og. Only {args.max_per_og} combinations will be analyzed."
-            )
-            sampled_indice_positions = numpy.floor(numpy.linspace(0, og_indices.shape[0] - 1, args.max_per_og)).astype(
-                int
-            )
-            sampled_indices += og_indices[sampled_indice_positions].tolist()
-        else:
-            sampled_indices += og_indices.tolist()
-    cb_passed = cb_passed.loc[sampled_indices, :].reset_index(drop=True)
-    num_after_filtering = cb_passed.shape[0]
+    branch_cols = [col for col in cb_passed.columns if col.startswith("branch_id_")]
+    ranked = cb_passed.sort_values(
+        ["orthogroup", "OCNany2spe", *branch_cols], ascending=[True, False] + [True] * len(branch_cols)
+    )
+    selected = ranked.groupby("orthogroup", sort=False).head(args.max_per_og).reset_index(drop=True)
     print(
-        f"K = {arity}: Skipped branch combinations that are not top {args.max_per_og} within individual orthogroups: {num_before_filtering} -> {num_after_filtering}",
+        f"K = {arity}: Retained up to {args.max_per_og} combinations with the highest OCNany2spe "
+        f"per orthogroup: {len(cb_passed)} -> {len(selected)}",
         flush=True,
     )
-    return cb_passed
+    return selected
 
 
 def filter_fg_stem_ratio(cb_passed, arity, trait, args, no_trait_name):
@@ -1661,7 +1639,7 @@ def filter_max_per_K_1st(cb_passed, arity, trait):
     print(f"Writing a placeholder file to: {outfile}", flush=True)
     with open(outfile, "w") as f:
         f.write(
-            f"One branch combination per orthogroup was analyzed because the number of branch combinations after all filtering still exceeded the maximum: {cb_passed.shape[0]} > {args.max_per_K}.\n"
+            f"One branch combination per orthogroup was analyzed because the number of branch combinations before this reduction exceeded the maximum: {num_before_filtering} > {args.max_per_K}.\n"
         )
     return cb_passed
 
@@ -1817,7 +1795,9 @@ if __name__ == "__main__":
         metavar="INT",
         default=0,
         type=int,
-        help="The maximum number of branch combinations to analyze per orthogroup per K.",
+        help="Maximum branch combinations per orthogroup per K (default: 0, unlimited). "
+        "Retain the highest OCNany2spe scores within each group before applying --max_per_K. "
+        "Break ties by ascending branch IDs in column order.",
     )
     parser.add_argument(
         "--min_OCNany2spe", metavar="FLOAT", default=5.0, type=float, help="Numeric value for --min_OCNany2spe."
@@ -1833,9 +1813,9 @@ if __name__ == "__main__":
         metavar="INT",
         default=300,
         type=int,
-        help="Maximum number of branch combinations to analyze per K per trait. "
-        "If exceeded, only one branch combinations per orthogroup will be analyzed. "
-        "If still exceeded, the K will be skipped.",
+        help="Maximum branch combinations per K per trait. If exceeded, keep the highest-OCNany2spe "
+        "combination from each orthogroup. If still above the limit, keep the highest-OCNany2spe "
+        "combinations among those representatives.",
     )
     parser.add_argument(
         "--csubst_nonsyn_recode",
@@ -1939,9 +1919,13 @@ if __name__ == "__main__":
                 f"_minomegaC{min_omegaCany2spe}_minOCNCoD{min_OCNCoD}"
                 f"{csubst_nonsyn_recode_output_suffix(args.csubst_nonsyn_recode)}"
             )
+            if args.max_per_og > 0:
+                out_name += f"_top{args.max_per_og}perOG_maxPerK{args.max_per_K}"
             print(f"{datetime.datetime.now()}: Started processing: {out_name}", flush=True)
-            dir_out = os.path.realpath(os.path.join(args.dir_out, out_name))
-            out_zip = os.path.join(cwd, dir_out + ".zip")
+            dir_out = os.path.join(os.path.realpath(args.dir_out), out_name)
+            if os.path.basename(out_name) != out_name or os.path.islink(dir_out):
+                raise ValueError(f"Expected a direct result directory under {args.dir_out}: {out_name}")
+            out_zip = dir_out + ".zip"
             # gg-cache-guard: audited - publication verified the marked ZIP before retiring its source.
             if csubst_site_archive_is_complete(out_zip):
                 print(f"Skipped arity = {arity}. Completed output ZIP already exists: {out_zip}", flush=True)

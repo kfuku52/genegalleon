@@ -46,7 +46,6 @@ from .recovery import DownloadRecovery
 RAR4_SIGNATURE = b"Rar!\x1a\x07\x00"
 RAR5_SIGNATURE = b"Rar!\x1a\x07\x01\x00"
 CONTENT_RANGE_PATTERN = re.compile(r"^bytes\s+([0-9]+)-([0-9]+)/([0-9]+|[*])$", re.IGNORECASE)
-UNSATISFIED_CONTENT_RANGE_PATTERN = re.compile(r"^bytes\s+[*]/([0-9]+)$", re.IGNORECASE)
 
 
 try:
@@ -188,23 +187,6 @@ def prepare_partial_download(target, url, overwrite, *, expected_sha256=None, ex
         discard_partial_download(partial_path, url_hash_path)
     url_hash_path.write_text(expected_url_hash + "\n", encoding="utf-8")
     return partial_path, url_hash_path
-
-
-def parse_content_range(value):
-    match = CONTENT_RANGE_PATTERN.match(str(value or "").strip())
-    if match is None:
-        return None, None
-    start = int(match.group(1))
-    total_text = match.group(3)
-    total = None if total_text == "*" else int(total_text)
-    return start, total
-
-
-def parse_unsatisfied_content_range_total(value):
-    match = UNSATISFIED_CONTENT_RANGE_PATTERN.match(str(value or "").strip())
-    if match is None:
-        return None
-    return int(match.group(1))
 
 
 def response_status_code(response):

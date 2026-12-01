@@ -4889,22 +4889,6 @@ def archive_completed_outputs(
             return [(path, removed_total if index == 0 else 0) for index, path in enumerate(existing_created_paths)]
 
 
-def _visible_live_output_files(root: Path) -> Iterator[Tuple[str, Path]]:
-    if not root.is_dir():
-        raise FileNotFoundError(f"Gene-family output root was not found: {root}")
-    for directory in sorted(root.iterdir()):
-        if (
-            not directory.is_dir()
-            or directory.is_symlink()
-            or directory.name.startswith(".")
-            or directory.name in EXCLUDED_SUBDIRS
-        ):
-            continue
-        for path in sorted(directory.iterdir()):
-            if path.is_file() and not path.is_symlink() and not path.name.startswith("."):
-                yield directory.name, path
-
-
 def _unsupported_output_symlinks(root: Path) -> List[Path]:
     unsupported: List[Path] = []
     if not root.is_dir():

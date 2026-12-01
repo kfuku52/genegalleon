@@ -210,6 +210,7 @@ csubst_site_min_ocn_any2spe="${csubst_site_min_ocn_any2spe:-1.8}" # Minimum OCNa
 csubst_site_min_omega_c_any2spe="${csubst_site_min_omega_c_any2spe:-3.0}" # Minimum omegaCany2spe cutoff for candidate combinations.
 csubst_site_min_ocn_cod="${csubst_site_min_ocn_cod:-0}" # Minimum OCNCoD cutoff for candidate combinations.
 csubst_site_max_candidates_per_arity="${csubst_site_max_candidates_per_arity:-100}" # Maximum number of combinations retained per arity K.
+csubst_site_max_candidates_per_orthogroup="${csubst_site_max_candidates_per_orthogroup:-0}" # Top OCNany2spe combinations per orthogroup per K; 0 is unlimited.
 csubst_site_nonsyn_recode="${csubst_site_nonsyn_recode:-}" # Optional CSUBST recoding override; empty uses GG_COMMON_CSUBST_NONSYN_RECODE.
 csubst_site_trait_file="${csubst_site_trait_file:-auto}" # Trait table path, or auto to use the workspace default.
 csubst_site_orthofinder_dir="${csubst_site_orthofinder_dir:-auto}" # OrthoFinder result directory, or auto to detect it from the workspace.

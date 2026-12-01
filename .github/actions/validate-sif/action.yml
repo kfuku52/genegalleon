@@ -262,7 +262,6 @@ runs:
         TAG=ci \
         MODE=load \
         PLATFORMS=linux/amd64 \
-        FORCE_LOAD_IN_CI=1 \
           bash ./gg_container_build_entrypoint.sh
 
     - name: Reclaim BuildKit cache before SIF conversion
