@@ -111,3 +111,25 @@ the five tables increased from 30.71 to 37.41 seconds on this fixture.
 Grid Engine jobs were `133862720` for the combined run, `133861185` for the
 isolated DB, `133860748` for restarts and `133862444` for fresh figures.
 The complete 21,586-family selection has yet to be timed with these changes.
+
+## Presence matrices and terminal statistics
+
+SHIROKANE job `133876824` compared `92615498` with `7848ab90` using the
+project SIF and 128 evenly spaced orthogroups from the same selection. Each
+revision used the 71-species project tree and the same 256 branch and tree
+statistics tables (28,555,272 bytes). The job copied the tables into node
+scratch and tested both ordinary files and native ZIP storage. Each median
+covers five alternating pairs of fresh Python processes after one warmup pair.
+
+| Timed operation | Ordinary files, before → after | ZIP, before → after |
+| --- | ---: | ---: |
+| Build and write the presence and copy-number tables | 0.335 → 0.278 s (−17.1%) | 0.511 → 0.463 s (−9.4%) |
+| Verify the 256 statistics tables for database publication | 0.278 → 0.178 s (−35.7%) | 0.431 → 0.325 s (−24.6%) |
+
+The matrix reader now determines completion from the same lookup used to
+collect counts. All seven output TSVs matched byte for byte. The terminal
+reader checks row width and branch identity directly in the parsed fields.
+Every verification record, including content hashes and byte counts, matched
+within each storage layout. Median worker peak RSS was 112.6 MiB for both
+revisions and layouts. The timings exclude fixture preparation and cover only
+these two operations.
