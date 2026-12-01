@@ -1,7 +1,7 @@
 """Logical inputs and direct producer contracts of the native scoped family database."""
 from __future__ import annotations
 
-from gene_family_output_store import orthogroup_id_from_name
+from gene_family_output_store import canonical_output_path, orthogroup_id_from_name
 
 
 class DatabaseInputScope:
@@ -38,26 +38,37 @@ class DatabaseInputScope:
             return False
         return self.producer(subdir) is not None
 
+    @staticmethod
+    def logical_output(entry):
+        subdir, _, name = entry["path"].partition("/")
+        return "/".join(canonical_output_path(subdir, name))
+
     def producer_contract(self, payload):
         step = payload["step"]
         result = dict(payload)
+        def consumed(entry):
+            if entry.get("scope") != "logical":
+                return False
+            subdir, name = self.logical_output(entry).split("/", 1)
+            return self.producer(subdir) == step and self.includes(subdir, name)
+
         for group in ("outputs", "optional_outputs"):
-            result[group] = [entry for entry in payload.get(group, []) if entry.get("scope") == "logical"
-                             and self.producer(entry["path"].partition("/")[0]) == step]
+            result[group] = [entry for entry in payload.get(group, []) if consumed(entry)]
         return result
 
-    def required_outputs(self, store, memo):
+    def required_outputs(self, store, memo, scoped_reader):
         def subdirs():
             return tuple(s for s in store.logical_subdirs() if self.producer(s))
         def names(subdir):
             return tuple(n for n in store.file_names(subdir) if self.includes(subdir, n))
 
         directories = subdirs()
-        memo.guard((str(store.root), "database_directories"), directories, subdirs)
+        memo.guard((str(store.root), "database_directories"), directories, scoped_reader(subdirs))
         required = {}
         for subdir in directories:
             selected = names(subdir)
-            memo.guard((str(store.root), "database_inputs", subdir), selected, lambda subdir=subdir: names(subdir))
+            memo.guard((str(store.root), "database_inputs", subdir), selected,
+                       scoped_reader(lambda subdir=subdir: names(subdir)))
             for name in selected:
                 key = (orthogroup_id_from_name(name), self.producer(subdir))
                 required.setdefault(key, set()).add(f"{subdir}/{name}")

@@ -146,6 +146,7 @@ def capabilities(_args):
         "status": "attempt-delta-v1", "preflight": "declared-artifact-contracts-v1",
         "producers": "declared-recorded-producers-v1",
         "status_pages": "attempt-pages-v1",
+        "scoped_summary_status": "genegalleon-scoped-summary-progress-v1",
         "verify": "family-provenance-v1", "runtime": "registered-config-v1",
         "errors": "owned-boundary-codes-v1",
         "progress": "step-progress-v1",
@@ -683,6 +684,21 @@ def main(argv=None):
         return envelope("input-inventory", complete=True, execution_authorized=False,
                         inventory=inspect(strict_json_loads(args.request_json)))
     input_parser.set_defaults(handler=input_inventory)
+    summary_parser = commands.add_parser("scoped-summary-status")
+    summary_parser.add_argument("--directory", type=Path, required=True)
+    summary_parser.add_argument("--job-id")
+    summary_parser.add_argument("--selection-sha256")
+    summary_parser.add_argument("--attempt")
+    summary_parser.add_argument("--changed-inputs", choices=["database", "hgt_tables", "hgt_plots"])
+    def summary_status(args):
+        from scoped_summary_progress import read_progress, resume_candidate
+
+        record = read_progress(args.directory)
+        candidate = resume_candidate(record, job_id=args.job_id, selection=args.selection_sha256,
+                                     attempt=args.attempt, changed_inputs=args.changed_inputs)
+        return envelope("scoped-summary-status", progress=record, resume_candidate=candidate,
+                        execution_authorized=False)
+    summary_parser.set_defaults(handler=summary_status)
     status_parser = commands.add_parser("status")
     status_parser.add_argument("--directory", type=Path, required=True)
     cursor_source = status_parser.add_mutually_exclusive_group()

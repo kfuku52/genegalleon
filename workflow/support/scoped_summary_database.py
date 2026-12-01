@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from gene_family_output_store import read_orthogroup_selection
+from workflow_observation import read_regular_bytes
 
 
 def fingerprint(path):
@@ -27,25 +28,28 @@ def digest(path):
 
 
 def verified_json(path, sha):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
-        raise ValueError(f"Invalid scoped-summary receipt: {path}")
-    body = path.read_bytes()
+    body = read_regular_bytes(path, 1024 * 1024)
     if hashlib.sha256(body).hexdigest() != sha:
         raise ValueError(f"Scoped-summary receipt changed: {path}")
     return json.loads(body)
 
 
-def resume_database(workspace, selection, current_attempt, source):
-    if not re.fullmatch(r"[a-f0-9]{32}:[a-f0-9]{64}:[a-f0-9]{64}", source):
+def resume_database(workspace, selection, current_attempt, source, *, resume_hgt=False):
+    if not re.fullmatch(r"(?:root|[a-f0-9]{32}):[a-f0-9]{64}:[a-f0-9]{64}", source):
         raise ValueError("Database source must bind an earlier attempt, audit result and DB manifest")
     previous, audit_sha, manifest_sha = source.split(":")
-    if not re.fullmatch(r"[a-f0-9]{32}", current_attempt) or previous == current_attempt:
+    if resume_hgt and not current_attempt:
+        current_attempt = "root"
+    if not (re.fullmatch(r"[a-f0-9]{32}", current_attempt) or resume_hgt and current_attempt == "root") or (
+            previous == current_attempt and not resume_hgt):
         raise ValueError("Database reuse requires a distinct scoped-summary attempt")
     selection_sha, _ = digest(selection)
     families = read_orthogroup_selection(selection)
     if digest(selection)[0] != selection_sha:
         raise ValueError("Scoped summary selection changed")
-    parts = ("output", "gene_summary", "scoped_orthogroups", selection_sha, f"attempt-{previous}")
+    parts = ("output", "gene_summary", "scoped_orthogroups", selection_sha)
+    if previous != "root":
+        parts += (f"attempt-{previous}",)
     directory = workspace
     for part in parts:
         directory = directory / part
@@ -102,12 +106,13 @@ def main():
         print(existing_audit_scope(Path(sys.argv[2])))
         return
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--resume-hgt", action="store_true")
     parser.add_argument("workspace", type=Path)
     parser.add_argument("selection", type=Path)
     parser.add_argument("attempt")
     parser.add_argument("source")
     args = parser.parse_args()
-    print(resume_database(args.workspace, args.selection, args.attempt, args.source))
+    print(resume_database(args.workspace, args.selection, args.attempt, args.source, resume_hgt=args.resume_hgt))
 
 
 if __name__ == "__main__":

@@ -82,7 +82,7 @@ def require_selected_terminal_members(store, memo, members):
     for subdir, suffix in members:
         names = tuple(store.file_names(subdir))
         memo.guard((str(store.root), 'terminal_inventory', subdir), names,
-                   lambda subdir=subdir: tuple(store.file_names(subdir)))
+                   provenance.scoped_digest_reader(lambda subdir=subdir: tuple(store.file_names(subdir))))
         present = {name[:-len(suffix)] for name in names if name.endswith(suffix)}
         absent = store.families - present
         if absent:
@@ -256,6 +256,7 @@ def run(audit_argv, database_argv, record_argv):
                     progress.phase('database_build')
                     build = database._populate_database(args, parser, store)
                     private, final, mode, publish = build
+                    progress.phase("manifest_hash")
                     payload = provenance.build_contract(record, include_diagnostics=True,
                         output_sources={outputs[0][0]: str(private)})
                     if os.environ.get('GG_OBSERVATION_ATTEMPT_DIR'):

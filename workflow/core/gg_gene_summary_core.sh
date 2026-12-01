@@ -339,7 +339,7 @@ if [[ -n "${orthogroup_summary_selection}" ]]; then
     fi
   done
   if [[ -n "${orthogroup_summary_database_source}" ]]; then
-    if [[ "${run_hgt_candidate_summary}" != 1 || -z "${orthogroup_summary_attempt}" ]]; then
+    if [[ "${run_hgt_candidate_summary}" != 1 || ( -z "${orthogroup_summary_attempt}" && "${orthogroup_summary_resume_hgt}" != 1 ) ]]; then
       echo "Database reuse requires HGT scoring and a scoped-summary attempt." >&2
       exit 3
     fi
@@ -352,7 +352,9 @@ if [[ -n "${orthogroup_summary_selection}" ]]; then
       echo "Database reuse requires a new scoped-summary attempt or explicit HGT resume." >&2
       exit 3
     fi
-    file_gene_family_db=$(python "${gg_support_dir}/scoped_summary_database.py" \
+    scoped_resume_args=()
+    if [[ "${orthogroup_summary_resume_hgt}" == 1 ]]; then scoped_resume_args+=(--resume-hgt); fi
+    file_gene_family_db=$(python "${gg_support_dir}/scoped_summary_database.py" "${scoped_resume_args[@]}" \
       "${gg_workspace_dir}" "${orthogroup_summary_selection}" "${orthogroup_summary_attempt}" \
       "${orthogroup_summary_database_source}") || exit $?
     echo "Reusing audited orthogroup database: ${file_gene_family_db}"
@@ -1214,6 +1216,9 @@ run_hgt_summary_for_source() {
     return 0
   fi
   echo "Running HGT summary for gene_family_source=${gene_family_source}."
+  hgt_retained_context="${scoped_retained_context:-}" \
+  hgt_summary_checkpoint_dir="${scoped_checkpoint_dir:-}" \
+  hgt_summary_checkpoint_source="${scoped_checkpoint_source:-}" \
   hgt_gene_family_dir="${dir_gene_family}" \
   hgt_gene_family_mode="${gene_family_source}" \
   hgt_db_path="${file_gene_family_db}" \
@@ -1335,8 +1340,34 @@ fi
 
 run_family_completion_summary_for_source
 run_presence_absence_summary_for_source
+scoped_checkpoint_dir=""
+scoped_checkpoint_source="${orthogroup_summary_database_source}"
+if [[ -n "${orthogroup_summary_selection}" ]]; then
+  scoped_checkpoint_dir="${summary_output_dir}"
+  GG_SCOPED_SUMMARY_RUN_ID=$(python -c 'import uuid; print(uuid.uuid4().hex)') || exit $?
+  export GG_SCOPED_SUMMARY_RUN_ID
+fi
 if [[ -z "${orthogroup_summary_database_source}" ]]; then
+  if [[ -n "${scoped_checkpoint_dir}" ]]; then
+    python "${gg_support_dir}/scoped_summary_progress.py" "${scoped_checkpoint_dir}" building_database --start
+  fi
   run_gene_family_database_for_source
+  if [[ -n "${scoped_checkpoint_dir}" ]]; then
+    scoped_checkpoint_source=$(python "${gg_support_dir}/scoped_summary_progress.py" "${scoped_checkpoint_dir}" database_source) || exit $?
+  fi
+fi
+if [[ -n "${scoped_checkpoint_dir}" ]]; then
+  scoped_checkpoint_options=()
+  if [[ -n "${orthogroup_summary_database_source}" ]]; then
+    scoped_checkpoint_options+=(--start)
+    if [[ "${orthogroup_summary_resume_hgt}" == 1 ]]; then
+      scoped_retained_context=$(python "${gg_support_dir}/scoped_summary_progress.py" "${scoped_checkpoint_dir}" retained_context --source "${scoped_checkpoint_source}") || exit $?
+      if [[ -n "${scoped_retained_context}" ]]; then scoped_checkpoint_options+=(--retained "${scoped_retained_context}"); fi
+    fi
+  fi
+  scoped_phase=database_ready
+  if [[ "${run_hgt_candidate_summary}" == 0 && "${run_hgt_summary_plots}" == 0 ]]; then scoped_phase=complete; fi
+  python "${gg_support_dir}/scoped_summary_progress.py" "${scoped_checkpoint_dir}" "${scoped_phase}" --source "${scoped_checkpoint_source}" "${scoped_checkpoint_options[@]}"
 fi
 run_gene_annotation_database_for_source
 run_reconciliation_summary_for_source

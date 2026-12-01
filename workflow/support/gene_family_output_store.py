@@ -129,7 +129,7 @@ LEGACY_SUBDIR_ALIASES = {
 SHARED_OUTPUT_SUBDIRS = frozenset({"parameters"})
 
 
-def _canonical_output_path(subdir: str, name: str) -> Tuple[str, str]:
+def canonical_output_path(subdir: str, name: str) -> Tuple[str, str]:
     for legacy_subdir, legacy_suffix, current_subdir, current_suffix in LEGACY_OUTPUT_PATH_RULES:
         if subdir != legacy_subdir or not name.endswith(legacy_suffix):
             continue
@@ -152,7 +152,7 @@ def _legacy_output_candidates(subdir: str, name: str) -> List[Tuple[str, str]]:
 
 def _equivalent_output_logical_paths(subdir: str, name: str) -> Set[str]:
     logical_paths = {_safe_logical_path(subdir, name)}
-    canonical_subdir, canonical_name = _canonical_output_path(subdir, name)
+    canonical_subdir, canonical_name = canonical_output_path(subdir, name)
     logical_paths.add(_safe_logical_path(canonical_subdir, canonical_name))
     logical_paths.update(_safe_logical_path(*candidate) for candidate in _legacy_output_candidates(canonical_subdir, canonical_name))
     return logical_paths
@@ -2316,7 +2316,7 @@ class GeneFamilyOutputStore:
             if family_ids is None:
                 return True
             assert family_from_name is not None
-            _, canonical_name = _canonical_output_path(subdir, name)
+            _, canonical_name = canonical_output_path(subdir, name)
             return family_from_name(canonical_name) in family_ids
 
         live_names: Set[str] = set()
@@ -2367,7 +2367,7 @@ class GeneFamilyOutputStore:
             for physical_name in self._physical_file_names_unlocked(
                 physical_subdir, family_ids=family_ids, family_from_name=family_from_name
             ):
-                canonical_subdir, canonical_name = _canonical_output_path(
+                canonical_subdir, canonical_name = canonical_output_path(
                     physical_subdir,
                     physical_name,
                 )

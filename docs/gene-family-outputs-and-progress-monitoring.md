@@ -232,6 +232,30 @@ To continue HGT scoring after the scoped database was published, set
 selection and a new `orthogroup_summary_attempt`, disable the database build,
 and enable HGT candidate scoring. GeneGalleon verifies the previous audit,
 catalog and database bytes before writing HGT outputs under the new attempt.
+The initial selection directory has the source name `root`. To continue
+interrupted plotting in the same output directory, enable
+`orthogroup_summary_resume_hgt=1`, keep candidate scoring and plotting enabled,
+and pass the recorded `database_source`. The scorer verifies its existing
+outputs. Once the two transfer-context tables have been published, the renderer
+verifies their sealed manifest, selection, other declared inputs and table
+bytes before continuing. A fresh context calculation reads the selected
+families' GeneRax XML and branch statistics. A resume explicitly uses the
+historical context snapshot.
+
+Read progress with `workflow/support/workflow_api.py scoped-summary-status
+--directory <scoped-output-directory>`. This reads the small
+`scoped_summary_progress.json` file. Its `resume_from` field is `database`,
+`hgt_tables`, `hgt_plots`, or `finished`. The record includes the scheduler
+job, selection, attempt, database receipts, timestamps and, during family
+rendering, completed and total family counts. Completion includes the configured
+output-packing step. Controllers can bind observations to an expected job,
+selection and attempt using `--job-id`, `--selection-sha256` and `--attempt`.
+The API returns a read-only `resume_candidate`. Supplying `--changed-inputs
+database|hgt_tables|hgt_plots` selects the earliest affected stage, including on
+a completed run. A plotting change can reuse the same attempt and the verified
+HGT tables. Use the normal `artifact_stale_policy=rebuild` for an intended
+change to the drawing itself. Earlier runs can use their existing verified database and
+HGT manifests when they have no checkpoint.
 
 When the selected orthogroup count table is present, `gg_gene_summary` binds it
 as a database input and uses those exact, unique family IDs for both the audit

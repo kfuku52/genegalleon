@@ -370,10 +370,14 @@ hgt_cleanup_on_exit() {
       "${hgt_storage_lock_file}" --token "${hgt_storage_lock_token}" || cleanup_status=1
   fi
   [[ ${exit_status} -ne 0 ]] || exit_status=${cleanup_status}
+  if ((exit_status == 0)) && [[ -n "${hgt_summary_checkpoint_dir:-}" ]]; then
+    hgt_checkpoint complete "${hgt_completion_counts[@]}" || exit_status=$?
+  fi
   exit "${exit_status}"
 }
 
 hgt_plot_pids=()
+hgt_completion_counts=()
 trap hgt_cleanup_on_exit EXIT
 if [[ "${run_hgt_plot}" == 1 ]]; then
   # The mounted workflow can be newer than the package in the image.
@@ -405,6 +409,11 @@ hgt_taxonomy_db_candidate=""
 if [[ ${hgt_use_taxonomy_db} -eq 1 ]]; then
   hgt_taxonomy_db_candidate=$(workspace_taxonomy_dbfile "${gg_workspace_dir}")
 fi
+
+hgt_checkpoint() {
+  [[ -n "${hgt_summary_checkpoint_dir:-}" ]] || return 0
+  python "${gg_support_dir}/scoped_summary_progress.py" "${hgt_summary_checkpoint_dir}" "$@" --source "${hgt_summary_checkpoint_source}"
+}
 
 hgt_eval_provenance_args=()
 gg_artifact_contract_init \
@@ -476,9 +485,18 @@ hgt_context_provenance_args+=(
 gg_artifact_add_input_if_present hgt_context_provenance_args "species_tree" "${hgt_species_tree_path}"
 if [[ -n "${hgt_orthogroup_store_selection:-}" ]]; then
   hgt_context_provenance_args+=(--orthogroup-store-selection "${hgt_orthogroup_store_selection}")
+  if [[ -n "${hgt_summary_checkpoint_dir:-}" ]]; then
+    hgt_context_scope=$(python "${gg_support_dir}/scoped_summary_progress.py" "${hgt_summary_checkpoint_dir}" context_scope) || exit $?
+    if [[ "${hgt_context_scope}" == scoped ]]; then hgt_context_provenance_args+=(--parameter hgt_context_inputs=v1); fi
+  fi
 fi
 if [[ ${run_hgt_eval} -eq 1 && -s "${file_hgt_branch}" && -s "${file_hgt_gene}" ]]; then
-  gg_artifact_prepare_stage hgt_context_needs_update run_hgt_eval "${hgt_context_provenance_args[@]}" || exit $?
+  if [[ -n "${hgt_retained_context:-}" ]]; then
+    python "${gg_support_dir}/scoped_summary_progress.py" verify-context "${hgt_retained_context}" "${hgt_context_provenance_args[@]}" || exit $?
+    hgt_context_needs_update=0
+  else
+    gg_artifact_prepare_stage hgt_context_needs_update run_hgt_eval "${hgt_context_provenance_args[@]}" || exit $?
+  fi
   if [[ ${hgt_context_needs_update} -eq 1 ]]; then
     python "${gg_support_dir}/summarize_hgt_transfer_context.py" \
       --branch_tsv "${file_hgt_branch}" \
@@ -491,6 +509,12 @@ if [[ ${run_hgt_eval} -eq 1 && -s "${file_hgt_branch}" && -s "${file_hgt_gene}" 
   fi
 fi
 
+if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_eval}" == 1 ]]; then
+  for table in "${file_hgt_branch}" "${file_hgt_gene}" "${file_hgt_orthogroup}" "${file_hgt_events}" "${file_hgt_event_genes}"; do
+    if [[ ! -s "${table}" ]]; then echo "Scoped HGT table was not published: ${table}" >&2; exit 1; fi
+  done
+  hgt_checkpoint tables_ready
+fi
 hgt_output_readme_run=1
 hgt_output_readme_provenance_args=()
 gg_artifact_contract_init \
@@ -751,6 +775,22 @@ if [[ ${run_hgt_focus} -eq 1 && -n "${hgt_species_trait_path}" ]]; then
   fi
 fi
 
+hgt_materialize_plot_inputs() {
+  local -a materialize_args
+  materialize_args=(
+    materialize-family
+    --root "${dir_orthogroup}"
+    --mode "${hgt_gene_family_mode}"
+    --family-id "${og_id}"
+    --destination-root "${dir_hgt_materialized}"
+    --subdirs "stat_branch,synteny,rpsblast,clipkit,orthogroup_extraction_fasta,maxalign,mafft,protein_fasta,cds_fasta,dated_tree,fimo,meme"
+  )
+  if [[ "${hgt_gene_family_mode}" == "query2family" ]]; then
+    materialize_args+=(--query-dir "${gg_workspace_input_dir}/query_gene")
+  fi
+  python "${gg_support_dir}/gene_family_output_store.py" "${materialize_args[@]}"
+}
+
 # Each worker owns its render directory and provenance-server connection.
 # Function stays in this core script so stage order and public entrypoints stay intact.
 hgt_plot_family() (
@@ -778,25 +818,19 @@ hgt_plot_family() (
   trap 'hgt_cleanup_family_materialization "${hgt_current_materialized:-}"' EXIT
   hgt_current_materialized="${dir_hgt_materialized}"
   hgt_uses_gene_family_store=0
+  hgt_deferred_inputs=0
   if [[ -d "${dir_orthogroup}/.gg_store" || -d "${dir_orthogroup}/.gg_archives" ]]; then
     hgt_uses_gene_family_store=1
     hgt_current_materialized="${dir_hgt_materialized}"
-    materialize_args=(
-      materialize-family
-      --root "${dir_orthogroup}"
-      --mode "${hgt_gene_family_mode}"
-      --family-id "${og_id}"
-      --destination-root "${dir_hgt_materialized}"
-      --subdirs "stat_branch,synteny,rpsblast,clipkit,orthogroup_extraction_fasta,maxalign,mafft,protein_fasta,cds_fasta,dated_tree,fimo,meme"
-    )
-    if [[ "${hgt_gene_family_mode}" == "query2family" ]]; then
-      materialize_args+=(--query-dir "${gg_workspace_input_dir}/query_gene")
-    fi
-    if ! python "${gg_support_dir}/gene_family_output_store.py" "${materialize_args[@]}"; then
-      echo "Skipping HGT tree plot for ${og_id}: failed to materialize ZIP-backed inputs." >&2
-      hgt_cleanup_family_materialization "${hgt_current_materialized}"
-      hgt_current_materialized=""
-      return 0
+    # A render resume can check a completed plot against the logical store first.
+    if [[ -z "${hgt_retained_context:-}" || ! -s "${file_hgt_tree_manifest}" ]]; then
+      if ! hgt_materialize_plot_inputs; then
+        echo "Skipping HGT tree plot for ${og_id}: failed to materialize ZIP-backed inputs." >&2
+        if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_plot}" == 1 ]]; then return 1; fi
+        return 0
+      fi
+    else
+      hgt_deferred_inputs=1
     fi
     dir_og_input_root="${dir_hgt_materialized}"
   fi
@@ -812,10 +846,11 @@ hgt_plot_family() (
   file_og_dated_tree="${dir_og_input_root}/dated_tree/${og_id}_dated.nwk"
   file_og_fimo="${dir_og_input_root}/fimo/${og_id}_fimo.tsv"
   file_og_meme="${dir_og_input_root}/meme/${og_id}_meme.xml"
-  if [[ ! -s "${file_og_stat_branch}" ]]; then
+  if [[ "${hgt_deferred_inputs}" == 0 && ! -s "${file_og_stat_branch}" ]]; then
     echo "Skipping HGT tree plot for ${og_id}: stat_branch not found (${file_og_stat_branch})"
     hgt_cleanup_family_materialization "${hgt_current_materialized}"
     hgt_current_materialized=""
+    if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_plot}" == 1 ]]; then return 1; fi
     return 0
   fi
 
@@ -851,9 +886,17 @@ hgt_plot_family() (
     "fimo|fimo|${og_id}_fimo.tsv|${file_og_fimo}"
     "meme|meme|${og_id}_meme.xml|${file_og_meme}"
   )
+  if [[ ${hgt_deferred_inputs} == 1 ]]; then
+    hgt_present_inputs=$(python "${gg_support_dir}/scoped_summary_progress.py" plot-members \
+      "${dir_orthogroup}" "${og_id}" "${hgt_family_input_specs[@]}") || return $?
+  fi
   for hgt_family_input_spec in "${hgt_family_input_specs[@]}"; do
     IFS='|' read -r hgt_input_label hgt_input_subdir hgt_input_name hgt_input_path <<< "${hgt_family_input_spec}"
-    [[ -e "${hgt_input_path}" ]] || continue
+    if [[ ${hgt_deferred_inputs} == 1 ]]; then
+      [[ " ${hgt_present_inputs} " == *" ${hgt_input_label} "* ]] || continue
+    else
+      [[ -e "${hgt_input_path}" ]] || continue
+    fi
     if [[ ${hgt_uses_gene_family_store} -eq 1 ]]; then
       hgt_tree_plot_provenance_args+=(
         --input-gene-family-artifact
@@ -868,11 +911,16 @@ hgt_plot_family() (
     hgt_tree_plot_run \
     "${hgt_tree_plot_provenance_args[@]}" || exit $?
   if [[ ${hgt_tree_plot_run} -ne 1 || ${hgt_tree_plot_needs_update} -ne 1 ]]; then
+    if [[ ${hgt_deferred_inputs} == 1 ]]; then echo "Reused HGT plot for ${og_id} without extracting family inputs."; fi
     hgt_cleanup_family_materialization "${hgt_current_materialized}"
     hgt_current_materialized=""
     return 0
   fi
 
+  if [[ ${hgt_deferred_inputs} == 1 ]]; then
+    hgt_materialize_plot_inputs || return $?
+    [[ -s "${file_og_stat_branch}" ]] || { echo "Missing branch statistics for ${og_id}" >&2; return 1; }
+  fi
   if [[ ${hgt_ggimage_available} -lt 0 ]]; then
     if Rscript -e "if (!requireNamespace('ggimage', quietly=TRUE)) quit(status=1)" > /dev/null 2>&1; then
       hgt_ggimage_available=1
@@ -884,6 +932,7 @@ hgt_plot_family() (
   if [[ ${hgt_ggimage_available} -eq 0 ]]; then
     hgt_cleanup_family_materialization "${hgt_current_materialized}"
     hgt_current_materialized=""
+    if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_plot}" == 1 ]]; then return 1; fi
     return 0
   fi
 
@@ -992,14 +1041,21 @@ hgt_reap_plot_workers() {
   for pid in "${hgt_plot_pids[@]}"; do
     if kill -0 "${pid}" 2>/dev/null; then
       active+=("${pid}")
-    elif ! wait "${pid}"; then
+    elif wait "${pid}"; then
+      hgt_plot_done=$((hgt_plot_done + 1))
+    else
       hgt_plot_failed=1
     fi
   done
   hgt_plot_pids=("${active[@]}")
+  if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_plot}" == 1 ]] && ((SECONDS - hgt_checkpoint_at >= 30)); then
+    hgt_checkpoint rendering --total "${#hgt_orthogroups[@]}" --done "${hgt_plot_done}"
+    hgt_checkpoint_at=${SECONDS}
+  fi
 }
 
-if [[ "${hgt_plot_scope}" == "all" && -s "${file_hgt_branch}" && -s "${file_hgt_gene}" ]]; then
+if [[ "${hgt_plot_scope}" == "all" && -s "${file_hgt_branch}" && -s "${file_hgt_gene}" &&
+      ( "${run_hgt_plot}" == 1 || -z "${hgt_summary_checkpoint_dir:-}" ) ]]; then
   hgt_orthogroups=()
   while IFS= read -r og_id; do
     [[ -z "${og_id}" ]] && continue
@@ -1039,6 +1095,9 @@ if [[ "${hgt_plot_scope}" == "all" && -s "${file_hgt_branch}" && -s "${file_hgt_
   fi
   hgt_plot_pids=()
   hgt_plot_failed=0
+  hgt_plot_done=0
+  hgt_checkpoint_at=${SECONDS}
+  if [[ "${run_hgt_plot}" == 1 ]]; then hgt_checkpoint rendering --total "${#hgt_orthogroups[@]}"; fi
   for og_id in "${hgt_orthogroups[@]}"; do
     while ((${#hgt_plot_pids[@]} >= hgt_plot_limit)); do
       hgt_reap_plot_workers
@@ -1050,10 +1109,21 @@ if [[ "${hgt_plot_scope}" == "all" && -s "${file_hgt_branch}" && -s "${file_hgt_
     hgt_plot_pids+=("$!")
   done
   for hgt_plot_pid in "${hgt_plot_pids[@]}"; do
-    wait "${hgt_plot_pid}" || hgt_plot_failed=1
+    if wait "${hgt_plot_pid}"; then hgt_plot_done=$((hgt_plot_done + 1)); else hgt_plot_failed=1; fi
   done
+  if [[ "${run_hgt_plot}" == 1 ]]; then
+    hgt_checkpoint rendering --total "${#hgt_orthogroups[@]}" --done "${hgt_plot_done}"
+  fi
   ((hgt_plot_failed == 0)) || exit 1
 fi
 
 hgt_cleanup_materialization_run
+if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_plot}" == 1 &&
+      "${hgt_plot_scope}" == all && -z "${hgt_plot_done+x}" ]]; then
+  echo "Scoped HGT plotting requires published candidate tables." >&2
+  exit 1
+fi
+if [[ "${run_hgt_plot}" == 1 && -n "${hgt_plot_done+x}" ]]; then
+  hgt_completion_counts=(--total "${#hgt_orthogroups[@]}" --done "${hgt_plot_done}")
+fi
 echo "$(date): Exiting Singularity environment"

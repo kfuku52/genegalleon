@@ -76,6 +76,7 @@ ERROR = 2
 STALE_STOP = 3
 CHUNK_SIZE = 1024 * 1024
 MANIFEST_SUBDIR = "artifact_provenance"
+HGT_CONTEXT_SUBDIRS = frozenset({"generax_xml", "stat_branch"})
 _LOGICAL_OBSERVATION_STORE = contextvars.ContextVar("genegalleon_logical_observation_store", default=None)
 _RUNTIME_SUPPORT_ROOT = contextvars.ContextVar("genegalleon_runtime_support_root", default=None)
 _DIGEST_OBSERVATION = contextvars.ContextVar("genegalleon_digest_observation", default=None)
@@ -556,7 +557,7 @@ def describe_optional_paths(
 
 
 def gene_family_store_digest(root: Path, *, workers: int | None = None,
-                             orthogroups: frozenset[str] | None = None, database_scope=None) -> tuple[str, int, int]:
+                             orthogroups: frozenset[str] | None = None, database_scope=None, subdirs=None) -> tuple[str, int, int]:
     """Hash every logical member in canonical order with bounded I/O workers.
 
     Workflow calls use at most their allocated CPUs (capped at four). Small
@@ -569,7 +570,7 @@ def gene_family_store_digest(root: Path, *, workers: int | None = None,
     context = digest_observation(workers=workers, spill_guards=True) if database_scope else contextlib.nullcontext()
     with context:
         return _gene_family_collection_digest(root, workers=workers, orthogroups=orthogroups,
-                                              database_scope=database_scope)
+                                              database_scope=database_scope, allowed_subdirs=subdirs)
 
 
 def _store_artifact_digest(store, artifact):
@@ -602,7 +603,7 @@ def _store_member_digest(store, subdir, name):
     return artifact.logical_path, digest, size
 
 
-def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=None, database_scope=None):
+def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=None, database_scope=None, allowed_subdirs=None):
     store = GeneFamilyOutputStore(root)
     digest = hashlib.sha256()
     total_size = 0
@@ -615,6 +616,8 @@ def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=
     def collection_subdirs():
         if subdir is not None:
             return (subdir,)
+        if allowed_subdirs is not None:
+            return tuple(sorted(allowed_subdirs))
         if database_scope is not None:
             return tuple(s for s in store.logical_subdirs() if s == MANIFEST_SUBDIR or database_scope.producer(s))
         return tuple(s for s in store.logical_subdirs() if s != MANIFEST_SUBDIR)
@@ -766,7 +769,7 @@ def describe_orthogroup_selection(path: Path, logical_root: Path, workspace_root
 
 def describe_gene_family_stores(
     pairs: list[tuple[str, str]], logical_root: Path, workspace_root: Path,
-    *, orthogroup_selection: Path | None = None, database_scope=None,
+    *, orthogroup_selection: Path | None = None, database_scope=None, hgt_context=False,
 ) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for label, raw_path in pairs:
@@ -779,7 +782,11 @@ def describe_gene_family_stores(
         else:
             selection_entry = describe_orthogroup_selection(orthogroup_selection, logical_root, workspace_root)
             orthogroups = read_orthogroup_selection(orthogroup_selection)
-            digest, size, member_count = gene_family_store_digest(path, orthogroups=orthogroups, database_scope=database_scope)
+            digest, size, member_count = gene_family_store_digest(
+                path, orthogroups=orthogroups, database_scope=database_scope,
+                subdirs=HGT_CONTEXT_SUBDIRS if hgt_context else None)
+            if hgt_context:
+                scope["hgt_context_inputs"] = "v1"
             if database_scope is not None:
                 scope["database_input_profile"] = database_scope.profile
             if describe_orthogroup_selection(orthogroup_selection, logical_root, workspace_root) != selection_entry:
@@ -995,6 +1002,10 @@ def build_contract(
     profile = parameters.get("database_input_profile")
     if profile is not None and (orthogroup_selection is None or args.step != "gene_family_database"):
         raise ProvenanceError("Database input profile requires an explicitly scoped family database")
+    hgt_profile = parameters.get("hgt_context_inputs")
+    if hgt_profile is not None and (hgt_profile != "v1" or args.step != "hgt_transfer_context"
+                                    or orthogroup_selection is None):
+        raise ProvenanceError("HGT context inputs require a selected transfer-context contract")
     archive = dict(input_pairs).get("producer_input_archive")
     database_scope = (DatabaseInputScope(profile, workspace_root=workspace_root,
                                          producer_archive=Path(archive) if archive else None)
@@ -1002,7 +1013,8 @@ def build_contract(
     described_inputs = (
         [] if skip_input_digests else describe_paths(input_pairs, logical_root, workspace_root)
         + describe_gene_family_stores(store_pairs, logical_root, workspace_root,
-                                      orthogroup_selection=orthogroup_selection, database_scope=database_scope)
+                                      orthogroup_selection=orthogroup_selection, database_scope=database_scope,
+                                      hgt_context=hgt_profile is not None)
         + describe_gene_family_subdirs(store_subdir_pairs, logical_root, workspace_root)
         + describe_gene_family_artifacts(store_artifact_pairs, logical_root, workspace_root)
         + describe_logical_directories(logical_input_pairs, logical_root, workspace_root)
@@ -1844,8 +1856,13 @@ def audit_manifest(
                             archive = entries_by_label(payload, "inputs").get("producer_input_archive")
                             scope = DatabaseInputScope(profile, workspace_root=workspace_root, producer_archive=(
                                 resolve_reference(archive, logical_root, workspace_root) if archive else None))
+                        hgt_profile = entry.get("hgt_context_inputs")
+                        if (hgt_profile != payload.get("parameters", {}).get("hgt_context_inputs") or
+                                hgt_profile is not None and (hgt_profile != "v1" or payload["step"] != "hgt_transfer_context")):
+                            return "invalid_manifest", "hgt_context_inputs"
                         digest, size, member_count = gene_family_store_digest(
-                            store_path, orthogroups=read_orthogroup_selection(selection_path), database_scope=scope)
+                            store_path, orthogroups=read_orthogroup_selection(selection_path), database_scope=scope,
+                            subdirs=HGT_CONTEXT_SUBDIRS if hgt_profile else None)
                         if describe_orthogroup_selection(selection_path, logical_root, workspace_root) != selection:
                             return "stale_input", "orthogroup_selection"
                     else:
@@ -2069,7 +2086,7 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
     manifested_steps: set[tuple[str, str]] = set()
     audit_options = {"producer_archive": producer_archive} if producer_archive is not None else {}
 
-    required = database_scope.required_outputs(store, memo) if database_scope else {}
+    required = database_scope.required_outputs(store, memo, scoped_digest_reader) if database_scope else {}
 
     def inspect_manifest(name):
         family_id = infer_orthogroup_id(name) or "-"
@@ -2093,7 +2110,7 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
                 # Validate every declared input of the producer, and only the outputs
                 # consumed by this database. A declared, missing input table must fail.
                 payload = database_scope.producer_contract(payload)
-                declared = {e["path"] for group in ("outputs", "optional_outputs") for e in payload[group]
+                declared = {database_scope.logical_output(e) for group in ("outputs", "optional_outputs") for e in payload[group]
                             if e.get("state") != "absent"}
                 if not required.get((family_id, step), set()).issubset(declared):
                     raise ProvenanceError("Database input lacks matching producer output")

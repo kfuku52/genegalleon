@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -591,7 +592,7 @@ def test_hgt_core_end_to_end_generates_tables_and_pdfs(tmp_path: Path):
 @pytest.mark.skipif(any(shutil.which(tool) is None for tool in ('R', 'Rscript', 'seqkit')),
                     reason="R and seqkit are required for HGT rendering validation")
 @pytest.mark.parametrize("layout", ["raw", "zip"])
-def test_hgt_parallel_family_plots_resume_without_rewriting_completed_results(tmp_path: Path, layout):
+def test_hgt_parallel_family_plots_resume_without_rewriting_completed_results(tmp_path: Path, layout, monkeypatch):
     workspace = tmp_path / 'workspace'
     _write_workspace_fixture(workspace)
     family_root = workspace / 'output/orthogroup'
@@ -623,13 +624,27 @@ def test_hgt_parallel_family_plots_resume_without_rewriting_completed_results(tm
                GG_OBSERVABILITY='1',
                MPLCONFIGDIR=str(tmp_path / 'mpl'), R_LIBS_USER=str(stub),
                PATH=str(fake_conda) + os.pathsep + env['PATH'])
+    root = workspace / 'output/hgt'
+    if layout == 'zip':
+        from workflow.support import scoped_summary_progress as progress
+        selection = workspace / 'input/selected.txt'
+        selection.write_text('OG0001\nOG0002\n')
+        checkpoint = workspace / 'output/gene_summary/scoped_orthogroups' / hashlib.sha256(selection.read_bytes()).hexdigest()
+        checkpoint.mkdir(parents=True)
+        source = ':'.join(('root', 'a' * 64, 'b' * 64))
+        monkeypatch.setenv('GG_SCOPED_SUMMARY_RUN_ID', 'a' * 32)
+        progress.publish(checkpoint, 'database_ready', source, None, 0, start=True)
+        root = checkpoint / 'hgt'
+        env.update(hgt_output_dir=str(root), hgt_orthogroup_store_selection=str(selection),
+                   hgt_summary_checkpoint_dir=str(checkpoint), hgt_summary_checkpoint_source=source,
+                   GG_SCOPED_SUMMARY_RUN_ID='a' * 32)
+
     def run():
         return subprocess.run(['bash', str(HGT_CORE)], cwd=REPO_ROOT, env=env,
                               capture_output=True, text=True, timeout=180)
     first = run()
     assert first.returncode == 0, first.stderr
     assert 'families=2, workers=2' in first.stdout
-    root = workspace / 'output/hgt'
     paths = [root / 'tree_plot' / f'{family}_hgt_tree_plot.pdf' for family in ['OG0001', 'OG0002']]
     paths += [root / 'tree_plot_input' / f'{family}_hgt_stat.branch.tsv' for family in ['OG0001', 'OG0002']]
     before = _hgt_snapshot(root, paths)
@@ -638,6 +653,17 @@ def test_hgt_parallel_family_plots_resume_without_rewriting_completed_results(tm
         assert set(frame['orthogroup']) == {family}
         manifest = json.loads(_hgt_read(root, f'artifact_provenance/{family}.hgt_tree_plot.json'))
         assert manifest['family_id'] == family
+    if layout == 'zip':
+        completed = progress.read_progress(checkpoint)
+        assert (completed['phase'], completed['plots_done'], completed['plots_total']) == ('complete', 2, 2)
+        assert set(completed['milestones_ns']) >= {'database_ready', 'tables_ready', 'rendering', 'complete'}
+        token = progress.retained_context(checkpoint, source)
+        monkeypatch.setenv('GG_SCOPED_SUMMARY_RUN_ID', 'b' * 32)
+        progress.publish(checkpoint, 'database_ready', source, None, 0, start=True, retained=token)
+        env.update(GG_SCOPED_SUMMARY_RUN_ID='b' * 32, hgt_retained_context=token)
+        tables = sorted(root.glob('hgt_*.tsv'))
+        assert len(tables) == 5
+        saved_tables = [(table.read_bytes(), table.stat().st_mtime_ns) for table in tables]
     second = run()
     assert second.returncode == 0, second.stderr
     assert 'Artifact provenance is current:' in second.stderr
@@ -645,6 +671,22 @@ def test_hgt_parallel_family_plots_resume_without_rewriting_completed_results(tm
     assert not (root / 'tmp/materialized').exists()
     # A fresh serial export must be identical to the parallel export, apart
     # from the PDF producer's wall-clock metadata.
+    if layout == 'zip':
+        assert [(table.read_bytes(), table.stat().st_mtime_ns) for table in tables] == saved_tables
+        assert progress.read_progress(checkpoint)['phase'] == 'complete'
+        assert second.stdout.count('without extracting family inputs') == 2
+        from workflow.support.directory_output_store import convert
+        convert(root, kind='hgt', to='raw', directories=['tree_plot'])
+        paths[0].write_bytes(b'damaged figure')
+        env['artifact_stale_policy'] = 'rebuild'
+        repaired = run()
+        assert repaired.returncode == 0, repaired.stderr
+        assert 'Reused HGT plot for OG0002 without extracting family inputs' in repaired.stdout
+        assert _hgt_read(root, 'tree_plot/' + paths[0].name).startswith(b'%PDF')
+        assert _hgt_snapshot(root, [paths[1]]) == {str(paths[1]): before[str(paths[1])]}
+        assert [(table.read_bytes(), table.stat().st_mtime_ns) for table in tables] == saved_tables
+        for key in ('hgt_summary_checkpoint_dir', 'hgt_retained_context', 'hgt_orthogroup_store_selection'):
+            env.pop(key)
     serial_root = workspace / 'output/hgt_serial'
     env.update(hgt_output_dir=str(serial_root), hgt_plot_workers='1')
     serial = run()
