@@ -181,23 +181,27 @@ def _copy_numbers_from_handle(handle, label):
         return counts
 
 
-def read_stat_branch_copy_numbers(path, store=None, family_id=None):
-    stat_path = Path(path)
-    if store is None:
-        if not stat_path.is_file() or stat_path.stat().st_size == 0:
-            return {}
-        with stat_path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
-            return _copy_numbers_from_handle(handle, stat_path)
-
-    if family_id is None:
-        family_id = stat_branch_family_id(stat_path)
+def _stored_copy_numbers(store, family_id):
+    """Return None for an absent or empty table, and counts for a completed table."""
     name = f"{family_id}{STAT_BRANCH_SUFFIX}"
-    artifact = store.artifact("stat_branch", name)
-    if artifact is None or artifact.size == 0:
-        return {}
+    artifact = store.source_artifact("stat_branch", name)
+    if artifact is None or not artifact.size:
+        return None
     with store.open_binary("stat_branch", name) as binary_handle:
         with io.TextIOWrapper(binary_handle, encoding="utf-8", errors="replace", newline="") as handle:
             return _copy_numbers_from_handle(handle, f"stat_branch/{name}")
+
+
+def read_stat_branch_copy_numbers(path, store=None, family_id=None):
+    stat_path = Path(path)
+    if store is not None:
+        if family_id is None:
+            family_id = stat_branch_family_id(stat_path)
+        return _stored_copy_numbers(store, family_id) or {}
+    if not stat_path.is_file() or stat_path.stat().st_size == 0:
+        return {}
+    with stat_path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+        return _copy_numbers_from_handle(handle, stat_path)
 
 
 def build_species_aliases(species_order):
@@ -375,21 +379,12 @@ def build_matrices(mode, dir_gene_family, species_tree, dir_query_gene="", ortho
     unresolved_rows = []
     emitted_family_order = []
     for family_id in family_ids:
-        stat_branch_name = f"{family_id}{STAT_BRANCH_SUFFIX}"
-        stat_branch = store.artifact("stat_branch", stat_branch_name)
-        raw_counts = read_stat_branch_copy_numbers(
-            Path(dir_gene_family) / "stat_branch" / stat_branch_name,
-            store=store,
-            family_id=family_id,
-        )
-        if stat_branch is not None and (stat_branch.size or 0) > 0:
-            query_status[family_id] = "complete"
-        else:
-            query_status[family_id] = "missing_stat_branch"
-        if query_status[family_id] != "complete" and not include_incomplete:
+        raw_counts = _stored_copy_numbers(store, family_id)
+        query_status[family_id] = "missing_stat_branch" if raw_counts is None else "complete"
+        if raw_counts is None and not include_incomplete:
             continue
         emitted_family_order.append(family_id)
-        if query_status[family_id] == "complete":
+        if raw_counts is not None:
             resolved_counts, unresolved = resolve_counts_to_species_order(raw_counts, species_order)
             count_columns[family_id] = [resolved_counts[species] for species in species_order]
             for species, count in unresolved.items():

@@ -213,6 +213,8 @@ def test_query2family_presence_absence_can_include_incomplete_queries(tmp_path: 
     query_gene.mkdir(parents=True)
     (query_gene / "A").write_text("geneA\n", encoding="utf-8")
     (query_gene / "C").write_text("geneC\n", encoding="utf-8")
+    (query_gene / "Empty").touch()
+    (query_gene / "Header").touch()
     tree = tmp_path / "species.nwk"
     tree.write_text("(Species_one:1,Species_two:1);", encoding="utf-8")
     write_stat_branch(
@@ -221,6 +223,8 @@ def test_query2family_presence_absence_can_include_incomplete_queries(tmp_path: 
             {"branch_id": 0, "node_name": "Species_one_g1", "spnode_coverage": "Species_one", "num_leaf": "1"},
         ],
     )
+    (query2family / "stat_branch" / "Empty_stat.branch.tsv").touch()
+    (query2family / "stat_branch" / "Header_stat.branch.tsv").write_text("spnode_coverage\tso_event\n")
 
     out_presence = tmp_path / "presence.tsv"
     out_copy_number = tmp_path / "copy.tsv"
@@ -248,10 +252,14 @@ def test_query2family_presence_absence_can_include_incomplete_queries(tmp_path: 
     )
 
     presence = pandas.read_csv(out_presence, sep="\t", index_col=0)
-    assert presence.columns.tolist() == ["A", "C"]
+    assert presence.columns.tolist() == ["A", "C", "Empty", "Header"]
     assert pandas.isna(presence.loc["Species_one", "C"])
+    assert pandas.isna(presence.loc["Species_one", "Empty"])
+    assert presence.loc["Species_one", "Header"] == 0
     long_df = pandas.read_csv(out_long, sep="\t")
-    assert "missing_stat_branch" in set(long_df["status"])
+    assert long_df.groupby("query")["status"].first().to_dict() == {
+        "A": "complete", "C": "missing_stat_branch", "Empty": "missing_stat_branch", "Header": "complete",
+    }
 
 
 def test_gene_family_presence_absence_query_subset_keeps_requested_order(tmp_path: Path):
