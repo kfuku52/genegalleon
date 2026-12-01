@@ -339,7 +339,7 @@ def attach_context(branches, genes, directory, tree_path):
     for path in files:
         # Categories retain literal TSV identifiers and share repeated values across ranks.
         data = pd.read_csv(path, sep="\t", dtype=dict.fromkeys(GENE_TABLE_FIELDS, "category"),
-                           usecols=lambda field: field in GENE_TABLE_FIELDS, keep_default_na=False)
+                           keep_default_na=False)
         validate_gene_table(data)
         species = set(data.species.unique())
         if species & seen_species:

@@ -282,6 +282,16 @@ def test_csv_context_keeps_numeric_looking_ids_and_validates_unmatched_species(t
         scaffold.attach_context(branches, genes, tmp_path, tree)
 
 
+def test_scaffold_taxonomy_rejects_extra_fields_in_a_data_row(tmp_path):
+    branches, genes, tree = fixture_context(tmp_path)
+    path = tmp_path / "all_gene_taxonomy.tsv"
+    lines = path.read_text().splitlines()
+    lines[-1] += "\textra"
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(pd.errors.ParserError):
+        scaffold.attach_context(branches, genes, tmp_path, tree)
+
+
 def test_per_species_files_and_duplicate_rejection(tmp_path):
     branches, genes, tree = fixture_context(tmp_path)
     combined = tmp_path / "all_gene_taxonomy.tsv"
