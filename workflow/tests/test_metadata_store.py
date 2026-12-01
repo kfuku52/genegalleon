@@ -64,6 +64,22 @@ def test_pack_restore_and_idempotent_reimport(tmp_path):
     assert store.archived_bytes(path) == b'{"cpus":8}'
 
 
+def test_filtered_archive_listing_still_validates_unselected_paths(tmp_path):
+    root = tmp_path / "resource_metrics"
+    child = root / "group"
+    child.mkdir(parents=True)
+    for path in [root / "OG1.json", root / "OG10.json", child / "é.json"]:
+        path.write_text("{}")
+    pack(root)
+    assert store.archived_children(root, include_name=lambda name: name == "OG1.json") == [root / "OG1.json"]
+    assert store.archived_children(root, directories=True) == [child]
+    assert store.archived_children(child) == [child / "é.json"]
+    with sqlite3.connect(root / store.DATABASE) as db:
+        db.execute("UPDATE files SET path='../outside' WHERE path='OG10.json'")
+    with pytest.raises(ValueError, match="Unsafe metadata key"):
+        store.archived_children(root, include_name=lambda name: name == "OG1.json")
+
+
 def test_public_status_identical_with_live_and_archived_attempts(tmp_path):
     root = tmp_path / "observations"
     closed = closed_attempt(root)

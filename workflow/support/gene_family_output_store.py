@@ -2346,8 +2346,8 @@ class GeneFamilyOutputStore:
         }
         metadata_names = set()
         if subdir == "artifact_provenance":
-            metadata_names = {path.name for path in archived_children(live_dir, observe=observe_path)
-                              if selected_name(path.name) and self._artifact_unchecked(subdir, path.name) is not None}
+            children = archived_children(live_dir, observe=observe_path, include_name=selected_name)
+            metadata_names = {path.name for path in children if self._artifact_unchecked(subdir, path.name) is not None}
         return sorted(live_names | archived_names | metadata_names)
 
     def _file_names_unlocked(

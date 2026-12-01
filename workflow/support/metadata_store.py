@@ -68,12 +68,14 @@ def scope(path):
     return None
 
 
-def _key(root, path):
-    raw = Path(path).relative_to(root).as_posix()
-    relative = PurePosixPath(raw)
-    if relative.is_absolute() or not relative.parts or any(p in {".", "..", ""} for p in relative.parts):
+def _validate_key(raw):
+    if not isinstance(raw, str) or "\x00" in raw or any(part in {"", ".", ".."} for part in raw.split("/")):
         raise ValueError("Unsafe metadata key")
     return raw
+
+
+def _key(root, path):
+    return _validate_key(Path(path).relative_to(root).as_posix())
 
 
 def _db_signature(path):
@@ -247,7 +249,7 @@ def archived_exists(path, *, observe=None):
     return bool(root is not None and _query(root, "SELECT 1 FROM files WHERE path=?", (_key(root, path),), observe))
 
 
-def archived_children(directory, *, directories=False, observe=None):
+def archived_children(directory, *, directories=False, observe=None, include_name=None):
     root = scope(directory)
     if root is None:
         return []
@@ -256,13 +258,10 @@ def archived_children(directory, *, directories=False, observe=None):
                   (prefix, prefix + chr(0x10ffff)), observe)
     names = set()
     for (key,) in rows:
-        _key(root, root / key)
-        tail = key[len(prefix):]
-        if directories:
-            if "/" in tail:
-                names.add(tail.split("/", 1)[0])
-        elif "/" not in tail:
-            names.add(tail)
+        _validate_key(key)
+        name, separator, _ = key[len(prefix):].partition("/")
+        if bool(separator) == directories and (include_name is None or include_name(name)):
+            names.add(name)
     return [directory / name for name in sorted(names)]
 
 
