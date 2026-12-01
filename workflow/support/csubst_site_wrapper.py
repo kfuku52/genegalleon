@@ -17,6 +17,7 @@ import tempfile
 import textwrap
 import uuid
 import zipfile
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from itertools import repeat
 from pathlib import Path
@@ -980,15 +981,31 @@ def skip_lower_order(cb_passed, arity, trait, already_analyzed_in_greater_K):
     bid_cols = cb_passed.columns[cb_passed.columns.str.startswith("branch_id_")].tolist()
     keep_indices = []
     analyzed_by_og = already_analyzed_in_greater_K[trait]
+    indexed_history = None
     for row in cb_passed.loc[:, ["orthogroup"] + bid_cols].itertuples(index=True, name=None):
         row_index = row[0]
         og = row[1]
         branch_id_set = frozenset(row[2:])
         analyzed_sets = analyzed_by_og.setdefault(og, [])
-        if any(branch_id_set.issubset(analyzed_set) for analyzed_set in analyzed_sets):
+        possible = analyzed_sets
+        # Small families take fewer comparisons than it costs to build an index.
+        if len(analyzed_sets) >= 16:
+            if analyzed_sets is not indexed_history:
+                by_branch = defaultdict(list)
+                for previous in analyzed_sets:
+                    for branch in previous:
+                        by_branch[branch].append(previous)
+                indexed_history = analyzed_sets
+            # A superset must contain even the least frequent branch of this row.
+            possible = min((by_branch.get(branch, ()) for branch in branch_id_set),
+                           key=len, default=analyzed_sets)
+        if any(branch_id_set.issubset(previous) for previous in possible):
             print(f"Skipped. Subset of already analyzed higher order convergence: {og} {branch_id_set}", flush=True)
             continue
         analyzed_sets.append(branch_id_set)
+        if analyzed_sets is indexed_history:
+            for branch in branch_id_set:
+                by_branch[branch].append(branch_id_set)
         keep_indices.append(row_index)
     cb_passed = cb_passed.loc[keep_indices, :].reset_index(drop=True)
     num_after_filtering = cb_passed.shape[0]
@@ -1028,7 +1045,10 @@ def generate_trait_colors(df_trait, trait_names):
 
 def load_annotation_besthits(dir_of):
     path_annot = os.path.join(dir_of, "Orthogroups_filtered", "Orthogroups.GeneCount.annotated.tsv")
-    annot = pandas.read_csv(path_annot, sep="\t", header=0, low_memory=False)
+    annot = pandas.read_csv(
+        path_annot, sep="\t", header=0, low_memory=False,
+        usecols=lambda name: name in ("Orthogroup", "orthogroup") or name.startswith("besthit_"),
+    )
     annot.columns = annot.columns.str.replace("Orthogroup", "orthogroup")
     cols = ["orthogroup"] + annot.columns[annot.columns.str.startswith("besthit_")].tolist()
     return annot.loc[:, cols]
@@ -1163,16 +1183,12 @@ def get_stat_branch_clade_signatures(file_stat_branch):
     branch_ids = pandas.to_numeric(frame["branch_id"], errors="coerce")
     if branch_ids.isna().any() or not numpy.equal(branch_ids, numpy.floor(branch_ids)).all():
         raise ValueError(f"stat_branch contains non-integer branch IDs: {file_stat_branch}")
-    frame = frame.copy()
     frame["branch_id"] = branch_ids.astype(int)
     if frame["branch_id"].duplicated().any():
         raise ValueError(f"stat_branch contains duplicate branch IDs: {file_stat_branch}")
 
     if "gene_labels" in frame.columns:
-        signatures = {
-            int(row.branch_id): _parse_gene_labels(row.gene_labels)
-            for row in frame.loc[:, ["branch_id", "gene_labels"]].itertuples(index=False)
-        }
+        signatures = dict(zip(frame["branch_id"], map(_parse_gene_labels, frame["gene_labels"]), strict=True))
         if all(len(signature) > 0 for signature in signatures.values()):
             return signatures
 
@@ -1197,7 +1213,7 @@ def get_stat_branch_clade_signatures(file_stat_branch):
         row = rows.loc[branch_id]
         children = []
         for column in child_columns:
-            child = pandas.to_numeric(pandas.Series([row[column]]), errors="coerce").iloc[0]
+            child = pandas.to_numeric(row[column], errors="coerce")
             if pandas.isna(child) or int(child) < 0:
                 continue
             children.append(int(child))

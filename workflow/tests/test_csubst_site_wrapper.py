@@ -403,21 +403,42 @@ def test_skip_lower_order_filters_subset_rows_per_orthogroup():
     assert frozenset([5, 6]) in updated["traitA"]["OG2"]
 
 
-def test_load_annotation_besthits_reads_besthit_columns_only(tmp_path):
+def test_skip_lower_order_preserves_history_for_interleaved_families_and_traits():
+    mod = load_module()
+    prior = [frozenset({i, i + 1, i + 2}) for i in range(20, 65, 3)]
+    history = {"T": {"A": [*prior, frozenset({1, 2, 3})], "B": prior.copy()},
+               "other": {"B": [frozenset({6, 7})]}}
+    rows = pandas.DataFrame(
+        [("A", 2, 3), ("B", 6, 7), ("A", 3, 4), ("A", 4, 3),
+         ("B", 7, 6), ("A", 4, 3), ("B", 6, 6)],
+        columns=["orthogroup", "branch_id_1", "branch_id_2"], index=[15, 18, 21, 22, 24, 27, 30],
+    )
+
+    result, updated = mod.skip_lower_order(rows, 2, "T", history)
+
+    pandas.testing.assert_frame_equal(result, rows.iloc[[1, 2]].reset_index(drop=True))
+    assert updated == {
+        "T": {"A": [*prior, frozenset({1, 2, 3}), frozenset({3, 4})], "B": [*prior, frozenset({6, 7})]},
+        "other": {"B": [frozenset({6, 7})]},
+    }
+
+
+@pytest.mark.parametrize("id_column", ["Orthogroup", "orthogroup"])
+def test_load_annotation_besthits_reads_besthit_columns_only(tmp_path, id_column):
     mod = load_module()
     annot_dir = tmp_path / "Orthogroups_filtered"
     annot_dir.mkdir(parents=True)
     infile = annot_dir / "Orthogroups.GeneCount.annotated.tsv"
     infile.write_text(
-        "Orthogroup\tTotal\tbesthit_0.5\tbesthit_0.95\n"
-        "OG1\t4\thitA\thitB\n",
+        f"Total\tbesthit_0.5\t{id_column}\tbesthit_0.95\n"
+        "4\thitA\tOG1\thitB\n",
         encoding="utf-8",
     )
 
     out = mod.load_annotation_besthits(str(tmp_path))
 
     assert out.columns.tolist() == ["orthogroup", "besthit_0.5", "besthit_0.95"]
-    assert out.loc[0, "orthogroup"] == "OG1"
+    assert out.iloc[0].tolist() == ["OG1", "hitA", "hitB"]
 
 
 def test_load_annotation_besthits_requires_filtered_directory(tmp_path):
@@ -801,6 +822,15 @@ def test_validate_csubst_stat_branch_identity_handles_selected_and_unselected_ca
                 file_stat_branch=str(stat_branch),
                 iqtree_anc_dir=str(tmp_path / "iqtree"),
             )
+
+
+def test_stat_branch_signatures_fall_back_to_children_when_labels_are_incomplete(tmp_path):
+    path = tmp_path / "branches.tsv"
+    path.write_text("branch_id\tnode_name\tgene_labels\tchild1\tchild2\n"
+                    "7\troot\t\t2\t5\n2\tgene_A\tgene_A\t-1\tNA\n5\tgene_B\tgene_B\tNA\t-1\n")
+    assert load_module().get_stat_branch_clade_signatures(path) == {
+        2: {"gene_A"}, 5: {"gene_B"}, 7: {"gene_A", "gene_B"},
+    }
 
 
 def test_get_csubst_branch_clade_signatures_reads_csubst_tree_context(tmp_path):

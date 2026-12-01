@@ -96,3 +96,50 @@ The 58% reduction measures input preparation. With the original small input
 in Docker, three real site analyses in one family took 19.39 s before and
 18.49 s after (three-run medians). A single site analysis took 6.15 s and
 6.04 s respectively. Those end-to-end samples overlap.
+
+## Candidate filtering and table reads
+
+The site wrapper indexes retained combinations by branch within a family once
+its history reaches 16 entries. Every containing combination must include the
+current candidate's least frequent branch, so only that branch's list needs a
+subset check. Small histories use the direct scan. Orthogroup annotation reads
+select the identifier and best-hit columns when parsing the TSV. Branch-to-tip
+mapping also avoids copying the statistics frame and constructing a pandas
+Series for each child identifier.
+
+SHIROKANE job `133941975` compared the readers with `ffb2bd07` in the same
+project SIF. Each variant ran in a fresh Python process on the same node and
+job-local input copies. The times are medians of five alternating pairs after
+one warmup pair. Reader time excludes input staging and verification. Peak RSS
+includes interpreter startup and digest verification.
+
+| Input and operation | Before | After | Peak RSS before → after |
+| --- | ---: | ---: | ---: |
+| Read annotation, 51,590 orthogroups × 83 columns, retain 6 columns | 0.412 s | 0.206 s | 272.6 → 218.4 MiB |
+| Map branches to tips, 192 statistics files, 14,864 branches | 0.822 s | 0.548 s | 144.8 → 143.5 MiB |
+
+The input samples used the full orthogroup annotation table and 192 evenly
+spaced files from the sorted available branch tables. The returned annotation
+frame and every branch's descendant-tip set matched the baseline.
+
+The filter comparison used `itertools.combinations` in input order for K=3
+then K=2 with an initially empty history. The dense case used two orthogroups
+of 100 branches, taking the first 6,000 triples and all 4,950 pairs per
+orthogroup (21,900 input rows). The small case used all triples and pairs
+from five branches in each of 400 orthogroups (8,000 rows). The filter
+returned the same ordered rows and history on every run. In arm64 Docker,
+the five-pair median for the dense case was 1.790 s before and 0.075 s after.
+The small case took 0.012 s with either version.
+
+SHIROKANE job `133942248` repeated the filter comparison in the project SIF.
+The dense case took 1.777 s before and 0.093 s after. Single-run timings for
+the small case ranged from 0.021 to 0.222 s across both versions. Job
+`133942492` timed 20 small cases per variant in the same Python process
+to reduce that noise. The five-pair median per case was 0.0164 s before
+and 0.0162 s after.
+
+A separate Docker replay of the site wrapper CLI used two families with
+three eligible branch pairs each and `--max_per_og` values of 0 and 1.
+Both versions selected the same six and two pairs, respectively. Archive
+member names, tabular outputs, retained inputs, SVGs and rasterized PDFs
+matched after normalizing timestamps and excluding runtime log content.
