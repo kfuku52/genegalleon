@@ -445,6 +445,7 @@ wgd_count_bootstrap_workers
 wgd_count_bootstrap_checkpoint
 wgd_count_fit_checkpoint
 wgd_count_scan_workers
+wgd_count_copy_number_cap
 wgd_count_background_adequacy_draws
 wgd_count_detection_tsv
 wgd_count_rate_groups_tsv

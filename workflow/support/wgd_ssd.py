@@ -381,6 +381,11 @@ def make_plan(args):
         parameters["cross_require_both_orientations"] = 1
     parameters["count_bootstrap_workers"] = getattr(args, "count_bootstrap_workers", 1)
     parameters["count_scan_workers"] = getattr(args, "count_scan_workers", 1)
+    copy_number_cap = getattr(args, "count_copy_number_cap", 0)
+    if copy_number_cap:
+        if copy_number_cap < 0 or tree_archive is not None:
+            raise ValueError("A copy-number cap must be positive and requires gene-count mode")
+        parameters["count_copy_number_cap"] = copy_number_cap
     adequacy = getattr(args, "count_background_adequacy_draws", 0)
     if adequacy:
         if adequacy < 4 or tree_archive is not None:
@@ -625,15 +630,24 @@ def contract(plan):
     return args + ["--parameter", "configuration=" + json.dumps(plan, sort_keys=True)]
 
 
-def run_tool(argv, directory, label):
+def run_tool(argv, directory, label, *, stream_log=False):
     logs = directory / "logs"
     logs.mkdir(exist_ok=True)
     with (logs / f"{label}.log").open("w", encoding="utf-8") as handle:
-        process = subprocess.run([str(value) for value in argv], cwd=directory, stdout=handle,
-                                 stderr=subprocess.STDOUT, env={**os.environ, "MPLBACKEND": "Agg"})
-    if process.returncode:
+        command = [str(value) for value in argv]
+        options = dict(cwd=directory, stderr=subprocess.STDOUT, env={**os.environ, "MPLBACKEND": "Agg"})
+        if stream_log:
+            with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                  errors="replace", **options) as process:
+                for line in process.stdout:
+                    handle.write(line)
+                    print(line, end="", flush=True)
+                result = process.wait()
+        else:
+            result = subprocess.run(command, stdout=handle, **options).returncode
+    if result:
         log = logs / (label + ".log")
-        raise RuntimeError(f"{label} failed ({process.returncode}); see {log}\n{log.read_text(errors='replace')[-3000:]}")
+        raise RuntimeError(f"{label} failed ({result}); see {log}\n{log.read_text(errors='replace')[-3000:]}")
 
 
 def validated_counts(plan):
@@ -1377,6 +1391,11 @@ def run_analysis(plan, output, cpus):
     p = plan["parameters"]
     tree_mode = bool(plan.get("gene_trees"))
     count_input_args = []
+    copy_number_cap = p.get("count_copy_number_cap", 0)
+    if copy_number_cap:
+        if copy_number_cap < 0 or tree_mode:
+            raise ValueError("A copy-number cap must be positive and requires gene-count mode")
+        count_input_args.extend(("--copy-number-cap", str(copy_number_cap)))
     for key, option in (("count_detection_tsv", "--detection-tsv"), ("count_rate_groups_tsv", "--rate-groups-tsv"),
                         ("count_fixed_events_tsv", "--fixed-events-tsv")):
         if plan.get(key):
@@ -1595,7 +1614,7 @@ def run_analysis(plan, output, cpus):
                   "--bootstrap", p["count_bootstrap"], "--seed", p["seed"], "--alpha", p["alpha"],
                   "--max-states", p["max_states"], "--max-iterations", p["max_iterations"],
                   "--multiplicity", p["multiplicity"], "--outfile", output / "count_candidates.tsv",
-                  "--model-out", output / "count_model.json", *worker_args, *count_input_args], output, "wgd-count")
+                  "--model-out", output / "count_model.json", *worker_args, *count_input_args], output, "wgd-count", stream_log=True)
         raw_candidates = read_table(output / "count_candidates.tsv")
         num_trees = None
     positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
@@ -1963,7 +1982,7 @@ def main():
     plan.add_argument("--ks-rooted-copies", type=int, choices=(0, 1), default=0)
     plan.add_argument("--cross-ks-method", choices=CROSS_DS_METHODS, default="yn00")
     for field, default in (("genetic-code", 1), ("count-bootstrap", 199), ("count-bootstrap-workers", 1), ("count-scan-workers", 1),
-                           ("count-background-adequacy-draws", 0),
+                           ("count-background-adequacy-draws", 0), ("count-copy-number-cap", 0),
                            ("ks-bootstrap", 199), ("seed", 1),
                            ("max-pairs", 5000), ("max-ks-families", 500), ("max-ks-quartets", 0), ("max-ks-outgroup-families", 0),
                            ("max-terminal-ks-families", 0),

@@ -138,6 +138,7 @@ wgd_count_bootstrap_workers=1 # Optional NWKIT parallel null refits; each worker
 wgd_count_bootstrap_checkpoint="" # Optional file outside stage outputs to resume interrupted null refits.
 wgd_count_fit_checkpoint="" # Optional persistent file to resume the observed background and branch fits.
 wgd_count_scan_workers=1 # Optional NWKIT parallel fits across candidate branches before bootstrapping.
+wgd_count_copy_number_cap=0 # Cap each observed and simulated species-by-family count. Zero disables clipping.
 wgd_count_background_adequacy_draws=0 # Optional count-mode model checks, 0 or >=4; independent of WGD P-values.
 wgd_count_detection_tsv="" # Optional known per-species copy detection probabilities for count mode.
 wgd_count_rate_groups_tsv="" # Optional complete branch-to-background-rate-group table for count mode.

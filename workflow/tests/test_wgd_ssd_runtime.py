@@ -149,8 +149,13 @@ def test_count_selection_keeps_missing_separate_from_zero(tmp_path):
 def test_wgd_stage_forwards_observed_and_bootstrap_worker_counts(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace, genomes=False)
+    groups = workspace / "output/orthofinder/Orthogroups"
+    counts = groups / "Orthogroups.GeneCount.tsv"
+    counts.write_text(counts.read_text().replace("OG000\t2\t1\t1\t4", "OG000\t3\t1\t1\t5"))
+    members = groups / "Orthogroups.tsv"
+    members.write_text(members.read_text().replace("Alpha_one_ChrB_g0\t", "Alpha_one_ChrB_g0, Alpha_one_ChrC_g0\t"))
     result = run_core(workspace, GG_TASK_CPUS="2", wgd_count_scan_workers="2",
-                      wgd_count_bootstrap="2", wgd_count_bootstrap_workers="2",
+                      wgd_count_bootstrap="2", wgd_count_bootstrap_workers="2", wgd_count_copy_number_cap="2",
                       wgd_count_event_fractions="0.5", wgd_count_family_gamma_shape="none",
                       wgd_count_background_adequacy_draws="9",
                       wgd_count_fit_checkpoint="observed.json",
@@ -162,6 +167,9 @@ def test_wgd_stage_forwards_observed_and_bootstrap_worker_counts(tmp_path):
     assert summary["plan"]["parameters"]["count_bootstrap_workers"] == 2
     assert summary["plan"]["parameters"]["count_background_adequacy_draws"] == 9
     model = json.loads((root / "count_model.json").read_text())
+    assert summary["plan"]["parameters"]["count_copy_number_cap"] == model["copy_number_cap"] == 2
+    assert model["num_clipped_cells"] == 1
+    assert read_table(root / "counts.tsv")[0]["Alpha_one"] == "3"
     checkpoint = workspace / "bootstrap.json"
     assert json.loads(checkpoint.read_text())["statistics"] == model["bootstrap_max_statistics"]
     assert summary["plan"]["count_bootstrap_checkpoint"] == str(checkpoint)
