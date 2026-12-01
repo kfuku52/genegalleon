@@ -29,6 +29,7 @@ expressions = parse(text=rawToChar(source_bytes))
 render = function(job) {
   env = NULL
   before_dir = getwd()
+  before_packages = grep('^package:', search(), value=TRUE)
   before_options = options()
   before_theme = ggplot2::theme_get()
   had_seed = exists('.Random.seed', envir=globalenv(), inherits=FALSE)
@@ -42,6 +43,11 @@ render = function(job) {
     if (length(added_options)) options(setNames(rep(list(NULL), length(added_options)), added_options))
     options(before_options)
     ggplot2::theme_set(before_theme)
+    # Keep namespaces warm, but restore the search path. Package attach hooks
+    # (including ggtree's randomized startup citation) then run for each job
+    # in the same order as they do for a fresh, seeded Rscript invocation.
+    for (package in setdiff(grep('^package:', search(), value=TRUE), before_packages))
+      detach(package, character.only=TRUE, unload=FALSE)
     if (had_seed) assign('.Random.seed', before_seed, envir=globalenv()) else if (exists('.Random.seed', envir=globalenv(), inherits=FALSE)) rm('.Random.seed', envir=globalenv())
     for (name in names(before_env)) {
       if (is.na(before_env[[name]])) Sys.unsetenv(name) else do.call(Sys.setenv, setNames(list(before_env[[name]]), name))
