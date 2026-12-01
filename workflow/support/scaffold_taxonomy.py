@@ -15,6 +15,7 @@ from urllib.parse import unquote
 import pandas as pd
 
 RANKS = ("domain", "phylum", "class", "order", "family", "genus", "species")
+GENE_TABLE_FIELDS = ("species", "gene_id", "scaffold", "locus_id", "count_unit", "rank", "host_taxid", "label")
 METRICS = ("total_count", "compatible_count", "incompatible_count", "unresolved_count", "cds_id_count",
            "classified_fraction", "compatible_fraction", "compatible_all_fraction")
 CONTEXT_COLUMNS = [f"host_scaffold_{background}{rank}_{metric}"
@@ -87,38 +88,40 @@ def resolve_host_taxid(explicit, gff, species, ncbi):
 
 def validate_gene_table(data):
     """Reject partial/corrupt rank rows instead of silently shrinking denominators."""
-    required = {"species", "gene_id", "scaffold", "locus_id", "count_unit", "rank", "label", "host_taxid"}
+    required = set(GENE_TABLE_FIELDS)
     if not required.issubset(data.columns):
         raise ValueError("Invalid scaffold gene taxonomy schema")
     data["species"] = data.species.map(species_key)
     for field in required - {"host_taxid"}:
-        if data[field].isna().any() or data[field].astype(str).str.strip().eq("").any():
+        values = data[field].drop_duplicates()
+        if values.isna().any() or values.astype(str).str.strip().eq("").any():
             raise ValueError(f"Empty scaffold taxonomy field: {field}")
-    if not set(data["rank"]).issubset(RANKS):
+    if not set(data["rank"].unique()).issubset(RANKS):
         raise ValueError("Invalid scaffold taxonomy rank")
-    if not set(data.label).issubset({"compatible", "incompatible", "unresolved"}):
+    if not set(data.label.unique()).issubset({"compatible", "incompatible", "unresolved"}):
         raise ValueError("Invalid scaffold taxonomy label")
-    if not set(data.count_unit).issubset({"gff_locus", "cds_id"}):
+    if not set(data.count_unit.unique()).issubset({"gff_locus", "cds_id"}):
         raise ValueError("Invalid scaffold taxonomy counting unit")
     if data.duplicated(["species", "gene_id", "rank"]).any():
         raise ValueError("Duplicate species/gene/rank scaffold taxonomy rows")
-    groups = data.groupby(["species", "gene_id"])
+    groups = data.groupby(["species", "gene_id"], observed=True, sort=False)
     if groups.size().ne(len(RANKS)).any():
         raise ValueError("Incomplete ranks for scaffold taxonomy gene")
     if groups[["scaffold", "locus_id", "count_unit"]].nunique().gt(1).any().any():
         raise ValueError("Inconsistent gene identity across scaffold taxonomy ranks")
-    host_ids = pd.to_numeric(data.host_taxid, errors="coerce")
-    missing_host = data.host_taxid.isna() | data.host_taxid.astype(str).str.strip().eq("")
+    hosts = data[["host_taxid", "label"]].drop_duplicates()
+    host_ids = pd.to_numeric(hosts.host_taxid, errors="coerce")
+    missing_host = hosts.host_taxid.isna() | hosts.host_taxid.astype(str).str.strip().eq("")
     if (~missing_host & (host_ids.isna() | host_ids.le(0) | host_ids.mod(1).ne(0))).any():
         raise ValueError("Invalid host taxid")
-    if ((host_ids.isna() | host_ids.le(0)) & data.label.ne("unresolved")).any():
+    if ((host_ids.isna() | host_ids.le(0)) & hosts.label.ne("unresolved")).any():
         raise ValueError("Resolved label without a host taxid")
-    if data.groupby(["species", "rank"]).host_taxid.nunique(dropna=False).gt(1).any():
+    if data.groupby(["species", "rank"], observed=True, sort=False).host_taxid.nunique(dropna=False).gt(1).any():
         raise ValueError("Inconsistent host taxid within species/rank")
-    loci = data.groupby(["species", "count_unit", "locus_id"])
+    loci = data.groupby(["species", "count_unit", "locus_id"], observed=True, sort=False)
     if loci.scaffold.nunique().gt(1).any():
         raise ValueError("Locus maps to multiple scaffolds")
-    if data.groupby([loci.ngroup(), data["rank"]]).label.nunique().gt(1).any():
+    if data.groupby([loci.ngroup(), data["rank"]], observed=True, sort=False).label.nunique().gt(1).any():
         raise ValueError("Conflicting isoform labels in scaffold taxonomy input")
 
 
@@ -256,8 +259,7 @@ def build_tables(gff_info, taxonomy, species, host_taxid, resolver, loci=None):
             rows.append(dict(species=species_key(species), gene_id=gene, scaffold=str(row["chromosome"]),
                              locus_id=locus or gene, count_unit="gff_locus" if locus else "cds_id",
                              rank=rank, host_taxid=h, label=label))
-    columns = ["species", "gene_id", "scaffold", "locus_id", "count_unit", "rank", "host_taxid", "label"]
-    genes = pd.DataFrame(rows, columns=columns)
+    genes = pd.DataFrame(rows, columns=GENE_TABLE_FIELDS)
     if genes.empty:
         return genes, pd.DataFrame(columns=["species", "scaffold", "rank", "host_taxid", *METRICS])
     # A locus on multiple scaffolds cannot be treated as single-scaffold evidence.
@@ -330,23 +332,29 @@ def attach_context(branches, genes, directory, tree_path):
         return branches, genes
     gene_taxa = genes.gene_taxon.map(species_key)
     candidate_keys = {(taxon, str(gene_id)) for taxon, gene_id in zip(gene_taxa, genes.gene_id, strict=True)}
+    candidate_ids = {gene_id for _, gene_id in candidate_keys}
     lookup, scaffold_metrics, seen_species = {}, {}, set()
     # Genome outputs are per species: never retain all species' full gene tables
     # together. Only candidate identities and candidate-scaffold totals survive.
     for path in files:
-        data = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+        # Categories retain literal TSV identifiers and share repeated values across ranks.
+        data = pd.read_csv(path, sep="\t", dtype=dict.fromkeys(GENE_TABLE_FIELDS, "category"),
+                           usecols=lambda field: field in GENE_TABLE_FIELDS, keep_default_na=False)
         validate_gene_table(data)
-        species = set(data.species)
+        species = set(data.species.unique())
         if species & seen_species:
             raise ValueError("Duplicate species in scaffold taxonomy files")
         seen_species.update(species)
-        identities = data.drop_duplicates(["species", "gene_id"])
+        identities = data.loc[data.gene_id.isin(candidate_ids)].drop_duplicates(["species", "gene_id"])
         matched = {(r.species, r.gene_id): r for r in identities.itertuples()
                    if (r.species, r.gene_id) in candidate_keys}
+        if not matched:
+            continue
         lookup.update(matched)
         excluded = {(r.species, r.count_unit, r.locus_id) for r in matched.values()}
         target_scaffolds = {(r.species, r.scaffold) for r in matched.values()}
-        for key, group in data.groupby(["species", "scaffold"]):
+        target_rows = data.loc[data.scaffold.isin({scaffold for _, scaffold in target_scaffolds})]
+        for key, group in target_rows.groupby(["species", "scaffold"], observed=True, sort=False):
             if key not in target_scaffolds:
                 continue
             metrics = {}

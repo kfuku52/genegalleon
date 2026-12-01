@@ -265,6 +265,23 @@ def test_bulk_context_retains_rejection_of_nonunique_tuple_index(tmp_path, targe
         scaffold.attach_context(branches, genes, tmp_path, tree)
 
 
+def test_csv_context_keeps_numeric_looking_ids_and_validates_unmatched_species(tmp_path):
+    branches, genes, tree = fixture_context(tmp_path)
+    path = tmp_path / "all_gene_taxonomy.tsv"
+    data = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    ids = {name: f"{i:03d}" for i, name in enumerate(data.gene_id.unique())}
+    genes["gene_id"] = genes.gene_id.replace(ids)
+    data["gene_id"] = data.gene_id.map(ids)
+    data.to_csv(path, sep="\t", index=False)
+    _, actual = scaffold.attach_context(branches, genes, tmp_path, tree)
+    assert actual.iloc[0].host_scaffold_status == "measured"
+    unselected = data.loc[data.species.eq(data.species.iloc[0])].copy()
+    unselected["species"] = "Other species"
+    unselected.iloc[:-1].to_csv(tmp_path / "other_gene_taxonomy.tsv", sep="\t", index=False)
+    with pytest.raises(ValueError, match="Incomplete ranks"):
+        scaffold.attach_context(branches, genes, tmp_path, tree)
+
+
 def test_per_species_files_and_duplicate_rejection(tmp_path):
     branches, genes, tree = fixture_context(tmp_path)
     combined = tmp_path / "all_gene_taxonomy.tsv"
