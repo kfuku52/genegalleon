@@ -8,11 +8,11 @@ from contextlib import contextmanager
 CHUNK_BYTES = 1024 * 1024
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024 * 1024
-TERMINAL_MEMBERS = (
+STATISTICS_MEMBERS = (
     ("stat_branch", "_stat.branch.tsv"),
     ("stat_tree", "_stat.tree.tsv"),
-    ("tree_plot", "_tree_plot.pdf"),
 )
+TERMINAL_MEMBERS = (*STATISTICS_MEMBERS, ("tree_plot", "_tree_plot.pdf"))
 
 
 class StatisticsLines:
@@ -94,10 +94,11 @@ def verify_pdf(handle):
     return digest.hexdigest(), size
 
 
-def verify_terminal_profile(store, family):
-    members = []
+def verify_terminal_profile(store, family, *, members=TERMINAL_MEMBERS):
+    profile = "gene-evolution-terminal-v1" if members == TERMINAL_MEMBERS else "database-statistics-v1"
+    verified = []
     try:
-        for subdir, suffix in TERMINAL_MEMBERS:
+        for subdir, suffix in members:
             name = family + suffix
             artifact = store.source_artifact(subdir, name)
             if artifact is None:
@@ -105,8 +106,8 @@ def verify_terminal_profile(store, family):
             with store.open_binary(subdir, name) as handle:
                 digest, size = (verify_pdf(handle) if subdir == "tree_plot"
                                 else verify_statistics(handle, subdir == "stat_branch"))
-            members.append({"path": artifact.logical_path, "sha256": digest,
+            verified.append({"path": artifact.logical_path, "sha256": digest,
                             "size_bytes": size, "mtime_ns": artifact.mtime_ns})
-        return {"profile": "gene-evolution-terminal-v1", "state": "verified", "members": members}
+        return {"profile": profile, "state": "verified", "members": verified}
     except (OSError, ValueError, csv.Error) as exc:
-        return {"profile": "gene-evolution-terminal-v1", "state": "unverified", "detail": str(exc)}
+        return {"profile": profile, "state": "unverified", "detail": str(exc)}

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 from gene_family_output_store import read_orthogroup_selection
@@ -86,7 +87,20 @@ def resume_database(workspace, selection, current_attempt, source):
     return database
 
 
+def existing_audit_scope(manifest):
+    from metadata_store import read_bytes
+
+    raw = read_bytes(manifest)
+    if raw is None:
+        return "database"
+    payload = json.loads(raw)
+    return "database" if "database_input_profile" in payload["parameters"] else "full"
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--audit-scope":
+        print(existing_audit_scope(Path(sys.argv[2])))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path)
     parser.add_argument("selection", type=Path)

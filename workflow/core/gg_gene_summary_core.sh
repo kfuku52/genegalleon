@@ -280,6 +280,12 @@ file_gene_family_db="${dir_gene_family}/gg_orthogroup.db"
 orthogroup_summary_selection="${orthogroup_summary_selection:-}"
 orthogroup_summary_attempt="${orthogroup_summary_attempt:-}"
 orthogroup_summary_producer_inputs="${orthogroup_summary_producer_inputs:-}"
+orthogroup_summary_audit_scope="${orthogroup_summary_audit_scope:-auto}"
+case "${orthogroup_summary_audit_scope}" in
+  auto|full) ;;
+  database) [[ -n "${orthogroup_summary_selection}" ]] || { echo "Database audit scope requires a family selection." >&2; exit 3; } ;;
+  *) echo "Invalid orthogroup_summary_audit_scope: ${orthogroup_summary_audit_scope}" >&2; exit 3 ;;
+esac
 orthogroup_summary_database_source="${orthogroup_summary_database_source:-}"
 orthogroup_summary_resume_hgt="${orthogroup_summary_resume_hgt:-0}"
 case "${orthogroup_summary_resume_hgt}" in
@@ -986,6 +992,15 @@ run_gene_family_database_for_source() {
   if [[ -n "${orthogroup_summary_selection}" ]]; then
     database_provenance_args+=(--orthogroup-store-selection "${orthogroup_summary_selection}"
       --parameter "orthogroup_selection_sha256=${scope_hash%% *}")
+    local scope=${orthogroup_summary_audit_scope} profile=statistics-v1
+    if [[ "${scope}" == auto ]]; then
+      scope=$(python "${gg_support_dir}/scoped_summary_database.py" --audit-scope \
+        "${summary_output_dir}/artifact_provenance/orthogroup.gene_family_database.json") || return $?
+    fi
+    if [[ "${scope}" == database ]]; then
+      [[ "${gene_family_database_reconciliation}" == 1 ]] && profile=reconciliation-v1
+      database_provenance_args+=(--parameter "database_input_profile=${profile}")
+    fi
     local producer_archive="${orthogroup_summary_producer_inputs:-${gg_workspace_output_dir}/.gg_producer_inputs}"
     if [[ -e "${producer_archive}" || -L "${producer_archive}" ]]; then
       database_provenance_args+=(--input "producer_input_archive=${producer_archive}")

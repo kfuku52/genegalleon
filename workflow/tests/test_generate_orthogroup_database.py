@@ -1530,7 +1530,8 @@ def test_selected_catalog_scopes_audit_and_database_without_removing_old_results
         pipeline.run(audit, db, record)
 
 
-def test_completed_orthogroup_scope_fences_only_its_members_and_requires_a_plot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("analysis_inputs", [False, True])
+def test_completed_orthogroup_scope_fences_its_declared_inputs(tmp_path, monkeypatch, analysis_inputs):
     import hashlib
 
     sys.path.insert(0, str(SCRIPT_PATH.parent))
@@ -1585,6 +1586,13 @@ def test_completed_orthogroup_scope_fences_only_its_members_and_requires_a_plot(
               '--parameter', f'orthogroup_selection_sha256={scope_hash}',
               '--orthogroup-store-selection', str(selection),
               '--input', f'producer_input_archive={archive}']
+    if analysis_inputs:
+        record += ['--parameter', 'database_input_profile=statistics-v1']
+        db += ['--dir_csubst_cb_prefix', str(root/'csubst_cb_'),
+               '--dir_csubst_aa_change', str(root/'csubst_scan'),
+               '--dir_csubst_aa_change_unit', str(root/'csubst_scan_units')]
+        # This drawing contract cannot pass full verification.
+        plot.write_text("damaged PDF")
     assert pipeline.run(audit, db, record) == 0
     assert p.load_manifest(summary_manifest) == original_summary
     assert p.entries_by_label(p.load_manifest(manifest), 'inputs')['producer_input_archive']['scope'] == 'workspace'
@@ -1601,6 +1609,42 @@ def test_completed_orthogroup_scope_fences_only_its_members_and_requires_a_plot(
     assert p.audit_manifest(saved, store, global_root, tmp_path)[0] == 'stale_input'
     selection.write_text('OG0001\n')
     plot.unlink()
+
+    if analysis_inputs:
+        assert p.audit_manifest(saved, store, global_root, tmp_path)[0] == 'current'
+        assert pipeline.run(audit, db, record) == 0
+        import json
+        counts = json.loads(report.with_suffix('.tsv.result.json').read_bytes())
+        assert counts['status_counts'] == {'current': 2}
+        assert counts['metrics']['database_build_ns'] > 0
+        assert 'tree_plot' not in report.read_text()
+        # Direct producer inputs outside the table directories are still fenced.
+        logical_input = root / 'mafft' / 'OG0001.fa'
+        logical_input.parent.mkdir()
+        logical_input.write_bytes(b'original')
+        original_summary['inputs'].append(dict(scope='logical', path='mafft/OG0001.fa',
+            artifact_type='file', label='alignment', size_bytes=8, sha256=hashlib.sha256(b'original').hexdigest()))
+        p.write_manifest_atomic(summary_manifest, original_summary)
+        assert pipeline.run(audit, db, record) == 0
+        saved = p.load_manifest(manifest)
+        logical_input.write_bytes(b'modified')
+        assert p.audit_manifest(saved, store, global_root, tmp_path)[0] == 'changed_input'
+        with pytest.raises(ValueError, match='provenance audit failed'):
+            pipeline.run(audit, db, record)
+        logical_input.write_bytes(b'original')
+        # A table added without its producer cannot enter the published database.
+        extra = root / 'csubst_cb_2' / 'OG0001.cb.tsv'
+        extra.parent.mkdir()
+        extra.write_text("site\n1\n")
+        with pytest.raises(ValueError, match='provenance audit failed'):
+            pipeline.run(audit, db, record)
+        assert p.load_manifest(manifest) == saved
+        extra.unlink()
+        tree.write_text("invalid statistics")
+        with pytest.raises(ValueError, match='provenance audit failed'):
+            pipeline.run(audit, db, record)
+        assert p.load_manifest(manifest) == saved
+        return
 
     def should_not_scan(*args, **kwargs):
         pytest.fail('an incomplete terminal inventory must stop before content audit')

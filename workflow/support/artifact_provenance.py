@@ -45,6 +45,7 @@ from artifact_audit_runtime import signature as physical_audit_signature
 from content_digest_cache import cache as digest_cache
 from content_digest_cache import cached_sha256_file
 from content_digest_cache import configure as configure_digest_cache
+from database_input_scope import DatabaseInputScope
 from directory_storage_policy import is_transcriptome_quant_species
 from gene_family_output_store import (
     ArchiveStoreError,
@@ -555,7 +556,7 @@ def describe_optional_paths(
 
 
 def gene_family_store_digest(root: Path, *, workers: int | None = None,
-                             orthogroups: frozenset[str] | None = None) -> tuple[str, int, int]:
+                             orthogroups: frozenset[str] | None = None, database_scope=None) -> tuple[str, int, int]:
     """Hash every logical member in canonical order with bounded I/O workers.
 
     Workflow calls use at most their allocated CPUs (capped at four). Small
@@ -564,7 +565,11 @@ def gene_family_store_digest(root: Path, *, workers: int | None = None,
     requested = int(os.environ.get("GG_TASK_CPUS", "1")) if workers is None else workers
     if type(requested) is not int or requested < 1:
         raise ValueError("store digest workers must be a positive integer")
-    return _gene_family_collection_digest(root, workers=min(4, requested), orthogroups=orthogroups)
+    workers = min(4, requested)
+    context = digest_observation(workers=workers, spill_guards=True) if database_scope else contextlib.nullcontext()
+    with context:
+        return _gene_family_collection_digest(root, workers=workers, orthogroups=orthogroups,
+                                              database_scope=database_scope)
 
 
 def _store_artifact_digest(store, artifact):
@@ -597,7 +602,7 @@ def _store_member_digest(store, subdir, name):
     return artifact.logical_path, digest, size
 
 
-def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=None):
+def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=None, database_scope=None):
     store = GeneFamilyOutputStore(root)
     digest = hashlib.sha256()
     total_size = 0
@@ -610,12 +615,30 @@ def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=
     def collection_subdirs():
         if subdir is not None:
             return (subdir,)
+        if database_scope is not None:
+            return tuple(s for s in store.logical_subdirs() if s == MANIFEST_SUBDIR or database_scope.producer(s))
         return tuple(s for s in store.logical_subdirs() if s != MANIFEST_SUBDIR)
 
     def names_in(selected):
         if orthogroups is None:
             return tuple(store.file_names(selected))
-        return tuple(store.orthogroup_file_names(selected, orthogroups))
+        names = store.orthogroup_file_names(selected, orthogroups)
+        if database_scope is not None:
+            return tuple(name for name in names if database_scope.includes(selected, name))
+        return tuple(names)
+
+    def database_member(selected, name):
+        path, sha, size = _store_member_digest(store, selected, name)
+        if selected == MANIFEST_SUBDIR and database_scope is not None:
+            # The database depends on the producer's inputs, including workspace
+            # sources outside the store. Bind their state on ordinary reuse checks.
+            payload = read_manifest_from_store(store, name, store.source_artifact(selected, name))
+            inputs_only = {**payload, "outputs": [], "optional_outputs": []}
+            state, reason = audit_manifest(inputs_only, store, root, database_scope.workspace_root,
+                                           _DIGEST_OBSERVATION.get(), producer_archive=database_scope.producer_archive)
+            if state != "current":
+                sha = hashlib.sha256(json.dumps([sha, state, reason]).encode()).hexdigest()
+        return path, sha, size
 
     # Join every worker before the store closes its snapshot ZIP readers,
     # including exceptions while the coordinator combines member digests.
@@ -639,7 +662,7 @@ def _gene_family_collection_digest(root, subdir=None, *, workers=1, orthogroups=
                            scoped_digest_reader(lambda selected=selected: names_in(selected)))
             context = contextvars.copy_context()
             def read_member(name, selected=selected, context=context):
-                return context.copy().run(_store_member_digest, store, selected, name)
+                return context.copy().run(database_member, selected, name)
             for offset in range(0, len(names), workers * 8):
                 batch = names[offset:offset + workers * 8]
                 # map retains canonical input order; batching bounds futures and
@@ -743,7 +766,7 @@ def describe_orthogroup_selection(path: Path, logical_root: Path, workspace_root
 
 def describe_gene_family_stores(
     pairs: list[tuple[str, str]], logical_root: Path, workspace_root: Path,
-    *, orthogroup_selection: Path | None = None,
+    *, orthogroup_selection: Path | None = None, database_scope=None,
 ) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for label, raw_path in pairs:
@@ -756,7 +779,9 @@ def describe_gene_family_stores(
         else:
             selection_entry = describe_orthogroup_selection(orthogroup_selection, logical_root, workspace_root)
             orthogroups = read_orthogroup_selection(orthogroup_selection)
-            digest, size, member_count = gene_family_store_digest(path, orthogroups=orthogroups)
+            digest, size, member_count = gene_family_store_digest(path, orthogroups=orthogroups, database_scope=database_scope)
+            if database_scope is not None:
+                scope["database_input_profile"] = database_scope.profile
             if describe_orthogroup_selection(orthogroup_selection, logical_root, workspace_root) != selection_entry:
                 raise ProvenanceError("Orthogroup selection changed while hashing the store")
             scope["orthogroup_selection"] = selection_entry
@@ -967,10 +992,17 @@ def build_contract(
     if duplicate_output_labels:
         raise ProvenanceError(f"Duplicate output key(s): {', '.join(duplicate_output_labels)}")
     parameters = normalized_parameters(args.parameter)
+    profile = parameters.get("database_input_profile")
+    if profile is not None and (orthogroup_selection is None or args.step != "gene_family_database"):
+        raise ProvenanceError("Database input profile requires an explicitly scoped family database")
+    archive = dict(input_pairs).get("producer_input_archive")
+    database_scope = (DatabaseInputScope(profile, workspace_root=workspace_root,
+                                         producer_archive=Path(archive) if archive else None)
+                      if profile is not None else None)
     described_inputs = (
         [] if skip_input_digests else describe_paths(input_pairs, logical_root, workspace_root)
         + describe_gene_family_stores(store_pairs, logical_root, workspace_root,
-                                      orthogroup_selection=orthogroup_selection)
+                                      orthogroup_selection=orthogroup_selection, database_scope=database_scope)
         + describe_gene_family_subdirs(store_subdir_pairs, logical_root, workspace_root)
         + describe_gene_family_artifacts(store_artifact_pairs, logical_root, workspace_root)
         + describe_logical_directories(logical_input_pairs, logical_root, workspace_root)
@@ -1804,8 +1836,16 @@ def audit_manifest(
                         selection_path = resolve_reference(selection, logical_root, workspace_root)
                         if describe_orthogroup_selection(selection_path, logical_root, workspace_root) != selection:
                             return "stale_input", "orthogroup_selection"
+                        profile = entry.get("database_input_profile")
+                        if profile != payload.get("parameters", {}).get("database_input_profile"):
+                            return "invalid_manifest", "database_input_profile"
+                        scope = None
+                        if profile is not None:
+                            archive = entries_by_label(payload, "inputs").get("producer_input_archive")
+                            scope = DatabaseInputScope(profile, workspace_root=workspace_root, producer_archive=(
+                                resolve_reference(archive, logical_root, workspace_root) if archive else None))
                         digest, size, member_count = gene_family_store_digest(
-                            store_path, orthogroups=read_orthogroup_selection(selection_path))
+                            store_path, orthogroups=read_orthogroup_selection(selection_path), database_scope=scope)
                         if describe_orthogroup_selection(selection_path, logical_root, workspace_root) != selection:
                             return "stale_input", "orthogroup_selection"
                     else:
@@ -2015,7 +2055,7 @@ def _audit(args, memo, progress, workers):
 
 
 def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_digest, *,
-                        revalidate=True, producer_archive=None):
+                        revalidate=True, producer_archive=None, database_scope=None):
     logical_root = args.logical_root.absolute()
     workspace_root = args.workspace_root.absolute()
     query_matcher_list = None
@@ -2028,6 +2068,8 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
     query_extractor = query_id_extractor(query_matcher_list) if query_matcher_list else None
     manifested_steps: set[tuple[str, str]] = set()
     audit_options = {"producer_archive": producer_archive} if producer_archive is not None else {}
+
+    required = database_scope.required_outputs(store, memo) if database_scope else {}
 
     def inspect_manifest(name):
         family_id = infer_orthogroup_id(name) or "-"
@@ -2045,6 +2087,16 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
             step = str(payload.get("step", ""))
             if not family_id or not step:
                 raise ProvenanceError("family_id and step are required")
+            if database_scope is not None:
+                if name != f"{family_id}.{step}.json":
+                    raise ProvenanceError("Database producer identity differs from its manifest filename")
+                # Validate every declared input of the producer, and only the outputs
+                # consumed by this database. A declared, missing input table must fail.
+                payload = database_scope.producer_contract(payload)
+                declared = {e["path"] for group in ("outputs", "optional_outputs") for e in payload[group]
+                            if e.get("state") != "absent"}
+                if not required.get((family_id, step), set()).issubset(declared):
+                    raise ProvenanceError("Database input lacks matching producer output")
             status, reason = audit_manifest(payload, store, logical_root, workspace_root, memo, **audit_options)
         except AuditCapacityError:
             raise
@@ -2058,9 +2110,14 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
         return row, payload_hash
 
     if MANIFEST_SUBDIR in store.logical_subdirs():
-        names = store.file_names(MANIFEST_SUBDIR)
+        def manifest_names():
+            names = store.file_names(MANIFEST_SUBDIR)
+            if database_scope:
+                return [name for name in names if database_scope.includes(MANIFEST_SUBDIR, name)]
+            return names
+        names = manifest_names()
         memo.guard((str(logical_root), "manifest_inventory"), tuple(names),
-                   scoped_digest_reader(lambda: tuple(store.file_names(MANIFEST_SUBDIR))))
+                   scoped_digest_reader(lambda: tuple(manifest_names())))
         # Renderer argument snapshots are declared outputs of FAMILY.tree_plot.json,
         # not standalone manifests. Keep them visible to the store and its inventory
         # fence; the real manifest still verifies their bytes and presence.
@@ -2082,7 +2139,11 @@ def _collect_audit_rows(args, memo, progress, workers, store, rows, inventory_di
                 progress.advance(metrics=memo.metrics())
 
     progress.phase("legacy_inventory")
-    for step, subdir in parse_required_step_subdirs(args.require_step_for_subdir).items():
+    if database_scope is not None:
+        for family, step in sorted(required.keys() - manifested_steps):
+            rows.append({"family_id": family, "step": step, "status": "missing_producer",
+                         "reason": "missing database input producer", "manifest": ""})
+    for step, subdir in ({} if database_scope else parse_required_step_subdirs(args.require_step_for_subdir)).items():
         if subdir not in store.logical_subdirs():
             continue
         for artifact in store.artifacts(subdir):

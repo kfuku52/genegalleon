@@ -202,9 +202,19 @@ written under `workspace/output/orthogroup/`.
 Set `orthogroup_summary_selection` in `gg_gene_summary` to an explicit file
 with one completed orthogroup ID per line. Use the orthogroup database and HGT
 stages with the other summary stages disabled. The list must be a subset of
-the selected catalog. The database builder checks that each listed family has
-current statistics and tree-plot provenance and verifies its terminal tables
-and PDF. GeneGalleon writes the database and HGT results under
+the selected catalog. For a new selection the database builder verifies the selected
+families' tree and branch tables, their producer inputs, and the additional
+tables imported by the configured database (including PGLS, CSUBST and optional
+reconciliation). The two statistics tables must have valid structure and
+matching producer outputs for every family. The analysis can proceed while
+family PDFs are missing or their renderer has changed.
+
+Set `orthogroup_summary_audit_scope=full` to require the historical complete
+family audit, including tree plots and PDF framing. The default `auto`
+preserves the verification scope of a database already published at the
+destination. Set `database` explicitly for an analysis-input audit on a new
+attempt. The database manifest records its input profile. Standalone audits
+continue to verify the full store. GeneGalleon writes the database and HGT results under
 `workspace/output/gene_summary/scoped_orthogroups/<selection-sha256>/`.
 Leave the setting empty for the ordinary summary.
 

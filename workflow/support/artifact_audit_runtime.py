@@ -80,7 +80,7 @@ def validate_observation(value, attempt_id, *, result=False, started_at_ns=0):
         if value.get("total") is not None and integer("total") < completed:
             raise ValueError("Audit progress exceeds its total")
         if (value.get("phase") not in {"inventory", "manifest_hash", "legacy_inventory", "branch_identity",
-                                      "source_revalidation", "database_build", "report"}
+                                      "source_revalidation", "terminal_inventory", "terminal_validation", "database_build", "report"}
                 or value.get("state") not in {"running", "completed", "failed", "interrupted"}
                 or value.get("eta_scope") != "current-phase-only" or not 1 <= integer("workers", 64)):
             raise ValueError("Invalid audit progress phase or state")
@@ -296,6 +296,7 @@ class AuditProgress:
         self.interval = interval
         self.begin = time.monotonic()
         self.phase_begin = self.begin
+        self.phase_ns = {}
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.thread = None
@@ -319,7 +320,10 @@ class AuditProgress:
 
     def phase(self, name, total=None):
         with self.lock:
-            self.phase_begin = time.monotonic()
+            now = time.monotonic()
+            key = self.state["phase"] + "_ns"
+            self.phase_ns[key] = self.phase_ns.get(key, 0) + int((now - self.phase_begin) * 1e9)
+            self.phase_begin = now
             self.state.update(phase=name, completed=0, total=total, last_advanced_at_ns=time.time_ns())
         if self.interval > 0:
             self.publish()
@@ -365,7 +369,7 @@ class AuditProgress:
             self.thread.join()
         if self.interval > 0:
             self.publish()
-        metrics = {**metrics, "progress_write_ns": self.write_ns}
+        metrics = {**metrics, **self.phase_ns, "progress_write_ns": self.write_ns}
         result = {"schema": RESULT_SCHEMA, "step": "artifact_audit",
                   "attempt_id": self.state["attempt_id"], "source_sha256": self.state["source_sha256"],
                   "exit_code": status, "checked": len(rows), "inventory_sha256": inventory_sha256,

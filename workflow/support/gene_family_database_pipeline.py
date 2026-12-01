@@ -14,6 +14,7 @@ import artifact_provenance as provenance
 import generate_orthogroup_database as database
 from artifact_audit_runtime import AuditProgress, source_identity
 from artifact_audit_runtime import signature as source_signature
+from database_input_scope import DatabaseInputScope
 from gene_family_output_store import (
     GeneFamilyOutputStore,
     orthogroup_id_from_name,
@@ -21,7 +22,7 @@ from gene_family_output_store import (
     read_orthogroup_selection,
 )
 from shared_namespace_lock import namespace_lock
-from terminal_artifact_validation import TERMINAL_MEMBERS, verify_terminal_profile
+from terminal_artifact_validation import STATISTICS_MEMBERS, TERMINAL_MEMBERS, verify_terminal_profile
 from workflow_observation import observe_files, record_contract_result, report_error
 
 
@@ -76,9 +77,9 @@ def catalog_store(root, record, mode):
     return CatalogStore(root, families), guards
 
 
-def require_selected_terminal_members(store, memo):
+def require_selected_terminal_members(store, memo, members):
     missing = []
-    for subdir, suffix in TERMINAL_MEMBERS:
+    for subdir, suffix in members:
         names = tuple(store.file_names(subdir))
         memo.guard((str(store.root), 'terminal_inventory', subdir), names,
                    lambda subdir=subdir: tuple(store.file_names(subdir)))
@@ -178,6 +179,17 @@ def run(audit_argv, database_argv, record_argv):
             or record.optional_output or record.output_logical_directory
             or audit.workspace_root.resolve() != record.workspace_root.resolve()):
         raise ValueError('Audit, database and record must describe the same workspace, store and sole database output')
+    profile = provenance.normalized_parameters(record.parameter).get("database_input_profile")
+    database_scope = DatabaseInputScope(profile) if profile is not None else None
+    if database_scope is not None:
+        expected_profile = "reconciliation-v1" if args.reconciliation_species_tree else "statistics-v1"
+        directories = ((args.dir_stat_tree, "stat_tree"), (args.dir_stat_branch, "stat_branch"),
+                       (args.dir_csubst_cb_prefix, "csubst_cb_"), (args.dir_csubst_aa_change, "csubst_scan"),
+                       (args.dir_csubst_aa_change_unit, "csubst_scan_units"))
+        if (profile != expected_profile or record.orthogroup_store_selection is None
+                or any(Path(value).absolute() != root / name for value, name in directories)):
+            raise ValueError("Database input profile disagrees with native database inputs")
+    members = STATISTICS_MEMBERS if database_scope else TERMINAL_MEMBERS
     validate_destinations(audit, record, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -212,9 +224,9 @@ def run(audit_argv, database_argv, record_argv):
                     memo.guard(*guard)
                 if record.orthogroup_store_selection is not None:
                     progress.phase('terminal_inventory')
-                    require_selected_terminal_members(store, memo)
+                    require_selected_terminal_members(store, memo, members)
                 provenance._collect_audit_rows(audit, memo, progress, audit.workers, store, rows, inventory,
-                                               revalidate=False, producer_archive=producer_archive)
+                                               revalidate=False, producer_archive=producer_archive, database_scope=database_scope)
                 if isinstance(store, CatalogStore):
                     if any(row['family_id'] not in store.families and row['family_id'] != '-' for row in rows):
                         raise ValueError('Manifest family differs from the selected catalog')
@@ -223,18 +235,23 @@ def run(audit_argv, database_argv, record_argv):
                         if actual != store.families:
                             raise ValueError('Selected family statistics are incomplete: ' + subdir)
                 # Structural or stale-policy failures are evaluated before any DB build.
-                if provenance.audit_failures(audit, rows):
+                if provenance.audit_failures(audit, rows) or (database_scope and any(row["status"] != "current" for row in rows)):
                     raise ValueError('Gene-family artifact provenance audit failed')
                 if record.orthogroup_store_selection is not None:
-                    expected = {(family, step) for family in store.families
-                                for step in ('summary_statistics', 'tree_plot')}
+                    steps = ("summary_statistics",) if database_scope else ("summary_statistics", "tree_plot")
+                    expected = {(family, step) for family in store.families for step in steps}
                     current = {(row['family_id'], row['step']) for row in rows if row['status'] == 'current'}
                     if not expected.issubset(current):
-                        raise ValueError('Scoped summary requires current statistics and tree plot provenance for every family')
+                        raise ValueError("Scoped summary lacks current provenance: " + ", ".join(steps))
+                    progress.phase("terminal_validation", len(store.families))
                     for family in sorted(store.families):
-                        profile = verify_terminal_profile(store, family)
-                        if profile['state'] != 'verified':
-                            raise ValueError(f"Missing or invalid terminal artifact for {family}: {profile['detail']}")
+                        terminal = verify_terminal_profile(store, family, members=members)
+                        if terminal['state'] != 'verified':
+                            raise ValueError(f"Missing or invalid terminal artifact for {family}: {terminal['detail']}")
+                        if database_scope:
+                            rows.append(dict(family_id=family, step="database_statistics", status="current",
+                                             reason="", manifest=""))
+                        progress.advance()
                 if all(store.file_names(subdir) for subdir in ('stat_tree', 'stat_branch')):
                     progress.phase('database_build')
                     build = database._populate_database(args, parser, store)
