@@ -197,7 +197,8 @@ def prepare_renderer(runtime, database, branch, gene, install_treevis):
             failed.rename(runtime / 'missing-ggimage')
             return
         if install_treevis:
-            subprocess.run(['R', 'CMD', 'INSTALL', '--no-multiarch', '--no-docs', '--no-html',
+            # Only this initializer can enter the new, private library before readiness.
+            subprocess.run(['R', 'CMD', 'INSTALL', '--no-staged-install', '--no-multiarch', '--no-docs', '--no-html',
                             '--library=' + str(runtime), str(Path(__file__).resolve().parent / 'treevis')], check=True)
         prepare(database, branch, gene)
         failed.rename(runtime / 'ready')
