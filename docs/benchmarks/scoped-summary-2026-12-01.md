@@ -64,3 +64,50 @@ The complete production selection was outside the benchmark. The primary
 comparison used Grid Engine job `133855957`. The paired render runs used job
 `133855462`. See [the scoped summary configuration](../gene-family-outputs-and-progress-monitoring.md#database-audit-scope-and-scale)
 and [the checkpoint API](../workflow-inspection-api.md#scoped-summary-status).
+
+## Follow-up on database publication, scoring and plot restart
+
+With the same eight orthogroups, time from audit start to the first nonempty
+HGT candidate TSV fell from 107.57 to 33.03 seconds. The baseline was
+`6ab651b2` and the final combined run used `4147049a`. Both used the project
+SIF, four CPUs, read-only production inputs and fresh outputs in private
+scratch. The scorer read all 71 project scaffold taxonomy tables. After one
+warmup per variant, the two measured pairs ran in opposite orders. The
+original times were 107.39 and 107.76 seconds, and the new times were 31.59
+and 34.48 seconds.
+
+| Measured operation | Before | After | Reduction |
+| --- | ---: | ---: | ---: |
+| Audit start to first candidate TSV | 107.57 s | 33.03 s | 69.3% |
+| Audited DB publication | 39.18 s | 7.86 s | 79.9% |
+| Final source check within DB publication | 18.52 s | 2.61 s | 85.9% |
+| DB publication to first candidate TSV | 67.74 s | 24.21 s | 64.3% |
+| Restart with seven current family plots | 15.41 s | 5.80 s | 62.3% |
+
+The isolated DB and restart measurements used three measured pairs after a
+warmup. DB peak process RSS fell from 726.6 to 576.3 MiB. The packed
+metadata reader validates each stored key directly and filters names before
+constructing filesystem paths. Both DB variants performed 101 final content
+reads and 113 logical source checks, with identical audit reports, inventory
+digests and complete SQLite schema-and-row fingerprints.
+
+The scorer reads repeated taxonomy strings as categories, validates the
+complete table and computes context on scaffolds containing candidates.
+Its three TSVs matched byte for byte. In the separate dense Docker control,
+2,050 candidate gene rows and 33 branches took 0.661 versus 0.609 seconds
+to attach context. The complete output, column types and index matched across
+all three measured pairs. The control uses
+`workflow/benchmarks/benchmark_scaffold_context.py --baseline-support <baseline-support> --output <result.json>`.
+
+The first family requiring a redraw now initializes the plotting tools and
+candidate index for the run. Across restart pairs all seven PDF timestamps
+were preserved. On the separate fresh-render fixture the five scientific TSVs,
+seven annotation TSVs and seven PDFs matched across revisions with a fixed R
+seed and PDF creation/modification dates normalized. Fresh-run times overlapped
+(64.03 and 44.04 seconds before, 51.83 and 50.43 seconds after). Rendering
+preparation now occurs after table publication. The remaining interval after
+the five tables increased from 30.71 to 37.41 seconds on this fixture.
+
+Grid Engine jobs were `133862720` for the combined run, `133861185` for the
+isolated DB, `133860748` for restarts and `133862444` for fresh figures.
+The complete 21,586-family selection has yet to be timed with these changes.
