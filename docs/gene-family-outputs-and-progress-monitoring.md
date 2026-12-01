@@ -216,7 +216,7 @@ destination. Set `database` explicitly for an analysis-input audit on a new
 attempt. The database manifest records its input profile. Standalone audits
 continue to verify the full store. GeneGalleon writes the database and HGT results under
 `workspace/output/gene_summary/scoped_orthogroups/<selection-sha256>/`.
-Leave the setting empty for the ordinary summary.
+Leave the selection empty for the ordinary summary.
 
 A scoped summary can verify historical producer implementations retained under
 `workspace/output/.gg_producer_inputs/`. Store the original
@@ -242,8 +242,8 @@ bytes before continuing. A fresh context calculation reads the selected
 families' GeneRax XML and branch statistics. A resume explicitly uses the
 historical context snapshot.
 
-Read progress with `workflow/support/workflow_api.py scoped-summary-status
---directory <scoped-output-directory>`. This reads the small
+Read progress with the [scoped summary status command](workflow-inspection-api.md#scoped-summary-status).
+It reads the small
 `scoped_summary_progress.json` file. Its `resume_from` field is `database`,
 `hgt_tables`, `hgt_plots`, or `finished`. The record includes the scheduler
 job, selection, attempt, database receipts, timestamps and, during family

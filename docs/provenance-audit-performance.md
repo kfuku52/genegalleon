@@ -1,5 +1,9 @@
 # Full provenance audit performance and progress
 
+The [scoped DB and HGT measurements](benchmarks/scoped-summary-2026-12-01.md)
+compare time to a scientific table, digest reads, peak memory and render
+restarts on eight families from an archived production workspace.
+
 ## Additional consistency and scale qualification, 2026-11-05
 
 The follow-up review after the spill-capacity fix reproduced and corrected:

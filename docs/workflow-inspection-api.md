@@ -35,6 +35,27 @@ database completion. Existing attempts without these files remain supported.
 See [audit performance and progress](provenance-audit-performance.md) for the
 protocol, safeguards and reproducible measurements.
 
+## Scoped summary status
+
+Use the scoped output directory for the exact selection and attempt:
+
+```bash
+python -B workflow/support/workflow_api.py scoped-summary-status \
+  --directory "$scoped_output" --selection-sha256 "$selection_sha" \
+  --attempt "$attempt" --job-id "$scheduler_job"
+```
+
+The initial attempt is named `root`. The three identity flags are optional.
+A mismatch returns a query error. The command reads one checkpoint bounded
+to 8 KiB. It returns plot counts, publication milestones, the exact database
+source and a `resume_candidate`. A candidate at `database` or `hgt_tables`
+uses a new attempt. A candidate at `hgt_plots` uses the same attempt. A
+`finished` candidate requires no further work for the configured run.
+`--changed-inputs database|hgt_tables|hgt_plots` selects an earlier stage
+when the caller knows its inputs changed. The scheduler owns terminal-job
+checks and submission. See [scoped database and HGT
+settings](gene-family-outputs-and-progress-monitoring.md#database-audit-scope-and-scale).
+
 ## Record new attempts, optionally
 
 ```bash
