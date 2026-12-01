@@ -780,7 +780,7 @@ def test_terminal_statistics_bounds_whole_quoted_record(terminal_module, monkeyp
 def test_terminal_statistics_preserves_exact_bytes_and_restores_limit(terminal_module):
     import csv
     import io
-    raw = b'branch_id\tnode_name\n1\t"A\tB\nC"\n2\tD\r\n'
+    raw = b'node_name\tbranch_id\n\r\n"A\tB\nC"\t1\n\n"A\tB\nC"\t2\r\n\n'
     previous = csv.field_size_limit()
     assert terminal_module.verify_statistics(io.BytesIO(raw), True) == (hashlib.sha256(raw).hexdigest(), len(raw))
     assert csv.field_size_limit() == previous

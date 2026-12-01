@@ -52,21 +52,26 @@ def statistics_field_limit():
 def verify_statistics(handle, branch):
     lines = StatisticsLines(handle)
     with statistics_field_limit():
-        reader = csv.DictReader(lines, delimiter="\t", strict=True)
-        fields = reader.fieldnames
+        reader = csv.reader(lines, delimiter="\t", strict=True)
+        fields = next(reader, [])
         if not fields or len(set(fields)) != len(fields):
             raise ValueError("malformed terminal statistics")
         if branch and not {"branch_id", "node_name"}.issubset(fields):
             raise ValueError("missing or duplicated terminal branch identities")
+        width = len(fields)
+        if branch:
+            branch_column = fields.index("branch_id")
         lines.record_size = 0
         count = 0
         identities = set()
         for row in reader:
-            if None in row or None in row.values():
+            if not row:  # DictReader skips blank lines between records.
+                continue
+            if len(row) != width:
                 raise ValueError("malformed terminal statistics")
             count += 1
             if branch:
-                identity = row["branch_id"]
+                identity = row[branch_column]
                 if not identity or identity in identities:
                     raise ValueError("missing or duplicated terminal branch identities")
                 identities.add(identity)
