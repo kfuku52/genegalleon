@@ -1011,7 +1011,7 @@ hgt_plot_worker_limit() {
 # its normal R command, including when the other families in the batch are current.
 hgt_plot_batch() (
   set -e
-  local family render_dir arg completed=0 failed=0
+  local family render_dir staged_stat arg completed=0 failed=0
   local -a pending=() args=() contract=()
   export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
   trap 'printf "%s\n" "${completed}" > "${hgt_plot_runtime}/done.${hgt_offset}"' EXIT
@@ -1035,15 +1035,16 @@ hgt_plot_batch() (
   for render_dir in "${pending[@]}"; do
     family=${render_dir%/render}
     family=${family##*/}
-    if [[ -s "${render_dir}/stat_branch2tree_plot.pdf" ]]; then
-      mv_out "${render_dir}/${family}_hgt_stat.branch.tsv" "${dir_hgt_tree_input}/${family}_hgt_stat.branch.tsv"
+    staged_stat="${render_dir}/${family}_hgt_stat.branch.tsv"
+    if [[ -s "${staged_stat}" && -s "${render_dir}/stat_branch2tree_plot.pdf" ]]; then
+      mv_out "${staged_stat}" "${dir_hgt_tree_input}/${family}_hgt_stat.branch.tsv"
       mv_out "${render_dir}/stat_branch2tree_plot.pdf" "${dir_hgt_tree_plot}/${family}_hgt_tree_plot.pdf"
       contract=()
       while IFS= read -r -d '' arg; do contract+=("${arg}"); done < "${render_dir}/provenance"
       gg_artifact_record "${contract[@]}"
       completed=$((completed + 1))
     else
-      echo "HGT tree plot was not generated for ${family}." >&2
+      echo "Incomplete HGT plot or annotated table for ${family}." >&2
       failed=1
     fi
     hgt_cleanup_family_materialization "${render_dir%/render}"

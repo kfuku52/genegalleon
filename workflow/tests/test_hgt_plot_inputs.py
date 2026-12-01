@@ -206,7 +206,7 @@ hgt_orthogroups=(bad two three four five six seven eight nine ten eleven twelve 
     assert 'last' not in done and 'two' not in done
 
 
-@pytest.mark.parametrize('receipt', ['partial', 'mismatched'])
+@pytest.mark.parametrize('receipt', ['partial', 'mismatched', 'empty_table'])
 def test_worker_publishes_only_successful_family_receipts(tmp_path, receipt):
     core = (ROOT / 'workflow/core/gg_hgt_core.sh').read_text()
     batch = core[core.index('hgt_plot_batch()'):core.index('hgt_finish_plot_worker()')]
@@ -242,6 +242,7 @@ hgt_plot_family() {
   printf '%s\0' "--stat_branch=$dir/$1.tsv" > "$dir/args"
   printf '%s\0' "$1" > "$dir/provenance"
   printf table > "$dir/${1}_hgt_stat.branch.tsv"
+  if [[ "$RECEIPT" == empty_table ]]; then : > "$dir/${1}_hgt_stat.branch.tsv"; fi
 }
 gg_artifact_record() { echo "$1" >> recorded; }
 mv_out() { mv "$1" "$2"; }
@@ -261,6 +262,7 @@ hgt_plot_batch good bad
         assert (tmp_path / 'done.0').read_text().strip() == '1'
     else:
         assert (tmp_path / 'good_hgt_tree_plot.pdf').read_bytes() == b'old PDF'
+        assert (tmp_path / 'good_hgt_stat.branch.tsv').read_bytes() == b'old table'
         assert not (tmp_path / 'recorded').exists()
         assert (tmp_path / 'done.0').read_text().strip() == '0'
 
