@@ -58,16 +58,19 @@ case "${1:-}" in
     nwkit_artifact="$(cd "$3" && pwd)"
     adapter="${artifact}/build/adapter"
     mkdir -p "${adapter}"
+    wheels=("${nwkit_artifact}"/wheels/*.whl)
+    if [[ ${#wheels[@]} -ne 1 || ! -f "${wheels[0]}" ]]; then
+      echo "Expected exactly one NWKIT wheel for the IQ-TREE adapter" >&2
+      exit 1
+    fi
+    wheel_path="${wheels[0]}"
     # Extract exactly the adapter from the same wheel installed at runtime.
-    micromamba run -n base python - "${nwkit_artifact}" "${adapter}" <<'PY'
+    micromamba run -n base python - "${wheel_path}" "${adapter}" <<'PY'
 from pathlib import Path
 import sys
 import zipfile
 
-wheels = list((Path(sys.argv[1]) / "wheels").glob("*.whl"))
-if len(wheels) != 1:
-    raise SystemExit("Expected exactly one NWKIT wheel for the IQ-TREE adapter")
-with zipfile.ZipFile(wheels[0]) as wheel:
+with zipfile.ZipFile(sys.argv[1]) as wheel:
     for name in ("nwkit/iqtree_library.py", "nwkit/data_iqtree/worker.cpp"):
         target = Path(sys.argv[2]) / name.removeprefix("nwkit/")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -77,13 +80,14 @@ with zipfile.ZipFile(wheels[0]) as wheel:
         raise SystemExit("Expected the NWKIT license in its wheel")
     (Path(sys.argv[2]) / "LICENSE.nwkit").write_bytes(wheel.read(licenses[0]))
 PY
-    micromamba run -n base python "${adapter}/iqtree_library.py" build \
+    # The C++ source needs a filesystem path, and Python imports NWKIT helpers from the wheel.
+    PYTHONPATH="${wheel_path}" micromamba run -n base python "${adapter}/iqtree_library.py" build \
       --build-dir "${artifact}/build/library" --prefix "${artifact}/rootfs/usr/local"
     share="${artifact}/rootfs/usr/local/share/iqtree3"
     cp -a "${adapter}" "${share}/adapter"
     cp "${nwkit_artifact}/source.tsv" "${share}/nwkit-source.tsv"
     mkdir -p "${artifact}/rootfs/opt/pg/logs"
-    micromamba run -n base python "${adapter}/iqtree_library.py" check \
+    PYTHONPATH="${wheel_path}" micromamba run -n base python "${adapter}/iqtree_library.py" check \
       --worker "${artifact}/rootfs/usr/local/bin/nwkit-iqtree-worker" \
       > "${artifact}/rootfs/opt/pg/logs/iqtree3_library_build.json"
     ;;

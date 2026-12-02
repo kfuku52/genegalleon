@@ -7,15 +7,19 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 from annevo_model_selection import protect_outputs, verified_input_sha
 from annevo_runtime import gff_counts, publish_pair, selection_record
 from annevo_runtime_cache import RuntimeVerification, inspect_tree, private_root
 from annevo_runtime_download import atomic_json, canonical_bytes, file_sha
+from format_species_download.locking import download_url_to_file
 from format_species_writers import input_compression
 from genome_sequence_identity import genome_sequence_digest
 from oriongeno_model_profiles import PROFILES
@@ -33,6 +37,81 @@ from shared_namespace_lock import namespace_lock
 from transcript_utrs import load_models
 
 REPOSITORY = 'https://github.com/BGIResearch/OrionGeno.git'
+WEIGHTS_REPOSITORY = 'https://www.modelscope.cn/models/BGI-Research/OrionGeno'
+WEIGHTS_API = 'https://www.modelscope.cn/api/v1/models/BGI-Research/OrionGeno'
+EXPECTED_RUNTIME_ENV = 'GG_ORIONGENO_EXPECTED_RUNTIME_DIGEST'
+
+
+def modelscope_data(path, **query):
+    with urlopen(WEIGHTS_API + path + ('?' + urlencode(query) if query else ''), timeout=30) as response:
+        result = json.load(response)
+    if result.get('Code') != 200 or not isinstance(result.get('Data'), dict):
+        raise ValueError(f'OrionGeno model inventory unavailable from ModelScope: {path}')
+    return result['Data']
+
+
+def download_model(root, profile):
+    # ModelScope is OrionGeno's official distribution of the original clades.
+    # Its broad plants checkpoint includes taxa outside the Angiosperm model
+    # published separately in the newer Hugging Face layout.
+    main = [row['Sha'] for row in modelscope_data('/revisions')['RevisionMap']['Branches']
+            if row['Revision'] == 'master']
+    if len(main) != 1 or not re.fullmatch(r'[0-9a-f]{40}', main[0]):
+        raise ValueError('Cannot resolve the published OrionGeno model branch')
+    revision = main[0]
+    directory = f'checkpoints/oriongeno_{profile}'
+    records = {}
+    for row in modelscope_data('/repo/files', Revision=revision, Recursive='true')['Files']:
+        location = Path(row['Path'])
+        if row['Type'] != 'blob' or location.parent.as_posix() != directory:
+            continue
+        name, checksum, size = location.name, row['Sha256'], row['Size']
+        if (not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or name.startswith('.') or name in records
+                or not re.fullmatch(r'[0-9a-f]{64}', checksum) or type(size) is not int or size <= 0):
+            raise ValueError(f'Invalid OrionGeno model inventory entry: {name}')
+        records[name] = (checksum, size)
+    has_weights = any(name.endswith('.safetensors') or (name.startswith('pytorch_model') and name.endswith('.bin'))
+                      for name in records)
+    if ('config.json' not in records or 'tokenizer_config.json' not in records
+            or not {'tokenizer.json', 'vocab.txt'}.intersection(records) or not has_weights):
+        raise ValueError(f'Published OrionGeno checkpoint is incomplete for profile {profile}: {directory}')
+
+    checkpoint = root / 'modelscope' / revision / directory
+    transfers = root / 'modelscope_transfers' / revision / profile
+    if not checkpoint.exists():
+        private_root(transfers)
+        warnings = []
+        for name, (checksum, size) in records.items():
+            url = f'{WEIGHTS_REPOSITORY}/resolve/{revision}/{directory}/{name}'
+            download_url_to_file(url, transfers / name, {}, 60, False, False, 3600, warnings,
+                                 f'OrionGeno {profile}', expected_sha256=checksum, expected_size=size)
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.prepare-', dir=checkpoint.parent) as temporary:
+            staging = Path(temporary) / 'checkpoint'
+            staging.mkdir()
+            for name in records:
+                shutil.copyfile(transfers / name, staging / name)
+            staging.rename(checkpoint)
+    if {path.name for path in checkpoint.iterdir()} != records.keys():
+        raise ValueError(f'Published OrionGeno checkpoint files differ: {checkpoint}')
+    for name, (checksum, size) in records.items():
+        path = checkpoint / name
+        if path.is_symlink() or path.stat().st_size != size or file_sha(path) != checksum:
+            raise ValueError(f'Published OrionGeno checkpoint digest differs: {name}')
+    return checkpoint, dict(repository=WEIGHTS_REPOSITORY, revision=revision, directory=directory)
+
+
+def verify_prepared(path, profile, expected_digest=''):
+    value = read_selected(path)
+    if value['model_profile'] != profile:
+        raise ValueError(f'OrionGeno receipt is not for profile {profile}')
+    require_runtime_digest(value, expected_digest)
+    return {key: value[key] for key in ('model_profile', 'runtime_digest', 'model_sha256')}
+
+
+def require_runtime_digest(value, expected_digest):
+    if expected_digest and value['runtime_digest'] != expected_digest:
+        raise ValueError('OrionGeno runtime differs from the preflight receipt')
 
 
 def environment(root, threads=1):
@@ -70,8 +149,12 @@ def prepare(args):
     root = private_root(Path(args.cache_root))
     receipt = Path(args.receipt)
     with namespace_lock(root / '.prepare.lock', exclusive=True, timeout=86400):
+        expected_digest = os.environ.get(EXPECTED_RUNTIME_ENV, '')
+        if expected_digest and not receipt.is_file():
+            raise ValueError('OrionGeno preflight receipt is missing')
         if receipt.exists():
             value = read_selected(receipt)
+            require_runtime_digest(value, expected_digest)
             if value['model_profile'] != args.model_profile:
                 raise ValueError('OrionGeno model profile changed; use a new runtime receipt')
             if Path(value['cache_root']) != root or (args.source_commit and args.source_commit != value['source_commit']):
@@ -136,15 +219,13 @@ def prepare(args):
             source_commit = args.source_commit
             if not source_commit or len(source_commit) != 40 or any(c not in '0123456789abcdef' for c in source_commit):
                 raise ValueError('An external OrionGeno installation requires --source-commit provenance')
-        checkpoint = Path(args.checkpoint).resolve() if args.checkpoint else root / 'models' / args.model_profile
-        if not args.checkpoint:
-            script = """from huggingface_hub import snapshot_download
-import sys
-snapshot_download('BGI-Research/OrionGeno', allow_patterns=['checkpoints/oriongeno_'+sys.argv[1]+'/*'], local_dir=sys.argv[2], local_files_only=sys.argv[3]=='1')
-"""
-            download_root = root / 'weights'
-            execute([python, '-B', '-s', '-c', script, args.model_profile, download_root, '1' if args.no_download else '0'], env)
-            checkpoint = download_root / ('checkpoints/oriongeno_'+args.model_profile)
+        model_source = {}
+        if args.checkpoint:
+            checkpoint = Path(args.checkpoint).resolve()
+        else:
+            if args.no_download:
+                raise ValueError('OrionGeno model cache is cold and downloads are disabled')
+            checkpoint, model_source = download_model(root, args.model_profile)
         if not (checkpoint / 'config.json').is_file() or not (
                 any(checkpoint.glob('*.safetensors')) or any(checkpoint.glob('pytorch_model*.bin'))):
             raise ValueError('OrionGeno checkpoint lacks config.json or model weights')
@@ -155,6 +236,8 @@ snapshot_download('BGI-Research/OrionGeno', allow_patterns=['checkpoints/orionge
                      python=str(python), python_sha256=file_sha(python), model_path=str(checkpoint),
                      model_profile=args.model_profile, source_commit=source_commit, source_ref=source_ref,
                      model_sha256=model_digest, trees=trees, packages=packages, cache_root=str(root))
+        if model_source:
+            value['model_source'] = model_source
         value['runtime_digest'] = hashlib.sha256(canonical_bytes(value)).hexdigest()
         value['cache_key'] = value['runtime_digest']
         atomic_json(receipt, value)
@@ -191,6 +274,7 @@ def run(args):
         raise ValueError('OrionGeno output flags must be 0 or 1')
     verification = RuntimeVerification()
     runtime = read_selected(args.receipt, verification=verification)
+    require_runtime_digest(runtime, os.environ.get(EXPECTED_RUNTIME_ENV, ''))
     genome, output, receipt = map(Path, (args.genome, args.output, args.output_receipt))
     if not genome.is_file() or not genome.stat().st_size:
         raise ValueError('OrionGeno genome is missing or empty')
@@ -361,6 +445,10 @@ def main():
     prep.add_argument('--source-commit', default='')
     prep.add_argument('--source-ref', default='', help='Moving branch from container/source_branches.env; forwarded by the entrypoint')
     prep.add_argument('--no-download', action='store_true')
+    check = sub.add_parser('verify', help='Validate an already prepared runtime receipt without downloads')
+    check.add_argument('--receipt', required=True)
+    check.add_argument('--model-profile', choices=sorted(PROFILES), required=True)
+    check.add_argument('--expected-digest', default='')
     pred = sub.add_parser('run')
     for key in ('receipt', 'genome', 'output', 'output-receipt'):
         pred.add_argument('--'+key, required=True)
@@ -371,7 +459,14 @@ def main():
     pred.add_argument('--selection-receipt', default='')
     pred.add_argument('--species', default='')
     args = parser.parse_args()
-    result = collect(args.prediction_root, args.output) if args.command == 'collect' else prepare(args) if args.command == 'prepare' else run(args)
+    if args.command == 'verify':
+        result = verify_prepared(args.receipt, args.model_profile, args.expected_digest)
+    elif args.command == 'prepare':
+        result = prepare(args)
+    elif args.command == 'collect':
+        result = collect(args.prediction_root, args.output)
+    else:
+        result = run(args)
     print(json.dumps(result, sort_keys=True))
 
 

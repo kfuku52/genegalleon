@@ -661,3 +661,42 @@ def test_ncbi_fallback_distinguishes_body_disconnect_from_disk_error(tmp_path, m
     }, {}, 3, False, 60)
     assert bool(calls) == network_failure
     assert bool(result['failed']) != network_failure
+
+
+def test_cncb_repeated_disconnect_shrinks_range_without_discarding_prefix(tmp_path, monkeypatch):
+    from urllib.parse import urlparse
+
+    from format_species_download import locking
+
+    mib = 1024 * 1024
+    payload = b'>sequence\n' + b'A' * (3 * mib - 10)
+    requests = []
+
+    # Keep the real connection on loopback while exercising the CNCB policy.
+    def cncb_policy(url):
+        parsed = urlparse(url)
+        return parsed._replace(netloc='download.cncb.ac.cn') if url.startswith('http://127.0.0.1:') else parsed
+
+    monkeypatch.setattr(locking, 'urlparse', cncb_policy)
+    monkeypatch.setenv('GG_DOWNLOAD_RANGE_CHUNK_BYTES', str(2 * mib))
+    monkeypatch.setenv('GG_DOWNLOAD_ATTEMPTS', '4')
+
+    def reply(handler):
+        start, end = map(int, handler.headers['Range'][6:].split('-'))
+        requests.append((start, end - start + 1, handler.headers.get('If-Range')))
+        end = min(end, len(payload) - 1)
+        handler.send_response(206)
+        handler.send_header('ETag', '"v1"')
+        handler.send_header('Content-Range', f'bytes {start}-{end}/{len(payload)}')
+        handler.send_header('Content-Length', str(end - start + 1))
+        handler.end_headers()
+        if len(requests) == 1:
+            handler.wfile.write(payload[:mib])
+        elif len(requests) > 2:
+            handler.wfile.write(payload[start:end + 1])
+
+    with server(reply) as url:
+        target = tmp_path / 'sequence'
+        download(url, target)
+    assert target.read_bytes() == payload
+    assert requests[:3] == [(0, 2 * mib, None), (mib, 2 * mib, '"v1"'), (mib, mib, '"v1"')]
