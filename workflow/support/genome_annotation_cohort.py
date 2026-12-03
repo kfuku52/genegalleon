@@ -63,8 +63,11 @@ def select(manifest, task):
             raise ValueError('Invalid species label')
         if member['filename'] not in (member['species'] + '.genome.fa', member['species'] + '.genome.fa.gz'):
             raise ValueError('Genome filename must bind the frozen species and role')
-        # These are frozen opaque IDs. Keep their exact spelling and filename
-        # binding here; taxonomic interpretation belongs to the native runtime.
+        # The member ID binds the workspace and acquired filename. The
+        # annotation label identifies the native results within that workspace.
+        annotation_species = member.get('annotation_species', member['species'])
+        if not isinstance(annotation_species, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]+', annotation_species):
+            raise ValueError('Invalid annotation species label')
     if type(task) is not int or not 1 <= task <= len(members):
         raise ValueError('Task is outside the frozen cohort')
     return members[task - 1]
@@ -269,7 +272,7 @@ def annotate(manifest, member, workspace, phase):
     if (receipt['source'] != member['source'] or receipt['species'] != member['species']
             or receipt['path'] != str(genome) or receipt['sha256'] != file_sha(genome)):
         raise ValueError('Acquisition receipt or genome has changed')
-    species = member['species']
+    species = member.get('annotation_species', member['species'])
     prediction = workspace / 'output/genome_prediction/oriongeno' / species
     phase_workspace = workspace
     if phase == 'busco':
@@ -293,6 +296,7 @@ def annotate(manifest, member, workspace, phase):
     for flag in ANNOTATION_RUN_FLAGS:
         env['GG_GENOME_ANNOTATION_RUN_' + flag] = '0'
     env.update(GG_GENOME_ANNOTATION_GENOME_ANNOTATION_BACKEND='oriongeno' if phase == 'predict' else 'none',
+               GG_GENOME_ANNOTATION_EXPECTED_ANNOTATION_SPECIES=species,
                GG_GENOME_ANNOTATION_REPRESENTATIVE_INPUTS='',
                GG_GENOME_ANNOTATION_ORIONGENO_MODEL_PROFILE='plants',
                GG_GENOME_ANNOTATION_ORIONGENO_BATCH_SIZE='1',

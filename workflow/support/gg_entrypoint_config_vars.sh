@@ -367,6 +367,7 @@ EOF
       cat <<'EOF'
 representative_inputs
 genome_annotation_backend
+expected_annotation_species
 oriongeno_model_profile
 oriongeno_taxid_map
 oriongeno_genome_metadata

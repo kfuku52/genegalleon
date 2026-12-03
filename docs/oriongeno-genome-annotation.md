@@ -257,6 +257,17 @@ unique `species`, `filename` (`SPECIES.genome.fa` or `.fa.gz`) and `source`:
 either `local_path` plus `sha256`, or a public `url` with optional `md5` and
 `archive_member`. MD5 applies to a directly downloaded file, not an archive member.
 
+The member's `species` is its unique workspace and input-file identifier. If the
+native parser resolves the FASTA to a different label, set the member's
+`annotation_species` to that label. For example, a member with
+`species: Nepenthes_mirabilis_sample01` and
+`filename: Nepenthes_mirabilis_sample01.genome.fa` can use
+`annotation_species: Nepenthes_mirabilis`. Separate sample IDs keep same-species
+members in distinct workspaces. Prediction, formatting and CDS BUSCO use the
+annotation label inside each member's workspace. If it is omitted, the expected
+label is `species`. The native stage checks the expected label against its FASTA
+parser before running annotation.
+
 `runtime_root` owns `gg_genome_annotation`. Public downloads additionally require
 `acquisition_runtime_root` and `acquisition_runtime_manifest_sha256` for a separate
 `gg_input_generation` release. Each phase verifies its exact owning manifest and

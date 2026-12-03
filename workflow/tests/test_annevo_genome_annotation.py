@@ -407,6 +407,26 @@ def test_entrypoint_requests_gpu_only_for_selected_backend(backend, devices, suc
         assert result.stdout.splitlines() == expected
 
 
+@pytest.mark.parametrize('expected', ['Nepenthes_mirabilis', 'Nepenthes_mirabilis_sample01'])
+def test_core_checks_cohort_annotation_species_before_prediction(tmp_path, expected):
+    genome = tmp_path / 'Nepenthes_mirabilis_sample01.genome.fa'
+    genome.write_text('>contig\nATGAAATAA\n')
+    core = CORE.read_text()
+    discovery = core[core.index('infiles=()\nif [[ "${genome_annotation_backend}"'):
+                     core.index('if [[ -n "${file_representative_genetic_code}"')]
+    env = {**os.environ, 'gg_support_dir': str(SUPPORT), 'genome_annotation_backend': 'oriongeno',
+           'dir_sp_genome': str(tmp_path), 'GG_ARRAY_TASK_ID': '1', 'expected_annotation_species': expected}
+    result = subprocess.run(['bash', '-c', discovery + '\nprintf "%s\\n" "$sp_ub"'],
+                            capture_output=True, text=True, env=env)
+    if expected == 'Nepenthes_mirabilis':
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+    else:
+        assert result.returncode == 1
+        assert not result.stdout
+        assert f'Expected annotation species {expected}, but the selected FASTA resolves to Nepenthes_mirabilis' in result.stderr
+
+
 def test_annotation_reads_only_selected_cds_and_rejects_ambiguous_names(tmp_path):
     cds = tmp_path / 'inputs'
     cds.mkdir()
