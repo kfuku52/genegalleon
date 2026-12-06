@@ -164,6 +164,7 @@ def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_pat
 
 
 def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
+    pytest.importorskip("nwkit.wgd_count_relaxed", reason="requires the relaxed count backend in NWKIT")
     workspace = tmp_path / "workspace"
     fixture(workspace, genomes=False)
     result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",

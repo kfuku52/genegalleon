@@ -4,6 +4,7 @@
 import argparse
 import csv
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
@@ -407,8 +408,11 @@ def make_plan(args):
     if count_rate_model:
         if tree_archive is not None or count_rate_model not in {"homogeneous", "terminal-internal", "relaxed"}:
             raise ValueError("Count rate model requires gene-count mode and a supported model name")
-        if count_rate_model == "relaxed" and parameters["count_bootstrap"]:
-            raise ValueError("Use wgd_count_bootstrap=0 for the relaxed count rate model")
+        if count_rate_model == "relaxed":
+            if parameters["count_bootstrap"]:
+                raise ValueError("Use wgd_count_bootstrap=0 for the relaxed count rate model")
+            if importlib.util.find_spec("nwkit.wgd_count_relaxed") is None:
+                raise ValueError("The relaxed count rate model requires an NWKIT runtime with relaxed WGD support")
         parameters["count_rate_model"] = count_rate_model
     count_inputs = {}
     for kind in ("detection", "rate_groups", "fixed_events"):
