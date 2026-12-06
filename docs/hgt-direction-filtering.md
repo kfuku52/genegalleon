@@ -79,3 +79,47 @@ compatibility presets with their original rules and audit columns; general
 projects should use `custom`. No project species or fungal assumption is a
 GeneGalleon default. The standalone `focus_hgt_traits.py` CLI exposes the same
 `--direction_filter` and `--direction_rules` options.
+
+## Optional review of reversed events
+
+Run the following post-summary command to admit additional focused candidates
+using saved genomic neighborhoods. The normal summary and trait-focus commands
+leave this review off. Supply the original event and exact event-gene tables
+from the same summary attempt, its named analysis species tree, and the
+existing species coordinate directory.
+
+```bash
+python workflow/support/review_hgt_neighbor_direction.py \
+  --events hgt_transfer_events.tsv --event-genes hgt_transfer_event_genes.tsv \
+  --species-tree undated_species_tree.nwk --species-taxonomy species_taxonomy.tsv \
+  --gff-root output/species_gff_info --rules direction-rules.json \
+  --output neighbor-direction-review
+```
+
+Repeat `--rules` to review several groups in one pass. The filename stem
+identifies each profile. Taxonomy tables are needed only for taxonomy selectors.
+Both endpoints must map to the same analysis tree used in the input summary.
+An event is tested in reverse only if the configured rules fail in its recorded
+direction and match in reverse. The proposed donor and recipient clades must
+be disjoint. The audit retains the original GeneRax token, branch IDs and UFBoot
+and adds separate proposed endpoints.
+
+By default, a reverse candidate needs measured focal UFBoot and **two
+independent forward-transfer orthogroups** whose recipient loci flank the same
+focal locus, on the same scaffold in the same extant species, within
+20,000 bp measured between feature edges. Both witness events must have the
+same exact proposed direction and UFBoot at least 95. Flanking means
+non-overlapping on either side. Transcripts at one locus and multiple events
+from the same orthogroup do not count as extra witnesses. Candidate and
+witness events both require a retained gene on each modeled side with the
+existing candidate-free scaffold evidence profile. Missing or ambiguous
+single-scaffold GFF coordinates do not supply evidence.
+
+`--max-gap-bp`, `--min-neighbor-orthogroups`, and `--min-neighbor-ufboot` adjust
+the witness requirements. `reverse_neighbor_audit.tsv` records every evaluated
+reversed event, its decision, the exact focal locus and the supporting event
+and gene IDs. `summary.json` records the thresholds and counts. A
+`neighbor_supported_reverse` decision adds a **neighborhood-supported
+candidate** to the configured direction. It keeps the original reconciliation,
+does not establish direction independently, and does not override any separate
+Pfam or protein-length filter.

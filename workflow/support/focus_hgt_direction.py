@@ -225,6 +225,11 @@ def filter_with_rules(events, nodes, taxonomy_path, direction_filter, loaded_rul
             audit.append(dict(event, direction_filter_status='passed', direction_filter_reason='direction_filter_disabled'))
         return audit, audit, [], ''
     rules, rules_sha = loaded_rules
+    states, branches, taxonomy_sha = classify_custom_branches(nodes, rules, taxonomy_path)
+    return _filter_custom_events(events, rules, rules_sha, states, branches, taxonomy_sha)
+
+
+def classify_custom_branches(nodes, rules, taxonomy_path):
     tips = {tip for descendants in nodes.values() for tip in descendants}
     for side in ('donor', 'recipient'):
         rule = rules[side]
@@ -245,6 +250,10 @@ def filter_with_rules(events, nodes, taxonomy_path, direction_filter, loaded_rul
                 row[f'{side}_{state}_tip_count'] = counts.get(state, 0) if rules[side]['kind'] != 'branches' else ''
         branches.append(row)
         states[name] = row
+    return states, branches, taxonomy_sha
+
+
+def _filter_custom_events(events, rules, rules_sha, states, branches, taxonomy_sha):
     selected, audit = [], []
     for event in events:
         if event['generax_transfer'] != f"Y@{event['generax_donor_node']}@{event['generax_recipient_node']}":
