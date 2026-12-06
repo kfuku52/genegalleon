@@ -19,6 +19,12 @@ def compare_count_models(row):
     """Return the lowest-AIC model and its margin over the runner-up."""
     # Use the reported contrasts to avoid subtracting rounded, large log likelihoods.
     # NWKIT fits one extra retention parameter per fixed pulse location.
+    if row.get("comparison") == "relaxed-background-vs-pulse":
+        delta = Decimal(row["delta_marginal_aic"])
+        if not delta.is_finite():
+            raise ValueError("Invalid marginal AIC in the WGD count scan")
+        winner = "background" if delta > 0 else "pulse" if delta < 0 else "tie"
+        return winner, float(abs(delta))
     gain = Decimal(row["likelihood_ratio_statistic"])
     burst = Decimal(row["burst_minus_event_aic"])
     if not gain.is_finite() or gain < 0 or not burst.is_finite():
@@ -81,6 +87,7 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0):
     top = ranked[:10]
     top_nodes = set(top)
 
+    relaxed = rows[0].get("comparison") == "relaxed-background-vs-pulse"
     counts = Counter(data["model"] for data in events.values())
     height_tree = max(2.15, .18 * len(leaves))
     height_bars = .195 * len(top)
@@ -102,8 +109,10 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0):
     text(.055, .55, "  ·  ".join(details), size=8, color=SLATE)
 
     text(.055, .87, "A", size=10.6, weight="bold")
-    text(.092, .87, "Model with the lowest AIC on each branch", size=9.4, weight="bold")
+    text(.092, .87, "Model with the lowest marginal AIC" if relaxed else "Model with the lowest AIC on each branch", size=9.4, weight="bold")
     labels = {"pulse": f"{genome_event} pulse", "burst": "Branch burst", "background": "Background"}
+    if relaxed:
+        labels.pop("burst")
     if counts["tie"]:
         labels["tie"] = "Tied minimum"
     handles = [
@@ -143,8 +152,9 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0):
     text(.092, tree_bottom + .20, "Symbols mark branch midpoints. Internal branches use the same IDs in both panels.",
          size=7.4, color=SLATE)
     text(.055, tree_bottom + .51, "B", size=10.6, weight="bold")
+    likelihood = "marginal likelihood" if relaxed else "likelihood"
     ranking_title = "Ten largest" if len(top) == 10 else "Branchwise"
-    text(.092, tree_bottom + .51, f"{ranking_title} {genome_event} likelihood gains over background",
+    text(.092, tree_bottom + .51, f"{ranking_title} {genome_event} {likelihood} gains over background",
          size=9.4, weight="bold")
 
     bars_top = tree_bottom + .86
@@ -180,7 +190,8 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0):
         bars.spines[side].set_visible(False)
     bars.spines["bottom"].set_color("#94A2A4")
 
-    text(.058, bars_bottom + .32, f"2Δℓ = 2 × (log likelihood of {genome_event} - log likelihood of the background).",
+    score = "marginal log likelihood" if relaxed else "log likelihood"
+    text(.058, bars_bottom + .32, f"2Δℓ = 2 × ({score} of {genome_event} - that of the background).",
          size=7.4, color=SLATE)
     text(.058, bars_bottom + .48, "Bar color marks the lowest AIC. The AIC gap is the difference between the two lowest AICs.",
          size=7.4, color=SLATE)

@@ -556,6 +556,14 @@ fraction of additional copies retained under the pulse model, including
 on branches where another model fits better. Search-wide calibration is
 reported separately.
 
+Set `wgd_count_rate_model="relaxed"` and `wgd_count_bootstrap=0` with
+an NWKIT runtime that supports `wgd-count --rate-model relaxed`. The scan fits
+partially pooled branch-specific duplication and loss rates and compares
+the background with one added genome pulse. The tree and ranking report the
+two-model marginal comparison. Set `wgd_count_background_adequacy_draws` to
+check simulated counts at the fitted background branch rates. The default
+`wgd_count_rate_model=""` retains the existing count workflow's settings.
+
 To redraw a completed result without refitting or realigning, run in the
 GeneGalleon runtime:
 

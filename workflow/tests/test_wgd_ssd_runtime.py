@@ -94,6 +94,12 @@ def test_count_scan_compares_three_aics(gain, burst_minus_pulse, winner, gap):
     assert compare_count_models(row) == (winner, gap)
 
 
+@pytest.mark.parametrize("delta,winner", [("-1.5", "pulse"), ("2", "background"), ("0", "tie")])
+def test_relaxed_count_chart_has_two_model_comparison(delta, winner):
+    result = compare_count_models({"comparison": "relaxed-background-vs-pulse", "delta_marginal_aic": delta})
+    assert result == (winner, abs(float(delta)))
+
+
 def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace)
@@ -155,6 +161,19 @@ def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_pat
     result = run_core(workspace)
     assert result.returncode != 0
     assert (root / "summary.json").stat().st_mtime_ns == mtime
+
+
+def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",
+                      wgd_count_family_gamma_shape="none")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    rows = read_table(root / "count_candidates.tsv")
+    assert rows and all(row["comparison"] == "relaxed-background-vs-pulse" for row in rows)
+    assert all(row["burst_minus_event_aic"] == "NA" for row in rows)
+    assert (root / "wgd_count_scan.pdf").is_file()
 
 
 def test_count_selection_keeps_missing_separate_from_zero(tmp_path):

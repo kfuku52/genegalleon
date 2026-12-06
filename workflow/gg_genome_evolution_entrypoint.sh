@@ -141,12 +141,13 @@ wgd_count_scan_workers=1 # Optional NWKIT parallel fits across candidate branche
 wgd_count_copy_number_cap=0 # Cap each observed and simulated species-by-family count. Zero disables clipping.
 wgd_count_background_adequacy_draws=0 # Optional count-mode model checks, 0 or >=4; independent of WGD P-values.
 wgd_count_detection_tsv="" # Optional known per-species copy detection probabilities for count mode.
+wgd_count_rate_model="" # Set relaxed for partially pooled branch rates with wgd_count_bootstrap=0.
 wgd_count_rate_groups_tsv="" # Optional complete branch-to-background-rate-group table for count mode.
 wgd_count_fixed_events_tsv="" # Optional fixed background genome events in count mode; scan the other branches.
 wgd_count_overlay_table="" # Prior NWKIT count candidates to draw alongside duplication-score evidence.
 wgd_count_overlay_model="" # Model JSON from the same count scan; required with its candidate table.
 wgd_count_event_fractions="" # Optional comma-separated fractions from the branch parent; NWKIT default otherwise.
-wgd_count_family_gamma_shape="" # Optional fixed gamma shape, or none for equal family rates.
+wgd_count_family_gamma_shape="" # Gamma shape (initial value in relaxed mode), or none for equal rates.
 wgd_alpha=0.05 # Search-wide conditional bootstrap P-value cutoff.
 wgd_gene_trees_file="" # Optional rooted *_root.nwk ZIP; selects duplication-score mode.
 wgd_duplication_taxon_holdout=0 # Audit branch scores after excluding each species; requires rooted gene trees.

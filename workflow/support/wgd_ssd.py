@@ -217,6 +217,9 @@ def owned_identity():
     # Shared parsers/tree utilities also affect branch IDs and scientific fits.
     for root in (Path(nwkit.__file__).parent, Path(locuskit.__file__).parent, Path(kffractbias.io.__file__).parent):
         files.extend(root.rglob("*.py"))
+    relaxed = Path(nwkit.wgd_count.__file__).with_name("wgd_count_relaxed.py")
+    if relaxed.is_file():
+        files.append(relaxed)
     files += [Path(__file__).resolve(), Path(__file__).with_name("wgd_evidence.py").resolve(),
               Path(__file__).with_name("wgd_alignment_reuse.py").resolve(),
               Path(__file__).with_name("wgd_count_overlay.py").resolve(),
@@ -400,6 +403,13 @@ def make_plan(args):
             if tree_archive is not None:
                 raise ValueError("Count event fractions and family gamma shape require gene-count mode")
             parameters[key] = value
+    count_rate_model = getattr(args, "count_rate_model", "")
+    if count_rate_model:
+        if tree_archive is not None or count_rate_model not in {"homogeneous", "terminal-internal", "relaxed"}:
+            raise ValueError("Count rate model requires gene-count mode and a supported model name")
+        if count_rate_model == "relaxed" and parameters["count_bootstrap"]:
+            raise ValueError("Use wgd_count_bootstrap=0 for the relaxed count rate model")
+        parameters["count_rate_model"] = count_rate_model
     count_inputs = {}
     for kind in ("detection", "rate_groups", "fixed_events"):
         value = getattr(args, f"count_{kind}_tsv", "")
@@ -1388,6 +1398,8 @@ def run_analysis(plan, output, cpus):
     p = plan["parameters"]
     tree_mode = bool(plan.get("gene_trees"))
     count_input_args = []
+    if p.get("count_rate_model"):
+        count_input_args.extend(("--rate-model", p["count_rate_model"]))
     copy_number_cap = p.get("count_copy_number_cap", 0)
     if copy_number_cap:
         if copy_number_cap < 0 or tree_mode:
@@ -1961,7 +1973,7 @@ def main():
     for field in ("species-tree", "counts", "members", "genomes", "gene-trees", "cross-synteny", "cross-ks-cds",
                   "cross-tree-support", "count-bootstrap-checkpoint", "count-fit-checkpoint", "count-detection-tsv",
                   "count-rate-groups-tsv", "count-fixed-events-tsv", "count-event-fractions", "count-family-gamma-shape",
-                  "count-overlay-table", "count-overlay-model"):
+                  "count-overlay-table", "count-overlay-model", "count-rate-model"):
         plan.add_argument("--" + field, default="")
     plan.add_argument("--cross-ks-reuse-summary", action="append", default=[], metavar="SUMMARY_JSON")
     plan.add_argument("--sequence-mode", choices=("cds", "protein"), default="cds")
