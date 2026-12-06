@@ -33,6 +33,7 @@ try:
         reuse_likelihood_report,
     )
     from wgd_count_overlay import COUNT_OVERLAY_FIELDS, draw_count_overlay, load_count_overlay
+    from wgd_count_plot import plot_count_scan, tree_layout
     from wgd_cross_ks import CrossKs, cross_ks_cds_sources, plot_cross_ks
     from wgd_cross_node import CROSS_PATH_FIELDS, NODE_PATH_FIELDS, cross_node_rows, cross_paths, load_family_paths
     from wgd_cross_overlap import OVERLAP_FIELDS, duplication_synteny_overlap
@@ -106,6 +107,7 @@ except ImportError:
         reuse_likelihood_report,
     )
     from .wgd_count_overlay import COUNT_OVERLAY_FIELDS, draw_count_overlay, load_count_overlay
+    from .wgd_count_plot import plot_count_scan, tree_layout
     from .wgd_cross_ks import CrossKs, cross_ks_cds_sources, plot_cross_ks
     from .wgd_cross_node import CROSS_PATH_FIELDS, NODE_PATH_FIELDS, cross_node_rows, cross_paths, load_family_paths
     from .wgd_cross_overlap import OVERLAP_FIELDS, duplication_synteny_overlap
@@ -218,6 +220,7 @@ def owned_identity():
     files += [Path(__file__).resolve(), Path(__file__).with_name("wgd_evidence.py").resolve(),
               Path(__file__).with_name("wgd_alignment_reuse.py").resolve(),
               Path(__file__).with_name("wgd_count_overlay.py").resolve(),
+              Path(__file__).with_name("wgd_count_plot.py").resolve(),
               Path(__file__).with_name("wgd_mul_diagnostics.py").resolve(),
               Path(__file__).with_name("wgd_tree_scan.py").resolve(),
               Path(__file__).with_name("wgd_taxon_holdout.py").resolve(),
@@ -1040,20 +1043,11 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
     from nwkit.clade_index import CladeIndex
 
     clades = CladeIndex(tree)
-    nodes = list(tree.traverse("preorder"))
+    nodes, leaves, x, y = tree_layout(tree)
     index = {clades.clade_id_for_node(node): node for node in nodes}
     events = {index[row["species_event_id"]]: row for row in rows}
     if len(events) != len(rows) or tree in events:
         raise ValueError("WGD candidates must map uniquely to non-root species branches")
-    x = {tree: 0.0}
-    for node in nodes[1:]:
-        x[node] = x[node.up] + node.dist
-    leaves = list(tree.leaves())
-    y = {node: len(leaves) - i - 1 for i, node in enumerate(leaves)}
-    for node in reversed(nodes):
-        if not node.is_leaf:
-            children = [y[child] for child in node.children]
-            y[node] = (min(children) + max(children)) / 2
     by_node = defaultdict(list)
     trios = {(row["focal"], row["species_event_id"]): row for row in matched_trios}
     closed = {(row["focal"], row["species_event_id"]): row for row in copy_holdout
@@ -1259,14 +1253,15 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
     plt.close(fig)
 
 
-def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), **options):
+def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), count_scan=(), copy_number_cap=0, **options):
     from matplotlib import style
 
     # Match the original and redrawn PNGs even in a process that rendered other plots.
     with style.context("default"):
         plot_candidates(rows, output, tree=tree, focal_rows=focal_rows, **options)
         cross_plots = plot_cross_ks(focal_rows, output)
-    return ["wgd_candidates.pdf", "wgd_species_tree.pdf", "wgd_species_tree.png", *cross_plots]
+        count_plots = plot_count_scan(count_scan, output, tree, copy_number_cap=copy_number_cap) if count_scan else ()
+    return ["wgd_candidates.pdf", "wgd_species_tree.pdf", "wgd_species_tree.png", *cross_plots, *count_plots]
 
 
 def replot(args):
@@ -1314,6 +1309,7 @@ def replot(args):
         raise ValueError("WGD plot species tree differs from the original analysis")
     tree = species_tree(tree_path)
     candidates = rows("wgd_events.tsv", required=True)
+    count_scan = rows("count_candidates.tsv", required=True) if summary["candidate_model"] == "native_gene_count" else ()
     focal = rows("cross_ks_focals.tsv")
     params = plan["parameters"]
     overlay_alpha = params["alpha"]
@@ -1342,7 +1338,7 @@ def replot(args):
         "copy_holdout": rows("cross_ks_component_holdout.tsv", numeric=("drop_component_min", "drop_component_max")),
     }
     modules = (Path(__file__), *(Path(__file__).with_name(name) for name in
-                                ("wgd_count_overlay.py", "wgd_cross_ks.py", "wgd_cross_phase.py")))
+                                ("wgd_count_overlay.py", "wgd_count_plot.py", "wgd_cross_ks.py", "wgd_cross_phase.py")))
     implementation = {path: digest(path) for path in modules}
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".wgd-replot-", dir=output.parent) as scratch:
@@ -1351,7 +1347,8 @@ def replot(args):
         plot_wgd_evidence(candidates, staged, tree, alpha=params["alpha"],
                           duplication_threshold=params["min_duplication_score"] if plan.get("gene_trees") else None,
                           focal_rows=focal, ds_method=params.get("cross_ks_method", "yn00"),
-                          count_overlay=overlay, count_alpha=overlay_alpha, **render)
+                          count_overlay=overlay, count_alpha=overlay_alpha,
+                          count_scan=count_scan, copy_number_cap=params.get("count_copy_number_cap", 0), **render)
         if overlay:
             write_table(staged / "count_overlay.tsv", overlay, COUNT_OVERLAY_FIELDS)
         for hashes, subject in ((inputs, "input"), (implementation, "implementation")):
@@ -1679,6 +1676,7 @@ def run_analysis(plan, output, cpus):
         terminal_rows=cross_ks.terminal_rows if cross_ks else (), orientation_rows=orientation,
         copy_holdout=cross_ks.copy_holdout_rows if cross_ks else (), ds_method=p.get("cross_ks_method", "yn00"),
         count_overlay=count_overlay, count_alpha=count_alpha,
+        count_scan=() if tree_mode else raw_candidates, copy_number_cap=copy_number_cap,
     )
     verify(plan)
     write_json(output / "summary.json", {"schema_version": 1, "plan": plan,

@@ -540,6 +540,22 @@ phase-limited branches shown on the left, even when their count P-value is
 large. Absent candidate branches have no mark. This overlay neither changes
 the branch colors nor combines the statistical evidence across analyses.
 
+Gene-count mode writes `wgd_count_scan.pdf` and `wgd_count_scan.png` by default.
+The tree shows which of three models has the lowest AIC on each fitted branch.
+The legend counts branches and lists exact ties separately. Relative to the
+best pulse fit, the three AICs are zero for the pulse, `burst_minus_event_aic`
+for the branch burst, and `likelihood_ratio_statistic - 2` for the background.
+NWKIT fits one extra retention parameter at each fixed pulse position. The
+position search carries no additional AIC penalty. At zero retention the
+pulse has the background likelihood and an AIC two units higher.
+
+The lower panel ranks up to ten branches by the pulse log-likelihood gain
+over background (2Δℓ). Bar colors show the three-model comparison. The AIC
+gap is the second-lowest AIC minus the lowest. Retention is the estimated
+fraction of additional copies retained under the pulse model, including
+on branches where another model fits better. Search-wide calibration is
+reported separately.
+
 To redraw a completed result without refitting or realigning, run in the
 GeneGalleon runtime:
 

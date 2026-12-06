@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from Bio.Data import CodonTable
 
+from workflow.support.wgd_count_plot import compare_count_models
 from workflow.support.wgd_evidence import branch_for_ks, read_table
 from workflow.support.wgd_ssd import classify, normalized_counts, replot, species_tree
 
@@ -77,6 +78,22 @@ def replot_with_custom_style(args):
         assert matplotlib.rcParams["axes.facecolor"] == "lightgray"
 
 
+@pytest.mark.parametrize("gain, burst_minus_pulse, winner, gap", [
+    ("0", "-1", "background", 1),
+    ("0", "-3", "burst", 1),
+    ("1.8", "0.5", "background", 0.2),
+    ("10", "15", "pulse", 8),
+    ("10", "1", "pulse", 1),
+    ("10", "-4", "burst", 4),
+    ("1.8", "-0.2", "tie", 0),
+    ("2", "1", "tie", 0),
+    ("10", "0", "tie", 0),
+])
+def test_count_scan_compares_three_aics(gain, burst_minus_pulse, winner, gap):
+    row = {"likelihood_ratio_statistic": gain, "burst_minus_event_aic": burst_minus_pulse}
+    assert compare_count_models(row) == (winner, gap)
+
+
 def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace)
@@ -102,6 +119,16 @@ def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_pat
     assert (root / "wgd_species_tree.pdf").stat().st_size > 1000
     assert (root / "wgd_species_tree.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert {"wgd_species_tree.pdf", "wgd_species_tree.png"}.issubset(summary["plot_hashes"])
+    assert {"wgd_count_scan.pdf", "wgd_count_scan.png"}.issubset(summary["plot_hashes"])
+    assert (root / "wgd_count_scan.pdf").read_bytes().startswith(b"%PDF-")
+    source_png = (root / "wgd_count_scan.png").read_bytes()
+    assert source_png.startswith(b"\x89PNG\r\n\x1a\n")
+    redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw",
+                             count_overlay_table=None, count_overlay_model=None)
+    replot_with_custom_style(redraw)
+    assert (redraw.output / "wgd_count_scan.png").read_bytes() == source_png
+    provenance = json.loads((redraw.output / "plot_provenance.json").read_text())
+    assert str(root / "count_candidates.tsv") in provenance["input_hashes"]
     assert sentinel.read_text() == "keep existing orthofinder outputs"
     mtime = (root / "summary.json").stat().st_mtime_ns
     result = run_core(workspace)
