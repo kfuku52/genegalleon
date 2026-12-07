@@ -32,6 +32,7 @@ wgd_count_bootstrap_workers="${wgd_count_bootstrap_workers:-1}"
 wgd_count_bootstrap_checkpoint="${wgd_count_bootstrap_checkpoint:-}"
 wgd_count_fit_checkpoint="${wgd_count_fit_checkpoint:-}"
 wgd_count_scan_workers="${wgd_count_scan_workers:-1}"
+wgd_count_relaxed_hyper_iterations="${wgd_count_relaxed_hyper_iterations:-0}"
 wgd_count_copy_number_cap="${wgd_count_copy_number_cap:-0}"
 wgd_count_background_adequacy_draws="${wgd_count_background_adequacy_draws:-0}"
 wgd_count_detection_tsv="${wgd_count_detection_tsv:-}"
@@ -454,6 +455,7 @@ run_wgd_ssd_stage() (
     --count-bootstrap-checkpoint "${wgd_count_bootstrap_checkpoint}" \
     --count-fit-checkpoint "${wgd_count_fit_checkpoint}" \
     --count-scan-workers "${wgd_count_scan_workers}" \
+    --count-relaxed-hyper-iterations "${wgd_count_relaxed_hyper_iterations}" \
     --count-copy-number-cap "${wgd_count_copy_number_cap}" \
     --count-background-adequacy-draws "${wgd_count_background_adequacy_draws}" \
     --count-rate-model "${wgd_count_rate_model}" \

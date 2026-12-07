@@ -595,6 +595,12 @@ It preserves original missingness and selection, and writes descriptive ranges
 and joint discrepancies into `count_model.json`, without changing WGD calls.
 Use `wgd_count_bootstrap_workers` with a NWKIT runtime that supports
 `wgd-count --bootstrap-workers` to run more than one null refit at a time.
+For the relaxed count model, `wgd_count_scan_workers` also bounds the
+number of gamma-rate categories processed in parallel during the background
+fit. Set `wgd_count_fit_checkpoint` outside the stage output to resume a fit.
+Increase `wgd_count_relaxed_hyper_iterations` to resume an unfinished
+background update sequence. Zero uses the NWKIT default.
+
 Use `wgd_count_scan_workers` with `wgd-count --scan-workers` to parallelize
 the preceding observed candidate fits. The two phases run in sequence and
 each defaults to one worker. Do not exceed the allocated CPUs or memory
