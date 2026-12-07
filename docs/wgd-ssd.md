@@ -802,10 +802,14 @@ Genome results are in `output/genome_evolution/wgd_ssd/`:
 
 - `count_candidates.tsv`, `count_model.json`, `counts.tsv`, and
   `count_family_selection.tsv`: model fits, conditional calibration, and inputs.
-  With `wgd_count_copy_number_cap=100`, NWKIT caps individual observed and
-  simulated counts at 100. The selected input counts in `counts.tsv` remain
-  available as supplied to NWKIT. The model records the cap and affected cell
-  count. Zero disables clipping.
+  With `wgd_count_copy_number_cap=100` the default mode `clip` fits counts
+  above 100 as exactly 100. Set `wgd_count_copy_number_cap_mode=censored`
+  to fit all counts ≥100 as a single right-censored category, including 100
+  itself. This mode requires a positive cap and gene-count input. The same
+  rule applies after detection in simulations. The selected counts in
+  `counts.tsv` stay unchanged. Model JSON distinguishes cells above the
+  cap from those at or above it. The scan plot reports the observation rule.
+  A zero cap disables the cap in the default mode.
 - `self_synteny/<species>/`: unquota raw/lifted anchors, block/depth tables,
   summary, selected-ID mapping, and tool logs. Valid zero-block outputs are
   distinct from failed alignment/scan commands.

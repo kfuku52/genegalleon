@@ -393,6 +393,11 @@ def make_plan(args):
         if copy_number_cap < 0 or tree_archive is not None:
             raise ValueError("A copy-number cap must be positive and requires gene-count mode")
         parameters["count_copy_number_cap"] = copy_number_cap
+    cap_mode = getattr(args, "count_copy_number_cap_mode", "clip")
+    if cap_mode != "clip":
+        if cap_mode != "censored" or not copy_number_cap:
+            raise ValueError("Right censoring requires a positive copy-number cap")
+        parameters["count_copy_number_cap_mode"] = cap_mode
     adequacy = getattr(args, "count_background_adequacy_draws", 0)
     if adequacy:
         if adequacy < 4 or tree_archive is not None:
@@ -1278,14 +1283,16 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
     plt.close(fig)
 
 
-def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), count_scan=(), copy_number_cap=0, **options):
+def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), count_scan=(), copy_number_cap=0,
+                      copy_number_cap_mode="clip", **options):
     from matplotlib import style
 
     # Match the original and redrawn PNGs even in a process that rendered other plots.
     with style.context("default"):
         plot_candidates(rows, output, tree=tree, focal_rows=focal_rows, **options)
         cross_plots = plot_cross_ks(focal_rows, output)
-        count_plots = plot_count_scan(count_scan, output, tree, copy_number_cap=copy_number_cap) if count_scan else ()
+        count_plots = plot_count_scan(count_scan, output, tree, copy_number_cap=copy_number_cap,
+                                      copy_number_cap_mode=copy_number_cap_mode) if count_scan else ()
     return ["wgd_candidates.pdf", "wgd_species_tree.pdf", "wgd_species_tree.png", *cross_plots, *count_plots]
 
 
@@ -1373,7 +1380,8 @@ def replot(args):
                           duplication_threshold=params["min_duplication_score"] if plan.get("gene_trees") else None,
                           focal_rows=focal, ds_method=params.get("cross_ks_method", "yn00"),
                           count_overlay=overlay, count_alpha=overlay_alpha,
-                          count_scan=count_scan, copy_number_cap=params.get("count_copy_number_cap", 0), **render)
+                          count_scan=count_scan, copy_number_cap=params.get("count_copy_number_cap", 0),
+                          copy_number_cap_mode=params.get("count_copy_number_cap_mode", "clip"), **render)
         if overlay:
             write_table(staged / "count_overlay.tsv", overlay, COUNT_OVERLAY_FIELDS)
         for hashes, subject in ((inputs, "input"), (implementation, "implementation")):
@@ -1422,6 +1430,11 @@ def run_analysis(plan, output, cpus):
         if copy_number_cap < 0 or tree_mode:
             raise ValueError("A copy-number cap must be positive and requires gene-count mode")
         count_input_args.extend(("--copy-number-cap", str(copy_number_cap)))
+    cap_mode = p.get("count_copy_number_cap_mode", "clip")
+    if cap_mode != "clip":
+        if cap_mode != "censored" or not copy_number_cap:
+            raise ValueError("Right censoring requires a positive copy-number cap")
+        count_input_args.extend(("--copy-number-cap-mode", cap_mode))
     for key, option in (("count_detection_tsv", "--detection-tsv"), ("count_rate_groups_tsv", "--rate-groups-tsv"),
                         ("count_fixed_events_tsv", "--fixed-events-tsv")):
         if plan.get(key):
@@ -1706,7 +1719,7 @@ def run_analysis(plan, output, cpus):
         terminal_rows=cross_ks.terminal_rows if cross_ks else (), orientation_rows=orientation,
         copy_holdout=cross_ks.copy_holdout_rows if cross_ks else (), ds_method=p.get("cross_ks_method", "yn00"),
         count_overlay=count_overlay, count_alpha=count_alpha,
-        count_scan=() if tree_mode else raw_candidates, copy_number_cap=copy_number_cap,
+        count_scan=() if tree_mode else raw_candidates, copy_number_cap=copy_number_cap, copy_number_cap_mode=cap_mode,
     )
     verify(plan)
     write_json(output / "summary.json", {"schema_version": 1, "plan": plan,
@@ -2009,6 +2022,7 @@ def main():
     plan.add_argument("--ks-sister-panels", type=int, choices=(0, 1), default=0)
     plan.add_argument("--ks-rooted-copies", type=int, choices=(0, 1), default=0)
     plan.add_argument("--cross-ks-method", choices=CROSS_DS_METHODS, default="yn00")
+    plan.add_argument("--count-copy-number-cap-mode", choices=("clip", "censored"), default="clip")
     for field, default in (("genetic-code", 1), ("count-bootstrap", 199), ("count-bootstrap-workers", 1), ("count-scan-workers", 1),
                            ("count-background-adequacy-draws", 0), ("count-copy-number-cap", 0),
                            ("count-relaxed-hyper-iterations", 0),

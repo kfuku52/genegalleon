@@ -58,7 +58,7 @@ def branch_label(node, branch):
     return f"B{branch}  {name}"
 
 
-def plot_count_scan(rows, output, tree, *, copy_number_cap=0):
+def plot_count_scan(rows, output, tree, *, copy_number_cap=0, copy_number_cap_mode="clip"):
     from matplotlib import pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.ticker import MaxNLocator, StrMethodFormatter
@@ -104,7 +104,8 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0):
     bootstrap = int(rows[0]["num_bootstrap"])
     details = [f"{len(leaves):,} species", f"{int(rows[0]['num_families']):,} orthogroups"]
     if copy_number_cap:
-        details.append(f"Copy counts capped at {copy_number_cap:,}")
+        label = "Right-censored at" if copy_number_cap_mode == "censored" else "Copy counts capped at"
+        details.append(f"{label} {copy_number_cap:,}")
     details.append(f"{bootstrap:,} bootstrap replicates" if bootstrap else "No bootstrap")
     text(.055, .55, "  ·  ".join(details), size=8, color=SLATE)
 

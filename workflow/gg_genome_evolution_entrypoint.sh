@@ -139,7 +139,8 @@ wgd_count_bootstrap_checkpoint="" # Optional file outside stage outputs to resum
 wgd_count_fit_checkpoint="" # Optional persistent file to resume the observed background and branch fits.
 wgd_count_scan_workers=1 # NWKIT parallel candidate fits and relaxed-background gamma categories.
 wgd_count_relaxed_hyper_iterations=0 # Relaxed background update limit. Zero uses the NWKIT default.
-wgd_count_copy_number_cap=0 # Cap each observed and simulated species-by-family count. Zero disables clipping.
+wgd_count_copy_number_cap=0 # Cap each observed and simulated species-by-family count. Zero disables the cap.
+wgd_count_copy_number_cap_mode="clip" # clip: exact at the cap. censored: at least the cap (positive cap required).
 wgd_count_background_adequacy_draws=0 # Optional count-mode model checks, 0 or >=4; independent of WGD P-values.
 wgd_count_detection_tsv="" # Optional known per-species copy detection probabilities for count mode.
 wgd_count_rate_model="" # Set relaxed for partially pooled branch rates with wgd_count_bootstrap=0.

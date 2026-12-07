@@ -177,6 +177,23 @@ def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
     assert (root / "wgd_count_scan.pdf").is_file()
 
 
+def test_wgd_count_right_censoring(tmp_path):
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    result = run_core(workspace, wgd_count_copy_number_cap_mode="censored")
+    assert result.returncode != 0 and "positive copy-number cap" in result.stderr
+    result = run_core(workspace, wgd_count_copy_number_cap_mode="censored", wgd_count_copy_number_cap="2",
+                      wgd_count_event_fractions="0.5", wgd_count_family_gamma_shape="none", wgd_count_scan_workers="2",
+                      GG_TASK_CPUS="2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    model = json.loads((root / "count_model.json").read_text())
+    plan = json.loads((root / "summary.json").read_text())["plan"]
+    assert plan["parameters"]["count_copy_number_cap_mode"] == model["copy_number_cap_mode"] == "censored"
+    assert model["num_censored_cells"] == 4 and model["num_clipped_cells"] == 0
+    assert (root / "wgd_count_scan.pdf").is_file()
+
+
 def test_count_selection_keeps_missing_separate_from_zero(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace, genomes=False)
