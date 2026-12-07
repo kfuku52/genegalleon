@@ -168,7 +168,7 @@ def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace, genomes=False)
     result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",
-                      wgd_count_family_gamma_shape="none")
+                      wgd_count_family_gamma_shape="none", wgd_count_relaxed_hyper_iterations="80")
     assert result.returncode == 0, result.stdout + result.stderr
     root = workspace / "output/genome_evolution/wgd_ssd"
     rows = read_table(root / "count_candidates.tsv")

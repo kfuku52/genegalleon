@@ -607,9 +607,12 @@ each defaults to one worker. Do not exceed the allocated CPUs or memory
 for concurrent fits. Set `wgd_count_fit_checkpoint` to a persistent file outside
 managed outputs and scratch to reuse the observed background and completed
 branches across retries with identical inputs, search settings, and runtime.
-NWKIT 0.47.8 also saves each finished position and branch-burst fit within a
-branch. The checkpoint remains separate from the output bundle and needs an
-existing parent directory. With a runtime supporting `wgd-count --bootstrap-checkpoint`,
+NWKIT 0.47.17 supports different hosts that use the same numerical build and
+explicit numerical settings. GeneGalleon limits each WGD count worker to one
+numerical-library thread and carries that setting across retries. NWKIT saves
+each finished position and branch-burst fit within a branch. The checkpoint
+remains separate from the output bundle and needs an existing parent directory.
+With a runtime supporting `wgd-count --bootstrap-checkpoint`,
 set `wgd_count_bootstrap_checkpoint` to a file in an existing directory outside
 curated inputs, task scratch, and managed WGD outputs. Reusing the same path
 with unchanged input, settings, and NWKIT runtime refits only unfinished

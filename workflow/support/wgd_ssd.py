@@ -652,12 +652,18 @@ def contract(plan):
     return args + ["--parameter", "configuration=" + json.dumps(plan, sort_keys=True)]
 
 
-def run_tool(argv, directory, label, *, stream_log=False):
+_COUNT_THREAD_ENV = dict.fromkeys(
+    ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"), "1"
+)
+
+
+def run_tool(argv, directory, label, *, stream_log=False, env_overrides=None):
     logs = directory / "logs"
     logs.mkdir(exist_ok=True)
     with (logs / f"{label}.log").open("w", encoding="utf-8") as handle:
         command = [str(value) for value in argv]
-        options = dict(cwd=directory, stderr=subprocess.STDOUT, env={**os.environ, "MPLBACKEND": "Agg"})
+        env = {**os.environ, "MPLBACKEND": "Agg", **(env_overrides or {})}
+        options = dict(cwd=directory, stderr=subprocess.STDOUT, env=env)
         if stream_log:
             with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                   errors="replace", **options) as process:
@@ -1634,7 +1640,8 @@ def run_analysis(plan, output, cpus):
                   "--bootstrap", p["count_bootstrap"], "--seed", p["seed"], "--alpha", p["alpha"],
                   "--max-states", p["max_states"], "--max-iterations", p["max_iterations"],
                   "--multiplicity", p["multiplicity"], "--outfile", output / "count_candidates.tsv",
-                  "--model-out", output / "count_model.json", *worker_args, *count_input_args], output, "wgd-count", stream_log=True)
+                  "--model-out", output / "count_model.json", *worker_args, *count_input_args], output, "wgd-count",
+                 stream_log=True, env_overrides=_COUNT_THREAD_ENV)
         raw_candidates = read_table(output / "count_candidates.tsv")
         num_trees = None
     positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
