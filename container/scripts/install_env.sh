@@ -38,17 +38,13 @@ fi
 run_micromamba_with_retry() {
   local label=$1
   shift
-  local attempt rc sleep_secs tmp_log
+  local attempt rc sleep_secs
   for ((attempt=1; attempt<=max_attempts; attempt++)); do
     echo "[install_env] ${label} (attempt ${attempt}/${max_attempts})"
-    tmp_log=$(mktemp)
-    set +e
-    "$@" 2>&1 | tee "${tmp_log}"
-    rc=${PIPESTATUS[0]}
-    set -e
-    rm -f "${tmp_log}"
-    if (( rc == 0 )); then
+    if "$@" 2>&1; then
       return 0
+    else
+      rc=$?
     fi
     if (( attempt == max_attempts )); then
       echo "[install_env] ${label} failed after ${max_attempts} attempt(s) (exit ${rc})"

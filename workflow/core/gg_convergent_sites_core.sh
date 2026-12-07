@@ -52,6 +52,7 @@ python "${gg_support_dir}/csubst_site_wrapper.py" \
 --min_omegaCany2spe "${min_omegaCany2spe}" \
 --min_OCNCoD "${min_OCNCoD}" \
 --max_per_K "${max_per_K}" \
+--max_per_og "${max_per_og:-0}" \
 --ncpu "${GG_TASK_CPUS:-1}" \
 --csubst_nonsyn_recode "${csubst_nonsyn_recode}" \
 --file_trait "${file_trait}" \

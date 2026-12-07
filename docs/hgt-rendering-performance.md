@@ -189,3 +189,49 @@ sample. Replacing one PDF with damaged bytes triggered a redraw of that family.
 All seven PDFs matched the original comparison, the other six retained their
 timestamps and the five scientific TSVs matched. Measurements cover these
 samples; the full project has yet to be timed.
+
+## Reusing the fitted legend during layout
+
+On 2026-12-02, profiling the same seven- and 16-figure samples at 20 ms
+intervals attributed 8.88 of 24.40 s and 19.38 of 48.78 s of sampled R time
+to `treevis_layout_mm`, respectively. Legend fitting accounted for 2.58 s
+and 5.30 s within those totals. The layout now tries the first six entries
+(one legend column) and reuses the winning panel build and graphical table
+when placing the figure. Domain and FIMO legends retain the same ranked keys
+and width limits.
+
+SHIROKANE jobs `133937302` and `133937303` compared `1e220c46` with the
+new layout using the same read-only project inputs, project SIF, four CPUs,
+four workers and fixed R seed. Each revision used one warmup followed by
+three fresh runs in alternating order.
+
+| Median per job | 7 figures before | 7 figures after | 16 figures before | 16 figures after |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh HGT stage | 40.62 s | 40.82 s | 59.02 s | 54.03 s |
+| Time after all five HGT tables appeared | 32.01 s | 32.21 s | 48.62 s | 45.02 s |
+| Peak child-process RSS | 354.1 MiB | 364.8 MiB | 361.8 MiB | 357.7 MiB |
+
+The seven-figure times were effectively unchanged. The 16-figure stage
+took 52.82–74.04 s before and 53.42–54.45 s after. Two pairs finished
+sooner with the new layout. The third pair took 44.02 s after the tables
+appeared with both versions. All five scientific tables, annotated branch
+tables, and date-normalized PDFs matched across revisions and repetitions.
+
+A single-process arm64 Docker check timed only `treevis_layout_mm` using the
+FIMO panel from `workflow/tests/test_treevis_layout.R`. With 1, 6 and 30
+input keys, five-pair medians were 0.219→0.125 s, 0.290→0.107 s and
+0.506→0.516 s respectively. Each pair returned identical visible keys,
+panel widths, figure widths and heights.
+
+Jobs `133938490` and `133938491` also compared a completed restart and
+a restart after deliberately damaging one PDF. Each case ran once for
+warmup, followed by three pairs in alternating revision order.
+
+| Median per restart | 7 figures before | 7 figures after | 16 figures before | 16 figures after |
+| --- | ---: | ---: | ---: | ---: |
+| All PDFs complete | 6.20 s | 6.40 s | 6.80 s | 6.80 s |
+| One damaged PDF | 22.81 s | 23.41 s | 22.01 s | 21.81 s |
+
+Every complete restart preserved all PDF modification times. Each repair
+replaced only the damaged PDF. All three rounds recovered the original PDF
+content and preserved the scientific and annotated TSVs.

@@ -617,6 +617,11 @@ def plot_method_summary(data, output, *, omark=None, omark_label="", show_method
             titles[1] = "Gene model\nrefinement"
             labels[1] = "Paths or events"
         if omark_axes:
+            busco_ax.annotate(
+                r"Input $\rightarrow$ After rescue $\rightarrow$ After refinement (top to bottom)",
+                (0, 1), xycoords="axes fraction", xytext=(0, 13), textcoords="offset points",
+                va="bottom", color="#202a32",
+            )
             titles.extend(("OMArk conserved\nHOGs", "OMArk consistent\nand full-length"))
             labels.extend(("HOGs", "Proteins"))
             for metric, (ax, colours) in enumerate(zip(omark_axes, (OMARK_HOG_COLOURS, OMARK_PROTEIN_COLOURS), strict=True)):

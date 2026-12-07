@@ -48,7 +48,10 @@ fresh transfer, even when another validator type is present. A 416 response trig
 from the byte count alone.
 
 CNGB transfers use sequential 128 MiB ranges and CNCB/GWH transfers use 8 MiB
-ranges when the server supports validated ranges. These bounded responses avoid
+ranges when the server supports validated ranges. Repeated transient CNCB failures
+reduce the range ceiling toward 1 MiB within the existing recovery budget.
+The verified representation and partial bytes are retained for the next attempt.
+These bounded responses avoid
 repeatedly restarting long connections while retaining ETag/Last-Modified and
 byte-integrity checks. Set `GG_DOWNLOAD_RANGE_CHUNK_BYTES=0` to stream, or a positive byte count
 to select a range size for all providers. This bounds connection lifetimes;

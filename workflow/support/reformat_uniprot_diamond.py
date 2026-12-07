@@ -180,14 +180,6 @@ def fmt_evalue(value):
     return f"{float(value):.3e}"
 
 
-def init_output_frame(gene_ids):
-    out = pandas.DataFrame({'gene_id': gene_ids})
-    for col in OUTPUT_COLUMNS:
-        if col != 'gene_id':
-            out[col] = ''
-    return out
-
-
 def _diamond_identifier(value):
     """Keep identifier text literal while retaining missing empty fields."""
     return value if value else float('nan')

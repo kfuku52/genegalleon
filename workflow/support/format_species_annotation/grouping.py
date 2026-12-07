@@ -80,15 +80,6 @@ GFF_GROUPING_PARENT_FEATURE_TYPES = frozenset(
 )
 
 
-def gff_aliases_from_attributes(attrs):
-    aliases = []
-    for value in gff_alias_values_from_attributes(attrs):
-        for alias in gff_alias_variants(value):
-            if alias not in aliases:
-                aliases.append(alias)
-    return tuple(aliases)
-
-
 def gff_grouping_parent_feature_type(feature_type):
     feature_type_lower = str(feature_type or "").strip().lower()
     return (

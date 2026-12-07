@@ -20,7 +20,7 @@ GG_RUNTIME_FRESHNESS=daily  Resolve moving upstreams at most once per UTC day (d
 GG_RUNTIME_FRESHNESS=always Resolve moving upstreams on every check.
 GG_RUNTIME_FRESHNESS=off    Skip the freshness check for intentional offline use.
 GG_RUNTIME_FRESHNESS_SCOPE=owned checks repository-owned upstreams (default).
-GG_RUNTIME_FRESHNESS_SCOPE=all also checks BUSCO, PAML, IQ-TREE, FastK and Smudgeplot branch tips.
+GG_RUNTIME_FRESHNESS_SCOPE=all also checks third-party program branch tips.
 
 --expected-hash SHA256 compares only the embedded runtime identity. CI uses
 this after restoring a cache entry and does not resolve moving branches again.

@@ -129,12 +129,13 @@ def plot_publication_summary(rows, output, changes):
         data.append(entry)
     scores = rows[0]["before_result"]
     quality = _publication_quality(output, changes) if "effective_receipt_sha256" in changes else {}
-    phases = "input, after rescue, after refinement"
+    if not quality:
+        quality["omark_label"] = "BUSCO, top to bottom: input, after rescue, after refinement"
     plot_method_summary({
         "mode": scores["mode"], "groups": scores["total"], "busco_dataset": scores["lineage"],
         "species": data, "utr_include_selected": True,
         "coding_path_legend": {"labels": list(PATH_METHOD_LABELS), "colours": list(ORIGIN_COLOURS)},
-    }, output, omark_label=f"BUSCO{' and OMArk' if quality else ''}, top to bottom: {phases}", **quality)
+    }, output, **quality)
     return True
 
 

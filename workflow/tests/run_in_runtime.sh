@@ -132,6 +132,7 @@ fi
 exec docker run --rm -i \
   --user "$(id -u):$(id -g)" \
   --env PYTHONDONTWRITEBYTECODE=1 \
+  --env MPLCONFIGDIR=/tmp/matplotlib \
   "${bind_args[@]}" \
   --workdir "${repo_root}" \
   "${docker_image}" \

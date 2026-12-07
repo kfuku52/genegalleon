@@ -181,6 +181,7 @@ contamination_removal_target_taxon="${contamination_removal_target_taxon:-}" # O
 # Older retained project config blocks do not declare these resume controls.
 oriongeno_prediction_mode="${oriongeno_prediction_mode-predict}"
 oriongeno_prediction_support_root="${oriongeno_prediction_support_root-}"
+expected_annotation_species="" # Optional cohort label to verify against the native input name.
 
 # Misc
 exit_if_running=0 # Exit without main analysis if the same GG_ARRAY_TASK_ID is already running.

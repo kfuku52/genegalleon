@@ -359,9 +359,9 @@ jobs:
             -e SC1091,SC2034,SC2154,SC2317 \
             "${scripts[@]}"
 
-      - name: Ruff check all Python sources
+      - name: Ruff check workflow, container, and benchmark sources
         run: |
-          python -m ruff check workflow container/scripts
+          python -m ruff check workflow container/scripts benchmarks
 
       - name: Shell static safety checks
         run: |

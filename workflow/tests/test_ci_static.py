@@ -390,7 +390,7 @@ def test_sif_runtime_validation_reuses_only_an_exact_runtime_image_or_builds_cur
     assert "IMAGE_SOURCE=local" in build_run
     assert "IMAGE=local/genegalleon" in build_run
     assert "TAG=ci" in build_run
-    assert "FORCE_LOAD_IN_CI=1" in build_run
+    assert "MODE=load" in build_run
     assert "bash ./gg_container_build_entrypoint.sh" in build_run
     assert "validation-image.outputs.source == 'local'" in build_step["if"]
     assert build_step["env"]["CACHE_FROM"].splitlines() == [

@@ -16,7 +16,6 @@ import numpy
 import pandas
 from cdskit.alignment_metrics import alignment_length_stats
 from ete4.parser.newick import NewickError
-from kftools import kfog
 from nwkit.rooting_state import extract_rooting_token
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -613,19 +612,6 @@ def _get_node_prop(node, key, default=None):
     if hasattr(node, "props"):
         return node.props.get(key, default)
     return default
-
-
-def _set_node_prop(node, key, value):
-    if hasattr(node, "add_prop"):
-        node.add_prop(key, value)
-        return
-    try:
-        setattr(node, key, value)
-        return
-    except (AttributeError, TypeError):
-        pass
-    if hasattr(node, "props"):
-        node.props[key] = value
 
 
 def _get_node_label(node):
@@ -1289,7 +1275,9 @@ def main():
         df_tmp = load_asr_intron_branch_table(params["asr_intron"], params["dated_tree"])
         df_branch = merge_asr_intron_traits(df_branch, df_tmp)
         df_branch = df_branch.drop("intron_absent", axis=1)
-        df_branch = kfog.compute_delta(df_branch, "intron_present")
+        from kftools.kfog import compute_delta
+
+        df_branch = compute_delta(df_branch, "intron_present")
     if os.path.exists(params["cdskit_localize"]):
         node_left_merge_tables.append(load_cdskit_localize(params["cdskit_localize"]))
     if os.path.exists(params["uniprot"]):
@@ -1470,8 +1458,9 @@ def main():
         tree_info.update(read_dating_stats(params["dated_log"]))
     tree_info.update(collect_sequence_stats(params["untrimmed_aln"], params["trimmed_aln"]))
     if os.path.exists(params["rooting_log"]):
-        tree_tmp = kfog.get_root_stats(params["rooting_log"])
-        tree_info.update(tree_tmp)
+        from kftools.kfog import get_root_stats
+
+        tree_info.update(get_root_stats(params["rooting_log"]))
     if os.path.exists(params["reconciliation"]):
         tree_info.update(read_reconciliation_stats(params["reconciliation"]))
     if os.path.exists(params["species_branch_stats"]):
@@ -1480,8 +1469,9 @@ def main():
             raise ValueError("LCA tree and species-branch loss totals differ")
         tree_info.update(species_stats)
     if os.path.exists(params["iqtree_model"]):
-        tree_tmp = kfog.get_iqtree_model_stats(params["iqtree_model"])
-        tree_info.update(tree_tmp)
+        from kftools.kfog import get_iqtree_model_stats
+
+        tree_info.update(get_iqtree_model_stats(params["iqtree_model"]))
     if os.path.exists(params["codeml_tsv"]):
         tmp = pandas.read_csv(params["codeml_tsv"], sep="\t", header=0, index_col=None, nrows=1)
         for col in tmp.columns:

@@ -179,32 +179,6 @@ def _iter_source_files(raw_path: Path) -> list[Path]:
     return _source_inventory(raw_path)[1]
 
 
-def _count_source_files_best_effort(raw_path: Path) -> int:
-    """Count a possibly active stage without requiring a stable inventory."""
-    _assert_regular_path(raw_path, "managed directory")
-    count = 0
-
-    def raise_walk_error(exc: OSError) -> None:
-        raise SpeciesTreeArchiveError(f"Failed to scan {raw_path}: {exc}") from exc
-
-    for current_root, directory_names, file_names in os.walk(raw_path, onerror=raise_walk_error):
-        current = Path(current_root)
-        for directory_name in directory_names:
-            _assert_regular_path(current / directory_name, "source directory")
-        for file_name in file_names:
-            path = current / file_name
-            _assert_regular_path(path, "source file")
-            if path.exists() and not path.is_file():
-                raise SpeciesTreeArchiveError(f"Non-regular source file is not supported: {path}")
-            count += 1
-    return count
-
-
-def _raw_directory_stats(raw_path: Path) -> tuple[int, int]:
-    files = _iter_source_files(raw_path)
-    return len(files), sum(int(path.stat().st_size) for path in files)
-
-
 def _raw_to_zip_peak_bytes(files: Sequence[Path]) -> int:
     logical_bytes = sum(int(path.stat().st_size) for path in files)
     return logical_bytes + max(64 * 1024, (logical_bytes + 99) // 100) + len(files) * 512 + 1024 * 1024

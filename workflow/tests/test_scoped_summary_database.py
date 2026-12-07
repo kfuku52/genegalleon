@@ -212,6 +212,9 @@ def test_summary_core_builds_database_with_no_family_pdf(tmp_path):
                run_family_completion_summary="0", run_presence_absence_summary="0", run_species_taxonomy="0",
                run_hgt_trait_focus="0", orthogroup_summary_selection=str(selection), GG_TASK_CPUS="1",
                GG_MEM_TOTAL_GB="8", GG_MEM_TOOL_GB="7", GG_JOB_ID="77")
+    # The CI test Python has the scientific dependencies. The shell otherwise
+    # finds the runner's base Conda Python first when that environment is not activated.
+    env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent), env["PATH"]))
     result = subprocess.run(["bash", str(support.parent / "core/gg_gene_summary_core.sh")],
                             env=env, capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]

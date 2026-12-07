@@ -53,6 +53,12 @@ an incomplete fingerprint.
 Native SIF builds stage that same filtered source list, including
 `source_branches.env`, instead of copying host caches and unrelated build helpers.
 
+The build runs a bundled GeneRax reconciliation and checks for its output tree.
+On Linux arm64 the Bioconda build `2.1.3 h140611f_3` exited with status 134
+on this input. The existing fallback build `h140611f_2` produced the tree.
+Recheck the same input with a newer normally resolved package before retiring
+the fallback. [GeneRax smoke test](../container/scripts/ensure_generax_stable.sh)
+
 Use `gg_container_build_entrypoint.sh` when you want the default SIF path pinned
 to `<repo-root>/genegalleon.sif`. Bare `apptainer build ...` writes to the
 current working directory unless you pass an explicit output path.

@@ -83,7 +83,7 @@ def test_cpu_format_reuse_audits_original_prediction_without_gpu(tmp_path, monke
             verify(*arguments)
 
 
-def prediction(workspace, cds_name='Plant_one.cds.fa'):
+def prediction(workspace, cds_name='Plant_one.cds.fa', genome_filename='Plant_one.genome.fa'):
     root = workspace / 'output/genome_prediction/oriongeno/Plant_one'
     formatted = root / 'formatted/generation'
     for role in ('cds', 'gff', 'genome'):
@@ -94,7 +94,7 @@ def prediction(workspace, cds_name='Plant_one.cds.fa'):
         (directory / (filename + '.audit.json')).write_text('formatter audit fixture')
     gff = root / 'Plant_one.gff3'
     gff.write_text('native fixture')
-    genome = workspace / 'input/species_genome/Plant_one.genome.fa'
+    genome = workspace / 'input/species_genome' / genome_filename
     record(root / 'prediction.provenance.json', workspace, 'genome_annotation_oriongeno_prediction',
            [('genome', str(genome))], [('gff', str(gff))])
     record(root / 'format.provenance.json', workspace, 'genome_annotation_oriongeno_format',
@@ -238,7 +238,9 @@ def test_unique_frozen_membership_and_exact_lineage(tmp_path):
     assert cohort.select(manifest, 1) == member
     for bad in ({'busco_lineage': 'eukaryota_odb12'}, {'members': [member, member]},
                 {'members': [{**member, 'task': 2}]}, {'members': [{**member, 'species': '../escape'}]},
-                {'members': [{**member, 'filename': 'Other.genome.fa'}]}):
+                {'members': [{**member, 'filename': 'Other.genome.fa'}]},
+                {'members': [{**member, 'annotation_species': '../escape'}]},
+                {'members': [{**member, 'annotation_species': None}]}):
         with pytest.raises(ValueError):
             cohort.select({**manifest, **bad}, 1)
     with pytest.raises(ValueError):
@@ -456,6 +458,53 @@ def test_busco_requires_current_native_prediction_and_successful_native_proof(tm
         with pytest.raises((ValueError, FileNotFoundError, provenance.ProvenanceError)):
             cohort.annotate(manifest, member, workspace, 'busco')
     assert bool(calls) == (damage not in {'changed', 'formatted_gff', 'formatted_genome'})
+
+
+def test_same_species_samples_keep_separate_annotation_and_busco_artifacts(tmp_path, monkeypatch):
+    manifest, member, _ = fixture(tmp_path)
+    members = []
+    for task in (1, 2):
+        sample = f'Plant_one_sample{task}'
+        source = tmp_path / f'{sample}.fa'
+        source.write_text(f'>contig_{task}\nATGAAATAA\n')
+        members.append(dict(member, task=task, species=sample, annotation_species='Plant_one',
+                            filename=f'{sample}.genome.fa',
+                            source=dict(local_path=str(source), sha256=cohort.file_sha(source))))
+    manifest['members'] = members
+    manifest['prediction_support_root'] = str(SUPPORT)
+    calls = []
+
+    def native(_, name, env):
+        assert name == 'gg_genome_annotation'
+        assert env['GG_GENOME_ANNOTATION_EXPECTED_ANNOTATION_SPECIES'] == 'Plant_one'
+        phase_workspace = Path(env['gg_workspace_dir'])
+        if env['GG_GENOME_ANNOTATION_RUN_BUSCO_CDS'] == '1':
+            assert (phase_workspace / 'input/species_cds/Plant_one.cds.fa').read_text() == 'formatted fixture cds'
+            summary = phase_workspace / 'output/short.txt'
+            summary.parent.mkdir()
+            summary.write_text(phase_workspace.parent.name)
+            record(phase_workspace / 'output/artifact_provenance/genome_annotation/Plant_one.busco_cds.json',
+                   phase_workspace, 'genome_annotation_busco_cds', [], [('short_summary', str(summary))],
+                   {'lineage': manifest['busco_lineage']})
+            calls.append((phase_workspace, 'busco'))
+        else:
+            mode = env['GG_GENOME_ANNOTATION_ORIONGENO_PREDICTION_MODE']
+            if mode == 'predict':
+                prediction(phase_workspace, genome_filename=phase_workspace.name + '.genome.fa')
+            calls.append((phase_workspace, mode))
+
+    monkeypatch.setattr(cohort, 'entrypoint', native)
+    for task in (1, 2):
+        selected = cohort.select(manifest, task)
+        workspace = Path(manifest['work_root']) / selected['species']
+        workspace.mkdir()
+        cohort.acquire(manifest, selected, workspace)
+        assert json.loads((workspace / 'genome.acquired.json').read_text())['species'] == selected['species']
+        for phase in ('predict', 'format', 'busco'):
+            cohort.annotate(manifest, selected, workspace, phase)
+        assert calls[-3:] == [(workspace, 'predict'), (workspace, 'reuse'), (workspace / 'busco', 'busco')]
+        assert (workspace / 'busco/output/short.txt').read_text() == selected['species']
+    assert len(calls) == 6
 
 
 def test_wrong_manifest_hash_rejected_without_creating_workspaces(tmp_path):

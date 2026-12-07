@@ -1,4 +1,4 @@
-<!-- BEGIN KF AGENT POLICY: source=https://github.com/kfuku52/kf-agent-policy; version=12; sha256=d38271eaba87f3f2c5c92b6c4ea821eca662d38f6f0db388fda5270edb5e9afa -->
+<!-- BEGIN KF AGENT POLICY: source=https://github.com/kfuku52/kf-agent-policy; version=13; sha256=c4e693d554caf8e11446521ca3b75656028ab8adc226283eb9de400e044941cf -->
 # Common agent policy
 
 Repository-specific instructions override these defaults.
@@ -23,7 +23,10 @@ Repository-specific instructions override these defaults.
   authorized. Update affected producers, consumers, tests, examples, and docs.
 - Validate untrusted input at the responsible boundary; rely on established
   invariants internally. Revalidate when mutation or a new trust boundary
-  invalidates those guarantees.
+  invalidates those guarantees. Add runtime checks only for an established
+  requirement or a concrete failure the normal operation would otherwise miss.
+  Use the least costly effective check. Reserve full-file scans, checksums, and
+  audit records for cases that require them. Keep one-off audits out of routine runs.
 - Fix verified root causes; do not hide failures with fallbacks or weaker checks.
   Document unavoidable workarounds and their removal conditions.
 - Read relevant docs and run the repository's check entrypoint for the change and
@@ -54,7 +57,7 @@ Run commands from the repository root:
 
 - `bash ./dev lint`: shell syntax, Ruff, and configuration checks on the host;
   see the development guide for prerequisites and the macOS Bash limitation.
-- `bash ./dev config-check`: check entrypoint forwarding metadata (requires `python`).
+- `bash ./dev config-check`: check entrypoint forwarding metadata with Python 3.
 - `bash ./dev check smoke`: existing small container smoke lane.
 - `bash ./dev check fast workflow/tests/test_validation_runner.py -x`: example
   focused check; choose the actual file and lane from the development guide.

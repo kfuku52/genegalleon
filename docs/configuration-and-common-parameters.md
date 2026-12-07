@@ -949,6 +949,26 @@ they do not pin the first `latest` selection. Model-specific backbone weights
 A newly published checkpoint must be supported by the installed CDSKIT runtime;
 GeneGalleon does not silently substitute an older model on load failure.
 
+## Candidate limits in CSUBST sites
+
+In the gene-summary entrypoint, set `csubst_site_max_candidates_per_orthogroup=N`
+(`--max_per_og N` in the Python wrapper) to retain the N highest `OCNany2spe`
+scores per orthogroup for each trait and K. Ties are resolved by ascending
+branch IDs in column order. The default of 0 keeps all eligible combinations
+at this step. If the remaining count exceeds `csubst_site_max_candidates_per_arity`
+(`--max_per_K`), the workflow keeps one highest-scoring combination per orthogroup,
+then the highest-scoring representatives up to the overall limit.
+
+With a positive per-orthogroup limit, result names include
+`_top<N>perOG_maxPerK<M>` so existing ZIPs from positional sampling cannot be
+reused as score-ranked results.
+
+The site wrapper shares its CPU allocation across the selected orthogroups.
+For example, eight CPUs run eight families with one CSUBST thread each, or
+one family with eight threads. Branch combinations in the same family run
+in sequence. They share one decompression of the ancestral ZIP and receive
+private writable files. [Benchmark protocol and results](benchmarks/csubst-site-workers.md)
+
 ## Genetic code in CSUBST sites
 
 New IQ-TREE ancestral-state bundles contain `csubst.input.json` with the integer

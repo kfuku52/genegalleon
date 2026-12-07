@@ -1,11 +1,13 @@
-import ast
 import gzip
 import json
 import os
-import re
+import sqlite3
+import subprocess
+import sys
 import zipfile
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas
 import pytest
@@ -20,21 +22,68 @@ def load_module():
     return module
 
 
-def load_extract_pdb_id():
-    source = SCRIPT_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(SCRIPT_PATH))
-    extract_node = None
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "extract_pdb_id":
-            extract_node = node
-            break
-    if extract_node is None:
-        raise AssertionError("extract_pdb_id function not found in csubst_site_wrapper.py")
-    module_tree = ast.Module(body=[extract_node], type_ignores=[])
-    code = compile(module_tree, filename=str(SCRIPT_PATH), mode="exec")
-    namespace = {"os": os, "re": re}
-    exec(code, namespace)
-    return namespace["extract_pdb_id"]
+def test_filter_max_per_og_keeps_top_scores_and_breaks_ties_by_branch_id(tmp_path, monkeypatch):
+    mod = load_module()
+    rows = pandas.DataFrame({
+        "orthogroup": ["A", "B", "A", "C", "A", "A", "B"],
+        "OCNany2spe": [12, 7, 21, 16, 25, 21, 20],
+        "branch_id_1": [1, 1, 2, 1, 2, 2, 1],
+        "branch_id_2": [3, 5, 9, 4, 5, 4, 4],
+    }, index=[90, 60, 10, 30, 50, 20, 80])
+    args = SimpleNamespace(max_per_og=0, max_per_K=2)
+    pandas.testing.assert_frame_equal(mod.filter_max_per_og(rows, 2, args), rows)
+    args.max_per_og = 2
+    selected = mod.filter_max_per_og(rows, 2, args)
+    assert selected["OCNany2spe"].tolist() == [25, 21, 20, 7, 16]
+    assert selected.loc[selected["orthogroup"] == "A", "branch_id_2"].tolist() == [5, 4]
+    pandas.testing.assert_frame_equal(mod.filter_max_per_og(rows.iloc[::-1], 2, args), selected)
+
+    monkeypatch.setattr(mod, "args", args, raising=False)
+    monkeypatch.setattr(mod, "dir_out", tmp_path, raising=False)
+    monkeypatch.setattr(mod, "out_name", "summary", raising=False)
+    representatives = mod.filter_max_per_K_1st(selected, 2, "trait")
+    final = mod.filter_max_per_K_2nd(representatives, 2, "trait")
+    assert list(zip(final["orthogroup"], final["OCNany2spe"], strict=True)) == [("A", 25), ("B", 20)]
+
+
+def test_cli_reuses_only_the_matching_ranked_archive(tmp_path):
+    og = tmp_path / "output/orthogroup"
+    og.mkdir(parents=True)
+    with sqlite3.connect(og / "gg_orthogroup.db") as db:
+        db.execute("CREATE TABLE cb2 (orthogroup, OCNany2spe, ECNany2spe, OCSany2spe, ECSany2spe, "
+                   "omegaCany2spe, OCNCoD, is_fg_T)")
+        db.execute("INSERT INTO cb2 VALUES ('A', 0, 1, 1, 1, 0, 0, 'Y')")
+    annotation = tmp_path / "output/orthofinder/Orthogroups_filtered/Orthogroups.GeneCount.annotated.tsv"
+    annotation.parent.mkdir(parents=True)
+    annotation.write_text("Orthogroup\nA\n")
+    trait = tmp_path / "input/species_trait/species_trait.tsv"
+    trait.parent.mkdir(parents=True)
+    trait.write_text("species\tT\nA_one\t1\nB_two\t0\n")
+    command = [sys.executable, str(SCRIPT_PATH), "--workspace-dir", str(tmp_path), "--arity_range", "2-2",
+               "--trait", "T"]
+    for per_og, per_k, reused in [(0, 10, False), (1, 10, False), (2, 10, False), (2, 20, False), (2, 10, True)]:
+        result = subprocess.run(command + ["--max_per_og", str(per_og), "--max_per_K", str(per_k)],
+                                cwd=tmp_path, capture_output=True, text=True, check=True)
+        assert ("Completed output ZIP already exists" in result.stdout) == reused
+    archives = list((tmp_path / "output/csubst_site").glob("*.zip"))
+    assert len(archives) == 4
+    mod = load_module()
+    assert all(mod.csubst_site_archive_is_complete(path, check_crc=True) for path in archives)
+
+
+def test_plot_scatter_marks_the_selected_threshold_on_both_margins(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+
+    saved = []
+
+    def capture(figure, path, *, format):
+        top, _, _, right = figure.axes
+        saved.append((Path(path).suffix, format, list(top.lines[0].get_xdata()), list(right.lines[0].get_ydata())))
+
+    monkeypatch.setattr(Figure, "savefig", capture)
+    load_module().plot_scatter(pandas.DataFrame({"x": [2, 4], "y": [4, 8]}), "x", "y",
+                               tmp_path / "scatter", polygon_xmin=2, polygon_ymin=4)
+    assert saved == [(f".{ext}", ext, [2, 2], [4, 4]) for ext in ("svg", "pdf")]
 
 
 def test_create_csubst_site_archive_marks_and_verifies_completed_zip(tmp_path, monkeypatch):
@@ -61,6 +110,17 @@ def test_create_csubst_site_archive_marks_and_verifies_completed_zip(tmp_path, m
         assert archive.comment == mod.CSUBST_SITE_ARCHIVE_COMMENT
         assert archive.read("summary.pdf") == b"pdf"
     assert not list(tmp_path.glob(".csubst_site_trait_K2.partial.*"))
+
+
+def test_csubst_archive_rejects_a_symlinked_directory(tmp_path):
+    source = tmp_path / "results"
+    source.mkdir()
+    (source / "summary.pdf").write_bytes(b"pdf")
+    alias = tmp_path / "alias"
+    alias.symlink_to(source, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="archive source"):
+        load_module().create_csubst_site_archive(alias)
+    assert not list(tmp_path.glob("*.zip"))
 
 
 def test_unmarked_zip_is_not_treated_as_completed_csubst_site_output(tmp_path):
@@ -110,8 +170,10 @@ def test_unverified_csubst_site_archive_is_quarantined_until_rebuild_succeeds(
     tmp_path,
 ):
     mod = load_module()
-    archive_path = tmp_path / "result.zip"
+    archive_path = tmp_path / "result[1].zip"
     archive_path.write_bytes(b"partial")
+    other = tmp_path / ".result1.zip.unverified.123"
+    other.write_bytes(b"other trait")
 
     quarantined = mod.quarantine_unverified_csubst_site_archive(archive_path)
 
@@ -120,6 +182,7 @@ def test_unverified_csubst_site_archive_is_quarantined_until_rebuild_succeeds(
     assert not archive_path.exists()
     mod.cleanup_quarantined_csubst_site_archives(archive_path)
     assert not quarantined.exists()
+    assert other.read_bytes() == b"other trait"
 
 
 def test_generate_trait_colors_marks_every_nonbackground_lineage_id(monkeypatch, tmp_path):
@@ -154,7 +217,7 @@ def test_generate_trait_colors_marks_every_nonbackground_lineage_id(monkeypatch,
 def test_extract_pdb_id_handles_missing_and_deterministic_inputs(
     tmp_path, directory_exists, members, expected
 ):
-    extract_pdb_id = load_extract_pdb_id()
+    extract_pdb_id = load_module().extract_pdb_id
     directory = tmp_path / "csubst"
     if directory_exists:
         directory.mkdir()
@@ -340,21 +403,42 @@ def test_skip_lower_order_filters_subset_rows_per_orthogroup():
     assert frozenset([5, 6]) in updated["traitA"]["OG2"]
 
 
-def test_load_annotation_besthits_reads_besthit_columns_only(tmp_path):
+def test_skip_lower_order_preserves_history_for_interleaved_families_and_traits():
+    mod = load_module()
+    prior = [frozenset({i, i + 1, i + 2}) for i in range(20, 65, 3)]
+    history = {"T": {"A": [*prior, frozenset({1, 2, 3})], "B": prior.copy()},
+               "other": {"B": [frozenset({6, 7})]}}
+    rows = pandas.DataFrame(
+        [("A", 2, 3), ("B", 6, 7), ("A", 3, 4), ("A", 4, 3),
+         ("B", 7, 6), ("A", 4, 3), ("B", 6, 6)],
+        columns=["orthogroup", "branch_id_1", "branch_id_2"], index=[15, 18, 21, 22, 24, 27, 30],
+    )
+
+    result, updated = mod.skip_lower_order(rows, 2, "T", history)
+
+    pandas.testing.assert_frame_equal(result, rows.iloc[[1, 2]].reset_index(drop=True))
+    assert updated == {
+        "T": {"A": [*prior, frozenset({1, 2, 3}), frozenset({3, 4})], "B": [*prior, frozenset({6, 7})]},
+        "other": {"B": [frozenset({6, 7})]},
+    }
+
+
+@pytest.mark.parametrize("id_column", ["Orthogroup", "orthogroup"])
+def test_load_annotation_besthits_reads_besthit_columns_only(tmp_path, id_column):
     mod = load_module()
     annot_dir = tmp_path / "Orthogroups_filtered"
     annot_dir.mkdir(parents=True)
     infile = annot_dir / "Orthogroups.GeneCount.annotated.tsv"
     infile.write_text(
-        "Orthogroup\tTotal\tbesthit_0.5\tbesthit_0.95\n"
-        "OG1\t4\thitA\thitB\n",
+        f"Total\tbesthit_0.5\t{id_column}\tbesthit_0.95\n"
+        "4\thitA\tOG1\thitB\n",
         encoding="utf-8",
     )
 
     out = mod.load_annotation_besthits(str(tmp_path))
 
     assert out.columns.tolist() == ["orthogroup", "besthit_0.5", "besthit_0.95"]
-    assert out.loc[0, "orthogroup"] == "OG1"
+    assert out.iloc[0].tolist() == ["OG1", "hitA", "hitB"]
 
 
 def test_load_annotation_besthits_requires_filtered_directory(tmp_path):
@@ -740,6 +824,15 @@ def test_validate_csubst_stat_branch_identity_handles_selected_and_unselected_ca
             )
 
 
+def test_stat_branch_signatures_fall_back_to_children_when_labels_are_incomplete(tmp_path):
+    path = tmp_path / "branches.tsv"
+    path.write_text("branch_id\tnode_name\tgene_labels\tchild1\tchild2\n"
+                    "7\troot\t\t2\t5\n2\tgene_A\tgene_A\t-1\tNA\n5\tgene_B\tgene_B\tNA\t-1\n")
+    assert load_module().get_stat_branch_clade_signatures(path) == {
+        2: {"gene_A"}, 5: {"gene_B"}, 7: {"gene_A", "gene_B"},
+    }
+
+
 def test_get_csubst_branch_clade_signatures_reads_csubst_tree_context(tmp_path):
     mod = load_module()
     iqtree_dir = tmp_path / "OG1.iqtree.anc"
@@ -829,8 +922,10 @@ def test_process_og_batch_materializes_each_family_only_once(tmp_path, monkeypat
         ncpu,
         csubst_nonsyn_recode,
         annotation_text,
+        shared_anc_root,
     ):
         assert Path(effective_dir_og).is_dir()
+        assert shared_anc_root == effective_dir_og
         process_calls.append((og, branch_id_str, effective_dir_og, annotation_text))
         return og, None
 
@@ -856,6 +951,55 @@ def test_process_og_batch_materializes_each_family_only_once(tmp_path, monkeypat
     mod.cleanup_materialization_metadata(tmp_path / "out")
     assert not (tmp_path / "out" / ".gg_materialized.lock").exists()
     assert (tmp_path / ".gg_materialized.lock").is_file()
+
+
+def test_candidate_anc_shares_decompression_but_isolates_writes_and_retries(tmp_path, monkeypatch):
+    mod = load_module()
+    archive = tmp_path / "input.zip"
+    prefix = "OG1.iqtree.anc"
+    member = "full/csubst_3di_state_cache.npz"
+    with zipfile.ZipFile(archive, "w") as out:
+        out.writestr(f"{prefix}/{member}", b"original")
+    extracted = []
+    extract = mod.extract_expected_prefix
+
+    def track(*args):
+        extracted.append(args[1])
+        return extract(*args)
+
+    monkeypatch.setattr(mod, "extract_expected_prefix", track)
+    shared = tmp_path / "shared"
+    first, second = tmp_path / "candidates/first", tmp_path / "candidates/second"
+    first.mkdir(parents=True)
+    second.mkdir()
+    original = mod.prepare_candidate_anc(archive, first, prefix, shared)
+    (original / member).write_bytes(b"changed by an interrupted candidate")
+    other = mod.prepare_candidate_anc(archive, second, prefix, shared)
+    assert (other / member).read_bytes() == b"original"
+    assert extracted == [shared]
+    with pytest.raises(RuntimeError, match="safe top-level"):
+        mod.prepare_candidate_anc(archive, first, "../shared", shared)
+    restored = mod.prepare_candidate_anc(archive, first, prefix, shared)
+    assert (restored / member).read_bytes() == b"original"
+    assert (shared / prefix / member).read_bytes() == b"original"
+
+
+def test_site_worker_budget_and_child_library_limits(monkeypatch):
+    mod = load_module()
+    assert mod.site_worker_budget(8, 15) == (8, 1)
+    assert mod.site_worker_budget(8, 3) == (3, 2)
+    assert mod.site_worker_budget(8, 1) == (1, 8)
+    assert mod.site_worker_budget(1, 0) == (1, 1)
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
+    monkeypatch.setenv("NUMEXPR_NUM_THREADS", "8")
+    mod.limit_site_worker_threads(2)
+    assert [os.environ[k] for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                                    "NUMEXPR_NUM_THREADS")] == ["1", "2", "2", "2"]
+    monkeypatch.setenv("OMP_NUM_THREADS", " 1, 2")
+    mod.limit_site_worker_threads(4)
+    assert os.environ["OMP_NUM_THREADS"] == "1"
 
 
 def test_locked_materialization_directory_reclaims_stale_runs(tmp_path):

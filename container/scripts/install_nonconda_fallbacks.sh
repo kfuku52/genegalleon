@@ -4,7 +4,6 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 download_url_script="${script_dir}/download_url.sh"
 verify_sha256_script="${script_dir}/verify_sha256.sh"
-fetch_git_repo_script="${script_dir}/fetch_git_repo.sh"
 
 tool_env_name=${GG_TOOL_ENV_NAME:-base}
 r_env_name=${GG_R_ENV_NAME:-base}

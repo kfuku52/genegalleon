@@ -74,32 +74,26 @@ def test_generated_config_schema_matches_registry_and_effective_defaults():
         assert summary[parameter]["environment"] == "GG_GENE_SUMMARY_" + parameter.upper()
 
 
-def test_version_helper_previews_and_updates_semver_atomically(tmp_path: Path):
+def test_dev_bump_previews_and_preserves_version_permissions(tmp_path: Path):
+    dev = tmp_path / "dev"
+    shutil.copy2(REPO_ROOT / "dev", dev)
+    support = tmp_path / "workflow/support"
+    support.mkdir(parents=True)
+    shutil.copy2(VERSION_TOOL, support)
     version_file = tmp_path / "VERSION"
     version_file.write_text("1.2.3\n", encoding="utf-8")
+    version_file.chmod(0o640)
 
-    preview = _run(
-        "python",
-        str(VERSION_TOOL),
-        "minor",
-        "--dry-run",
-        "--version-file",
-        str(version_file),
-    )
+    preview = _run("bash", str(dev), "bump", "minor", "--dry-run")
     assert preview.returncode == 0, preview.stderr
     assert preview.stdout.strip() == "1.3.0"
     assert version_file.read_text(encoding="utf-8") == "1.2.3\n"
 
-    updated = _run(
-        "python",
-        str(VERSION_TOOL),
-        "patch",
-        "--version-file",
-        str(version_file),
-    )
+    updated = _run("bash", str(dev), "bump", "patch")
     assert updated.returncode == 0, updated.stderr
     assert updated.stdout.strip() == "1.2.4"
     assert version_file.read_text(encoding="utf-8") == "1.2.4\n"
+    assert stat.S_IMODE(version_file.stat().st_mode) == 0o640
 
 
 @pytest.mark.parametrize("image_id", ["sha256:" + "a" * 64, "", "invalid-id"])
@@ -260,7 +254,7 @@ def test_build_hash_ignores_import_and_editor_artifacts_but_tracks_copied_inputs
         return completed.stdout
 
     before = compute()
-    imported = _run("python3", "-c", "import importlib.util, sys; sys.dont_write_bytecode=False; "
+    imported = _run("python3", "-c", "import importlib.util, sys; sys.dont_write_bytecode=False; sys.pycache_prefix=None; "
                     "s=importlib.util.spec_from_file_location('extract',sys.argv[1]); "
                     "s.loader.exec_module(importlib.util.module_from_spec(s))",
                     str(root / "container/scripts/list_build_inputs.py"))

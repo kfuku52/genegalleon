@@ -92,33 +92,6 @@ def reference_branches(data):
     return rows, topology
 
 
-def xml_species_map(root, reference):
-    node = one(one(one(root, "spTree"), "phylogeny"), "clade")
-    mapping, sets = {}, set()
-
-    def visit(clade):
-        label = text_name(clade)
-        if label in mapping:
-            raise ValueError("Duplicate XML species label: " + label)
-        # Reserve before descending, including ancestor/descendant duplicates.
-        mapping[label] = None
-        descendants = children(clade, "clade")
-        taxa = [label] if not descendants else [tip for child in descendants for tip in visit(child)]
-        if len(taxa) != len(set(taxa)):
-            raise ValueError("Duplicate XML species tip")
-        key = branch_id(taxa)
-        if key in sets:
-            raise ValueError("Repeated XML species clade")
-        sets.add(key)
-        mapping[label] = key
-        return taxa
-
-    visit(node)
-    if sets != {row[0] for row in reference}:
-        raise ValueError("XML species topology/taxa differ from the reference tree")
-    return mapping
-
-
 def parse_family(data, family, reference):
     from nwkit.recphyloxml_records import read_event_records
     species_taxa, records = read_event_records(data.decode("utf-8") if isinstance(data, bytes) else data,

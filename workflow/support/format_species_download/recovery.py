@@ -21,6 +21,7 @@ class DownloadRecovery:
         self.min_bytes = positive_setting("GG_DOWNLOAD_MIN_PROGRESS_BYTES", 1024 * 1024)
         self.identity = None
         self.anchor = 0
+        self.range_limit = 0
 
     def check(self):
         now = time.monotonic()
@@ -55,6 +56,10 @@ class DownloadRecovery:
                 self.failures = 0
 
     def retry(self):
+        # Retain the accepted representation and verified prefix. The window
+        # shrinks only for explicitly registered bounded transfers.
+        if self.range_limit and self.failures >= 1:
+            self.range_limit = max(min(1024 * 1024, self.range_limit), self.range_limit // 2)
         self.check()
         self.failures += 1
         return self.failures < self.attempts

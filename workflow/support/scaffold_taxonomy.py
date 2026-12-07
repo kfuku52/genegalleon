@@ -8,7 +8,6 @@ import argparse
 import gzip
 import re
 from collections import ChainMap, Counter
-from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -208,9 +207,14 @@ def gff_loci(path):
 class RankResolver:
     def __init__(self, ncbi):
         self.ncbi = ncbi
+        self._ranks = {}
 
-    @lru_cache(maxsize=None)
     def ranks(self, taxid):
+        if taxid not in self._ranks:
+            self._ranks[taxid] = self._resolve_ranks(taxid)
+        return self._ranks[taxid]
+
+    def _resolve_ranks(self, taxid):
         if taxid <= 0:
             return {}
         try:

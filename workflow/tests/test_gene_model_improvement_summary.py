@@ -222,6 +222,15 @@ def test_figure_preserves_absolute_counts_and_matching_label_colors(tmp_path, mo
         assert [bar.get_width() for bar in proteins.patches] == [9, 1]
         assert proteins.texts[0].get_text() == "90.0% (n=12)"
         assert "70.0%" in [t.get_text() for t in utr.texts]
+        stage_key = next(t for t in busco.texts if t.get_text().startswith("Input "))
+        assert stage_key.get_text() == r"Input $\rightarrow$ After rescue $\rightarrow$ After refinement (top to bottom)"
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        key_bounds = stage_key.get_window_extent(renderer)
+        complete = next(t for t in busco.texts if t.get_text() == "Complete")
+        assert key_bounds.y0 > complete.get_window_extent(renderer).y1
+        assert key_bounds.x0 == pytest.approx(busco.bbox.x0)
+        assert key_bounds.x1 <= proteins.bbox.x1
         assert sum(t.get_text() == "Not analyzed" for ax in fig.axes for t in ax.texts) == 3
         assert not fig.texts
         inspected.append(Path(path).suffix)
@@ -463,6 +472,7 @@ def test_staged_output_uses_same_renderer_with_bound_omark(tmp_path, monkeypatch
     assert data["species"][0]["coding_paths"]["architecture"] == {"merges": 3, "splits": 4}
     assert opts["omark"] == {name: {"refined": ((10, 12), (9, 10))}}
     assert opts["gene_totals"] == {(name, "refined"): 13}
+    assert "omark_label" not in opts
     omark.write_text(omark.read_text().replace("\tplan\treceipt", "\tplan\tstale"))
     plot.plot_staged_comparison(rows, output, changes)
     assert "omark" not in calls.pop()[2]

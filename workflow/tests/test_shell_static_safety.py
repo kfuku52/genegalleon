@@ -2076,7 +2076,6 @@ def test_support_python_scalar_conditions_use_logical_and_not_bitwise_and():
     ]
     for token in csubst_banned:
         assert token not in csubst_wrapper
-    assert "(og_indices.shape[0] > args.max_per_og) and (args.max_per_og > 0)" in csubst_wrapper
 
 
 def test_gene_evolution_core_uses_csubst_search_namespace():

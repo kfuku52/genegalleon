@@ -1,5 +1,6 @@
 """Queue/collector invariants, including failures at publication boundaries."""
 import concurrent.futures
+import multiprocessing
 import os
 from pathlib import Path
 
@@ -202,7 +203,7 @@ def _publish_from_process(args):
 
 
 def test_concurrent_queue_publication(tmp_path):
-    with concurrent.futures.ProcessPoolExecutor(max_workers=8) as executor:
+    with concurrent.futures.ProcessPoolExecutor(max_workers=8, mp_context=multiprocessing.get_context("spawn")) as executor:
         paths = list(executor.map(_publish_from_process, [(tmp_path, i) for i in range(128)]))
     assert store.archive_queue_status(tmp_path)["pending_families"] == 128
     while drain(tmp_path)["status"] == "committed":

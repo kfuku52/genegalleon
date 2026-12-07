@@ -1,3 +1,4 @@
+import json
 import os
 import shlex
 import subprocess
@@ -202,7 +203,7 @@ def test_failed_site_summary_rebuild_preserves_completed_result_and_manifest(tmp
     child_dir = tmp_path / "child"
     child_dir.mkdir()
     child = child_dir / "gg_convergent_sites_core.sh"
-    child.write_text('set -euo pipefail\nprintf "valid\\n" > "$dir_out/prior.tsv"\n')
+    child.write_text('set -euo pipefail\nprintf "%s\\n" "$max_per_og" > "$dir_out/prior.tsv"\n')
     out = workspace / "output/summary/sites"
     variables = dict(gg_workspace_dir=workspace, gg_workspace_input_dir=workspace / "input",
                      gg_workspace_output_dir=workspace / "output", gg_support_dir=SUPPORT,
@@ -214,12 +215,15 @@ def test_failed_site_summary_rebuild_preserves_completed_result_and_manifest(tmp
                      csubst_site_trait="all", csubst_site_skip_lower_order="yes",
                      csubst_site_min_fg_stem_ratio=0, csubst_site_min_ocn_any2spe=1,
                      csubst_site_min_omega_c_any2spe=1, csubst_site_min_ocn_cod=1,
-                     csubst_site_max_candidates_per_arity=1, csubst_site_nonsyn_recode="no")
+                     csubst_site_max_candidates_per_arity=1, csubst_site_max_candidates_per_orthogroup=2,
+                     csubst_site_nonsyn_recode="no")
     setup = "\n".join(f"{key}={shlex.quote(str(value))}" for key, value in variables.items()) + "\n"
     script = setup + core_text[start:end] + "\nrun_csubst_site_convergence_summary_for_source\n"
     result = run_shell(script, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     manifest = workspace / "output/summary/artifact_provenance/query2family.csubst_site.json"
+    assert (out / "prior.tsv").read_text().strip() == "2"
+    assert json.loads(manifest.read_text())["parameters"]["max_per_og"] == "2"
     before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in [out / "prior.tsv", manifest]}
     trait.write_text("name\ttrait\nA\t1\n")
     child.write_text('printf "partial\\n" > "$dir_out/partial.tsv"\nexit 23\n')

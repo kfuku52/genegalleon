@@ -17,6 +17,7 @@ import tempfile
 import textwrap
 import uuid
 import zipfile
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from itertools import repeat
 from pathlib import Path
@@ -30,7 +31,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from csubst_input_bundle import structural_directory, write_structural_tip_alignment
 from gene_family_output_store import GeneFamilyOutputStore
-from safe_zip_extract import extract_expected_prefix
+from safe_zip_extract import extract_expected_prefix, validated_prefix
 
 CSUBST_SITE_ARCHIVE_COMMENT = b"GeneGalleon csubst-site archive v1\n"
 
@@ -82,7 +83,7 @@ def quarantine_unverified_csubst_site_archive(path):
 def cleanup_quarantined_csubst_site_archives(path):
     path = Path(path)
     removed = False
-    for candidate in path.parent.glob(f".{path.name}.unverified.*"):
+    for candidate in path.parent.glob(f".{glob.escape(path.name)}.unverified.*"):
         if candidate.is_file() and not candidate.is_symlink():
             candidate.unlink()
             removed = True
@@ -91,7 +92,7 @@ def cleanup_quarantined_csubst_site_archives(path):
 
 
 def create_csubst_site_archive(directory):
-    directory = Path(directory).resolve()
+    directory = Path(directory).absolute()
     if directory.is_symlink() or not directory.is_dir():
         raise RuntimeError(f"CSUBST site archive source is not a directory: {directory}")
     final_path = Path(f"{directory}.zip")
@@ -402,8 +403,8 @@ pandas.set_option("display.max_columns", None)
 
 def _get_matplotlib():
     import matplotlib
+    import matplotlib.figure
     import matplotlib.patches
-    import matplotlib.pyplot
 
     matplotlib.rcParams["font.size"] = 8
     matplotlib.rcParams["font.family"] = "Helvetica"
@@ -426,27 +427,22 @@ def require_pdf_dependencies():
 def plot_scatter(cb, xcol, ycol, outbase, xmax=10, ymax=10, nbin=50, polygon_xmin=0, polygon_ymin=0):
     matplotlib = _get_matplotlib()
     axis_margin_rate = 1.02
-    cb_plot = cb.copy()
-    cb_plot[xcol] = cb_plot[xcol].clip(0, xmax)
-    cb_plot[ycol] = cb_plot[ycol].clip(0, ymax)
-    wr = (0.8, 0.2)
-    hr = (0.2, 0.8)
-    fig, axes = matplotlib.pyplot.subplots(
-        nrows=2, ncols=2, figsize=(3.2, 3.2), sharey=False, sharex=False, width_ratios=wr, height_ratios=hr
-    )
-    axes = axes.flat
+    x = cb[xcol].clip(0, xmax)
+    y = cb[ycol].clip(0, ymax)
+    fig = matplotlib.figure.Figure(figsize=(3.2, 3.2))
+    axes = fig.subplots(2, 2, width_ratios=(0.8, 0.2), height_ratios=(0.2, 0.8)).flat
     axes[1].axis("off")
     ax = axes[0]
-    ax.axvline(x=min_OCNany2spe, color="red", alpha=0.3)
-    ax.hist(x=cb_plot[xcol], bins=numpy.arange(0, 1.001 + (1 / nbin), 1 / nbin) * xmax, color="darkblue")
+    ax.axvline(x=polygon_xmin, color="red", alpha=0.3)
+    ax.hist(x=x, bins=numpy.arange(0, 1.001 + (1 / nbin), 1 / nbin) * xmax, color="darkblue")
     ax.set_xlim(0, xmax * axis_margin_rate)
     ax.set_xticks([])
     ax.set_yscale("log")
     ax.set_ylabel("Count")
     ax = axes[3]
-    ax.axhline(y=min_omegaCany2spe, color="red", alpha=0.3)
+    ax.axhline(y=polygon_ymin, color="red", alpha=0.3)
     ax.hist(
-        x=cb_plot[ycol],
+        x=y,
         bins=numpy.arange(0, 1.001 + (1 / nbin), 1 / nbin) * ymax,
         color="darkblue",
         orientation="horizontal",
@@ -460,8 +456,8 @@ def plot_scatter(cb, xcol, ycol, outbase, xmax=10, ymax=10, nbin=50, polygon_xmi
     polygon_coord = [[polygon_xmin, polygon_ymin], [xmax, polygon_ymin], [xmax, ymax], [polygon_xmin, ymax]]
     ax.add_patch(matplotlib.patches.Polygon(polygon_coord, color="red", alpha=0.3))
     ax.hexbin(
-        cb_plot[xcol].values,
-        cb_plot[ycol].values,
+        x.values,
+        y.values,
         gridsize=nbin,
         extent=plot_range,
         cmap="jet",
@@ -471,9 +467,7 @@ def plot_scatter(cb, xcol, ycol, outbase, xmax=10, ymax=10, nbin=50, polygon_xmi
     ax.set_ylim(0, ymax * axis_margin_rate)
     fig.tight_layout(pad=0.25, w_pad=1.5, h_pad=0.5)
     for ext in ["svg", "pdf"]:
-        outpath = os.path.join(outbase + "." + ext)
-        fig.savefig(outpath, format=ext)
-    return None
+        fig.savefig(f"{outbase}.{ext}", format=ext)
 
 
 def combine_pdfs(pdf_file_paths, output_path):
@@ -484,8 +478,7 @@ def combine_pdfs(pdf_file_paths, output_path):
     # Check that all PDF file paths exist
     for pdf_file_path in pdf_file_paths:
         if not os.path.exists(pdf_file_path):
-            raise Exception(f"PDF file not found: {pdf_file_path}")
-            return None
+            raise FileNotFoundError(f"PDF file not found: {pdf_file_path}")
 
     writer = PdfWriter()
 
@@ -789,7 +782,23 @@ Annotation of the gene as being in the 5th, 25th, 50th, 75th, or 95th percentile
     return annotation_text
 
 
-def process_index(og, branch_id_str, dir_out, dir_og, file_trait_color, ncpu, csubst_nonsyn_recode, annotation_text):
+def prepare_candidate_anc(archive, output, prefix, shared_root):
+    destination = Path(output) / prefix
+    if shared_root is None or os.path.lexists(destination):
+        # The extractor also handles replacing an interrupted candidate's tree.
+        return extract_expected_prefix(archive, output, prefix)
+    source = Path(shared_root) / validated_prefix(prefix)
+    if not source.exists():
+        extract_expected_prefix(archive, shared_root, prefix)
+    # CSUBST can update its input-side 3Di cache. Each candidate needs its own
+    # writable files and the same relative paths in its published archive.
+    return shutil.copytree(source, destination)
+
+
+def process_index(
+    og, branch_id_str, dir_out, dir_og, file_trait_color, ncpu, csubst_nonsyn_recode, annotation_text,
+    shared_anc_root=None,
+):
     previous_cwd = os.getcwd()
     dir_out_og = os.path.join(dir_out, og + "_" + branch_id_str.replace(",", "_"))
     print("{}, --branch_ids {}: wd: {}".format(og, branch_id_str, dir_out_og), flush=True)
@@ -825,7 +834,7 @@ def process_index(og, branch_id_str, dir_out, dir_og, file_trait_color, ncpu, cs
                 destination_root=effective_dir_og,
             )
         path_iqtree_zip = get_iqtree_anc_zip_path(dir_og=effective_dir_og, og=og)
-        extract_expected_prefix(path_iqtree_zip, dir_out_og, f"{og}.iqtree.anc")
+        prepare_candidate_anc(path_iqtree_zip, dir_out_og, f"{og}.iqtree.anc", shared_anc_root)
         csubst_sites_cmd = build_csubst_sites_command(
             iqtree_anc_rel_dir=iqtree_anc_rel_dir,
             iqtree_anc_dir=iqtree_anc_dir,
@@ -913,12 +922,14 @@ def process_og_batch(
 ):
     materialized_input_context = None
     effective_dir_og = dir_og
+    shared_anc_root = None
     try:
-        if any(os.path.isdir(os.path.join(dir_og, name)) for name in (".gg_store", ".gg_archives")):
-            materialized_input_context = LockedMaterializationDirectory(
-                dir_out,
-                og,
-            )
+        archived = any(os.path.isdir(os.path.join(dir_og, name)) for name in (".gg_store", ".gg_archives"))
+        if archived or len(branch_id_strs) > 1:
+            materialized_input_context = LockedMaterializationDirectory(dir_out, og)
+            if len(branch_id_strs) > 1:
+                shared_anc_root = materialized_input_context.name
+        if archived:
             effective_dir_og = materialized_input_context.name
             materialize_csubst_site_inputs(
                 dir_og=dir_og,
@@ -935,6 +946,7 @@ def process_og_batch(
                 ncpu,
                 csubst_nonsyn_recode,
                 annotation_text,
+                shared_anc_root,
             )
             for branch_id_str, annotation_text in zip(
                 branch_id_strs,
@@ -947,20 +959,53 @@ def process_og_batch(
             materialized_input_context.cleanup()
 
 
+def site_worker_budget(cpus, families):
+    workers = min(cpus, max(1, families))
+    return workers, cpus // workers
+
+
+def limit_site_worker_threads(threads):
+    # The scheduler exports the full allocation to each numerical library.
+    # Preserve a tighter caller limit when launching CSUBST or R from a worker.
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        value = os.environ.get(key, "")
+        if key == "OMP_NUM_THREADS":
+            value = value.partition(",")[0]  # Use the outer limit from an OpenMP nesting list.
+        value = value.strip()
+        limit = int(value) if value.isdecimal() else 0
+        os.environ[key] = str(min(threads, limit) if limit > 0 else threads)
+
+
 def skip_lower_order(cb_passed, arity, trait, already_analyzed_in_greater_K):
     num_before_filtering = cb_passed.shape[0]
     bid_cols = cb_passed.columns[cb_passed.columns.str.startswith("branch_id_")].tolist()
     keep_indices = []
     analyzed_by_og = already_analyzed_in_greater_K[trait]
+    indexed_history = None
     for row in cb_passed.loc[:, ["orthogroup"] + bid_cols].itertuples(index=True, name=None):
         row_index = row[0]
         og = row[1]
         branch_id_set = frozenset(row[2:])
         analyzed_sets = analyzed_by_og.setdefault(og, [])
-        if any(branch_id_set.issubset(analyzed_set) for analyzed_set in analyzed_sets):
+        possible = analyzed_sets
+        # Small families take fewer comparisons than it costs to build an index.
+        if len(analyzed_sets) >= 16:
+            if analyzed_sets is not indexed_history:
+                by_branch = defaultdict(list)
+                for previous in analyzed_sets:
+                    for branch in previous:
+                        by_branch[branch].append(previous)
+                indexed_history = analyzed_sets
+            # A superset must contain even the least frequent branch of this row.
+            possible = min((by_branch.get(branch, ()) for branch in branch_id_set),
+                           key=len, default=analyzed_sets)
+        if any(branch_id_set.issubset(previous) for previous in possible):
             print(f"Skipped. Subset of already analyzed higher order convergence: {og} {branch_id_set}", flush=True)
             continue
         analyzed_sets.append(branch_id_set)
+        if analyzed_sets is indexed_history:
+            for branch in branch_id_set:
+                by_branch[branch].append(branch_id_set)
         keep_indices.append(row_index)
     cb_passed = cb_passed.loc[keep_indices, :].reset_index(drop=True)
     num_after_filtering = cb_passed.shape[0]
@@ -1000,7 +1045,10 @@ def generate_trait_colors(df_trait, trait_names):
 
 def load_annotation_besthits(dir_of):
     path_annot = os.path.join(dir_of, "Orthogroups_filtered", "Orthogroups.GeneCount.annotated.tsv")
-    annot = pandas.read_csv(path_annot, sep="\t", header=0, low_memory=False)
+    annot = pandas.read_csv(
+        path_annot, sep="\t", header=0, low_memory=False,
+        usecols=lambda name: name in ("Orthogroup", "orthogroup") or name.startswith("besthit_"),
+    )
     annot.columns = annot.columns.str.replace("Orthogroup", "orthogroup")
     cols = ["orthogroup"] + annot.columns[annot.columns.str.startswith("besthit_")].tolist()
     return annot.loc[:, cols]
@@ -1135,16 +1183,12 @@ def get_stat_branch_clade_signatures(file_stat_branch):
     branch_ids = pandas.to_numeric(frame["branch_id"], errors="coerce")
     if branch_ids.isna().any() or not numpy.equal(branch_ids, numpy.floor(branch_ids)).all():
         raise ValueError(f"stat_branch contains non-integer branch IDs: {file_stat_branch}")
-    frame = frame.copy()
     frame["branch_id"] = branch_ids.astype(int)
     if frame["branch_id"].duplicated().any():
         raise ValueError(f"stat_branch contains duplicate branch IDs: {file_stat_branch}")
 
     if "gene_labels" in frame.columns:
-        signatures = {
-            int(row.branch_id): _parse_gene_labels(row.gene_labels)
-            for row in frame.loc[:, ["branch_id", "gene_labels"]].itertuples(index=False)
-        }
+        signatures = dict(zip(frame["branch_id"], map(_parse_gene_labels, frame["gene_labels"]), strict=True))
         if all(len(signature) > 0 for signature in signatures.values()):
             return signatures
 
@@ -1169,7 +1213,7 @@ def get_stat_branch_clade_signatures(file_stat_branch):
         row = rows.loc[branch_id]
         children = []
         for column in child_columns:
-            child = pandas.to_numeric(pandas.Series([row[column]]), errors="coerce").iloc[0]
+            child = pandas.to_numeric(row[column], errors="coerce")
             if pandas.isna(child) or int(child) < 0:
                 continue
             children.append(int(child))
@@ -1591,33 +1635,19 @@ def find_file_trait_color(trait):
 
 
 def filter_max_per_og(cb_passed, arity, args):
-    sampled_indices = []
-    num_before_filtering = cb_passed.shape[0]
     if args.max_per_og <= 0:
-        print(
-            f"K = {arity}: Skipped branch combinations that are not top {args.max_per_og} within individual orthogroups: {num_before_filtering} -> {num_before_filtering}",
-            flush=True,
-        )
         return cb_passed
-    for og, og_indices in cb_passed.groupby("orthogroup", sort=False).indices.items():
-        og_indices = numpy.asarray(og_indices, dtype=int)
-        if (og_indices.shape[0] > args.max_per_og) and (args.max_per_og > 0):
-            print(
-                f"K = {arity}, {og}: Number of branch combinations ({og_indices.shape[0]}) exceeded --max_per_og. Only {args.max_per_og} combinations will be analyzed."
-            )
-            sampled_indice_positions = numpy.floor(numpy.linspace(0, og_indices.shape[0] - 1, args.max_per_og)).astype(
-                int
-            )
-            sampled_indices += og_indices[sampled_indice_positions].tolist()
-        else:
-            sampled_indices += og_indices.tolist()
-    cb_passed = cb_passed.loc[sampled_indices, :].reset_index(drop=True)
-    num_after_filtering = cb_passed.shape[0]
+    branch_cols = [col for col in cb_passed.columns if col.startswith("branch_id_")]
+    ranked = cb_passed.sort_values(
+        ["orthogroup", "OCNany2spe", *branch_cols], ascending=[True, False] + [True] * len(branch_cols)
+    )
+    selected = ranked.groupby("orthogroup", sort=False).head(args.max_per_og).reset_index(drop=True)
     print(
-        f"K = {arity}: Skipped branch combinations that are not top {args.max_per_og} within individual orthogroups: {num_before_filtering} -> {num_after_filtering}",
+        f"K = {arity}: Retained up to {args.max_per_og} combinations with the highest OCNany2spe "
+        f"per orthogroup: {len(cb_passed)} -> {len(selected)}",
         flush=True,
     )
-    return cb_passed
+    return selected
 
 
 def filter_fg_stem_ratio(cb_passed, arity, trait, args, no_trait_name):
@@ -1661,7 +1691,7 @@ def filter_max_per_K_1st(cb_passed, arity, trait):
     print(f"Writing a placeholder file to: {outfile}", flush=True)
     with open(outfile, "w") as f:
         f.write(
-            f"One branch combination per orthogroup was analyzed because the number of branch combinations after all filtering still exceeded the maximum: {cb_passed.shape[0]} > {args.max_per_K}.\n"
+            f"One branch combination per orthogroup was analyzed because the number of branch combinations before this reduction exceeded the maximum: {num_before_filtering} > {args.max_per_K}.\n"
         )
     return cb_passed
 
@@ -1817,7 +1847,9 @@ if __name__ == "__main__":
         metavar="INT",
         default=0,
         type=int,
-        help="The maximum number of branch combinations to analyze per orthogroup per K.",
+        help="Maximum branch combinations per orthogroup per K (default: 0, unlimited). "
+        "Retain the highest OCNany2spe scores within each group before applying --max_per_K. "
+        "Break ties by ascending branch IDs in column order.",
     )
     parser.add_argument(
         "--min_OCNany2spe", metavar="FLOAT", default=5.0, type=float, help="Numeric value for --min_OCNany2spe."
@@ -1833,9 +1865,9 @@ if __name__ == "__main__":
         metavar="INT",
         default=300,
         type=int,
-        help="Maximum number of branch combinations to analyze per K per trait. "
-        "If exceeded, only one branch combinations per orthogroup will be analyzed. "
-        "If still exceeded, the K will be skipped.",
+        help="Maximum branch combinations per K per trait. If exceeded, keep the highest-OCNany2spe "
+        "combination from each orthogroup. If still above the limit, keep the highest-OCNany2spe "
+        "combinations among those representatives.",
     )
     parser.add_argument(
         "--csubst_nonsyn_recode",
@@ -1939,9 +1971,13 @@ if __name__ == "__main__":
                 f"_minomegaC{min_omegaCany2spe}_minOCNCoD{min_OCNCoD}"
                 f"{csubst_nonsyn_recode_output_suffix(args.csubst_nonsyn_recode)}"
             )
+            if args.max_per_og > 0:
+                out_name += f"_top{args.max_per_og}perOG_maxPerK{args.max_per_K}"
             print(f"{datetime.datetime.now()}: Started processing: {out_name}", flush=True)
-            dir_out = os.path.realpath(os.path.join(args.dir_out, out_name))
-            out_zip = os.path.join(cwd, dir_out + ".zip")
+            dir_out = os.path.join(os.path.realpath(args.dir_out), out_name)
+            if os.path.basename(out_name) != out_name or os.path.islink(dir_out):
+                raise ValueError(f"Expected a direct result directory under {args.dir_out}: {out_name}")
+            out_zip = dir_out + ".zip"
             # gg-cache-guard: audited - publication verified the marked ZIP before retiring its source.
             if csubst_site_archive_is_complete(out_zip):
                 print(f"Skipped arity = {arity}. Completed output ZIP already exists: {out_zip}", flush=True)
@@ -2065,7 +2101,10 @@ if __name__ == "__main__":
                     annotations_by_og[og] = []
                 branch_ids_by_og[og].append(branch_id_str)
                 annotations_by_og[og].append(annotation_text)
-            with ProcessPoolExecutor(max_workers=args.ncpu) as executor:
+            workers, threads = site_worker_budget(args.ncpu, len(batch_order))
+            with ProcessPoolExecutor(
+                max_workers=workers, initializer=limit_site_worker_threads, initargs=(threads,)
+            ) as executor:
                 results = executor.map(
                     process_og_batch,
                     batch_order,
@@ -2073,7 +2112,7 @@ if __name__ == "__main__":
                     repeat(dir_out),
                     repeat(dir_og),
                     repeat(file_trait_color),
-                    repeat(args.ncpu),
+                    repeat(threads),
                     repeat(args.csubst_nonsyn_recode),
                     [annotations_by_og[og] for og in batch_order],
                 )

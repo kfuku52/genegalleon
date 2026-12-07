@@ -46,7 +46,6 @@ from .recovery import DownloadRecovery
 RAR4_SIGNATURE = b"Rar!\x1a\x07\x00"
 RAR5_SIGNATURE = b"Rar!\x1a\x07\x01\x00"
 CONTENT_RANGE_PATTERN = re.compile(r"^bytes\s+([0-9]+)-([0-9]+)/([0-9]+|[*])$", re.IGNORECASE)
-UNSATISFIED_CONTENT_RANGE_PATTERN = re.compile(r"^bytes\s+[*]/([0-9]+)$", re.IGNORECASE)
 
 
 try:
@@ -190,23 +189,6 @@ def prepare_partial_download(target, url, overwrite, *, expected_sha256=None, ex
     return partial_path, url_hash_path
 
 
-def parse_content_range(value):
-    match = CONTENT_RANGE_PATTERN.match(str(value or "").strip())
-    if match is None:
-        return None, None
-    start = int(match.group(1))
-    total_text = match.group(3)
-    total = None if total_text == "*" else int(total_text)
-    return start, total
-
-
-def parse_unsatisfied_content_range_total(value):
-    match = UNSATISFIED_CONTENT_RANGE_PATTERN.match(str(value or "").strip())
-    if match is None:
-        return None
-    return int(match.group(1))
-
-
 def response_status_code(response):
     status = getattr(response, "status", None)
     if status is None:
@@ -286,12 +268,16 @@ def download_url_to_partial(url, partial_path, headers, timeout, warnings, lock_
     # Bound CNGB/CNCB connections; other providers retain streaming by default.
     host = urlparse(url).hostname or ""
     default_chunk = 128 * 1024 * 1024 if host == "cngb.org" or host.endswith(".cngb.org") else 0
-    if host == "cncb.ac.cn" or host.endswith(".cncb.ac.cn"):
+    cncb = host == "cncb.ac.cn" or host.endswith(".cncb.ac.cn")
+    if cncb:
         default_chunk = 8 * 1024 * 1024
     try:
         chunk_size = max(0, int(os.environ.get("GG_DOWNLOAD_RANGE_CHUNK_BYTES", default_chunk)))
     except ValueError:
         chunk_size = default_chunk
+    if recovery is not None and cncb and chunk_size:
+        recovery.range_limit = min(chunk_size, recovery.range_limit or chunk_size)
+        chunk_size = recovery.range_limit
     max_seconds = float(os.environ.get("GG_DOWNLOAD_MAX_RESPONSE_SECONDS", max(3600, timeout)))
     if not math.isfinite(max_seconds) or max_seconds < 0:
         raise ValueError("GG_DOWNLOAD_MAX_RESPONSE_SECONDS must be finite and nonnegative")

@@ -16,6 +16,7 @@ busco_lineage="${busco_lineage:-${GG_COMMON_BUSCO_LINEAGE:-auto}}"
 genetic_code="${genetic_code:-${GG_COMMON_GENETIC_CODE:-1}}"
 representative_inputs="${representative_inputs:-${GG_COMMON_REPRESENTATIVE_INPUTS:-}}"
 genome_annotation_backend="${genome_annotation_backend:-oriongeno}"
+expected_annotation_species="${expected_annotation_species:-}"
 oriongeno_model_profile="${oriongeno_model_profile:-auto}"
 oriongeno_taxid_map="${oriongeno_taxid_map:-}"
 oriongeno_genome_metadata="${oriongeno_genome_metadata:-}"
@@ -503,6 +504,11 @@ if labels.count(species) != 1:
     sys.exit(f"Multiple input FASTAs matched species label {species!r}.")
 print(species)
 ' "${task_index}") || exit 1
+if [[ -n "${expected_annotation_species:-}" && "${sp_ub}" != "${expected_annotation_species}" ]]; then
+  printf 'Expected annotation species %s, but the selected FASTA resolves to %s. Check the cohort annotation_species.\n' \
+    "${expected_annotation_species}" "${sp_ub}" >&2
+  exit 1
+fi
 if [[ -n "${file_representative_genetic_code}" ]]; then
   genetic_code=$(python - "${file_representative_genetic_code}" "${sp_ub}" <<'PY'
 import csv

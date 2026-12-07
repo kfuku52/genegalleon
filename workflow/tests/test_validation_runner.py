@@ -198,6 +198,42 @@ def test_split_runtime_commands_preserve_the_complete_validation_contract():
     )
 
 
+@pytest.mark.parametrize("focused", [False, True])
+def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, focused):
+    test_dir = tmp_path / "workflow/tests"
+    test_dir.mkdir(parents=True)
+    for filename in ("conftest.py", "validation_manifest.json"):
+        shutil.copyfile(REPO_ROOT / "workflow/tests" / filename, test_dir / filename)
+    shutil.copyfile(REPO_ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
+    main = "workflow/tests/test_iqtree_ml_outputs.py"
+    extra_file, extra_node = run_checks.load_manifest()["runtime_extra_python"]
+    extra_path, function = extra_node.split("::")
+    (tmp_path / main).write_text("def test_main(): pass\n")
+    (tmp_path / extra_file).write_text("def test_hgt(): pass\n")
+    (tmp_path / extra_path).write_text(
+        f"import pytest\n@pytest.mark.parametrize('x', [1, 2])\ndef {function}(x): pass\n"
+        "def test_other(): pass\n"
+    )
+    unrelated = "workflow/tests/test_unrelated.py"
+    (tmp_path / unrelated).write_text("def test_unrelated(): pass\n")
+    args = ["--collect-only"]
+    if focused:
+        args += [main + "::test_main"]
+    else:
+        args += [main, extra_file, extra_path, unrelated]
+    command, *remaining = run_checks.commands_for("runtime", None, args)
+    assert remaining == run_checks.commands_for("r", None, [])
+    assert "--gg-strict-runtime" in command
+    parallel = run_checks.commands_for("runtime", "4", args)[0]
+    assert parallel[parallel.index("-n"):parallel.index("--dist") + 2] == ["-n", "4", "--dist", "loadfile"]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = [main + "::test_main"]
+    if not focused:
+        expected.extend([extra_file + "::test_hgt", extra_node + "[1]", extra_node + "[2]"])
+    assert sorted(line for line in result.stdout.splitlines() if "::" in line) == sorted(expected)
+
+
 def test_shards_partition_the_selected_lane_without_missing_or_repeating_cases(tmp_path):
     test_dir = tmp_path / "workflow/tests"
     test_dir.mkdir(parents=True)

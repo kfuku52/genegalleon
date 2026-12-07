@@ -646,20 +646,6 @@ def parse_positive_int_option(value: object, key_name: str, default: int) -> int
     return parsed
 
 
-def parse_optional_float_option(value: object, key_name: str) -> Optional[float]:
-    text = str(value or "").strip()
-    if text == "":
-        return None
-    parsed = float(text)
-    if math.isnan(parsed):
-        raise ValueError("{} must not be NaN.".format(key_name))
-    return parsed
-
-
-def split_csv_tokens(value: object) -> List[str]:
-    return [token.strip() for token in str(value or "").split(",") if token.strip() != ""]
-
-
 def normalize_base_uri(uri: str, fallback: str) -> str:
     base = str(uri or "").strip()
     if base == "":

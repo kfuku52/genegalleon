@@ -125,6 +125,13 @@ package inventory. SQLite sidecars are rechecked there too. A new invocation
 always reads input bytes afresh; no selection proof persists between runs.
 Whole-second timestamps retain fresh content checks at every boundary.
 
+Automatic acquisition resolves the current official ModelScope distribution to
+an exact revision and verifies each published asset's SHA-256 and size. The
+`plants` profile retains the broad plant checkpoint, including gymnosperms.
+Lineage-specific weights from a different release can be selected explicitly
+with `oriongeno_checkpoint` after their compatibility and taxonomic scope have
+been reviewed.
+
 Source, checkpoint and installed-runtime identities are frozen on first use.
 Unchanged reruns verify and reuse them offline; use a new cache/receipt location
 to adopt another source or checkpoint snapshot. Changed or incomplete artifacts
@@ -250,6 +257,17 @@ unique `species`, `filename` (`SPECIES.genome.fa` or `.fa.gz`) and `source`:
 either `local_path` plus `sha256`, or a public `url` with optional `md5` and
 `archive_member`. MD5 applies to a directly downloaded file, not an archive member.
 
+The member's `species` is its unique workspace and input-file identifier. If the
+native parser resolves the FASTA to a different label, set the member's
+`annotation_species` to that label. For example, a member with
+`species: Nepenthes_mirabilis_sample01` and
+`filename: Nepenthes_mirabilis_sample01.genome.fa` can use
+`annotation_species: Nepenthes_mirabilis`. Separate sample IDs keep same-species
+members in distinct workspaces. Prediction, formatting and CDS BUSCO use the
+annotation label inside each member's workspace. If it is omitted, the expected
+label is `species`. The native stage checks the expected label against its FASTA
+parser before running annotation.
+
 `runtime_root` owns `gg_genome_annotation`. Public downloads additionally require
 `acquisition_runtime_root` and `acquisition_runtime_manifest_sha256` for a separate
 `gg_input_generation` release. Each phase verifies its exact owning manifest and
@@ -262,6 +280,24 @@ The original interpreter and virtual-environment prefix remain intact.
 Acquisition records the actual genome hash and publishes a verified private copy
 without changing the original file's inode or link count. Prediction
 uses a separate species workspace and the shared native runtime/model cache.
+Before queueing GPU tasks, prepare that cache once with the owning release
+and the same project bind and container used for prediction.
+
+```bash
+cache="$cohort/downloads/annotation/oriongeno"
+source_ref="$(source "$runtime/container/source_branches.env"; printf '%s' "$GG_SOURCE_ORIONGENO_REPO_REF")"
+apptainer exec --bind "$project:$project" "$sif" python \
+  "$runtime/workflow/support/oriongeno_runtime.py" prepare \
+  --cache-root "$cache/plants" --receipt "$cache/selected/plants.json" --model-profile plants \
+  --source-ref "$source_ref"
+apptainer exec --bind "$project:$project" "$sif" python \
+  "$runtime/workflow/support/oriongeno_runtime.py" verify \
+  --receipt "$cache/selected/plants.json" --model-profile plants
+```
+
+The verifier returns the exact runtime digest for the submitting scheduler.
+A GPU job carrying that digest validates the same prepared receipt at run time.
+
 The CPU phase audits complete prediction/formatting provenance and copies only
 the required formatted CDS into its own BUSCO workspace. A missing, changed or incorrectly
 labelled BUSCO artifact fails the phase even if its entrypoint returned zero.

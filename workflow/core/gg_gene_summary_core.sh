@@ -133,6 +133,7 @@ csubst_site_min_ocn_any2spe="${csubst_site_min_ocn_any2spe:-1.8}"
 csubst_site_min_omega_c_any2spe="${csubst_site_min_omega_c_any2spe:-3.0}"
 csubst_site_min_ocn_cod="${csubst_site_min_ocn_cod:-0}"
 csubst_site_max_candidates_per_arity="${csubst_site_max_candidates_per_arity:-100}"
+csubst_site_max_candidates_per_orthogroup="${csubst_site_max_candidates_per_orthogroup:-0}"
 
 run_species_taxonomy="${run_species_taxonomy:-1}"
 taxonomy_species_tree="${taxonomy_species_tree:-auto}"
@@ -1274,6 +1275,7 @@ run_csubst_site_convergence_summary_for_source() {
     --input-gene-family-store "gene_family_outputs=${dir_gene_family}"
     --input "trait=${resolved_trait_file}"
     --input "orthofinder=${resolved_orthofinder_dir}"
+    --input "csubst_site_wrapper=${gg_support_dir}/csubst_site_wrapper.py"
     --output "result_directory=${csubst_site_output_dir}"
     --parameter "arity_range=${csubst_site_arity_range}"
     --parameter "trait=${csubst_site_trait}"
@@ -1283,6 +1285,7 @@ run_csubst_site_convergence_summary_for_source() {
     --parameter "min_omegaCany2spe=${csubst_site_min_omega_c_any2spe}"
     --parameter "min_OCNCoD=${csubst_site_min_ocn_cod}"
     --parameter "max_per_K=${csubst_site_max_candidates_per_arity}"
+    --parameter "max_per_og=${csubst_site_max_candidates_per_orthogroup}"
     --parameter "nonsyn_recode=${csubst_site_nonsyn_recode}"
   )
   gg_artifact_add_input_if_present csubst_site_provenance_args "species_trait_metadata" "${resolved_trait_file}.metadata.json"
@@ -1315,6 +1318,7 @@ run_csubst_site_convergence_summary_for_source() {
     min_omegaCany2spe="${csubst_site_min_omega_c_any2spe}" \
     min_OCNCoD="${csubst_site_min_ocn_cod}" \
     max_per_K="${csubst_site_max_candidates_per_arity}" \
+    max_per_og="${csubst_site_max_candidates_per_orthogroup}" \
     csubst_nonsyn_recode="${csubst_site_nonsyn_recode}" \
       bash "${gg_core_dir}/gg_convergent_sites_core.sh" || exit $?
     mv_out_bundle "${csubst_site_work_dir}/results" "${csubst_site_output_dir}" || exit $?

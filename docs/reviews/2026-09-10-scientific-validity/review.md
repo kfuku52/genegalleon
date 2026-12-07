@@ -6,11 +6,13 @@
 
 対象は HEAD `15481838663118b1bb0ff4e456a0be46ab3c34eb` に未コミット変更を含む現在の作業ツリー。実装・設定・関連テスト・文書を静的に横断調査し、重点箇所を原論文・公式資料と照合した。NWKITの説明はローカル `/Users/kf/repos/nwkit` の文書も参照した。このチェックアウトと実行コンテナの実装がすべて同一とは仮定しない。解析コードや既存のユーザー変更は変更していない。
 
+ソースリンクは記録されたGeneGalleonの基点を指す。基点に存在しない文書はレビューの収録時点を参照した。NWKITのリンクは同時刻のコミットを示し、当時のローカル変更を含まない。
+
 「確定」はコード上の挙動を確認したという意味で、実データの偽陽性率まで測定したという意味ではない。「要検証」はモデルの校正や入力条件への頑健性が未確認という意味。P1は論文の主要結論に用いる前に対応すべき問題、P2は使用条件・解釈・検証の整備が必要な問題とする。
 
 ## 1. P1・再現済み：GO項目を観測結果で選別してからBH補正する
 
-場所：[cafe_go_enrichment.r](/Users/kf/repos/genegalleon/workflow/support/cafe_go_enrichment.r:165)。対象枝に該当イベントがないGOを `next` で除外し、残ったP値だけにBH補正を行う。同じ片側検定で対象群の出現数がゼロならP値は1だが、それを検定数から除くと補正が軽くなる。フィルタが対象群の結果そのものに依存している。
+場所：[cafe_go_enrichment.r](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/cafe_go_enrichment.r#L165)。対象枝に該当イベントがないGOを `next` で除外し、残ったP値だけにBH補正を行う。同じ片側検定で対象群の出現数がゼロならP値は1だが、それを検定数から除くと補正が軽くなる。フィルタが対象群の結果そのものに依存している。
 
 実際の関数をGeneGalleon Docker内で呼び出した最小例：対象10イベント、その他90イベント。あるGOは対象4、その他6に存在する。全イベントに共通のGOを1項目、対象0のGOを8項目用意した。全イベントにGO注釈があるため、上流の注釈済みファミリー限定にも整合する。
 
@@ -22,11 +24,11 @@
 | 全10項目を含むBH調整P値 | 0.08224876 |
 | 0.05での判定 | 現実装は有意、全項目補正では非有意 |
 
-修正案：対象群の観測結果を見る前にGO検定集合を確定し、ゼロ出現の項目も補正母集団に含める。背景での注釈数などによる事前フィルタを使う場合も、帰無仮説下での妥当性を検証する。[独立フィルタの原論文](https://pmc.ncbi.nlm.nih.gov/articles/PMC2906865/)。再現コードは [reproduce_go_filter.R](/Users/kf/repos/genegalleon/docs/reviews/2026-09-10-scientific-validity/reproduce_go_filter.R)。
+修正案：対象群の観測結果を見る前にGO検定集合を確定し、ゼロ出現の項目も補正母集団に含める。背景での注釈数などによる事前フィルタを使う場合も、帰無仮説下での妥当性を検証する。[独立フィルタの原論文](https://pmc.ncbi.nlm.nih.gov/articles/PMC2906865/)。再現コードは [reproduce_go_filter.R](reproduce_go_filter.R)。
 
 ## 2. P1・構造を確認：GO検定で同一ファミリーの複数枝イベントを独立に数える
 
-場所：[cafe_go_enrichment.r](/Users/kf/repos/genegalleon/workflow/support/cafe_go_enrichment.r:361)。FamilyID×枝の表を展開し、変化した各イベントをFisher検定の1観測にする。同じファミリーが複数枝で変化すれば、そのGO注釈を繰り返し数える。対象枝と背景枝の双方に同じファミリーが入る場合もある。
+場所：[cafe_go_enrichment.r](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/cafe_go_enrichment.r#L361)。FamilyID×枝の表を展開し、変化した各イベントをFisher検定の1観測にする。同じファミリーが複数枝で変化すれば、そのGO注釈を繰り返し数える。対象枝と背景枝の双方に同じファミリーが入る場合もある。
 
 これは「対象枝の変化ファミリー対その他ファミリー」という通常の富化検定とは異なる。ファミリー固有の変化しやすさや、同じ木から復元した祖先数の依存性が検定に入らず、反復イベントの多いファミリーが背景に強く寄与する。方向・大きさはデータ依存で、今回偽陽性率の実測はしていない。
 
@@ -34,7 +36,7 @@
 
 ## 3. P1・確定：種年代MCMCが収束診断なしで採用され、生サンプルも通常削除される
 
-場所：[gg_genome_evolution_core.sh](/Users/kf/repos/genegalleon/workflow/core/gg_genome_evolution_core.sh:3998)。MCMCtreeを1回呼び、FigTreeブロックを抽出できれば公開結果に進む。通常は作業ディレクトリを削除し、公開する「raw」出力には換算後のFigTreeブロックだけを残す。独立チェーン間比較、ESS、R-hatを採否条件にする処理は該当経路にない。
+場所：[gg_genome_evolution_core.sh](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/core/gg_genome_evolution_core.sh#L3998)。MCMCtreeを1回呼び、FigTreeブロックを抽出できれば公開結果に進む。通常は作業ディレクトリを削除し、公開する「raw」出力には換算後のFigTreeブロックだけを残す。独立チェーン間比較、ESS、R-hatを採否条件にする処理は該当経路にない。
 
 有限の年代と95%区間が出ることは収束の証拠ではない。後段のRADTE、CAFE、PGLSにもこの年代が伝わる。公式PAMLは少なくとも2回の独立実行による確認を求めている。[MCMCtree公式説明](https://github.com/abacus-gene/paml/wiki/MCMCtree)。
 
@@ -42,7 +44,7 @@
 
 ## 4. P1・依存側も実験的と明記：遺伝子年代推定の精度・95%区間を一般化できない
 
-場所：[gene-tree-dating.md](/Users/kf/repos/genegalleon/docs/gene-tree-dating.md:1)、[NWKIT RADTE.md](/Users/kf/repos/nwkit/RADTE.md:8)、[検証記録](/Users/kf/repos/nwkit/RADTE_VALIDATION.md:1)。`run_tree_dating=1` の既定エンジンは独自のnative推定器。NWKIT自身が実験的で、広範な精度・区間被覆率検証が必要と明記している。既存の数値検証や小規模シミュレーションは価値があるが、幅広い遺伝子ファミリーに対する95%被覆率の証明にはならない。
+場所：[gene-tree-dating.md](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/docs/gene-tree-dating.md#L1)、[NWKIT RADTE.md](https://github.com/kfuku52/nwkit/blob/cf1e87f31f058d3e40f0b671c7853a2f7416250d/RADTE.md#L8)、[検証記録](https://github.com/kfuku52/nwkit/blob/cf1e87f31f058d3e40f0b671c7853a2f7416250d/RADTE_VALIDATION.md#L1)。`run_tree_dating=1` の既定エンジンは独自のnative推定器。NWKIT自身が実験的で、広範な精度・区間被覆率検証が必要と明記している。既存の数値検証や小規模シミュレーションは価値があるが、幅広い遺伝子ファミリーに対する95%被覆率の証明にはならない。
 
 種年代・reconciliation・一度推定した置換モデルを固定するため、通常の出力区間はそれらに条件付けたもの。種年代CIのTSVを追加しても表示用であり、不確実性は伝播されない。遺伝子系統のcoalescence時間と種分化時間が違う状況、誤った重複／種分化の対応、系統間速度変化も検証対象となる。IQ-TREEを選んでも年代制約・時計推定・区間構成はNWKITに残るので、この懸念は消えない。
 
@@ -50,7 +52,7 @@
 
 ## 5. P1・確定：イントロン有無の確率差から「Retrotransposition」と表示する
 
-場所：[ASRアダプター](/Users/kf/repos/genegalleon/workflow/support/asr_intron_evolution.py:65)、[枝分類](/Users/kf/repos/genegalleon/workflow/support/treevis/R/04_branch_synteny.R:18)、[凡例](/Users/kf/repos/genegalleon/workflow/support/treevis/R/00_core.R:386)。イントロン数を有無に縮約し、既定ではgain=0.0001、loss=0.001、根事前分布=(0.5,0.5)の固定CTMCで復元する。重複の片側で `delta_intron_present <= -0.5` ならRとし、凡例は「Retrotransposition」。
+場所：[ASRアダプター](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/asr_intron_evolution.py#L65)、[枝分類](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/treevis/R/04_branch_synteny.R#L18)、[凡例](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/treevis/R/00_core.R#L386)。イントロン数を有無に縮約し、既定ではgain=0.0001、loss=0.001、根事前分布=(0.5,0.5)の固定CTMCで復元する。重複の片側で `delta_intron_present <= -0.5` ならRとし、凡例は「Retrotransposition」。
 
 確率差は枝上の機構の事後確率ではない。全イントロン消失、DNA重複後の欠失、注釈漏れでも同じ観測を作れる。1イントロンと多数イントロンも同じ状態となる。固定Qの数学が正しくても、そのrateと二状態近似の生物学的妥当性は別問題である。
 
@@ -58,7 +60,7 @@
 
 ## 6. P1・既定値を確認：CSUBSTの探索補正を計算しても、候補選択は解析的P値由来
 
-場所：[候補選択既定値](/Users/kf/repos/genegalleon/workflow/gg_gene_summary_entrypoint.sh:112)、[支持数別の再補正](/Users/kf/repos/genegalleon/workflow/support/plot_csubst_aa_change_summary.py:466)。scan側は既定で `full_scan` の経験的補正を行うが、候補サイトレポートは `q_rate_enrichment_global`、すなわち解析的P値のBH補正を既定で使用する。さらに観測されたsupportで集合を絞り直してBHを再計算し、複数の閾値でそれぞれ候補を採る。
+場所：[候補選択既定値](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/gg_gene_summary_entrypoint.sh#L112)、[支持数別の再補正](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/plot_csubst_aa_change_summary.py#L466)。scan側は既定で `full_scan` の経験的補正を行うが、候補サイトレポートは `q_rate_enrichment_global`、すなわち解析的P値のBH補正を既定で使用する。さらに観測されたsupportで集合を絞り直してBHを再計算し、複数の閾値でそれぞれ候補を採る。
 
 確認したコンテナのCSUBST実装では、解析的検定は推定イベント量と推定exposureをPoisson LRTに入れる。full-scan補正は置換ごとに探索を再実行する別経路である。したがって「full_scanを指定済みだから、後段の選択にもその補正が効いている」とは言えない。解析的P値の校正、supportフィルタ下の校正、複数閾値探索の全体誤検出率を区別する必要がある。
 
@@ -66,7 +68,7 @@
 
 ## 7. P2・既定値を確認：OUシフトはAICc選択・bootstrapなし
 
-場所：[設定](/Users/kf/repos/genegalleon/workflow/gg_gene_evolution_entrypoint.sh:274)、[モデル実行](/Users/kf/repos/genegalleon/workflow/support/detect_OU_shift_kfl1ou.r:817)。ワークフローは `AICc`、`nbootstrap=0`、収斂レジーム推定ありを既定とする。シフト場所を多数探索した最良モデルの採択は、そのシフトの統計的確証や適応の証明ではない。
+場所：[設定](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/gg_gene_evolution_entrypoint.sh#L274)、[モデル実行](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/detect_OU_shift_kfl1ou.r#L817)。ワークフローは `AICc`、`nbootstrap=0`、収斂レジーム推定ありを既定とする。シフト場所を多数探索した最良モデルの採択は、そのシフトの統計的確証や適応の証明ではない。
 
 l1ou原論文は、シフト配置の組合せ数と系統相関を考慮するpBICを提案している。AIC系で多くのシフトを拾う懸念があるが、改変エンジンkfl1ouの現状に対する誤検出率は別途測定が必要。[原論文](https://doi.org/10.1111/2041-210x.12534)。なお現実装は共有measurement errorを推定し、replicate由来の誤差も渡す。「測定誤差を全く無視」は誤った指摘になる。それでも組織・batch・発現尺度の非比較性はそのままでは解消されない。[OUモデルと測定誤差](https://pubmed.ncbi.nlm.nih.gov/27478249/)。
 
@@ -74,7 +76,7 @@ l1ou原論文は、シフト配置の組合せ数と系統相関を考慮するp
 
 ## 8. P2・確定した補正範囲：発現PGLSの補正はファミリー内
 
-場所：[RSC summary](/Users/kf/repos/genegalleon/workflow/support/reconciled_speciation_contrast.py:1180)、[species PGLS summary](/Users/kf/repos/genegalleon/workflow/support/species_tree_pgls.py:1006)。Holm/BHの範囲は明示的に `all_usable_family_associations` 等。DBの全体BH追加はCSUBSTのaa_change用で、発現PGLSの全ファミリー横断補正はこの経路で確認できない。
+場所：[RSC summary](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/reconciled_speciation_contrast.py#L1180)、[species PGLS summary](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/species_tree_pgls.py#L1006)。Holm/BHの範囲は明示的に `all_usable_family_associations` 等。DBの全体BH追加はCSUBSTのaa_change用で、発現PGLSの全ファミリー横断補正はこの経路で確認できない。
 
 1ファミリーを事前指定した検定としては問題とは限らない。数千ファミリーを走査して各summaryの調整P<0.05を並べる場合は、実験全体の多重性が残る。複数手法のうち有意なものを採用する場合も追加の選択がある。
 
@@ -82,7 +84,7 @@ l1ou原論文は、シフト配置の組合せ数と系統相関を考慮するp
 
 ## 9. P2・科学的解釈の制約：TimeTreeのCIを自動的に較正分布の境界にする
 
-場所：[GeneGalleon呼出し](/Users/kf/repos/genegalleon/workflow/core/gg_genome_evolution_core.sh:3718)、[NWKIT変換](/Users/kf/repos/nwkit/nwkit/mcmctree.py:343)。TimeTreeの `precomputed_ci_low/high` がMCMCtreeの `B(lower, upper, tails...)` に変換される。soft boundsであり、ここをhard boundsと呼ぶのは正確ではない。
+場所：[GeneGalleon呼出し](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/core/gg_genome_evolution_core.sh#L3718)、[NWKIT変換](https://github.com/kfuku52/nwkit/blob/cf1e87f31f058d3e40f0b671c7853a2f7416250d/nwkit/mcmctree.py#L343)。TimeTreeの `precomputed_ci_low/high` がMCMCtreeの `B(lower, upper, tails...)` に変換される。soft boundsであり、ここをhard boundsと呼ぶのは正確ではない。
 
 TimeTreeの集約区間と、対象研究の較正事前分布は意味が同一ではない。元研究の重複、化石較正・配列の共有、複数ノード間の相関があれば、独立の情報としての再利用は過剰な精度を生み得る。TimeTreeは研究間の時刻分布を用いる説明をしている。[公式FAQ](https://timetree.temple.edu/faqs)。二次較正の誤差についてはシミュレーション研究もある。[Schenk 2016](https://pubmed.ncbi.nlm.nih.gov/PMC4732660)。
 
@@ -90,7 +92,7 @@ TimeTreeの集約区間と、対象研究の較正事前分布は意味が同一
 
 ## 10. P2・確定した未考慮項目：CAFEとコピー数回帰に注釈・検出誤差が入らない
 
-場所：[CAFE呼出し](/Users/kf/repos/genegalleon/workflow/core/gg_genome_evolution_core.sh:5650)、[copy-number regression](/Users/kf/repos/genegalleon/workflow/support/orthogroup_copy_number_trait_pgls.r:306)。CAFEはgammaカテゴリを指定するがerror modelを渡さず、コピー数回帰も観測カウントを確実な説明変数として使う。gammaによるファミリー間速度差と、観測誤差は別物である。
+場所：[CAFE呼出し](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/core/gg_genome_evolution_core.sh#L5650)、[copy-number regression](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/orthogroup_copy_number_trait_pgls.r#L306)。CAFEはgammaカテゴリを指定するがerror modelを渡さず、コピー数回帰も観測カウントを確実な説明変数として使う。gammaによるファミリー間速度差と、観測誤差は別物である。
 
 ゲノム品質・組織依存のトランスクリプトーム・isoformやhaplotig・断片注釈の違いでカウントが変わると、増減や形質関連に混入する。BUSCOの図や整数検証だけでは個別ファミリーの欠損観測を訂正できない。CAFEの公称0.05の星を集計した「significant」図も、全ファミリー×枝のFDR保証ではない。[CAFE公式説明](https://github.com/hahnlab/CAFE5)。
 
@@ -98,7 +100,7 @@ TimeTreeの集約区間と、対象研究の較正事前分布は意味が同一
 
 ## 11. P2・確定した記述統計：GBIF由来の値は生物学的分布域の不偏推定ではない
 
-場所：[分布指標生成](/Users/kf/repos/genegalleon/workflow/support/generate_species_trait.py:1318)、[取得上限](/Users/kf/repos/genegalleon/workflow/support/generate_species_trait.py:1454)。緯度極値・平均座標・占有グリッド面積等を取得済みpresence座標から直接計算する。ページ取得には上限があり、超過時の採用点は無作為／地域層別標本ではない。truncatedの記録はある。
+場所：[分布指標生成](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/generate_species_trait.py#L1318)、[取得上限](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/support/generate_species_trait.py#L1454)。緯度極値・平均座標・占有グリッド面積等を取得済みpresence座標から直接計算する。ページ取得には上限があり、超過時の採用点は無作為／地域層別標本ではない。truncatedの記録はある。
 
 観測密度の違いは面積・限界・重心を変える。既定1度グリッドの占有面積はIUCN等の標準AOOと同一ではない。地理エラーフラグ除外もサンプリング努力の差を直さない。[GBIFの観測・サンプリングデータの区別](https://techdocs.gbif.org/en/data-publishing/data-quality-recommendations)、[空間的偏りの実証研究](https://doi.org/10.1016/j.ecoinf.2013.11.002)。
 
@@ -106,7 +108,7 @@ TimeTreeの集約区間と、対象研究の較正事前分布は意味が同一
 
 ## 12. P2・追加検証が必要：RSC階層モデルと非Gaussian回帰の少数標本推論
 
-場所：[RSC設定](/Users/kf/repos/genegalleon/workflow/gg_gene_evolution_entrypoint.sh:220)、[コピー数モデル説明](/Users/kf/repos/genegalleon/docs/copy-number-trait-models.md:1)。RSCは独自のreconciled contrastを階層モデルに入れ、既定はWald推論・最小species events=2。コピー数モデルはGaussianだけでなく、Laplace MLのbinomial／Poisson／NBを提供する。
+場所：[RSC設定](https://github.com/kfuku52/genegalleon/blob/15481838663118b1bb0ff4e456a0be46ab3c34eb/workflow/gg_gene_evolution_entrypoint.sh#L220)、[コピー数モデル説明](https://github.com/kfuku52/genegalleon/blob/10fc03bd9c40c51cc635c5254e6b099c5ad75323/docs/copy-number-trait-models.md#L1)。RSCは独自のreconciled contrastを階層モデルに入れ、既定はWald推論・最小species events=2。コピー数モデルはGaussianだけでなく、Laplace MLのbinomial／Poisson／NBを提供する。
 
 同じ種分化に属する複数paralogを扱うための重み・階層化・replicate処理は既にあり、単純な擬似反復との断定は不適切。ただし最小件数の通過やoptimizer成功は、少数の独立イベント、偏った二値応答、分散境界、モデル誤指定下のP値校正を保証しない。新しい同時選択にはnested CVとbaselineがあるため、選択後の通常P値を出しているという指摘も当たらない。
 

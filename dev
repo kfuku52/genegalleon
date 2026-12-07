@@ -19,7 +19,7 @@ Commands:
   config-check                          Validate entrypoint config metadata.
   config-schema [json|markdown]         Print generated config documentation.
   version                               Print VERSION.
-  bump major|minor|patch                Update VERSION using Semantic Versioning.
+  bump major|minor|patch [--dry-run]    Update VERSION or preview the next version.
   build                                 Build local/genegalleon:dev with development tools.
 
 Environment:
@@ -32,12 +32,6 @@ Environment:
   GG_LINT_BASH=/path/to/bash           Bash 4+ parser for container shell scripts.
 EOF
 }
-
-pytest_workers="${GG_PYTEST_WORKERS:-2}"
-if [[ ! "${pytest_workers}" =~ ^[1-9][0-9]*$ && "${pytest_workers}" != "auto" ]]; then
-  echo "GG_PYTEST_WORKERS must be a positive integer or auto." >&2
-  exit 2
-fi
 
 command_name="${1:-}"
 if [[ -z "${command_name}" ]]; then
@@ -52,7 +46,11 @@ case "${command_name}" in
     if [[ $# -gt 0 ]]; then shift; fi
     check_args=("${suite}")
     if [[ -n "${GG_PYTEST_WORKERS:-}" ]]; then
-      check_args+=(--workers "${pytest_workers}")
+      if [[ ! "${GG_PYTEST_WORKERS}" =~ ^[1-9][0-9]*$ && "${GG_PYTEST_WORKERS}" != "auto" ]]; then
+        echo "GG_PYTEST_WORKERS must be a positive integer or auto." >&2
+        exit 2
+      fi
+      check_args+=(--workers "${GG_PYTEST_WORKERS}")
     fi
     exec bash "${runtime_runner}" python "${repo_root}/workflow/tests/run_checks.py" \
       "${check_args[@]}" "$@"
@@ -81,22 +79,21 @@ case "${command_name}" in
       "${lint_bash}" -n "${script}" < /dev/null
     done < "${script_list}"
     "${lint_bash}" -n dev
-    ruff check workflow container/scripts
+    ruff check workflow container/scripts benchmarks
     python3 workflow/support/entrypoint_config_schema.py --check
     echo "Host static checks passed; runtime compatibility still requires container checks."
     ;;
   config-check)
-    exec python "${repo_root}/workflow/support/entrypoint_config_schema.py" --check
+    exec python3 "${repo_root}/workflow/support/entrypoint_config_schema.py" --check
     ;;
   config-schema)
-    format="${1:-json}"
-    exec python "${repo_root}/workflow/support/entrypoint_config_schema.py" --format "${format}"
+    exec python3 "${repo_root}/workflow/support/entrypoint_config_schema.py" --format "${1:-json}"
     ;;
   version)
     sed -n '1p' "${repo_root}/VERSION"
     ;;
   bump)
-    exec python "${repo_root}/workflow/support/bump_version.py" "${1:-}"
+    exec python3 "${repo_root}/workflow/support/bump_version.py" "$@"
     ;;
   build)
     exec env BUILD_SIF=0 IMAGE_SOURCE=local IMAGE=local/genegalleon TAG=dev \

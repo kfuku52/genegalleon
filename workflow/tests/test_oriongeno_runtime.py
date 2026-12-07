@@ -612,3 +612,54 @@ def test_runtime_preparation_respects_shared_filesystem_publication_lock(local_r
             with pytest.raises(TimeoutError):
                 pending.result(timeout=.2)
         assert pending.result(timeout=5) == expected
+
+
+def test_cold_plants_keeps_native_clade_and_records_verified_model_revision(local_runtime, monkeypatch):
+    import hashlib
+    args, _, _ = local_runtime
+    args.checkpoint = ''
+    args.no_download = False
+    profile = 'checkpoints/oriongeno_plants'
+    revision = '1' * 40
+    files = {'config.json': b'{}', 'tokenizer_config.json': b'{}',
+             'vocab.txt': b'A\n', 'pytorch_model.bin': b'plants weights'}
+
+    def inventory(path, **query):
+        if path == '/revisions':
+            return {'RevisionMap': {'Branches': [{'Revision': 'master', 'Sha': revision}]}}
+        assert query == {'Revision': revision, 'Recursive': 'true'}
+        return {'Files': [
+            {'Path': f'{directory}/{name}', 'Type': 'blob',
+             'Sha256': hashlib.sha256(data).hexdigest(), 'Size': len(data)}
+            for directory in (profile, 'checkpoints/v1.0.2/Angiosperm') for name, data in files.items()
+        ]}
+
+    def transfer(url, destination, *_args, expected_sha256, expected_size):
+        data = files[destination.name]
+        assert url == f'{native.WEIGHTS_REPOSITORY}/resolve/{revision}/{profile}/{destination.name}'
+        assert expected_sha256 == hashlib.sha256(data).hexdigest() and expected_size == len(data)
+        destination.write_bytes(data)
+
+    monkeypatch.setattr(native, 'modelscope_data', inventory)
+    monkeypatch.setattr(native, 'download_url_to_file', transfer)
+    prepared = native.prepare(args)
+    assert prepared['model_source']['revision'] == revision
+    assert prepared['model_source']['directory'] == profile
+    assert Path(prepared['model_path'], 'pytorch_model.bin').read_bytes() == files['pytorch_model.bin']
+    assert native.verify_prepared(args.receipt, 'plants', prepared['runtime_digest'])['model_profile'] == 'plants'
+
+
+def test_gpu_prepare_requires_preflight_to_match(local_runtime, monkeypatch):
+    args, _, _ = local_runtime
+    monkeypatch.setenv(native.EXPECTED_RUNTIME_ENV, '0' * 64)
+    with pytest.raises(ValueError, match='preflight receipt is missing'):
+        native.prepare(args)
+    monkeypatch.delenv(native.EXPECTED_RUNTIME_ENV)
+    prepared = native.prepare(args)
+    monkeypatch.setenv(native.EXPECTED_RUNTIME_ENV, prepared['runtime_digest'])
+    assert native.prepare(args) == prepared
+    monkeypatch.setenv(native.EXPECTED_RUNTIME_ENV, '0' * 64)
+    with pytest.raises(ValueError, match='differs from the preflight'):
+        native.prepare(args)
+    with pytest.raises(ValueError, match='differs from the preflight'):
+        native.run(argparse.Namespace(threads=1, batch_size=1, receipt=args.receipt))
