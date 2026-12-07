@@ -378,7 +378,7 @@ def download_url_to_partial(url, partial_path, headers, timeout, warnings, lock_
                 identity_tmp.replace(identity_path)
                 response_bytes = 0
                 if recovery is not None:
-                    recovery.response(identity, resume_from)
+                    recovery.response(identity, resume_from, bounded_range=bool(recovery.range_limit and status == 206))
                 progress = DownloadBodyProgress(url, partial_path, warnings, lock_context)
                 progress.record("reading", resume_from, force=True)
                 body_ok = False

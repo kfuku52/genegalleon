@@ -318,7 +318,8 @@ print(json.dumps({'gpu_verified':True,'torch_version':torch.__version__,'device_
     gpu = json.loads(execute([runtime['python'], '-B', '-s', '-c', gpu_code], env, capture_output=True).stdout.strip().splitlines()[-1])
     before = verified_input_sha(genome, verification)
     contig_lengths = {}
-    sequence_identity = genome_sequence_digest(genome, contig_lengths=contig_lengths)
+    gap_counts = {}
+    sequence_identity = genome_sequence_digest(genome, contig_lengths=contig_lengths, gap_counts=gap_counts)
     if verified_input_sha(genome, verification) != before:
         raise ValueError('OrionGeno genome changed during sequence identity reading')
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -328,10 +329,18 @@ print(json.dumps({'gpu_verified':True,'torch_version':torch.__version__,'device_
             predicted = Path(temporary) / 'prediction.gff3'
             staged = Path(temporary) / 'annotated.gff3'
             native_genome = genome.resolve()
-            if input_compression(genome) == 'gzip':
+            compressed = input_compression(genome) == 'gzip'
+            if compressed or gap_counts:
                 native_genome = Path(temporary)/'genome.fa'
-                with gzip.open(genome, 'rb') as source, native_genome.open('wb') as target:
-                    shutil.copyfileobj(source, target)
+                opener = gzip.open if compressed else open
+                if gap_counts:
+                    with (opener(genome, 'rt', encoding='utf-8', newline='') as source,
+                          native_genome.open('w', encoding='utf-8', newline='') as target):
+                        for line in source:
+                            target.write(line if line.startswith('>') else line.replace('-', 'N'))
+                else:
+                    with opener(genome, 'rb') as source, native_genome.open('wb') as target:
+                        shutil.copyfileobj(source, target)
             command = [runtime['python'], '-B', '-s', '-m', 'oriongeno', '--genome', str(native_genome),
                        '--checkpoint', runtime['model_path'], '--output', str(predicted),
                        '--batch-size', str(args.batch_size), '--output-gene', 'True', '--output-repeat', str(bool(output_repeat)),
@@ -371,6 +380,8 @@ print(json.dumps({'gpu_verified':True,'torch_version':torch.__version__,'device_
                                               'output_repeat': bool(output_repeat), 'output_utrs': bool(output_utrs),
                                               'audit_log_compression': 'gzip'},
                           argv=command, feature_counts=counts)
+            if gap_counts:
+                result['genome_gap_masking'] = dict(symbol='-', replacement='N', contigs=gap_counts)
             result['annotation_outputs'] = dict(schema_version=2, output_repeat=bool(output_repeat), output_utrs=bool(output_utrs),
                 audit_log_compression='gzip',
                 utr_policy=UTR_POLICY if output_utrs else 'native', utr_export=utr_export,

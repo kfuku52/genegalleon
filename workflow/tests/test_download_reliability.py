@@ -143,6 +143,16 @@ def test_unvalidated_restart_does_not_replenish_retry_budget(monkeypatch):
         assert budget.retry() is (index < 2)
 
 
+def test_repeated_full_restarts_do_not_replenish_validated_progress(monkeypatch):
+    from format_species_download.recovery import DownloadRecovery
+    monkeypatch.setenv('GG_DOWNLOAD_MIN_PROGRESS_BYTES', '16')
+    budget = DownloadRecovery(3)
+    for index in range(3):
+        budget.response(dict(etag='"same"', total=1000), 0)
+        budget.progress(100)
+        assert budget.retry() is (index < 2)
+
+
 def test_transient_backoff_is_shared_with_existing_provider_limiter(tmp_path, monkeypatch):
     from format_species_download.locking import sleep_before_download_retry
     from input_download_limiter import Admission
@@ -700,3 +710,50 @@ def test_cncb_repeated_disconnect_shrinks_range_without_discarding_prefix(tmp_pa
         download(url, target)
     assert target.read_bytes() == payload
     assert requests[:3] == [(0, 2 * mib, None), (mib, 2 * mib, '"v1"'), (mib, mib, '"v1"')]
+
+
+@pytest.mark.parametrize('override', [False, True])
+def test_cncb_short_resumable_bodies_obey_meaningful_progress_budget(tmp_path, monkeypatch, override):
+    from urllib.parse import urlparse
+
+    from format_species_download import locking
+
+    def cncb_policy(url):
+        parsed = urlparse(url)
+        return parsed._replace(netloc='download.cncb.ac.cn') if url.startswith('http://127.0.0.1:') else parsed
+
+    monkeypatch.setattr(locking, 'urlparse', cncb_policy)
+    monkeypatch.setenv('GG_DOWNLOAD_RANGE_CHUNK_BYTES', str(1024 * 1024))
+    monkeypatch.delenv('GG_DOWNLOAD_MIN_PROGRESS_BYTES', raising=False)
+    if override:
+        monkeypatch.setenv('GG_DOWNLOAD_MIN_PROGRESS_BYTES', str(1024 * 1024))
+    payload = b'>sequence\n' + b'ACGT' * 45000
+    connection_bytes = 32470
+    offsets = []
+
+    def reply(handler):
+        first, last = map(int, handler.headers['Range'][6:].split('-'))
+        offsets.append(first)
+        assert handler.headers.get('If-Range') == ('"v1"' if first else None)
+        last = min(last, len(payload) - 1)
+        handler.send_response(206)
+        handler.send_header('ETag', '"v1"')
+        handler.send_header('Content-Range', f'bytes {first}-{last}/{len(payload)}')
+        handler.send_header('Content-Length', str(last - first + 1))
+        handler.end_headers()
+        handler.wfile.write(payload[first:min(last + 1, first + connection_bytes)])
+
+    target = tmp_path / 'sequence'
+    with server(reply) as url:
+        if override:
+            from http.client import IncompleteRead
+            with pytest.raises(IncompleteRead):
+                download(url, target)
+        else:
+            download(url, target)
+    if override:
+        assert not target.exists()
+        assert target.with_suffix('.part').read_bytes() == payload[:3 * connection_bytes]
+    else:
+        assert target.read_bytes() == payload
+        assert offsets == list(range(0, len(payload), connection_bytes))

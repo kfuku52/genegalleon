@@ -32,6 +32,18 @@ def test_lengths_share_the_same_stable_sequence_pass(tmp_path):
     assert failed == {}
 
 
+def test_dash_masking_keeps_other_sequence_checks_strict(tmp_path):
+    path = tmp_path / 'genome.fa'
+    path.write_text('>a\nAC-T\n>b\nXXX\n')
+    gaps = {}
+    with pytest.raises(ValueError, match='Invalid genomic'):
+        identity.genome_sequence_digest(path, gap_counts=gaps)
+    assert gaps == {}
+    path.write_text('>a\nAC-T\n')
+    with pytest.raises(ValueError, match='Invalid genomic'):
+        identity.genome_sequence_digest(path)
+
+
 @pytest.mark.parametrize('compressed', [False, True])
 def test_identity_preserves_names_wrapping_case_unicode_and_contig_order(tmp_path, compressed):
     path = tmp_path / 'genome.fa'  # Gzip remains signature-based.

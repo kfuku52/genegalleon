@@ -125,6 +125,12 @@ package inventory. SQLite sidecars are rechecked there too. A new invocation
 always reads input bytes afresh; no selection proof persists between runs.
 Whole-second timestamps retain fresh content checks at every boundary.
 
+For FASTA inputs with alignment gap dashes, OrionGeno receives one `N` for each
+sequence `-`. Contig IDs and coordinates are preserved and the source FASTA is
+left intact. The prediction receipt records the original file hash, the masked
+sequence identity, and per-contig gap counts when masking was required. Other
+invalid DNA symbols still fail input verification.
+
 Automatic acquisition resolves the current official ModelScope distribution to
 an exact revision and verifies each published asset's SHA-256 and size. The
 `plants` profile retains the broad plant checkpoint, including gymnosperms.
