@@ -581,6 +581,7 @@ def test_focused_gene_tree_folder_audits_missing_families_and_preserves_inputs(t
     assert report["rendered_family_count"] == report["selected_event_count"] == 1
     assert table.read_bytes() == original
     assert (output / "OG1_focused_hgt_tree_plot.pdf").is_file()
+    assert (output / "README.md").read_bytes() == (SUPPORT / "hgt_tree_plot_legend.md").read_bytes()
     missing = dict(events[0], orthogroup="OG2")
     report = export_gene_trees(tmp_path / "missing", [missing], [], root, renderer=renderer)
     assert report["selected_event_count"] == 0

@@ -715,6 +715,7 @@ if [[ ${run_hgt_focus} -eq 1 && -n "${hgt_species_trait_path}" ]]; then
     if [[ ${run_hgt_plot} -eq 1 ]]; then
       hgt_focus_provenance_args+=(
         --input "gene_tree_focus_helper=${gg_support_dir}/focus_hgt_gene_trees.py"
+        --input "gene_tree_plot_legend=${gg_support_dir}/hgt_tree_plot_legend.md"
         --input "gene_tree_config=${gg_support_dir}/gene_tree_plot_config.py"
         --input "gene_context_annotations=${gg_support_dir}/focus_hgt_context_annotations.py"
         --input "uniprot_name_reader=${gg_support_dir}/reformat_uniprot_diamond.py"
@@ -1157,6 +1158,10 @@ if [[ -n "${hgt_summary_checkpoint_dir:-}" && "${run_hgt_plot}" == 1 &&
   exit 1
 fi
 if [[ "${run_hgt_plot}" == 1 && -n "${hgt_plot_done+x}" ]]; then
+  hgt_plot_legend="${gg_support_dir}/hgt_tree_plot_legend.md"
+  if ! cmp -s "${hgt_plot_legend}" "${dir_hgt_tree_plot}/README.md"; then
+    cp -- "${hgt_plot_legend}" "${dir_hgt_tree_plot}/README.md"
+  fi
   hgt_completion_counts=(--total "${#hgt_orthogroups[@]}" --done "${hgt_plot_done}")
 fi
 echo "$(date): Exiting Singularity environment"

@@ -511,6 +511,9 @@ def test_hgt_core_end_to_end_generates_tables_and_pdfs(tmp_path: Path):
     assert (hgt_root / "tree_plot.zip").is_file()
     assert not tree_plot_pdf.exists()
     assert _hgt_read(hgt_root, tree_plot_pdf.relative_to(hgt_root)).startswith(b"%PDF")
+    tree_plot_readme = _hgt_read(hgt_root, "tree_plot/README.md").decode("utf-8")
+    for label in ("Cand", "ContamOK", "Expr", "Intron", "SameSK", "Syn", "HitLCA"):
+        assert f"**{label}**" in tree_plot_readme
     readme_text = readme_md.read_text(encoding="utf-8")
     assert "`hgt_branch_candidates.tsv`" in readme_text
     assert "`contamination_is_compatible_lineage`" in readme_text

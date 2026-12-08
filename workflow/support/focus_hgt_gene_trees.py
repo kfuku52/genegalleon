@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -349,6 +350,7 @@ def export_gene_trees(directory, events, links, family_root, renderer=None, gff_
         write(directory / 'context_annotation_audit.tsv', list(annotations.display_audit[0]), annotations.display_audit)
     (directory / 'renderer_settings.json').write_text(json.dumps(configurations, indent=2) + '\n')
     coordinates.verify()
+    shutil.copyfile(Path(__file__).with_name("hgt_tree_plot_legend.md"), directory / "README.md")
     (directory / "README.txt").write_text(
         "Native GeneGalleon gene trees for observed category-1 recipients\n\n"
         "Orange diamonds and HGT labels mark exact gene-tree transfer nodes, including internal nodes.\n"

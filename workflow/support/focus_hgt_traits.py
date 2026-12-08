@@ -552,7 +552,7 @@ def generate(event_path, link_path, tree_path, trait_path, output, plots=True,
         code += [helper_root / name for name in ('focus_hgt_gene_trees.py', 'stat_branch2tree_plot.r', 'tree_plot_batch.r',
                                                 'focus_hgt_context.py', 'focus_hgt_context_annotations.py',
                                                 'focus_hgt_figures.py', 'gene_tree_plot_config.py', 'scaffold_taxonomy.py',
-                                                'reformat_uniprot_diamond.py')]
+                                                'reformat_uniprot_diamond.py', 'hgt_tree_plot_legend.md')]
         code += sorted((helper_root / "treevis/R").glob("*.R"))
     output = Path(output).absolute()
     # These directories are read inputs too. Replacing a managed report must
