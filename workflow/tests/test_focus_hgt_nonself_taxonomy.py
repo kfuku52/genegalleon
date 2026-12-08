@@ -64,6 +64,17 @@ def test_displayed_queries_deduplicate_exact_sites_and_read_gzip(tmp_path):
     assert rows == [dict(species='Test_host', gene_id=gene, host_taxid='11') for gene in ('focal', 'near')]
 
 
+def test_missing_searchable_gene_still_fails(tmp_path):
+    translated = tmp_path / 'tmp/latest'
+    translated.mkdir(parents=True)
+    (tmp_path / 'query.lookup').write_text('0\tmissing\t0\n')
+    (translated / 'orfs_aa_h').write_bytes(b'0\t0+299\n\0')
+    result = tmp_path / 'result.tsv'
+    result.touch()
+    with pytest.raises(ValueError, match='searchable genes'):
+        nonself.classify(None, 'Test_host', '11', result, {'missing'})
+
+
 @pytest.mark.skipif(shutil.which('mmseqs') is None, reason='MMseqs2 runtime required')
 def test_with_native_mmseqs_target_filter_preserving_other_species(tmp_path, taxonomy_db, capfd):
     rng = random.Random(985)
@@ -94,8 +105,10 @@ def test_with_native_mmseqs_target_filter_preserving_other_species(tmp_path, tax
     with cds.open('w') as f:
         for gene, aa in [('first', first), ('second', second)]:
             f.write('>' + gene + '\n' + ''.join(codons[a] for a in aa) + 'TAA\n')
+        f.write('>short\nATGAGGAGGTAA\n')
     sources.write_text(f'species\tcds_fasta\nTest_host\t{cds}\n')
-    queries = [dict(species='Test_host', gene_id=gene, host_taxid='111') for gene in ('first', 'second', 'absent')]
+    queries = [dict(species='Test_host', gene_id=gene, host_taxid='111')
+               for gene in ('first', 'second', 'absent', 'short')]
     output = tmp_path / 'nonself.tsv'
     nonself.generate(queries, sources, ref, taxonomy_db, output, 'fixture', 2, '8G', tmp_path)
     rows = nonself.read_results(output)
@@ -103,6 +116,7 @@ def test_with_native_mmseqs_target_filter_preserving_other_species(tmp_path, tax
     assert rows['Test_host', 'first']['host_species_taxid'] == '11'
     assert rows['Test_host', 'second']['status'] == 'unclassified_after_exclusion'
     assert rows['Test_host', 'absent']['status'] == 'cds_unavailable'
+    assert rows['Test_host', 'short']['status'] == 'no_searchable_orf'
     subprocess.run(['mmseqs', 'createindex', str(ref), str(tmp_path / 'index_tmp'), '--threads', '2',
                     '--split-memory-limit', '8G', '-s', '2'], check=True)
     assert Path(f'{ref}.idx').is_file()
@@ -115,3 +129,6 @@ def test_with_native_mmseqs_target_filter_preserving_other_species(tmp_path, tax
     nonself.generate(queries, sources, ref, taxonomy_db, split_output, 'fixture', 2, '8G', tmp_path)
     assert 'Index version' in capfd.readouterr().out
     assert nonself.read_results(split_output) == rows
+    only_short = tmp_path / 'only-short.tsv'
+    nonself.generate([queries[-1]], sources, ref, taxonomy_db, only_short, 'fixture', 2, '8G', tmp_path)
+    assert nonself.read_results(only_short)['Test_host', 'short']['status'] == 'no_searchable_orf'

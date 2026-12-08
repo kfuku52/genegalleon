@@ -461,6 +461,7 @@ def annotation_cells(row, species, label):
             classification = {
                 'host_species_unresolved': 'Host species unresolved',
                 'cds_unavailable': 'Exact CDS unavailable',
+                'no_searchable_orf': 'No searchable ORF',
                 'unclassified_after_exclusion': 'No classification after species exclusion',
                 'taxonomy_unresolved': 'Filtered taxonomy unresolved',
             }[nonself]

@@ -18,7 +18,8 @@ from species_taxonomy import Taxonomy
 FIELDS = ('species', 'gene_id', 'host_species_taxid', 'status', 'lca_taxid', 'lca_rank', 'lca_name',
           'lineage_taxids', 'reference_id')
 ASSIGNED = {'assigned', 'assigned_species_unresolved'}
-STATUSES = ASSIGNED | {'host_species_unresolved', 'cds_unavailable', 'unclassified_after_exclusion', 'taxonomy_unresolved'}
+STATUSES = ASSIGNED | {'host_species_unresolved', 'cds_unavailable', 'no_searchable_orf',
+                       'unclassified_after_exclusion', 'taxonomy_unresolved'}
 
 
 def read_table(path, required):
@@ -136,11 +137,32 @@ def run_taxonomy(query, target, host, work, threads, memory):
         subprocess.run(['mmseqs', 'filtertaxseqdb', str(target), filtered, '--taxon-list', host_filter,
                         '--subdb-mode', '1', *common], check=True)
         selection = []
-    subprocess.run(['mmseqs', 'taxonomy', query_db, filtered, result, temp, '--split-mode', '2',
-                    '--split-memory-limit', memory, '--majority', '0.5', '--lca-mode', '3', '--vote-mode', '1',
-                    '--tax-lineage', '2', '--orf-filter', '0', *selection, *common], check=True)
-    subprocess.run(['mmseqs', 'createtsv', query_db, result, output, *common], check=True)
+    search = subprocess.run(['mmseqs', 'taxonomy', query_db, filtered, result, temp, '--split-mode', '2',
+                             '--split-memory-limit', memory, '--majority', '0.5', '--lca-mode', '3', '--vote-mode', '1',
+                             '--tax-lineage', '2', '--orf-filter', '0', *selection, *common], check=False)
+    if search.returncode == 0:
+        subprocess.run(['mmseqs', 'createtsv', query_db, result, output, *common], check=True)
+    else:
+        # A translated search rejects an empty ORF database. Require completed
+        # extraction and entry into the native translated search before accepting it.
+        translated = Path(temp) / 'latest'
+        index = translated / 'orfs_aa.index'
+        if (search.returncode != 1 or not index.is_file() or index.stat().st_size != 0
+                or not (translated / 'tmp_taxonomy/latest/tmp_hsp1').is_dir()):
+            search.check_returncode()
+        Path(output).touch(exist_ok=False)
     return Path(output)
+
+
+def searchable_genes(work, requested):
+    """Read the translated ORF headers that the native taxonomy workflow searched."""
+    with (work / 'query.lookup').open(newline='') as source:
+        query_ids = {int(row[0]): row[1] for row in csv.reader(source, delimiter='\t')}
+    if len(query_ids) != len(requested) or set(query_ids.values()) != requested:
+        raise ValueError('MMseqs2 query lookup disagrees with the requested CDS')
+    headers = work / 'tmp/latest/orfs_aa_h'
+    return {query_ids[int(record.split(maxsplit=1)[0])]
+            for record in headers.read_bytes().split(b'\0') if record.strip()}
 
 
 def classify(taxonomy, species, host, path, requested):
@@ -165,8 +187,12 @@ def classify(taxonomy, species, host, path, requested):
             observations[gene] = dict(status='assigned' if known_species else 'assigned_species_unresolved',
                                       lca_taxid=resolved['taxid'], lca_rank=lineage[-1]['rank'],
                                       lca_name=resolved['scientific_name'], lineage_taxids=';'.join(ids))
-    if observations.keys() != requested:
-        raise ValueError(f'Incomplete MMseqs2 taxonomy rows for {species}: {len(observations)}/{len(requested)}')
+    missing = requested - observations.keys()
+    if missing:
+        unclassified_searches = missing & searchable_genes(path.parent, requested)
+        if unclassified_searches:
+            raise ValueError(f'Missing MMseqs2 taxonomy rows for searchable genes in {species}: {sorted(unclassified_searches)}')
+        observations.update({gene: {'status': 'no_searchable_orf'} for gene in missing})
     return observations
 
 

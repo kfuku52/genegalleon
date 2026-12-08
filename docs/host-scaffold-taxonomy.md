@@ -390,8 +390,9 @@ python workflow/support/focus_hgt_nonself_taxonomy.py \
 Pass the result with `hgt_summary_focus_nonself_taxonomy_tsv` or standalone
 `--nonself_taxonomy_tsv`. An empty value uses the original display. The context
 page labels the reclassified LCA separately and identifies the original LCA
-and host matches. Undefined host species, unavailable CDS, and unclassified
-queries have explicit status codes. Mixed-cluster or higher-rank assignments
+and host matches. Undefined host species, unavailable CDS, CDS with no
+searchable ORF, and unclassified queries have explicit status codes.
+Mixed-cluster or higher-rank assignments
 may leave the source species unresolved, so use this evidence to inspect
 sequence similarity and the existing gene tree. Candidate selection and the
 scaffold background use the original taxonomy. Both classifications and the
