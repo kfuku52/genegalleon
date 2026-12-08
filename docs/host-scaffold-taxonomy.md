@@ -365,8 +365,37 @@ helper in its provenance, so annotation changes invalidate cached plots.
 Standalone calls supply `--mmseqs2_taxonomy_dir` and `--scaffold_taxonomy_dir`.
 They optionally supply `--taxonomy_dbfile` for existing query rank names;
 the workflow forwards its existing workspace database and records its hash.
-No taxonomy search is enabled. Source paths/hashes and exact gene matches are
-retained in `context_annotation_audit.tsv` and plot provenance.
+Source paths/hashes and exact gene matches are retained in
+`context_annotation_audit.tsv` and plot provenance.
+
+#### MMseqs2 classification with the query species excluded
+
+For a supplementary classification, run `focus_hgt_nonself_taxonomy.py` in the
+GeneGalleon runtime. It batches the displayed focal and neighboring CDS IDs by
+species, excludes the NCBI species clade from the existing MMseqs2 taxonomy
+reference before running the standard CDS taxonomy workflow, and writes a
+separate TSV. Supply a `species`, `cds_fasta` table for the exact CDS inputs.
+An optional `cds_sha256` column binds each CDS input to a saved checksum.
+When the reference has a compatible MMseqs2 prefilter index, the search
+uses the shared index with per-species taxonomy filtering.
+
+```bash
+python workflow/support/focus_hgt_nonself_taxonomy.py \
+  --context-dir path/to/trait/tree_plot \
+  --cds-sources cds_sources.tsv --target-db path/to/UniRef90_DB \
+  --taxonomy-dbfile path/to/taxa.sqlite --reference-id 'UniRef90 2026_03' \
+  --output context_nonself_taxonomy.tsv --threads 8 --split-memory-limit 24G
+```
+
+Pass the result with `hgt_summary_focus_nonself_taxonomy_tsv` or standalone
+`--nonself_taxonomy_tsv`. An empty value uses the original display. The context
+page labels the reclassified LCA separately and identifies the original LCA
+and host matches. Undefined host species, unavailable CDS, and unclassified
+queries have explicit status codes. Mixed-cluster or higher-rank assignments
+may leave the source species unresolved, so use this evidence to inspect
+sequence similarity and the existing gene tree. Candidate selection and the
+scaffold background use the original taxonomy. Both classifications and the
+excluded taxid are present in the annotation audit.
 Neighbor selection reserves two loci on each genomic side before adding up to
 two overlapping/intron-hosting loci, so at most six neighbors are annotated.
 Distribution product labels use eligible retained recipient descendants;

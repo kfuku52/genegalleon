@@ -30,6 +30,7 @@ hgt_focus_event_tsv="${hgt_focus_event_tsv:-auto}"
 hgt_focus_event_gene_tsv="${hgt_focus_event_gene_tsv:-auto}"
 hgt_focus_filter_audit_tsv="${hgt_focus_filter_audit_tsv:-}"
 hgt_focus_context_annotations_tsv="${hgt_focus_context_annotations_tsv:-}"
+hgt_focus_nonself_taxonomy_tsv="${hgt_focus_nonself_taxonomy_tsv:-}"
 hgt_focus_require_shared_pfam="${hgt_focus_require_shared_pfam:-1}"
 hgt_focus_allow_both_no_pfam="${hgt_focus_allow_both_no_pfam:-0}"
 hgt_focus_min_shared_pfam_coverage="${hgt_focus_min_shared_pfam_coverage:-0.5}"
@@ -737,6 +738,12 @@ if [[ ${run_hgt_focus} -eq 1 && -n "${hgt_species_trait_path}" ]]; then
       fi
       gg_artifact_add_input_if_present hgt_focus_provenance_args "filtering_audit" "${hgt_focus_filter_audit_tsv}"
     fi
+    if [[ -n "${hgt_focus_nonself_taxonomy_tsv}" ]]; then
+      hgt_focus_provenance_args+=(
+        --input "context_nonself_taxonomy=${hgt_focus_nonself_taxonomy_tsv}"
+        --input "context_nonself_taxonomy_helper=${gg_support_dir}/focus_hgt_nonself_taxonomy.py"
+      )
+    fi
     gg_artifact_add_input_if_present hgt_focus_provenance_args "trait_schema_input" "${hgt_species_trait_path}.schema.json"
     gg_artifact_add_input_if_present hgt_focus_provenance_args "trait_metadata" "${hgt_species_trait_path}.metadata.json"
     gg_artifact_prepare_stage hgt_focus_needs_update run_hgt_focus "${hgt_focus_provenance_args[@]}" || exit $?
@@ -751,6 +758,7 @@ if [[ ${run_hgt_focus} -eq 1 && -n "${hgt_species_trait_path}" ]]; then
         --gff_info_root "${gg_workspace_output_dir}/species_gff_info" \
         --filter_audit_tsv "${hgt_focus_filter_audit_tsv}" \
         --context_annotations_tsv "${hgt_focus_context_annotations_tsv}" \
+        --nonself_taxonomy_tsv "${hgt_focus_nonself_taxonomy_tsv}" \
         --uniprot_fasta "${hgt_focus_uniprot_fasta}" \
         --mmseqs2_taxonomy_dir "${gg_workspace_output_dir}/species_cds_mmseqs2taxonomy" \
         --scaffold_taxonomy_dir "${gg_workspace_output_dir}/species_scaffold_taxonomy" \

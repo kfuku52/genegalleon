@@ -1238,6 +1238,7 @@ run_hgt_summary_for_source() {
   hgt_focus_event_gene_tsv="${hgt_summary_focus_event_gene_tsv:-auto}" \
   hgt_focus_filter_audit_tsv="${hgt_summary_focus_filter_audit_tsv:-}" \
   hgt_focus_context_annotations_tsv="${hgt_summary_focus_context_annotations_tsv:-}" \
+  hgt_focus_nonself_taxonomy_tsv="${hgt_summary_focus_nonself_taxonomy_tsv:-}" \
   hgt_focus_require_shared_pfam="${hgt_summary_focus_require_shared_pfam:-1}" \
   hgt_focus_allow_both_no_pfam="${hgt_summary_focus_allow_both_no_pfam:-0}" \
   hgt_focus_min_shared_pfam_coverage="${hgt_summary_focus_min_shared_pfam_coverage:-0.5}" \
