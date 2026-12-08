@@ -1121,9 +1121,7 @@ extract_alignment_sites <- function(tidy_aln, selected_amino_acid_sites) {
   # Keep the original position
   tidy_aln[["original_position"]] <- tidy_aln[["position"]]
   
-  # Re-index positions using match() rather than a loop
-  unique_positions <- unique(tidy_aln[["position"]])
-  tidy_aln[["position"]] <- match(tidy_aln[["position"]], unique_positions)
+  tidy_aln[["position"]] <- match(tidy_aln[["position"]], selected_amino_acid_sites)
   
   rownames(tidy_aln) <- NULL
   tidy_aln
@@ -1163,46 +1161,38 @@ treevis_tidy_msa <- function(msa, start = NULL, end = NULL) {
   out
 }
 
-read_site_state_alignment <- function(path) {
-  lines <- readLines(path, warn = FALSE)
-  lines <- trimws(lines)
+read_site_state_alignment <- function(path, selected_sites = NULL) {
+  lines <- trimws(readLines(path, warn = FALSE))
   lines <- lines[nzchar(lines)]
-  record_names <- character(0)
-  record_seqs <- character(0)
-  current_name <- NA_character_
-  current_seq <- character(0)
-  flush_record <- function() {
-    if (!is.na(current_name)) {
-      record_names <<- c(record_names, current_name)
-      record_seqs <<- c(record_seqs, paste(current_seq, collapse = ""))
-    }
-  }
-  for (line in lines) {
-    if (startsWith(line, ">")) {
-      flush_record()
-      current_name <- trimws(sub("^>", "", line))
-      current_seq <- character(0)
-    } else {
-      current_seq <- c(current_seq, line)
-    }
-  }
-  flush_record()
-  if (length(record_names) == 0) {
+  headers <- which(startsWith(lines, ">"))
+  if (length(headers) == 0L) {
     return(data.frame(name = factor(), position = numeric(), character = character(), stringsAsFactors = FALSE))
   }
-  rows <- lapply(seq_along(record_names), function(i) {
-    chars <- strsplit(record_seqs[[i]], "", fixed = TRUE)[[1]]
-    data.frame(
-      name = record_names[[i]],
-      position = seq_along(chars),
-      character = chars,
-      stringsAsFactors = FALSE
-    )
-  })
-  out <- do.call(rbind, rows)
-  out[["name"]] <- factor(out[["name"]], levels = rev(record_names))
-  rownames(out) <- NULL
-  out
+  record_names <- trimws(substring(lines[headers], 2L))
+  ends <- c(headers[-1L] - 1L, length(lines))
+  sequences <- vapply(seq_along(headers), function(i) {
+    if (headers[i] == ends[i]) stop("Empty site-state FASTA record: ", record_names[i])
+    paste0(lines[seq.int(headers[i] + 1L, ends[i])], collapse = "")
+  }, character(1))
+  sizes <- nchar(sequences)
+  if (is.null(selected_sites)) {
+    records <- rep.int(seq_along(sequences), sizes)
+    positions <- sequence(sizes)
+  } else {
+    sites <- sort(unique(as.integer(selected_sites)))
+    sites <- sites[!is.na(sites) & sites > 0L]
+    records <- rep(seq_along(sequences), each = length(sites))
+    positions <- rep.int(sites, length(sequences))
+    available <- positions <= sizes[records]
+    records <- records[available]
+    positions <- positions[available]
+  }
+  data.frame(
+    name = factor(record_names[records], levels = rev(record_names)),
+    position = positions,
+    character = substring(sequences[records], positions, positions),
+    stringsAsFactors = FALSE
+  )
 }
 
 treevis_ggmsa_letter_palette <- function() {
@@ -1270,7 +1260,15 @@ treevis_axis_label <- function(label) {
   trimws(paste(label, collapse = " "))
 }
 
-add_symbol_site_column <- function(g, args, tidy_site, selected_sites, qname, xlab, fill_values = NULL, wrap_xlab = NULL) {
+add_symbol_site_column <- function(g, args, tidy_site, selected_sites, qname, xlab, fill_values = NULL,
+                                   wrap_xlab = NULL, posteriors = NULL) {
+  if (!is.null(posteriors)) {
+    stopifnot(!is.null(fill_values))
+    fill_values <- treevis_ancestral_site_palette(fill_values)
+    point_size <- args[["nodepoint_size"]]
+    if (is.null(point_size)) point_size <- 0.8
+    g[["tree"]] <- treevis_add_ancestral_site_pies(g[["tree"]], posteriors, selected_sites, fill_values, point_size)
+  }
   df_tip <- get_df_tip(g[["tree"]])[, c("label", "branch_id")]
   tidy_site <- merge(tidy_site, df_tip, by.x = "name", by.y = "label", all.x = TRUE)
   tidy_site[["name"]] <- factor(tidy_site[["name"]], levels = df_tip[["label"]])
@@ -1324,13 +1322,14 @@ add_symbol_site_column <- function(g, args, tidy_site, selected_sites, qname, xl
   g
 }
 
-add_amino_acid_site_column <- function(g, args, tidy_aln, selected_amino_acid_sites, qname = "amino_acid_site", xlab = "Amino acid position (aa)") {
+add_amino_acid_site_column <- function(g, args, tidy_aln, selected_amino_acid_sites, qname = "amino_acid_site",
+                                       xlab = "Amino acid position (aa)", posteriors = NULL) {
   cat(as.character(Sys.time()), "Adding amino acid site column:", qname, "\n")
   qname <- as.character(qname)
   if (is.na(qname) || !nzchar(qname)) {
     qname <- "amino_acid_site"
   }
-  selected_amino_acid_sites <- selected_amino_acid_sites[!is.na(selected_amino_acid_sites)]
+  selected_amino_acid_sites <- unique(selected_amino_acid_sites[!is.na(selected_amino_acid_sites)])
   if (length(selected_amino_acid_sites) == 0) {
     cat("Amino acid site list is empty. amino_acid_site column will not be added.\n")
     return(g)
@@ -1343,17 +1342,19 @@ add_amino_acid_site_column <- function(g, args, tidy_aln, selected_amino_acid_si
     selected_sites = selected_amino_acid_sites,
     qname = qname,
     xlab = xlab,
-    fill_values = treevis_ggmsa_letter_palette()
+    fill_values = treevis_ggmsa_letter_palette(),
+    posteriors = posteriors
   )
 }
 
-add_site_state_column <- function(g, args, tidy_aln, selected_sites, qname = "site_state", xlab = "Site state") {
+add_site_state_column <- function(g, args, tidy_aln, selected_sites, qname = "site_state",
+                                  xlab = "Site state", posteriors = NULL) {
   cat(as.character(Sys.time()), "Adding site-state column:", qname, "\n")
   qname <- as.character(qname)
   if (is.na(qname) || !nzchar(qname)) {
     qname <- "site_state"
   }
-  selected_sites <- selected_sites[!is.na(selected_sites)]
+  selected_sites <- unique(selected_sites[!is.na(selected_sites)])
   if (length(selected_sites) == 0) {
     cat("Site-state list is empty. site_state column will not be added.\n")
     return(g)
@@ -1366,6 +1367,7 @@ add_site_state_column <- function(g, args, tidy_aln, selected_sites, qname = "si
     selected_sites = selected_sites,
     qname = qname,
     xlab = xlab,
-    fill_values = treevis_site_state_palette(tidy_site[["character"]])
+    fill_values = treevis_site_state_palette(tidy_site[["character"]]),
+    posteriors = posteriors
   )
 }

@@ -43,7 +43,7 @@ read_plot_input = function(path, kind) {
     if (!identical(before, cached$signature)) stop('Plot input changed during rendering: ', path)
     return(cached$value)
   }
-  value = if (kind == 'domain') {
+  value = if (kind %in% c('domain', 'ancestral_site_posteriors')) {
     read.table(path, sep='\t', header=TRUE, stringsAsFactors=FALSE, comment.char='', quote='', check.name=FALSE)
   } else if (kind == 'clipkit_mask') {
     log = read.table(path, header=FALSE, colClasses=c('integer', 'character', 'NULL', 'NULL'),
@@ -108,6 +108,14 @@ parse_amino_acid_site_list = function(site_text) {
   selected_amino_acid_sites = suppressWarnings(as.integer(strsplit(as.character(site_text), ':', fixed = TRUE)[[1]]))
   selected_amino_acid_sites = selected_amino_acid_sites[!is.na(selected_amino_acid_sites)]
   return(selected_amino_acid_sites)
+}
+
+read_ancestral_site_posteriors = function(params, index) {
+  if (length(params) < index) return(NULL)
+  path = params[index]
+  value = read_plot_input(path, 'ancestral_site_posteriors')
+  if (is.null(value)) stop('Ancestral-site posterior table is unavailable: ', path)
+  value
 }
 
 add_named_heatmap_column = function(g, args, df_trait, fill_label, gname) {
@@ -227,16 +235,17 @@ cat('long_branch_display settings:',
 # meme: MEME motif summary. format = meme,INFILE
 # INFILE: MEME XML file path.
 
-# amino_acid_site: Amino acid site plot. format = amino_acid_site,GENETIC_CODE,SITES,ALIGNMENT_PATH
+# amino_acid_site: Amino acid site plot. format = amino_acid_site,GENETIC_CODE,SITES,ALIGNMENT_PATH[,POSTERIORS_TSV]
 # GENETIC_CODE: genetic code number. 1 for standard, 4 for mold, 11 for the echinoderm mitochondrial code, etc.
 # SITES: colon-delimited amino acid site numbers to plot.
 # ALIGNMENT_PATH: path to the alignment file. This can be trimmed or untrimmed alignment.
 
-# site_state: One-character site-state plot. format = site_state,NAME,SITES,ALIGNMENT_PATH[,XLAB]
+# site_state: One-character site-state plot. format = site_state,NAME,SITES,ALIGNMENT_PATH[,XLAB[,POSTERIORS_TSV]]
 # NAME: internal panel name. Use a unique value when multiple site-state panels are plotted.
 # SITES: colon-delimited site numbers to plot.
 # ALIGNMENT_PATH: path to a one-character-per-site FASTA alignment.
 # XLAB: optional x-axis label.
+# POSTERIORS_TSV: Optional amino-acid state probabilities for pies on selected internal branches.
 
 # ortholog: clade orthologs. format = ortholog,ORTHOLOG_PREFIX,INFILE
 # ORTHOLOG_PREFIX: gene label prefix to identify species to show orthologs. This string is removed from the clade labels. e.g., "Arabidopsis_thaliana_", "Oryza_sativa_"
@@ -459,13 +468,17 @@ for (col in unlist(args[grep("^panel[0-9]+$", names(args))])) {
       genetic_code = as.integer(amino_acid_site_params[2])
       selected_amino_acid_sites = parse_amino_acid_site_list(amino_acid_site_params[3])
       cds_aln_file = ifelse(length(amino_acid_site_params) >= 4, amino_acid_site_params[4], '')
+      posteriors = read_ancestral_site_posteriors(amino_acid_site_params, 5L)
+      if (!is.null(posteriors) && (length(selected_amino_acid_sites) == 0 || !file.exists(cds_aln_file))) {
+          stop('Ancestral-site pies require an amino acid site alignment and selected sites.')
+      }
       if (length(selected_amino_acid_sites) == 0) {
           cat('Amino acid site list is empty. amino_acid_site column will not be added.\n')
       } else if (file.exists(cds_aln_file)) {
           cds_aln = ape::read.FASTA(cds_aln_file, type = 'DNA')
           aa_aln = ape::trans(x = cds_aln, code = genetic_code, codonstart = 1)
           tidy_aln = treevis_tidy_msa(aa_aln)
-          g = add_amino_acid_site_column(g, args, tidy_aln, selected_amino_acid_sites)
+          g = add_amino_acid_site_column(g, args, tidy_aln, selected_amino_acid_sites, posteriors = posteriors)
       } else {
           cat('CDS alignment file not found. Skipping.\n')
       }
@@ -475,11 +488,16 @@ for (col in unlist(args[grep("^panel[0-9]+$", names(args))])) {
       selected_state_sites = parse_amino_acid_site_list(site_state_params[3])
       state_aln_file = ifelse(length(site_state_params) >= 4, site_state_params[4], '')
       xlab = ifelse(length(site_state_params) >= 5, site_state_params[5], 'Site state')
+      posteriors = read_ancestral_site_posteriors(site_state_params, 6L)
+      if (!is.null(posteriors) && (length(selected_state_sites) == 0 || !file.exists(state_aln_file))) {
+          stop('Ancestral-site pies require an amino acid site alignment and selected sites.')
+      }
       if (length(selected_state_sites) == 0) {
           cat('Site-state list is empty. site_state column will not be added.\n')
       } else if (file.exists(state_aln_file)) {
-          tidy_aln = read_site_state_alignment(state_aln_file)
-          g = add_site_state_column(g, args, tidy_aln, selected_state_sites, qname = qname, xlab = xlab)
+          tidy_aln = read_site_state_alignment(state_aln_file, selected_state_sites)
+          g = add_site_state_column(g, args, tidy_aln, selected_state_sites, qname = qname,
+                                    xlab = xlab, posteriors = posteriors)
       } else {
           cat('Site-state alignment file not found. Skipping.\n')
       }
