@@ -419,6 +419,11 @@ def make_plan(args):
             if importlib.util.find_spec("nwkit.wgd_count_relaxed") is None:
                 raise ValueError("The relaxed count rate model requires an NWKIT runtime with relaxed WGD support")
         parameters["count_rate_model"] = count_rate_model
+    max_joint_events = getattr(args, "count_max_joint_events", 1)
+    if max_joint_events < 1 or (max_joint_events > 1 and count_rate_model != "relaxed"):
+        raise ValueError("The joint WGD limit must be positive and values above 1 require relaxed count rates")
+    if max_joint_events > 1:
+        parameters["count_max_joint_events"] = max_joint_events
     hyper_iterations = getattr(args, "count_relaxed_hyper_iterations", 0)
     if hyper_iterations:
         if hyper_iterations < 0 or count_rate_model != "relaxed":
@@ -1423,6 +1428,8 @@ def run_analysis(plan, output, cpus):
     count_input_args = []
     if p.get("count_rate_model"):
         count_input_args.extend(("--rate-model", p["count_rate_model"]))
+    if p.get("count_max_joint_events", 1) > 1:
+        count_input_args.extend(("--max-joint-events", str(p["count_max_joint_events"])))
     if hyper_iterations := p.get("count_relaxed_hyper_iterations"):
         count_input_args.extend(("--relaxed-hyper-iterations", str(hyper_iterations)))
     copy_number_cap = p.get("count_copy_number_cap", 0)
@@ -2025,7 +2032,7 @@ def main():
     plan.add_argument("--count-copy-number-cap-mode", choices=("clip", "censored"), default="clip")
     for field, default in (("genetic-code", 1), ("count-bootstrap", 199), ("count-bootstrap-workers", 1), ("count-scan-workers", 1),
                            ("count-background-adequacy-draws", 0), ("count-copy-number-cap", 0),
-                           ("count-relaxed-hyper-iterations", 0),
+                           ("count-relaxed-hyper-iterations", 0), ("count-max-joint-events", 1),
                            ("ks-bootstrap", 199), ("seed", 1),
                            ("max-pairs", 5000), ("max-ks-families", 500), ("max-ks-quartets", 0), ("max-ks-outgroup-families", 0),
                            ("max-terminal-ks-families", 0),

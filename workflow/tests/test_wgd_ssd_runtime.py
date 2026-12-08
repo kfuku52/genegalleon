@@ -177,6 +177,27 @@ def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
     assert (root / "wgd_count_scan.pdf").is_file()
 
 
+def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    invalid = run_core(workspace, wgd_count_max_joint_events="2")
+    assert invalid.returncode and "require relaxed count rates" in invalid.stderr
+    result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",
+                      wgd_count_family_gamma_shape="none", wgd_count_relaxed_hyper_iterations="80",
+                      wgd_count_max_joint_events="2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    selection = json.loads((root / "count_model.json").read_text())["joint_selection"]
+    assert selection["max_events"] == 2
+    rows = read_table(root / "count_candidates.tsv")
+    assert {int(row["branch_id"]) for row in rows if row["joint_selected"] == "True"} == {
+        event["branch_id"] for event in selection["events"]
+    }
+    redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw", count_overlay_table=None, count_overlay_model=None)
+    replot(redraw)
+    assert (redraw.output / "wgd_count_scan.png").read_bytes() == (root / "wgd_count_scan.png").read_bytes()
+
+
 def test_wgd_count_right_censoring(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace, genomes=False)

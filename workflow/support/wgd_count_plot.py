@@ -1,17 +1,16 @@
 """Render the branchwise gene-count scan as a tree and a ranked bar chart."""
 
-from collections import Counter
 from decimal import Decimal
 
 COUNT_SCAN_PLOTS = ("wgd_count_scan.pdf", "wgd_count_scan.png")
 
 INK = "#142C32"
 SLATE = "#526168"
-STYLES = {
-    "pulse": ("#006B69", "o"),
-    "burst": ("#A94F24", "s"),
-    "background": (SLATE, "D"),
-    "tie": ("#715590", "X"),
+MODEL_COLORS = {
+    "pulse": "#086DCE",
+    "burst": "#A94F24",
+    "background": SLATE,
+    "tie": "#715590",
 }
 
 
@@ -67,30 +66,39 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0, copy_number_cap_mo
     nodes, leaves, x, y = tree_layout(tree)
     clades = CladeIndex(tree)
     by_clade = {clades.clade_id_for_node(node): node for node in nodes[1:]}
+    joint = "joint_selected" in rows[0]
     events = {}
     for row in rows:
         node = by_clade.get(row["species_event_id"])
         if node is None or node in events:
             raise ValueError("Count candidates must map uniquely to non-root species branches")
-        model, gap = compare_count_models(row)
-        retention = float(row["retention"])
+        if joint:
+            selected = row["joint_selected"] == "True"
+            model = "pulse" if selected else "background"
+            retention = float(row["joint_retention"]) if selected else 0.
+            gap = float(row["joint_removal_delta_marginal_aic"]) if selected else 0.
+            gain = gap + 2 if selected else 0.
+        else:
+            model, gap = compare_count_models(row)
+            retention = float(row["retention"])
+            gain = float(row["likelihood_ratio_statistic"])
         if not 0 <= retention <= 1:
             raise ValueError("Invalid retention in the WGD count scan")
         events[node] = {
             "branch_id": int(row["branch_id"]),
-            "likelihood_ratio_statistic": float(row["likelihood_ratio_statistic"]),
+            "likelihood_ratio_statistic": gain,
             "retention": retention,
             "model": model,
             "gap": gap,
         }
     ranked = sorted(events, key=lambda node: (-events[node]["likelihood_ratio_statistic"], events[node]["branch_id"]))
-    top = ranked[:10]
+    top = [node for node in ranked if not joint or events[node]["model"] == "pulse"][:10]
     top_nodes = set(top)
 
     relaxed = rows[0].get("comparison") == "relaxed-background-vs-pulse"
-    counts = Counter(data["model"] for data in events.values())
+    pulse_count = sum(data["model"] == "pulse" for data in events.values())
     height_tree = max(2.15, .18 * len(leaves))
-    height_bars = .195 * len(top)
+    height_bars = .195 * max(2 if joint else 1, len(top))
     height = 2.97 + height_tree + height_bars
     width = 7.2
     fig = plt.figure(figsize=(width, height), facecolor="white")
@@ -110,19 +118,16 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0, copy_number_cap_mo
     text(.055, .55, "  ·  ".join(details), size=8, color=SLATE)
 
     text(.055, .87, "A", size=10.6, weight="bold")
-    text(.092, .87, "Model with the lowest marginal AIC" if relaxed else "Model with the lowest AIC on each branch", size=9.4, weight="bold")
-    labels = {"pulse": f"{genome_event} pulse", "burst": "Branch burst", "background": "Background"}
-    if relaxed:
-        labels.pop("burst")
-    if counts["tie"]:
-        labels["tie"] = "Tied minimum"
-    handles = [
-        Line2D([], [], ls="", marker=STYLES[model][1], ms=4.8, color=STYLES[model][0],
-               label=f"{label} ({counts[model]:,})")
-        for model, label in labels.items()
-    ]
-    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(.089, 1 - .97 / height), ncol=len(handles),
-               frameon=False, fontsize=7.5, handlelength=1, handletextpad=.42, columnspacing=1.5, borderaxespad=0)
+    criterion = "marginal AIC" if relaxed else "AIC"
+    heading = (f"{genome_event} pulses retained by joint selection" if joint else
+               f"Branches favoring a {genome_event} pulse by {criterion}")
+    text(.092, .87, heading, size=9.4, weight="bold")
+    pulse_color = MODEL_COLORS["pulse"]
+    pulse_size = 6.2
+    handle = Line2D([], [], ls="", marker="o", ms=pulse_size, color=pulse_color,
+                    label=f"{genome_event} pulse ({pulse_count:,})")
+    fig.legend(handles=[handle], loc="upper left", bbox_to_anchor=(.089, 1 - .97 / height),
+               frameon=False, fontsize=7.5, handlelength=1, handletextpad=.42, borderaxespad=0)
 
     tree_bottom = 1.25 + height_tree
     ax = fig.add_axes([.064, 1 - tree_bottom / height, .89, height_tree / height])
@@ -138,11 +143,11 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0, copy_number_cap_mo
         if node is tree:
             continue
         ax.plot([x[node.up], x[node]], [y[node], y[node]], color=SLATE, lw=.85, solid_capstyle="round")
-        if node not in events:
+        if node not in events or events[node]["model"] != "pulse":
             continue
         marker_x = (x[node] + x[node.up]) / 2
-        color, shape = STYLES[events[node]["model"]]
-        ax.plot(marker_x, y[node], ls="", marker=shape, ms=4.8, mec="white", mew=.5, mfc=color, zorder=3)
+        ax.plot(marker_x, y[node], ls="", marker="o", ms=pulse_size,
+                mec="white", mew=.7, mfc=pulse_color, zorder=3)
         if node in top_nodes and not node.is_leaf:
             ax.annotate(f"B{events[node]['branch_id']}", (marker_x, y[node]), xytext=(0, 4),
                         textcoords="offset points", ha="center", va="bottom", size=6.7,
@@ -150,12 +155,14 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0, copy_number_cap_mo
     for node, name in leaf_names.items():
         ax.annotate(name, (x[node], y[node]), xytext=(4, 0), textcoords="offset points",
                     va="center", size=7.7, style="italic")
-    text(.092, tree_bottom + .20, "Symbols mark branch midpoints. Internal branches use the same IDs in both panels.",
+    text(.092, tree_bottom + .20, "Circles mark branch midpoints. Branch labels match the ranking below.",
          size=7.4, color=SLATE)
     text(.055, tree_bottom + .51, "B", size=10.6, weight="bold")
     likelihood = "marginal likelihood" if relaxed else "likelihood"
     ranking_title = "Ten largest" if len(top) == 10 else "Branchwise"
-    text(.092, tree_bottom + .51, f"{ranking_title} {genome_event} {likelihood} gains over background",
+    heading = ("Support for each pulse given the other retained pulses" if joint else
+               f"{ranking_title} {genome_event} {likelihood} gains over background")
+    text(.092, tree_bottom + .51, heading,
          size=9.4, weight="bold")
 
     bars_top = tree_bottom + .86
@@ -175,13 +182,16 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0, copy_number_cap_mo
         label = text(.106, ypos, branch_label(node, data["branch_id"]), size=7.6, va="center",
                      style="italic" if node.is_leaf else "normal")
         labels.append((label, node, data["branch_id"]))
-        bars.barh(ordinate, data["likelihood_ratio_statistic"], color=STYLES[data["model"]][0],
+        bars.barh(ordinate, data["likelihood_ratio_statistic"], color=MODEL_COLORS[data["model"]],
                   height=.49, zorder=2)
         text(.857, ypos, f"{data['retention']:.1%}", size=7.6, va="center", ha="right")
         gap = data["gap"]
         gap_label = "<0.1" if 0 < gap < .1 else f"{gap:,.1f}"
         text(.962, ypos, gap_label, size=7.6, va="center", ha="right")
-    largest = max(events[node]["likelihood_ratio_statistic"] for node in top)
+    largest = max((events[node]["likelihood_ratio_statistic"] for node in top), default=0.)
+    if not top:
+        bars.set_visible(False)
+        text(.106, bars_top + .20, "No pulse was retained", size=8, color=SLATE)
     bars.set(xlim=(0, 1.09 * largest if largest > 0 else 1), ylim=(-.5, len(top) - .5), yticks=[])
     bars.xaxis.set_major_locator(MaxNLocator(nbins=4, min_n_ticks=2))
     bars.xaxis.set_major_formatter(StrMethodFormatter("{x:,.3g}" if 0 < largest < 4 else "{x:,.0f}"))
@@ -192,10 +202,12 @@ def plot_count_scan(rows, output, tree, *, copy_number_cap=0, copy_number_cap_mo
     bars.spines["bottom"].set_color("#94A2A4")
 
     score = "marginal log likelihood" if relaxed else "log likelihood"
-    text(.058, bars_bottom + .32, f"2Δℓ = 2 × ({score} of {genome_event} - that of the background).",
-         size=7.4, color=SLATE)
-    text(.058, bars_bottom + .48, "Bar color marks the lowest AIC. The AIC gap is the difference between the two lowest AICs.",
-         size=7.4, color=SLATE)
+    score_note = ("2Δℓ = twice the decrease in marginal log likelihood after removing one pulse." if joint else
+                  f"2Δℓ = 2 × ({score} of {genome_event} - that of the background).")
+    gap_note = ("AIC gap is the marginal AIC increase after removal and refitting." if joint else
+                "Bar color marks the lowest AIC. The AIC gap is the difference between the two lowest AICs.")
+    text(.058, bars_bottom + .32, score_note, size=7.4, color=SLATE)
+    text(.058, bars_bottom + .48, gap_note, size=7.4, color=SLATE)
     text(.058, bars_bottom + .64, "Retention is the fitted fraction of additional copies retained at the event.",
          size=7.4, color=SLATE)
 

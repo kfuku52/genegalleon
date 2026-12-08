@@ -541,8 +541,8 @@ large. Absent candidate branches have no mark. This overlay neither changes
 the branch colors nor combines the statistical evidence across analyses.
 
 Gene-count mode writes `wgd_count_scan.pdf` and `wgd_count_scan.png` by default.
-The tree shows which of three models has the lowest AIC on each fitted branch.
-The legend counts branches and lists exact ties separately. Relative to the
+Circles on the tree mark branches where the genome pulse has the lowest AIC.
+The legend counts marked branches. Relative to the
 best pulse fit, the three AICs are zero for the pulse, `burst_minus_event_aic`
 for the branch burst, and `likelihood_ratio_statistic - 2` for the background.
 NWKIT fits one extra retention parameter at each fixed pulse position. The
@@ -598,6 +598,16 @@ Use `wgd_count_bootstrap_workers` with a NWKIT runtime that supports
 For the relaxed count model, `wgd_count_scan_workers` also bounds the
 number of gamma-rate categories processed in parallel during the background
 fit. Set `wgd_count_fit_checkpoint` outside the stage output to resume a fit.
+Set `wgd_count_max_joint_events` above 1 with
+`wgd_count_rate_model="relaxed"` and `wgd_count_bootstrap=0` to infer multiple
+pulses together. NWKIT adds one pulse at a time and tests removing selected
+pulses. Each fit re-estimates all inferred retentions together. The default
+count plot marks only the retained branches in this mode, and the ranking uses
+the effect of removing each pulse and refitting. The count TSV preserves the
+single-pulse comparisons and adds joint selection, retention, position, and
+removal scores. The count JSON reports the final fit and event limit. Use the
+persistent fit checkpoint to resume completed joint fits.
+
 Increase `wgd_count_relaxed_hyper_iterations` to resume an unfinished
 background update sequence. Zero uses the NWKIT default.
 
