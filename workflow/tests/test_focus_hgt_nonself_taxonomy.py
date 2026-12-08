@@ -65,7 +65,7 @@ def test_displayed_queries_deduplicate_exact_sites_and_read_gzip(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which('mmseqs') is None, reason='MMseqs2 runtime required')
-def test_with_native_mmseqs_target_filter_preserving_other_species(tmp_path, taxonomy_db):
+def test_with_native_mmseqs_target_filter_preserving_other_species(tmp_path, taxonomy_db, capfd):
     rng = random.Random(985)
     codons = dict(zip('ACDEFGHIKLMNPQRSTVWY',
                       'GCT TGT GAT GAA TTT GGT CAT ATT AAA TTA ATG AAT CCT CAA CGT TCT ACT GTT TGG TAT'.split(),
@@ -109,3 +109,9 @@ def test_with_native_mmseqs_target_filter_preserving_other_species(tmp_path, tax
     indexed_output = tmp_path / 'indexed.tsv'
     nonself.generate(queries, sources, ref, taxonomy_db, indexed_output, 'fixture', 2, '8G', tmp_path)
     assert nonself.read_results(indexed_output) == rows
+    Path(f'{ref}.idx').rename(f'{ref}.idx.0')
+    split_output = tmp_path / 'split-indexed.tsv'
+    capfd.readouterr()
+    nonself.generate(queries, sources, ref, taxonomy_db, split_output, 'fixture', 2, '8G', tmp_path)
+    assert 'Index version' in capfd.readouterr().out
+    assert nonself.read_results(split_output) == rows

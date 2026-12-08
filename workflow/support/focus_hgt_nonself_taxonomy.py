@@ -126,7 +126,9 @@ def run_taxonomy(query, target, host, work, threads, memory):
     query_db, filtered, result, output, temp = (str(work / name) for name in names)
     subprocess.run(['mmseqs', 'createdb', str(query), query_db, *common], check=True)
     host_filter = f'!{host}'
-    if Path(f'{target}.idx').is_file():
+    index = f'{target}.idx'
+    # Large prefilter databases can use numbered data files under one index.
+    if Path(f'{index}.index').is_file() and (Path(index).is_file() or Path(f'{index}.0').is_file()):
         # MMseqs applies this expression inside the indexed candidate search.
         # The shared prefilter index can be reused across query species.
         filtered, selection = str(target), ['--taxon-list', host_filter, '--db-load-mode', '2']
