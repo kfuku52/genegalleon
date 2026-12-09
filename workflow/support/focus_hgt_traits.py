@@ -399,9 +399,12 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
         if direction_filter not in DISABLED:
             write_tsv(root / 'direction_event_audit.tsv', output_fields,
                       [r for r in direction_events if event_species_branch(r, 'recipient') in selected_nodes])
-        aggregate = export_bundle(root / "all_category1", selected, output_fields, links, link_fields,
-                                  trait, indicator, tree_path, plots, arrow_alpha=arrow_alpha, render_tree=False)
-        if plots and gene_family_root:
+        render_figures = plots and bool(gene_family_root)
+        aggregate_root = root / 'all_category1'
+        aggregate = export_bundle(aggregate_root, selected, output_fields, links, link_fields,
+                                  trait, indicator, tree_path, plots and not render_figures,
+                                  arrow_alpha=arrow_alpha, render_tree=False)
+        if render_figures:
             from focus_hgt_gene_trees import export_gene_trees
 
             sequence_options = {name: path for name, path in (
@@ -422,7 +425,7 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
             # Missing native plot inputs are audited, not another candidate filter.
             ids = {r['event_id'] for r in selected}
             figure_events = selected
-            figures[trait] = export_figures(root / 'all_category1/plots', events, figure_events,
+            figures[trait] = export_figures(aggregate_root / 'plots', events, figure_events,
                                             [r for r in links if r['event_id'] in ids], tree, values,
                                             gene_family_root, trait, filter_audit=filter_audit,
                                             context_annotations=context_annotations, uniprot_fasta=uniprot_fasta,
@@ -434,7 +437,11 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
                                             if pair_filter_enabled else None,
                                             direction_selected=cohort if direction_filter not in DISABLED else None,
                                             direction_filter=direction_filter,
-                                            analyzed_orthogroups=analyzed if not inventory_missing else None)
+                                            analyzed_orthogroups=analyzed if not inventory_missing else None,
+                                            overview_tree_options=dict(species_tree_path=str(tree_path),
+                                                                       species_trait_path=str(indicator),
+                                                                       edges_tsv=str(aggregate_root / 'transfer_edges.tsv'),
+                                                                       arrow_alpha=arrow_alpha))
             figures[trait]['analysis_inventory_missing_event_families'] = inventory_missing
         index.append(dict(trait=trait, target="ALL_CATEGORY1", target_type="aggregate",
                           relative_path=str((root / "all_category1").relative_to(stage)), **aggregate))
@@ -487,6 +494,7 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
         "Recipient gene tables in tip reports contain that tip's eligible event-linked genes. Donor gene tables preserve event-linked donor homologs.\n"
         "An empty table means no selected result in this input cohort, not biological absence of HGT.\n"
         "Aggregate figures are three single-page PDFs: filtering flow, annotated family/species distribution and donor/recipient counts.\n"
+        "The two-page overview.pdf combines the filtering flow and the focused transfers on the species tree.\n"
         "Individual qualifying orthogroup PDFs have gg_gene_evolution panels on page 1 and genomic context on page 2.\n"
         "Per-recipient tips and internal branches retain tables and directed edge TSVs but have no separate tree PDF.\n"
         "When gene-family inputs are supplied, each trait aggregate's tree_plot/ contains native per-orthogroup gene-tree PDFs.\n"

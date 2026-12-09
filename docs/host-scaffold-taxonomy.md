@@ -249,13 +249,15 @@ the aggregate counts it once by event ID. Do not sum per-tip totals as independe
 acquisitions. Mixed/missing recipient clades remain outside the focused cohort
 with explicit reasons. Empty targets are retained as zero-result reports.
 
-With `run_hgt_summary_plots=1`, each trait aggregate's `plots/` contains three
-single-page PDFs: `filtering_flow.pdf`, `orthogroup_species_distribution.pdf`
-and `donor_recipient_counts.pdf`. The distribution includes an existing protein
+With `run_hgt_summary_plots=1` and gene-family inputs, each trait aggregate's
+`plots/overview.pdf` has two pages: the filtering flow and the selected transfers
+on the species tree, with category-1 recipients highlighted. The aggregate also
+contains `filtering_flow.pdf`, `orthogroup_species_distribution.pdf` and
+`donor_recipient_counts.pdf`. The distribution includes an existing protein
 product/annotation label, its source gene and evidence basis in the accompanying
 TSV. Counts distinguish event IDs, gene-tree tip copies and orthogroups. All
-bundles retain their directed edge TSVs; focused species-tree and per-recipient
-PDFs are not produced.
+bundles retain their directed edge TSVs. The combined species-tree page belongs
+to the aggregate overview for the configured direction and recipient trait.
 
 Each trait aggregate also has a `tree_plot/` folder with one native gene-tree PDF
 per qualifying orthogroup. Orange diamonds mark the exact transfer nodes.

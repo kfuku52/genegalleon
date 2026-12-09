@@ -812,6 +812,10 @@ def test_category1_gene_tree_export_receives_only_aggregate_events(source, monke
         figure_calls.append(kwargs)
         assert kwargs['uniprot_fasta'] == str(reference)
         assert kwargs['direction_filter'] == direction
+        overview_tree = kwargs['overview_tree_options']
+        assert overview_tree['species_tree_path'] == str(source[2].resolve())
+        assert Path(overview_tree['species_trait_path']).name == 'species_trait_category1.tsv'
+        assert Path(overview_tree['edges_tsv']).name == 'transfer_edges.tsv'
         if direction == 'any':
             assert kwargs['direction_selected'] is None
         else:
@@ -2021,6 +2025,7 @@ def test_distribution_only_annotates_the_selected_events(tmp_path):
 
     from Bio import Phylo
     from focus_hgt_figures import export_figures
+    from pypdf import PdfReader
     stat, events, links = focused_node_source()
     root = tmp_path/'families'
     write_tsv(root/'stat_branch/OG1_stat.branch.tsv', list(stat[0]), stat)
@@ -2030,11 +2035,26 @@ def test_distribution_only_annotates_the_selected_events(tmp_path):
     other = dict(events[0], event_id='OG1:3:2', event_index='2', generax_transfer='Y@D@B')
     links.append(dict(links[1], event_id=other['event_id'], gene_id='A_missing',
                       swissprot_best_hit_protein_name='Unselected product'))
-    tree = Phylo.read(StringIO('(A:1,D:1)root;'), 'newick')
+    tree_source = '(A:1,D:1)root;'
+    tree = Phylo.read(StringIO(tree_source), 'newick')
+    tree_path = tmp_path/'species.nwk'
+    tree_path.write_text(tree_source)
+    indicator = tmp_path/'trait.tsv'
+    indicator.write_text('species\tgall\nA\t1\nD\t0\n')
     output = tmp_path/'plots'
-    export_figures(output, events + [other], events, links, tree, {'A': 1, 'D': 0}, root, 'gall')
+    edges = tmp_path/'transfer_edges.tsv'
+    report = export_figures(output, events + [other], events, links, tree, {'A': 1, 'D': 0}, root, 'gall',
+                            overview_tree_options=dict(species_tree_path=str(tree_path), species_trait_path=str(indicator),
+                                                       edges_tsv=str(edges)))
     assert all(row['protein_product'] == 'Annotation unavailable'
                for row in read_tsv(output/'orthogroup_species_distribution.tsv')[1])
+    assert report['pdf_count'] == 4
+    pages = PdfReader(output/'overview.pdf').pages
+    assert len(pages) == 2
+    assert pages[0].extract_text() == PdfReader(output/'filtering_flow.pdf').pages[0].extract_text()
+    assert 'displayed events: 1' in pages[1].extract_text()
+    assert edges.is_file()
+    assert not (output/'transfer_tree.pdf').exists()
 
 
 def test_pfam_family_index_keeps_reused_gene_names_and_event_pairs_separate(tmp_path):

@@ -1,4 +1,4 @@
-"""Three source-backed, single-page summaries of supported category-1 HGT."""
+"""Source-backed summaries of supported category-1 HGT."""
 
 import csv
 import gzip
@@ -6,6 +6,8 @@ import io
 import math
 import textwrap
 from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from gene_family_output_store import GeneFamilyOutputStore, read_only_observation
@@ -178,18 +180,7 @@ def export_filtering_flow(directory, source_events, selected, trait, filter_audi
                           support_filter_enabled=False, analyzed_orthogroups=None, pair_filter_label=None,
                           direction_filter='off'):
     """Render exact-pair criteria, taxonomy and trait as distinct cohorts."""
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import Rectangle
     directory.mkdir(parents=True, exist_ok=True)
-    def save(fig, name, title, subtitle, note):
-        fig.text(0.035, 0.965, title, fontsize=17, weight='bold', va='top')
-        fig.text(0.035, 0.916, subtitle, fontsize=9, color='#556975', va='top')
-        fig.text(0.035, 0.045, note, fontsize=8, color='#556975', va='bottom')
-        fig.savefig(directory / (name + '.pdf'))
-        fig.savefig(directory / (name + '.png'), dpi=140)
-        plt.close(fig)
     counts = filtering_counts(source_events, selected, filter_audit,
                               prefilter_selected=prefilter_selected, pfam_selected=pfam_selected,
                               direction_selected=direction_selected, support_filter_enabled=support_filter_enabled,
@@ -226,6 +217,32 @@ def export_filtering_flow(directory, source_events, selected, trait, filter_audi
         first_step = 0
     displayed = [dict(step=f'{i + first_step:02d}', **row) for i, row in enumerate(displayed)]
     write(directory / "filtering_flow.tsv", displayed)
+    save_filtering_flow(
+        directory / 'filtering_flow.pdf', displayed,
+        "From modeled transfers to focused candidates",
+        "Distinct event IDs and orthogroups; duplication and repeated per-tip reports are not new modeled events."
+        + ("\nStep 00 counts existing gene-tree summaries, including zero-transfer OGs; its event count is NA."
+           if analyzed_orthogroups is not None else ""),
+        ("No UFB threshold applied; measured support and missingness remain annotations.\n"
+         if not support_filter_enabled else
+         "UFB/scaffold/Pfam counts retain the previously verified input cohort; broader upstream support counts are not inferred.\n"
+         if direction_selected is not None and filter_audit else
+         "Upstream direction/support counts are shown only when an explicit event-level filtering audit is supplied.\n")
+        + "UFB = Ultrafast bootstrap (gene-tree split support); category-1 internal recipient branches require all observed descendant tips = 1."
+        + ("\nEvent/species correspondence checks remain in the audit."
+           if not support_filter_enabled and filter_audit else ""),
+        png_path=directory / 'filtering_flow.png',
+    )
+    return counts
+
+
+def save_filtering_flow(pdf_path, displayed, title, subtitle, note, *, png_path=None):
+    """Draw verified filtering counts using the focused HGT layout."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
     fig, ax = plt.subplots(figsize=(13, 8))
     ax.set_axis_off()
     fig.subplots_adjust(top=0.80, bottom=0.14)
@@ -242,29 +259,33 @@ def export_filtering_flow(directory, source_events, selected, trait, filter_audi
         ax.text(0.92, y, f"{row['orthogroup_count']:,}", ha="right", va="center", fontsize=15)
     ax.text(0.76, 1.09, "Events", ha="right", color="#556975")
     ax.text(0.92, 1.09, "Orthogroups", ha="right", color="#556975")
-    save(
-        fig,
-        "filtering_flow",
-        "From modeled transfers to focused candidates",
-        "Distinct event IDs and orthogroups; duplication and repeated per-tip reports are not new modeled events."
-        + ("\nStep 00 counts existing gene-tree summaries, including zero-transfer OGs; its event count is NA."
-           if analyzed_orthogroups is not None else ""),
-        ("No UFB threshold applied; measured support and missingness remain annotations.\n"
-         if not support_filter_enabled else
-         "UFB/scaffold/Pfam counts retain the previously verified input cohort; broader upstream support counts are not inferred.\n"
-         if direction_selected is not None and filter_audit else
-         "Upstream direction/support counts are shown only when an explicit event-level filtering audit is supplied.\n") +
-        "UFB = Ultrafast bootstrap (gene-tree split support); category-1 internal recipient branches require all observed descendant tips = 1."
-        + ("\nEvent/species correspondence checks remain in the audit."
-           if not support_filter_enabled and filter_audit else ""),
-    )
-    return counts
+    fig.text(0.035, 0.965, title, fontsize=17, weight='bold', va='top')
+    fig.text(0.035, 0.916, subtitle, fontsize=9, color='#556975', va='top')
+    fig.text(0.035, 0.045, note, fontsize=8, color='#556975', va='bottom')
+    fig.savefig(pdf_path)
+    if png_path is not None:
+        fig.savefig(png_path, dpi=140)
+    plt.close(fig)
+
+
+def write_overview_pdf(output, filtering_flow, transfer_tree):
+    """Combine the two native vector pages in report order."""
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter()
+    for path, title in ((filtering_flow, 'Filtering flow'), (transfer_tree, 'Focused transfers on the species tree')):
+        pdf = PdfReader(path)
+        if len(pdf.pages) != 1:
+            raise ValueError(f'Expected one overview source page in {path}')
+        writer.add_page(pdf.pages[0])
+        writer.add_outline_item(title, len(writer.pages) - 1)
+    writer.write(output)
 
 
 def export_figures(directory, source_events, selected, links, tree, values, family_root, trait, filter_audit="",
                    context_annotations='', prefilter_selected=None, pfam_selected=None, direction_selected=None,
                    support_filter_enabled=False, analyzed_orthogroups=None, pair_filter_label=None,
-                   direction_filter='off', uniprot_fasta=''):
+                   direction_filter='off', uniprot_fasta='', overview_tree_options=None):
     import hashlib
     import textwrap
 
@@ -509,5 +530,15 @@ def export_figures(directory, source_events, selected, links, tree, values, fami
         "Each ancestral recipient event is counted once; descendant species and post-transfer copies do not multiply event counts.\n"
         "Internal branch IDs and complete descendant tip labels are retained in donor_recipient_events.tsv. No ancestral trait state is inferred.",
     )
-    return dict(pdf_count=3, filtering_counts=counts, family_source_sha256=sources,
+    if overview_tree_options is not None:
+        from pandas import DataFrame
+        from plot_hgt_summary import plot_transfer_tree
+
+        overview = directory / 'overview.pdf'
+        with TemporaryDirectory(prefix='gg-focus-overview-') as scratch:
+            transfer_tree = Path(scratch) / 'transfer_tree.pdf'
+            plot_transfer_tree(DataFrame(selected), str(transfer_tree), highlight_trait=trait, max_edges=0,
+                               **overview_tree_options)
+            write_overview_pdf(overview, directory / 'filtering_flow.pdf', transfer_tree)
+    return dict(pdf_count=3 + (overview_tree_options is not None), filtering_counts=counts, family_source_sha256=sources,
                 context_annotation_source_sha256=annotations.sources)
