@@ -3,6 +3,7 @@
 import gzip
 import json
 import shutil
+from collections import Counter
 from importlib import import_module
 from pathlib import Path
 from xml.etree import ElementTree
@@ -346,6 +347,32 @@ def test_rescue_locus_support_pools_retained_paths_without_inflating_path_suppor
     model['alternative_coding_paths'][0]['model_id'] = 'primary'
     with pytest.raises(ValueError, match='duplicate rescued coding path'):
         busco.classify_rescue_support([model], 'Target', {'gene': {'primary'}}, plan)
+
+
+def test_rescue_support_accounts_for_source_bound_same_species_revalidation():
+    name = "Target"
+    plan = {"nearest_references": {name: ["Near"]}, "common_references": [], "donors": {name: ["Near"]}}
+    historical = {"donor": name, "target": name, "genome_only": True, "retained_annotation_candidate": True,
+                  "alignment": {"identity": 0.9, "coverage": 1.0, "problems": []}}
+    primary = {"model_id": "prior", "status": "accepted", "support": [historical],
+               "retained_coding_path": {"model_ids": ["previous"]}}
+    model = {"model_id": "current", "status": "accepted", "support": [{"donor": "Near", "target": name}],
+             "alternative_coding_paths": [{**primary, "model_id": "alternative"}]}
+    methods = Counter()
+    counts, evidence = busco.classify_rescue_support([primary, model], name, {"prior", "current"}, plan,
+                                                    method_intersections=methods)
+    assert counts == {"nearest_only": 1, "balanced_only": 0, "both": 0}
+    assert evidence["prior"]["category"] == "self_only"
+    assert evidence["current"]["coding_path_support"] == {"current": ["Near"], "alternative": [name]}
+    assert methods == {"retained_annotation": 1, "miniprot+retained_annotation": 1}
+    for invalid in (
+        {**primary, "retained_coding_path": None},
+        {**primary, "support": [{**historical, "target": "Other"}]},
+        {**primary, "support": [{**historical, "retained_annotation_candidate": False}]},
+        {**primary, "support": [{**historical, "alignment": {"identity": 0.9, "coverage": 1.0, "problems": ["frameshift"]}}]},
+    ):
+        with pytest.raises(ValueError, match="donor/target differs"):
+            busco.classify_rescue_support([invalid], name, {"prior"}, plan)
 
 
 def test_imported_rescue_support_verifies_receipts_models_and_gff(tmp_path):
