@@ -2289,6 +2289,33 @@ def test_generic_direction_accepts_saved_rank_arrays_and_explicit_branch_sets(tm
     assert not filter_events(events, nodes, '', 'custom', rules)[0]
 
 
+def test_recipient_specific_direction_requires_every_tip_pair(tmp_path):
+    from focus_hgt_direction import filter_events
+
+    rules = tmp_path/'host-rules.json'
+    rules.write_text(json.dumps(dict(schema_version=2, donor_tips_by_recipient={
+        'A': ['D', 'E'], 'B': ['E'], 'C': [],
+    })))
+    nodes = {name: (name,) for name in 'ABCDE'}
+    nodes.update(AB=('A', 'B'), BC=('B', 'C'), DE=('D', 'E'))
+    pairs = [('D', 'A'), ('DE', 'A'), ('D', 'B'), ('DE', 'AB'),
+             ('E', 'AB'), ('E', 'BC'), ('missing', 'A')]
+    events = [dict(event_id=str(i), generax_donor_node=donor, generax_recipient_node=recipient,
+                   generax_transfer=f'Y@{donor}@{recipient}')
+              for i, (donor, recipient) in enumerate(pairs)]
+    selected, audit, branches, taxonomy_sha = filter_events(events, nodes, '', 'custom', rules)
+    assert [r['event_id'] for r in selected] == ['0', '1', '4']
+    assert [r['direction_filter_status'] for r in audit] == [
+        'passed', 'passed', 'excluded_direction', 'withheld', 'passed', 'withheld', 'withheld',
+    ]
+    assert next(r for r in branches if r['species_branch'] == 'AB')['allowed_donor_tips'] == 'E'
+    assert all(r['direction_rules_sha256'] for r in audit)
+    assert not taxonomy_sha
+    del nodes['C'], nodes['BC']
+    with pytest.raises(ValueError, match='absent.*C'):
+        filter_events(events, nodes, '', 'custom', rules)
+
+
 @pytest.mark.parametrize('value', [
     {}, {'schema_version': True, 'donor': {'kind': 'any'}, 'recipient': {'kind': 'any'}},
     {'schema_version': 1, 'donor': {'kind': 'taxonomy', 'rank': 'kingdom', 'values': []}, 'recipient': {'kind': 'any'}},
