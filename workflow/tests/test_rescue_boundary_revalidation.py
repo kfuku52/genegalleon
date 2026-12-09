@@ -257,7 +257,7 @@ def test_unexamined_optimal_alignments_cannot_select_a_path():
 
 @pytest.mark.parametrize("strand", ["+", "-"])
 def test_recover_start_codon_split_across_short_first_exon(strand):
-    first, intron, second = "CCCA", "GT" + "C" * 10 + "AG", "TG" + "GCT" * 90 + "TAA"
+    first, intron, second = "CCCA", "GT" + "C" * 11 + "AG", "TG" + "GCT" * 90 + "TAA"
     dna = "TAA" + first + intron + second
     blocks = [[3, 7, 0], [7 + len(intron), len(dna), 2]]
     donor = "M" + "A" * 90
@@ -270,7 +270,7 @@ def test_recover_start_codon_split_across_short_first_exon(strand):
 
 def test_adjacent_boundary_choices_cannot_invert_a_middle_exon(monkeypatch):
     first, middle, last = "ATG" + "GCT" * 10, "AAA", "GCT" * 10 + "TAA"
-    intron = "AA" + "C" * 10 + "GG"
+    intron = "AA" + "C" * 12 + "GG"
     dna = first + intron + middle + intron + last
     a, b = len(first) + len(intron), len(first) + len(intron) + len(middle)
     blocks = [[0, len(first), 0], [a, b, 0], [b + len(intron), len(dna), 0]]
@@ -296,3 +296,16 @@ def test_tiny_canonical_gap_requires_a_valid_alternative(strand):
     assert result["sequence"] == dna
     assert result["problems"] == []
     assert len(result["cds"]) == 1
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+@pytest.mark.parametrize("length,expected", [(10, ["short_coding_intron"]), (14, ["short_coding_intron"]), (15, [])])
+def test_default_coding_intron_gate_holds_predictions_shorter_than_fifteen(strand, length, expected):
+    first, last = "ATG" + "GCT" * 9, "GAA" * 12 + "TAA"
+    intron = "GT" + "C" * (length - 4) + "AG"
+    model, genome = checked(first + intron + last,
+                            [[0, len(first), 0], [len(first + intron), len(first + intron + last), 0]],
+                            "M" + "A" * 9 + "E" * 12, strand)
+    assert model["problems"] == expected
+    with_override = validate_model(model, genome, 1, {**PARAMS, "min_intron": length})
+    assert with_override["problems"] == []

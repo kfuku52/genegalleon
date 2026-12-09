@@ -3,7 +3,7 @@ import csv
 import math
 from pathlib import Path
 
-DEFAULT_MIN_INTRON = 10
+DEFAULT_MIN_INTRON = 15
 
 FIELDS = {"min_intron": int, "max_intron": int, "max_interval": int, "padding": int,
           "minimum_coverage": float, "minimum_identity": float,

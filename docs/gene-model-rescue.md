@@ -340,7 +340,7 @@ An explicit coverage floor of 0.95 remains strict. Frozen legacy requests
 without these new fields retain their fixed cutoffs when revalidated.
 Automatic annotation additionally requires an intact start and terminal stop, consistent CDS
 phases, canonical GT–AG/GC–AG/AT–AC splice junctions, and no assembly ambiguities,
-frameshifts or internal stops. Coding introns shorter than 10 bp are held for
+frameshifts or internal stops. Coding introns shorter than 15 bp are held for
 review by default, including OrionGeno models without a donor. A target-species
 profile can set `min_intron` to a different supported minimum (at least 4 bp).
 For donor-backed paths, boundary revalidation tests continuous CDS and

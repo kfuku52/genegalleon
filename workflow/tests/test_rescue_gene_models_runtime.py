@@ -1666,15 +1666,15 @@ def test_split_codon_splice_phase_and_assembly_gap_qc(tmp_path):
     import pysam
     coding = "ATGAAAGCCTAA"
     path = tmp_path / "genome.fa"
-    path.write_text(">good\n" + coding[:4] + "GTACACACAG" + coding[4:] + "\n>gap\n" +
-                    coding[:4] + "GTNNNNNNAG" + coding[4:] + "\n")
+    path.write_text(">good\n" + coding[:4] + "GTACACACACACACAG" + coding[4:] + "\n>gap\n" +
+                    coding[:4] + "GTNNNNNNNNNNNNAG" + coding[4:] + "\n")
     pysam.faidx(str(path))
     base = {"strand": "+", "frameshift": False, "coverage": 1, "identity": 1}
     params = {"minimum_coverage": 0.95, "minimum_identity": 0.5}
     with pysam.FastaFile(str(path)) as genome:
-        good = rescue.validate_model({**base, "seqid": "good", "cds": [[0, 4, 0], [14, 22, 2]]}, genome, 1, params)
-        bad = rescue.validate_model({**base, "seqid": "good", "cds": [[0, 4, 0], [14, 22, 0]]}, genome, 1, params)
-        gap = rescue.validate_model({**base, "seqid": "gap", "cds": [[0, 4, 0], [14, 22, 2]]}, genome, 1, params)
+        good = rescue.validate_model({**base, "seqid": "good", "cds": [[0, 4, 0], [20, 28, 2]]}, genome, 1, params)
+        bad = rescue.validate_model({**base, "seqid": "good", "cds": [[0, 4, 0], [20, 28, 0]]}, genome, 1, params)
+        gap = rescue.validate_model({**base, "seqid": "gap", "cds": [[0, 4, 0], [20, 28, 2]]}, genome, 1, params)
     assert good["sequence"] == coding and good["problems"] == []
     assert "invalid_phase" in bad["problems"]
     assert "assembly_gap_within_model_span" in gap["problems"]
@@ -1686,9 +1686,9 @@ def test_search_sensitivity_does_not_accept_noncanonical_at_ag_splice(tmp_path, 
     import pysam
     coding = "ATGAAAGCCTAA"
     path = tmp_path / "genome.fa"
-    path.write_text(">chr1\n" + coding[:4] + donor + "CCCCCC" + acceptor + coding[4:] + "\n")
+    path.write_text(">chr1\n" + coding[:4] + donor + "CCCCCCCCCCCC" + acceptor + coding[4:] + "\n")
     pysam.faidx(str(path))
-    model = {"seqid": "chr1", "strand": "+", "cds": [[0, 4, 0], [14, 22, 2]],
+    model = {"seqid": "chr1", "strand": "+", "cds": [[0, 4, 0], [20, 28, 2]],
              "frameshift": False, "coverage": 1, "identity": 1}
     with pysam.FastaFile(str(path)) as genome:
         checked = rescue.validate_model(model, genome, 1, {"minimum_coverage": .95, "minimum_identity": .5})
