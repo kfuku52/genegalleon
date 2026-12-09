@@ -281,3 +281,18 @@ def test_adjacent_boundary_choices_cannot_invert_a_middle_exon(monkeypatch):
     result = recheck(model, genome, donor)
     assert result["cds"] == model["cds"]
     assert result["boundary_revalidation"]["status"] == "rejected"
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_tiny_canonical_gap_requires_a_valid_alternative(strand):
+    first, gap, last = "ATG" + "GCT" * 9, "GTCGAG", "GAA" * 12 + "TAA"
+    donor = "M" + "A" * 9 + "VE" + "E" * 12
+    dna = first + gap + last
+    model, genome = checked(dna, [[0, len(first), 0], [len(first + gap), len(dna), 0]], donor, strand)
+
+    assert model["problems"] == ["short_coding_intron"]
+    assert validate_model(model, genome, 1, {**PARAMS, "min_intron": 6})["problems"] == []
+    result = recheck(model, genome, donor)
+    assert result["sequence"] == dna
+    assert result["problems"] == []
+    assert len(result["cds"]) == 1

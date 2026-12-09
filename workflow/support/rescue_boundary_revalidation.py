@@ -15,14 +15,16 @@ from Bio.Data import CodonTable
 from Bio.Seq import Seq
 
 try:
+    from gene_model_species_profiles import DEFAULT_MIN_INTRON
     from rescue_homology_policy import homology_supported
 except ImportError:
+    from .gene_model_species_profiles import DEFAULT_MIN_INTRON
     from .rescue_homology_policy import homology_supported
 
 _CANONICAL = {("GT", "AG"), ("GC", "AG"), ("AT", "AC")}
 _REVERSE_CANONICAL = {(str(Seq(donor).reverse_complement()), str(Seq(acceptor).reverse_complement()))
                       for donor, acceptor in _CANONICAL}
-_RECHECKABLE = {"missing_start", "missing_stop", "noncanonical_splice"}
+_RECHECKABLE = {"missing_start", "missing_stop", "noncanonical_splice", "short_coding_intron"}
 _AMINO_ACIDS = set("ACDEFGHIKLMNPQRSTVWY")
 _SPLICE_RADIUS = 30
 _PATH_BUDGET = 128
@@ -80,7 +82,7 @@ def _splice_end_options(genome, seqid, exon, field, length):
             for i, position in enumerate(range(first, last + 1))]
 
 
-def _splice_choices(model, genome, maximum_intron):
+def _splice_choices(model, genome, maximum_intron, minimum_intron=DEFAULT_MIN_INTRON):
     choices = []
     forward = model["strand"] == "+"
     previous_field, following_field = (1, 0) if forward else (0, 1)
@@ -89,7 +91,9 @@ def _splice_choices(model, genome, maximum_intron):
     seqid = model["seqid"]
     length = None
     for previous, following in zip(model["cds"], model["cds"][1:], strict=False):
-        if _junction(model, previous, following, genome) in _CANONICAL:
+        a, b = (previous[1], following[0]) if forward else (following[1], previous[0])
+        short = 4 <= b - a < minimum_intron
+        if not short and _junction(model, previous, following, genome) in _CANONICAL:
             choices.append([(0, 0)])
             continue
         if length is None:
@@ -97,7 +101,9 @@ def _splice_choices(model, genome, maximum_intron):
         donors = _splice_end_options(genome, seqid, previous, previous_field, length)
         acceptors = _splice_end_options(genome, seqid, following, following_field, length)
         found = [(x, y) for x, p, donor in donors for y, c, acceptor in acceptors
-                 if (donor, acceptor) in canonical and 4 <= direction * (c - p) <= maximum_intron]
+                 if (donor, acceptor) in canonical and minimum_intron <= direction * (c - p) <= maximum_intron]
+        if short:
+            found.insert(0, None)  # Evaluate a continuous coding block with the same donor checks.
         if not found:
             return [], "no_nearby_canonical_splice"
         choices.append(found)
@@ -251,7 +257,8 @@ def revalidate_boundaries(model, genome, genetic_code, params, donor_protein, va
     baseline = validate_model(copier(model), genome, genetic_code, params)
     if baseline["cds"] != model["cds"] or baseline["sequence"] != model["sequence"] or set(baseline["problems"]) != problems:
         return reject("input_not_already_strictly_checked")
-    choices, error = _splice_choices(model, genome, params.get("max_intron", math.inf))
+    choices, error = _splice_choices(model, genome, params.get("max_intron", math.inf),
+                                     params.get("min_intron", DEFAULT_MIN_INTRON))
     if error:
         return reject(error)
     codons = CodonTable.unambiguous_dna_by_id[genetic_code]
@@ -260,14 +267,22 @@ def revalidate_boundaries(model, genome, genetic_code, params, donor_protein, va
     left_field, right_field = (1, 0) if model["strand"] == "+" else (0, 1)
     for shifts in itertools.product(*choices):
         blocks = copy.deepcopy(model["cds"])
-        for i, (x, y) in enumerate(shifts):
-            blocks[i][left_field] += x
-            blocks[i + 1][right_field] += y
+        for i, shift in enumerate(shifts):
+            if shift is not None:
+                x, y = shift
+                blocks[i][left_field] += x
+                blocks[i + 1][right_field] += y
         # Adjacent junction proposals can otherwise invert a short middle
         # exon even though each junction was valid in isolation.
         if any(not 0 <= a < b <= genome.get_reference_length(model["seqid"]) for a, b, _ in blocks):
             continue
-        proposed = {**model, "cds": _phases(blocks)}
+        merged = [blocks[0]]
+        for i, block in enumerate(blocks[1:]):
+            if shifts[i] is None:
+                merged[-1][left_field] = block[left_field]
+            else:
+                merged.append(block)
+        proposed = {**model, "cds": _phases(merged)}
         for start_blocks in _starts(proposed, genome, maximum, codons.start_codons, "missing_start" in problems):
             proposed = {**model, "cds": _phases(start_blocks)}
             c_bound = min(maximum, 3 * (overhang + 1)) if model.get("query_end") == len(donor) else maximum

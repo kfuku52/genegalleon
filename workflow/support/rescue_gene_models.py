@@ -42,7 +42,7 @@ try:
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
-    from gene_model_species_profiles import parameters_for, read_profiles
+    from gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from gff_attribute_syntax import validate_gff
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
     from model_protein_correspondence import reciprocal_matches
@@ -104,7 +104,7 @@ except ImportError:
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from .cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
-    from .gene_model_species_profiles import parameters_for, read_profiles
+    from .gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from .gff_attribute_syntax import validate_gff
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
     from .model_protein_correspondence import reciprocal_matches
@@ -1200,6 +1200,7 @@ def validate_model(model, genome, code, params):
     problems.extend(homology_problems(model["coverage"], model["identity"], params))
     seq = ""
     cumulative = 0
+    minimum_intron = params.get("min_intron", DEFAULT_MIN_INTRON)
     for i, (start, end, phase) in enumerate(exons):
         if start < 0 or end > genome.get_reference_length(model["seqid"]) or end <= start:
             raise ValueError("Predicted CDS outside genome")
@@ -1214,6 +1215,8 @@ def validate_model(model, genome, code, params):
             if intron_end - intron_start < 4:
                 problems.append("invalid_splice")
             else:
+                if intron_end - intron_start < minimum_intron:
+                    problems.append("short_coding_intron")
                 if intron_end - intron_start > params.get("max_intron", math.inf):
                     problems.append("intron_too_long")
                 donor = genome.fetch(model["seqid"], intron_start, intron_start + 2).upper()

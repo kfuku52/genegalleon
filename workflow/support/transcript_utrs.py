@@ -12,6 +12,7 @@ from Bio.Seq import Seq
 from format_species_annotation.common import parse_gff_attributes
 
 UTR_FEATURE_TYPES = {'5': 'five_prime_UTR', '3': 'three_prime_UTR'}
+_AMBIGUOUS_BASE = re.compile(r'[^ACGT]', re.IGNORECASE)
 
 
 from cdskit.transcript_coordinates import TranscriptGroups as TranscriptGroups
@@ -97,6 +98,28 @@ def native_correspondence(selected, native):
     return donors, diagnostics
 
 
+def _trim_ambiguous_end(projected, genome, seqid, low_side):
+    """Keep sequence from the CDS boundary to the first ambiguous UTR base."""
+    blocks = reversed(projected['blocks']) if low_side else projected['blocks']
+    kept = []
+    for start, end in blocks:
+        piece = genome.fetch(seqid, start, end)
+        match = _AMBIGUOUS_BASE.search(piece)
+        if match is None:
+            kept.append([start, end])
+            continue
+        if low_side:
+            last_ambiguous = max(m.start() for m in _AMBIGUOUS_BASE.finditer(piece, match.start()))
+            length = end - start - 1 - last_ambiguous
+        else:
+            length = match.start()
+        if length:
+            kept.append([end - length, end] if low_side else [start, start + length])
+        return {**projected, 'blocks': sorted(kept), 'length': sum(b - a for a, b in kept),
+                'reason': 'trimmed_at_ambiguous_utr_base', 'untrimmed_length': projected['length']}
+    return projected
+
+
 def complete(selected_text, original_text, genome, species, native=None):
     """Return selected GFF, per-transcript audit and spliced transcript sequences."""
     selected = read_models(selected_text, strict=False)
@@ -132,8 +155,17 @@ def complete(selected_text, original_text, genome, species, native=None):
         choices, evaluations = {}, {}
         for side in ('5', '3'):
             rows = []
+            low_side = _utr_low_side(model, side)
+            checked = {}
             for source, donor in candidates:
                 p = project(donor, model, side, genome, reference_lengths=reference_lengths)
+                if p['blocks']:
+                    key = tuple(map(tuple, p['blocks']))
+                    if key not in checked:
+                        checked[key] = _trim_ambiguous_end(p, genome, model['seqid'], low_side)
+                    trimmed = checked[key]
+                    if 'untrimmed_length' in trimmed:
+                        p = {**p, **{k: trimmed[k] for k in ('blocks', 'length', 'reason', 'untrimmed_length')}}
                 rows.append(dict(source=source, source_transcript=donor['id'], source_gene=donor['gene'], **p))
             ranked = sorted(rows, key=lambda r: (-r['length'], {'existing': 0, 'selected': 1, 'oriongeno': 2}[r['source']], r['source_transcript']))
             choices[side] = ranked[0] if ranked else dict(blocks=[], length=0, reason='no_candidate')

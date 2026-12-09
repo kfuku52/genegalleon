@@ -3,7 +3,9 @@ import csv
 import math
 from pathlib import Path
 
-FIELDS = {"max_intron": int, "max_interval": int, "padding": int,
+DEFAULT_MIN_INTRON = 10
+
+FIELDS = {"min_intron": int, "max_intron": int, "max_interval": int, "padding": int,
           "minimum_coverage": float, "minimum_identity": float,
           "minimum_broad_coverage": float, "minimum_lower_coverage_identity": float,
           "min_support": int, "candidate_limit": int, "max_genome_queries": int}
@@ -29,7 +31,7 @@ def read_profiles(path, species):
                     continue
                 value = converter(row[key])
                 valid = (0 <= value <= 1 if key.startswith("minimum_") else
-                         value >= 0 if key in {"padding", "max_genome_queries"} else value >= 1)
+                         value >= 0 if key in {"padding", "max_genome_queries"} else value >= 4 if key == "min_intron" else value >= 1)
                 if not math.isfinite(value) or not valid:
                     raise ValueError("Invalid species profile: " + name + " / " + key)
                 values[key] = value

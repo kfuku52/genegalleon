@@ -29,7 +29,10 @@ while producer execution continues to require its own recorded tool identities.
 
 ### Re-evaluate UTRs after coding-model completion
 
-UTR interpretation is automatic during finalization. CoGe annotations whose
+UTR interpretation is automatic during finalization. A projected terminal UTR
+ends at the first ambiguous exonic base encountered when scanning away from
+the CDS. Ranking uses the retained UTR length and the audit records each
+trimmed candidate. CoGe annotations whose
 `exon` rows encode terminal noncoding segments separately from CDS rows are
 recognized only with matching CoGe feature identity, unique parents, terminal
 segments and consistent declared transcript bounds. Their exon path is the
@@ -1201,7 +1204,7 @@ separately from pure selector performance.
 
 `GG_INPUT_GENE_MODEL_SPECIES_PROFILES` forwards a TSV to rescue and refinement;
 both CLIs accept `--species-profiles FILE`. The first column is `species`.
-Optional columns are `max_intron`, `max_interval`, `padding`,
+Optional columns are `min_intron`, `max_intron`, `max_interval`, `padding`,
 `minimum_coverage`, `minimum_identity`, `min_support`, and `candidate_limit`.
 Blank cells retain global defaults. Duplicate/unknown species, unknown columns
 and invalid values fail. `min_support` and `candidate_limit` concern refinement.

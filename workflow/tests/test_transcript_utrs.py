@@ -454,3 +454,20 @@ def test_coding_transcript_ownership_still_fails_strict_import(ownership):
     _, audit, sequences = utrs.complete(text, text, Genome(), 'S')
     assert audit[0]['status'] == 'unsupported_structure'
     assert sequences == {}
+
+
+@pytest.mark.parametrize('strand', ['+', '-'])
+def test_utr_projection_keeps_only_bases_between_cds_and_gap(strand):
+    selected = model(cds=((100, 400),), exons=((100, 400),), strand=strand)
+    original = model(cds=((100, 400),), exons=((50, 450),), strand=strand)
+    genome = Genome('A'*75 + 'n'*3 + 'A'*350 + 'N'*4 + 'A'*100)
+    text, audit, seqs = utrs.complete(selected, original, genome, 'target')
+    expected = {'5': [[78, 100]], '3': [[400, 428]]}
+    if strand == '-':
+        expected = {'5': expected['3'], '3': expected['5']}
+    for side, blocks in expected.items():
+        assert audit[0]['utr'+side]['blocks'] == blocks
+        assert audit[0]['utr'+side]['reason'] == 'trimmed_at_ambiguous_utr_base'
+    assert [line for line in text.splitlines() if '\tCDS\t' in line] == [
+        line for line in selected.splitlines() if '\tCDS\t' in line]
+    assert 'N' not in seqs['t']
