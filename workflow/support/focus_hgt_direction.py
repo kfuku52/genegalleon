@@ -123,13 +123,33 @@ def _unique_object(pairs):
 
 
 def read_rules(path):
-    """Read an explicit data-only donor/recipient selection contract."""
+    """Read explicit independent endpoints or recipient-specific donor tip sets."""
     raw = Path(path).read_bytes()
     rules = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_object)
-    if not isinstance(rules, dict) or set(rules) != {'schema_version', 'donor', 'recipient'}:
-        raise ValueError('Direction rules require schema_version, donor and recipient only')
-    if type(rules['schema_version']) is not int or rules['schema_version'] != 1:
+    if not isinstance(rules, dict) or type(rules.get('schema_version')) is not int:
         raise ValueError('Unsupported direction rules schema_version')
+    if rules['schema_version'] == 2:
+        if set(rules) != {'schema_version', 'donor_tips_by_recipient'}:
+            raise ValueError('Version 2 direction rules require donor_tips_by_recipient only')
+        mapping = rules['donor_tips_by_recipient']
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError('A nonempty recipient-to-donor mapping is required')
+        normalized = {}
+        for recipient, donors in mapping.items():
+            name = key(recipient)
+            if (not known(recipient) or name in normalized or not isinstance(donors, list)
+                    or any(not isinstance(donor, str) or not known(donor) for donor in donors)):
+                raise ValueError('Invalid or duplicate tip in recipient-to-donor mapping')
+            names = [key(donor) for donor in donors]
+            if len(set(names)) != len(names) or name in names:
+                raise ValueError('Duplicate donor tip or donor identical to recipient')
+            normalized[name] = names
+        rules['donor_tips_by_recipient'] = normalized
+        return rules, hashlib.sha256(raw).hexdigest()
+    if rules['schema_version'] != 1:
+        raise ValueError('Unsupported direction rules schema_version')
+    if set(rules) != {'schema_version', 'donor', 'recipient'}:
+        raise ValueError('Direction rules require schema_version, donor and recipient only')
     for side in ('donor', 'recipient'):
         rule = rules[side]
         if not isinstance(rule, dict) or rule.get('kind') not in {'any', 'taxonomy', 'tips', 'branches'}:
@@ -166,7 +186,8 @@ def load_direction_rules(direction_filter, direction_rules='', taxonomy_path='')
         if not direction_rules:
             raise ValueError('Custom direction filtering requires direction_rules')
         rules, rules_sha = read_rules(direction_rules)
-        if any(rules[side]['kind'] == 'taxonomy' for side in ('donor', 'recipient')) and not taxonomy_path:
+        if (rules['schema_version'] == 1 and not taxonomy_path
+                and any(rules[side]['kind'] == 'taxonomy' for side in ('donor', 'recipient'))):
             raise ValueError('Focused direction filtering requires existing species taxonomy')
         return rules, rules_sha
     elif direction_rules:
@@ -225,8 +246,55 @@ def filter_with_rules(events, nodes, taxonomy_path, direction_filter, loaded_rul
             audit.append(dict(event, direction_filter_status='passed', direction_filter_reason='direction_filter_disabled'))
         return audit, audit, [], ''
     rules, rules_sha = loaded_rules
-    states, branches, taxonomy_sha = classify_custom_branches(nodes, rules, taxonomy_path)
-    return _filter_custom_events(events, rules, rules_sha, states, branches, taxonomy_sha)
+    endpoint_status, expected, branches, taxonomy_sha = compile_custom_direction(nodes, rules, taxonomy_path)
+    return _filter_custom_events(events, rules_sha, endpoint_status, expected, branches, taxonomy_sha)
+
+
+def compile_custom_direction(nodes, rules, taxonomy_path):
+    """Prepare direction matching once for the analysis tree."""
+    if rules['schema_version'] == 1:
+        states, branches, taxonomy_sha = classify_custom_branches(nodes, rules, taxonomy_path)
+        expected = tuple(rules[side].get('match', 'within') for side in ('donor', 'recipient'))
+
+        def endpoint_status(donor, recipient):
+            return (states.get(donor, {}).get('donor_status', 'unmapped'),
+                    states.get(recipient, {}).get('recipient_status', 'unmapped'))
+
+        return endpoint_status, expected, branches, taxonomy_sha
+
+    mapping = {tip: set(donors) for tip, donors in rules['donor_tips_by_recipient'].items()}
+    tips = {tip for descendants in nodes.values() for tip in descendants}
+    referenced = set(mapping).union(*mapping.values())
+    if referenced - tips:
+        raise ValueError('Direction selector identities absent from analysis species tree: '
+                         + ', '.join(sorted(referenced - tips)))
+    clades = {name: set(descendants) for name, descendants in nodes.items()}
+    common_donors = {}
+    branches = []
+    for name, descendants in sorted(clades.items()):
+        status = 'outside'
+        allowed = set()
+        if descendants & mapping.keys():
+            if all(mapping.get(tip) for tip in descendants):
+                status = 'within'
+                allowed = set.intersection(*(mapping[tip] for tip in descendants))
+            else:
+                status = 'unknown'
+        common_donors[name] = status, allowed
+        branches.append(dict(species_branch=name, clade_tip_labels='; '.join(sorted(descendants)),
+                             descendant_tip_count=len(descendants), recipient_status=status,
+                             allowed_donor_tips='; '.join(sorted(allowed))))
+
+    def endpoint_status(donor, recipient):
+        status, allowed = common_donors.get(recipient, ('unmapped', set()))
+        descendants = clades.get(donor)
+        if not descendants:
+            return 'unmapped', status
+        if status != 'within':
+            return 'unknown', status
+        return ('within' if descendants <= allowed else 'mixed' if descendants & allowed else 'outside'), status
+
+    return endpoint_status, ('within', 'within'), branches, ''
 
 
 def classify_custom_branches(nodes, rules, taxonomy_path):
@@ -253,21 +321,21 @@ def classify_custom_branches(nodes, rules, taxonomy_path):
     return states, branches, taxonomy_sha
 
 
-def _filter_custom_events(events, rules, rules_sha, states, branches, taxonomy_sha):
+def _filter_custom_events(events, rules_sha, endpoint_status, expected, branches, taxonomy_sha):
     selected, audit = [], []
     for event in events:
         if event['generax_transfer'] != f"Y@{event['generax_donor_node']}@{event['generax_recipient_node']}":
             raise ValueError('Event transfer token disagrees with donor/recipient branch IDs')
-        actual = {s: states.get(event_species_branch(event, s), {}).get(s + '_status', 'unmapped')
-                  for s in ('donor', 'recipient')}
+        donor, recipient = (event_species_branch(event, side) for side in ('donor', 'recipient'))
+        actual = endpoint_status(donor, recipient)
         reason = 'event_mapping_unresolved' if event.get('mapping_status', 'matched') != 'matched' else ''
         if not reason:
-            reason = next((s + '_' + actual[s] for s in ('donor', 'recipient')
-                           if actual[s] != rules[s].get('match', 'within')), '')
+            reason = next((side + '_' + status for side, status, want in zip(
+                ('donor', 'recipient'), actual, expected, strict=True) if status != want), '')
         status = ('passed' if not reason else 'withheld' if event.get('mapping_status', 'matched') != 'matched'
-                  or any(v in {'mixed', 'unknown', 'unmapped'} for v in actual.values()) else 'excluded_direction')
+                  or any(v in {'mixed', 'unknown', 'unmapped'} for v in actual) else 'excluded_direction')
         row = dict(event, direction_filter_status=status, direction_filter_reason=reason or 'configured_endpoint_rules_matched',
-                   direction_donor_status=actual['donor'], direction_recipient_status=actual['recipient'],
+                   direction_donor_status=actual[0], direction_recipient_status=actual[1],
                    direction_rules_sha256=rules_sha)
         audit.append(row)
         if status == 'passed':

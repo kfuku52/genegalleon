@@ -854,7 +854,8 @@ def plot_transfer_tree(
                     mutation_scale=7.0, linewidth=width,
                     color=TRAIT_HIGHLIGHT_COLOR if highlighted else TRANSFER_EDGE_COLOR,
                     alpha=arrow_alpha,
-                    capstyle="butt", zorder=4 if highlighted else 2,
+                    # The head is inset for a mitered stroke to reach the branch anchor.
+                    capstyle="butt", joinstyle="miter", zorder=4 if highlighted else 2,
                 )
                 patch.set_gid(f"hgt:{row.donor_node}:{row.recipient_node}")
                 patches.append((highlighted, patch))

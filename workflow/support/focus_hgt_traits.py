@@ -222,7 +222,8 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
                 arrow_alpha=DEFAULT_TRANSFER_ARROW_ALPHA, gene_family_root="", gff_root='', filter_audit='',
                 context_annotations='', require_shared_pfam=True, allow_both_no_pfam=False,
                 mmseqs2_taxonomy_dir='', scaffold_taxonomy_dir='', direction_filter='off', species_taxonomy='', taxonomy_dbfile='',
-                min_shared_pfam_coverage=0.5, require_length_ratio=True, min_length_ratio=0.5, loaded_rules=None, uniprot_fasta=''):
+                min_shared_pfam_coverage=0.5, require_length_ratio=True, min_length_ratio=0.5, loaded_rules=None,
+                uniprot_fasta='', nonself_taxonomy_tsv=''):
     from focus_hgt_pfam import (
         binary_option,
         validate_length_ratio,
@@ -398,14 +399,18 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
         if direction_filter not in DISABLED:
             write_tsv(root / 'direction_event_audit.tsv', output_fields,
                       [r for r in direction_events if event_species_branch(r, 'recipient') in selected_nodes])
-        aggregate = export_bundle(root / "all_category1", selected, output_fields, links, link_fields,
-                                  trait, indicator, tree_path, plots, arrow_alpha=arrow_alpha, render_tree=False)
-        if plots and gene_family_root:
+        render_figures = plots and bool(gene_family_root)
+        aggregate_root = root / 'all_category1'
+        aggregate = export_bundle(aggregate_root, selected, output_fields, links, link_fields,
+                                  trait, indicator, tree_path, plots and not render_figures,
+                                  arrow_alpha=arrow_alpha, render_tree=False)
+        if render_figures:
             from focus_hgt_gene_trees import export_gene_trees
 
             sequence_options = {name: path for name, path in (
                 ('mmseqs2_taxonomy_dir', mmseqs2_taxonomy_dir), ('scaffold_taxonomy_dir', scaffold_taxonomy_dir),
-                ('taxonomy_dbfile', taxonomy_dbfile), ('uniprot_fasta', uniprot_fasta)) if path}
+                ('taxonomy_dbfile', taxonomy_dbfile), ('uniprot_fasta', uniprot_fasta),
+                ('nonself_taxonomy_tsv', nonself_taxonomy_tsv)) if path}
             gene_trees[trait] = export_gene_trees(root / "all_category1/tree_plot", selected, links, gene_family_root,
                                                  gff_root=gff_root, context_annotations=context_annotations, **sequence_options)
             from focus_hgt_figures import export_figures
@@ -420,7 +425,7 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
             # Missing native plot inputs are audited, not another candidate filter.
             ids = {r['event_id'] for r in selected}
             figure_events = selected
-            figures[trait] = export_figures(root / 'all_category1/plots', events, figure_events,
+            figures[trait] = export_figures(aggregate_root / 'plots', events, figure_events,
                                             [r for r in links if r['event_id'] in ids], tree, values,
                                             gene_family_root, trait, filter_audit=filter_audit,
                                             context_annotations=context_annotations, uniprot_fasta=uniprot_fasta,
@@ -432,7 +437,11 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
                                             if pair_filter_enabled else None,
                                             direction_selected=cohort if direction_filter not in DISABLED else None,
                                             direction_filter=direction_filter,
-                                            analyzed_orthogroups=analyzed if not inventory_missing else None)
+                                            analyzed_orthogroups=analyzed if not inventory_missing else None,
+                                            overview_tree_options=dict(species_tree_path=str(tree_path),
+                                                                       species_trait_path=str(indicator),
+                                                                       edges_tsv=str(aggregate_root / 'transfer_edges.tsv'),
+                                                                       arrow_alpha=arrow_alpha))
             figures[trait]['analysis_inventory_missing_event_families'] = inventory_missing
         index.append(dict(trait=trait, target="ALL_CATEGORY1", target_type="aggregate",
                           relative_path=str((root / "all_category1").relative_to(stage)), **aggregate))
@@ -485,6 +494,7 @@ def build_focus(stage, event_path, link_path, tree_path, trait_path, plots=True,
         "Recipient gene tables in tip reports contain that tip's eligible event-linked genes. Donor gene tables preserve event-linked donor homologs.\n"
         "An empty table means no selected result in this input cohort, not biological absence of HGT.\n"
         "Aggregate figures are three single-page PDFs: filtering flow, annotated family/species distribution and donor/recipient counts.\n"
+        "The two-page overview.pdf combines the filtering flow and the focused transfers on the species tree.\n"
         "Individual qualifying orthogroup PDFs have gg_gene_evolution panels on page 1 and genomic context on page 2.\n"
         "Per-recipient tips and internal branches retain tables and directed edge TSVs but have no separate tree PDF.\n"
         "When gene-family inputs are supplied, each trait aggregate's tree_plot/ contains native per-orthogroup gene-tree PDFs.\n"
@@ -516,7 +526,8 @@ def generate(event_path, link_path, tree_path, trait_path, output, plots=True,
              arrow_alpha=DEFAULT_TRANSFER_ARROW_ALPHA, gene_family_root="", gff_root='', filter_audit='',
              context_annotations='', require_shared_pfam=True, allow_both_no_pfam=False,
              mmseqs2_taxonomy_dir='', scaffold_taxonomy_dir='', direction_filter='off', species_taxonomy='', taxonomy_dbfile='',
-             min_shared_pfam_coverage=0.5, require_length_ratio=True, min_length_ratio=0.5, direction_rules='', uniprot_fasta=''):
+             min_shared_pfam_coverage=0.5, require_length_ratio=True, min_length_ratio=0.5, direction_rules='',
+             uniprot_fasta='', nonself_taxonomy_tsv=''):
     from focus_hgt_pfam import binary_option, validate_length_ratio, validate_shared_pfam_coverage
     require_shared_pfam = binary_option(require_shared_pfam, 'require_shared_pfam')
     require_length_ratio = binary_option(require_length_ratio, 'require_length_ratio')
@@ -536,6 +547,10 @@ def generate(event_path, link_path, tree_path, trait_path, output, plots=True,
         inputs.append(Path(filter_audit).resolve())
     if context_annotations and plots and gene_family_root:
         inputs.append(Path(context_annotations).resolve())
+    if nonself_taxonomy_tsv:
+        if not (plots and gene_family_root and taxonomy_dbfile):
+            raise ValueError('Non-self context taxonomy requires focused family plots and a taxonomy database')
+        inputs.append(Path(nonself_taxonomy_tsv).resolve())
     if uniprot_fasta and plots and gene_family_root:
         inputs.append(Path(uniprot_fasta).resolve())
     if taxonomy_dbfile and plots and gene_family_root:
@@ -552,8 +567,10 @@ def generate(event_path, link_path, tree_path, trait_path, output, plots=True,
         code += [helper_root / name for name in ('focus_hgt_gene_trees.py', 'stat_branch2tree_plot.r', 'tree_plot_batch.r',
                                                 'focus_hgt_context.py', 'focus_hgt_context_annotations.py',
                                                 'focus_hgt_figures.py', 'gene_tree_plot_config.py', 'scaffold_taxonomy.py',
-                                                'reformat_uniprot_diamond.py')]
+                                                'reformat_uniprot_diamond.py', 'hgt_tree_plot_legend.md')]
         code += sorted((helper_root / "treevis/R").glob("*.R"))
+        if nonself_taxonomy_tsv:
+            code.append(helper_root / 'focus_hgt_nonself_taxonomy.py')
     output = Path(output).absolute()
     # These directories are read inputs too. Replacing a managed report must
     # never remove curated family/GFF sources nested underneath it, even via aliases.
@@ -579,7 +596,7 @@ def generate(event_path, link_path, tree_path, trait_path, output, plots=True,
                                require_length_ratio=require_length_ratio, min_length_ratio=min_length_ratio,
                                scaffold_taxonomy_dir=scaffold_taxonomy_dir, direction_filter=direction_filter,
                                species_taxonomy=species_taxonomy, taxonomy_dbfile=taxonomy_dbfile, loaded_rules=loaded_rules,
-                               uniprot_fasta=uniprot_fasta)
+                               uniprot_fasta=uniprot_fasta, nonself_taxonomy_tsv=nonself_taxonomy_tsv)
         if any(digest(path) != before[str(path)] for path in inputs):
             raise ValueError("Focused-analysis inputs changed during generation")
         if any(digest(path) != code_before[path.name] for path in code):
@@ -625,6 +642,7 @@ def main():
     parser.add_argument('--mmseqs2_taxonomy_dir', default='', help='Existing raw MMseqs2 focal classifications for origin review and context pages')
     parser.add_argument('--scaffold_taxonomy_dir', default='', help='Existing per-gene host rank labels for origin review and context pages')
     parser.add_argument('--taxonomy_dbfile', default='', help='Existing read-only ETE taxonomy database for MMseqs2 kingdom-to-genus names')
+    parser.add_argument('--nonself_taxonomy_tsv', default='', help='Display precomputed MMseqs2 classifications excluding each query species')
     parser.add_argument('--filter_audit_tsv', default='', help='Optional project event-level direction/support filtering audit (TSV or TSV.gz)')
     parser.add_argument('--require_shared_pfam', choices=('0', '1'), default='1',
                         help='Require a shared query Pfam in at least one bilateral scaffold-supported event-gene pair (default: 1)')
@@ -653,7 +671,8 @@ def main():
                         min_shared_pfam_coverage=args.min_shared_pfam_coverage,
                         require_length_ratio=args.require_length_ratio == '1', min_length_ratio=args.min_length_ratio,
                         scaffold_taxonomy_dir=args.scaffold_taxonomy_dir, taxonomy_dbfile=args.taxonomy_dbfile, direction_filter=args.direction_filter,
-                        species_taxonomy=args.species_taxonomy, direction_rules=args.direction_rules, uniprot_fasta=args.uniprot_fasta)
+                        species_taxonomy=args.species_taxonomy, direction_rules=args.direction_rules,
+                        uniprot_fasta=args.uniprot_fasta, nonself_taxonomy_tsv=args.nonself_taxonomy_tsv)
     print(json.dumps(dict(output_dir=str(Path(args.output_dir).resolve()), source_event_count=manifest["source_event_count"],
                           result_sets=len(manifest["result_index"])), indent=2))
 

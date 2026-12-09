@@ -59,7 +59,8 @@ def source_digest(path):
 class ContextAnnotations:
     """Exact gene IDs only; neighbor genes never inherit focal annotations."""
 
-    def __init__(self, path='', store=None, mmseqs2_taxonomy_dir='', scaffold_taxonomy_dir='', taxonomy_dbfile='', uniprot_fasta=''):
+    def __init__(self, path='', store=None, mmseqs2_taxonomy_dir='', scaffold_taxonomy_dir='', taxonomy_dbfile='',
+                 uniprot_fasta='', nonself_taxonomy_tsv=''):
         self.rows, self.sources, self.display_audit = {}, {}, []
         self.store, self.leaf_cache, self.family_sources = store, {}, {}
         self.sequence_root = Path(mmseqs2_taxonomy_dir) if mmseqs2_taxonomy_dir else None
@@ -72,6 +73,17 @@ class ContextAnnotations:
         self.taxonomy_path = Path(taxonomy_dbfile).resolve() if taxonomy_dbfile else None
         if self.taxonomy_path is not None and not self.taxonomy_path.is_file():
             raise FileNotFoundError(self.taxonomy_path)
+        self.nonself = None
+        self.nonself_source = None
+        if nonself_taxonomy_tsv:
+            from focus_hgt_nonself_taxonomy import read_results
+
+            if self.taxonomy_path is None:
+                raise ValueError('Non-self context classifications require the taxonomy database')
+            source = Path(nonself_taxonomy_tsv).resolve()
+            self.nonself_source = str(source)
+            self.sources[self.nonself_source] = source_digest(source)
+            self.nonself = read_results(source)
         if path:
             path = Path(path).resolve()
             self._annotation_source = str(path)
@@ -246,6 +258,31 @@ class ContextAnnotations:
                           mmseqs2_host_species_taxid=labels[gene]['species']['host_taxid'])
         return result
 
+    def nonself_fields(self, gene, species, original_host=''):
+        if self.nonself is None:
+            return {}
+        assignment = self.nonself.get((species, gene))
+        if assignment is None:
+            raise ValueError(f'Non-self taxonomy is missing a displayed CDS: {species}, {gene}')
+        result = {f'mmseqs2_nonself_{field}': value for field, value in assignment.items()}
+        result.update(mmseqs2_nonself_query_species=species, mmseqs2_nonself_source=self.nonself_source,
+                      mmseqs2_nonself_source_sha256=self.sources[self.nonself_source])
+        host = taxid(assignment['host_species_taxid'])
+        original = taxid(original_host)
+        if host and original and host != original:
+            with closing(sqlite3.connect(self.taxonomy_path.as_uri() + '?mode=ro', uri=True)) as conn:
+                merged = conn.execute('SELECT taxid_new FROM merged WHERE taxid_old=?', (original,)).fetchone()
+                if not merged or merged[0] != host:
+                    raise ValueError(f'Excluded species disagrees with original host labels: {species}, {gene}')
+        if assigned := assignment['lca_taxid']:
+            lineage = self.query_lineage(int(assigned), tuple(map(int, assignment['lineage_taxids'].split(';'))))
+            result.update({f'mmseqs2_nonself_{rank}': lineage[f'mmseqs2_{rank}'] for rank in RANKS})
+            result['mmseqs2_nonself_lineage_status'] = lineage['mmseqs2_lineage_status']
+        else:
+            result.update(dict.fromkeys((f'mmseqs2_nonself_{rank}' for rank in RANKS), ''))
+            result['mmseqs2_nonself_lineage_status'] = ''
+        return result
+
     def family_leaves(self, family):
         """Read a neighbor's own existing family, including archived store members."""
         if family not in self.leaf_cache:
@@ -409,6 +446,28 @@ def annotation_cells(row, species, label):
     for i in range(0, len(RANKS), 2):
         classification += '\n' + ' | '.join(f'{rank.capitalize()}: {available(row.get("mmseqs2_" + rank)) or missing_rank}'
                                                for rank in RANKS[i:i+2])
+    if nonself := row.get('mmseqs2_nonself_status'):
+        name = available(row.get('mmseqs2_nonself_lca_name'))
+        if name:
+            classification = (f"{name}\nLCA rank: {row['mmseqs2_nonself_lca_rank']} | "
+                              f"taxid: {row['mmseqs2_nonself_lca_taxid']}")
+            if nonself == 'assigned_species_unresolved':
+                classification += '\nSource species unresolved'
+            for i in range(0, len(RANKS), 2):
+                classification += '\n' + ' | '.join(
+                    f'{rank.capitalize()}: {available(row.get("mmseqs2_nonself_" + rank)) or "unresolved"}'
+                    for rank in RANKS[i:i+2])
+        else:
+            classification = {
+                'host_species_unresolved': 'Host species unresolved',
+                'cds_unavailable': 'Exact CDS unavailable',
+                'no_searchable_orf': 'No searchable ORF',
+                'unclassified_after_exclusion': 'No classification after species exclusion',
+                'taxonomy_unresolved': 'Filtered taxonomy unresolved',
+            }[nonself]
+        classification += '\nOriginal LCA: ' + (assigned or 'unavailable')
+        classification += '\nHost class (original): ' + (available(row.get('mmseqs2_host_class_label')) or 'unavailable')
+        classification += '\nHost species (original): ' + (available(row.get('mmseqs2_host_species_label')) or 'unavailable')
     cells = [label + '\n' + gene, product, hit + '\n' + '\n'.join(taxonomy), classification]
     widths = [(b-a)*TABLE_WIDTH_PT-10 for a, b in zip(TABLE_EDGES[:-1], TABLE_EDGES[1:], strict=True)]
     return [wrap_cell(cell, width) for cell, width in zip(cells, widths, strict=True)]
@@ -429,6 +488,7 @@ def context_annotation_rows(entry, annotations, family, leaves):
         label = 'Focal' if focal else str(number)
         leaf = leaves.get(gene['gene_id'])
         annotation = annotations.get(gene['gene_id'], family if focal or leaf is not None else '', leaf, species=species)
+        annotation.update(annotations.nonself_fields(gene['gene_id'], species, annotation.get('mmseqs2_host_species_taxid')))
         relation = 'focal' if focal else neighbor_relation(gene, entry.get('focal'))
         cells = annotation_cells(annotation, species, label if focal else label + ' (' + relation + ')')
         result.append(dict(annotation, context_focal_gene_id=focal_id, side=entry['side'],
@@ -452,6 +512,8 @@ def draw_annotation_table(ax, records, color):
     headings = ['Track label / gene ID', 'Protein product\n(Swiss-Prot best-hit)',
                 'Swiss-Prot best hit / accession\nBest-hit taxonomic ranks',
                 'MMseqs2 classification\nQuery taxonomic ranks / host match']
+    if any(record.get('mmseqs2_nonself_status') for record in records):
+        headings[-1] = 'MMseqs2 LCA\nSame species excluded'
     ax.add_patch(Rectangle((0, height-25), 1, 25, color='#eef1f4', zorder=0))
     for x, text in zip(edges[:-1], headings, strict=True):
         ax.text(x+.006, height-8, text, fontsize=8, weight='bold', va='top')
