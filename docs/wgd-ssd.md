@@ -606,7 +606,23 @@ count plot marks only the retained branches in this mode, and the ranking uses
 the effect of removing each pulse and refitting. The count TSV preserves the
 single-pulse comparisons and adds joint selection, retention, position, and
 removal scores. The count JSON reports the final fit and event limit. Use the
-persistent fit checkpoint to resume completed joint fits.
+persistent fit checkpoint to resume completed joint fits. With a memory
+target or a large species tree, keep the checkpoint's `.joint.sqlite3`
+companion file alongside the JSON.
+
+For larger relaxed fits, set `wgd_count_memory_gb` to a job memory target in
+GiB and use `wgd_count_scan_workers` as an upper bound on concurrent fits.
+Set `wgd_count_family_batch_size` to cap families per likelihood block, or
+leave it at zero for automatic sizing. Allow memory headroom in the scheduler
+request for latent state expansion. Set `wgd_max_count_families=0` to retain
+all families that satisfy ascertainment.
+
+`wgd_count_joint_search=screened` ranks additions by the one-sided retention
+score and by single-pulse marginal AIC. It fully refits all positions for the
+top `wgd_count_joint_screen_branches` branches in each ranking. If none improves marginal AIC, the round fits the remaining branches
+before stopping. A successful shortlist can change the sequence of selected
+events. The default `exhaustive` compares all additions every round. Both modes
+perform exhaustive single-pulse scans and removal tests.
 
 Increase `wgd_count_relaxed_hyper_iterations` to resume an unfinished
 background update sequence. Zero uses the NWKIT default.

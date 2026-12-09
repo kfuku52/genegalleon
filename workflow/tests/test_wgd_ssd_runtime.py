@@ -184,11 +184,18 @@ def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
     assert invalid.returncode and "require relaxed count rates" in invalid.stderr
     result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",
                       wgd_count_family_gamma_shape="none", wgd_count_relaxed_hyper_iterations="80",
-                      wgd_count_max_joint_events="2")
+                      wgd_count_max_joint_events="2", wgd_count_memory_gb="2",
+                      wgd_count_family_batch_size="4", wgd_count_joint_search="screened",
+                      wgd_count_joint_screen_branches="1", wgd_max_count_families="0")
     assert result.returncode == 0, result.stdout + result.stderr
     root = workspace / "output/genome_evolution/wgd_ssd"
+    params = json.loads((root / "summary.json").read_text())["plan"]["parameters"]
+    assert params["count_memory_gb"] == 2
+    assert params["count_family_batch_size"] == 4
+    assert params["max_count_families"] == 0
     selection = json.loads((root / "count_model.json").read_text())["joint_selection"]
     assert selection["max_events"] == 2
+    assert selection["search"] == "screened" and selection["screen_branches"] == 1
     rows = read_table(root / "count_candidates.tsv")
     assert {int(row["branch_id"]) for row in rows if row["joint_selected"] == "True"} == {
         event["branch_id"] for event in selection["events"]

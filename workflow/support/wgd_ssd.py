@@ -424,6 +424,20 @@ def make_plan(args):
         raise ValueError("The joint WGD limit must be positive and values above 1 require relaxed count rates")
     if max_joint_events > 1:
         parameters["count_max_joint_events"] = max_joint_events
+    memory = getattr(args, "count_memory_gb", 0)
+    batch = getattr(args, "count_family_batch_size", 0)
+    search = getattr(args, "count_joint_search", "exhaustive")
+    shortlist = getattr(args, "count_joint_screen_branches", 24)
+    if (not isfinite(memory) or memory < 0 or batch < 0 or shortlist < 1
+            or ((memory or batch) and count_rate_model != "relaxed")
+            or (search == "screened" and max_joint_events <= 1)):
+        raise ValueError("Invalid relaxed count resource or joint search settings")
+    if memory:
+        parameters["count_memory_gb"] = memory
+    if batch:
+        parameters["count_family_batch_size"] = batch
+    if search == "screened":
+        parameters.update(count_joint_search=search, count_joint_screen_branches=shortlist)
     hyper_iterations = getattr(args, "count_relaxed_hyper_iterations", 0)
     if hyper_iterations:
         if hyper_iterations < 0 or count_rate_model != "relaxed":
@@ -479,8 +493,8 @@ def make_plan(args):
     if parameters["max_ks_quartets"] and not cross_ks_sources:
         raise ValueError("Four-copy dS diagnostics require --cross-ks-cds")
     if (args.count_bootstrap < 0 or args.ks_bootstrap < 0 or args.seed < 0
-            or parameters["max_ks_quartets"] < 0
-            or any(parameters[key] < 1 for key in ("max_pairs", "max_ks_families", "max_count_families",
+            or min(parameters["max_ks_quartets"], parameters["max_count_families"]) < 0
+            or any(parameters[key] < 1 for key in ("max_pairs", "max_ks_families",
                                                   "diagonal_bound", "min_blocks", "max_iterations",
                                                   "count_bootstrap_workers", "count_scan_workers"))
             or not 0 < args.cscore <= 1 or not 0 < args.minimum_mapping_fraction <= 1
@@ -728,7 +742,7 @@ def normalized_counts(plan, directory, tree=None, count_rows=None, minimum_famil
         if retained:
             selected.append({"family_id": family, **{name: "NA" if values[name] is None else int(values[name]) for name in names}})
     limit = plan["parameters"]["max_count_families"]
-    if len(selected) > limit:
+    if limit and len(selected) > limit:
         selected = sorted(random.Random(plan["parameters"]["seed"]).sample(selected, limit), key=lambda row: row["family_id"])
     chosen = {row["family_id"] for row in selected}
     for row in audit:
@@ -1426,6 +1440,9 @@ def run_analysis(plan, output, cpus):
     p = plan["parameters"]
     tree_mode = bool(plan.get("gene_trees"))
     count_input_args = []
+    for setting in ("memory_gb", "family_batch_size", "joint_search", "joint_screen_branches"):
+        if f"count_{setting}" in p:
+            count_input_args.extend(("--" + setting.replace("_", "-"), str(p[f"count_{setting}"])))
     if p.get("count_rate_model"):
         count_input_args.extend(("--rate-model", p["count_rate_model"]))
     if p.get("count_max_joint_events", 1) > 1:
@@ -2030,6 +2047,10 @@ def main():
     plan.add_argument("--ks-rooted-copies", type=int, choices=(0, 1), default=0)
     plan.add_argument("--cross-ks-method", choices=CROSS_DS_METHODS, default="yn00")
     plan.add_argument("--count-copy-number-cap-mode", choices=("clip", "censored"), default="clip")
+    plan.add_argument("--count-memory-gb", type=float, default=0)
+    plan.add_argument("--count-family-batch-size", type=int, default=0)
+    plan.add_argument("--count-joint-search", choices=("exhaustive", "screened"), default="exhaustive")
+    plan.add_argument("--count-joint-screen-branches", type=int, default=24)
     for field, default in (("genetic-code", 1), ("count-bootstrap", 199), ("count-bootstrap-workers", 1), ("count-scan-workers", 1),
                            ("count-background-adequacy-draws", 0), ("count-copy-number-cap", 0),
                            ("count-relaxed-hyper-iterations", 0), ("count-max-joint-events", 1),
