@@ -1200,6 +1200,22 @@ these are implementation evidence, not population-level precision estimates.
 Real annotation admission and actual synteny/miniprot/reader behavior are tested
 separately from pure selector performance.
 
+## Review shared introns in an annotation export
+
+```bash
+python workflow/support/gene_model_refinement.py curate-shared-introns \
+  --gff final.gff3.gz --output shared-intron-review
+```
+
+The command creates a separate GFF3 and a JSON report. It omits the repeated
+standalone rows at a same-strand coordinate only when every original parent
+transcript has adjacent explicit exons that prove the same intron. Intron rows
+with additional attributes or unverified parents stay in the GFF3. Transcript,
+exon and CDS rows stay byte-identical. The report records the source digest,
+source line numbers and candidate pairs at distinct loci, including contained
+CDS coordinates and frame agreement where supported. Use the report to review
+overlapping gene models with independent RNA or protein evidence.
+
 ## Explicit species profiles and genome staging
 
 `GG_INPUT_GENE_MODEL_SPECIES_PROFILES` forwards a TSV to rescue and refinement;

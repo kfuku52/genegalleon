@@ -4595,10 +4595,19 @@ def parser():
     utr.add_argument('--output', required=True, type=Path)
     utr.add_argument('--source-receipt-sha256', required=True)
     utr.add_argument('--species', action='append', help='Repeat for a subset; defaults to the complete source cohort')
+    shared = sub.add_parser('curate-shared-introns', help='Review shared introns and omit rows represented by exons')
+    shared.add_argument('--gff', required=True, type=Path)
+    shared.add_argument('--output', required=True, type=Path)
     return p
 
 
 def _main(args):
+    if args.command == 'curate-shared-introns':
+        import curate_shared_introns
+
+        report = curate_shared_introns.curate(args.gff, args.output)
+        print(json.dumps({'shared_sites': len(report['shared_sites']), 'omitted_rows': report['omitted_rows']}))
+        return
     if args.command == 'prepare-transcriptome':
         transcriptome.prepare(args.assembly, args.species, args.output, args.genetic_code, args.cpus,
                               args.assembler, args.corset_clusters, args.gene_map)
