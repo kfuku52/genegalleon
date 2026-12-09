@@ -540,6 +540,30 @@ phase-limited branches shown on the left, even when their count P-value is
 large. Absent candidate branches have no mark. This overlay neither changes
 the branch colors nor combines the statistical evidence across analyses.
 
+Gene-count mode writes `wgd_count_scan.pdf` and `wgd_count_scan.png` by default.
+Circles on the tree mark branches where the genome pulse has the lowest AIC.
+The legend counts marked branches. Relative to the
+best pulse fit, the three AICs are zero for the pulse, `burst_minus_event_aic`
+for the branch burst, and `likelihood_ratio_statistic - 2` for the background.
+NWKIT fits one extra retention parameter at each fixed pulse position. The
+position search carries no additional AIC penalty. At zero retention the
+pulse has the background likelihood and an AIC two units higher.
+
+The lower panel ranks up to ten branches by the pulse log-likelihood gain
+over background (2Δℓ). Bar colors show the three-model comparison. The AIC
+gap is the second-lowest AIC minus the lowest. Retention is the estimated
+fraction of additional copies retained under the pulse model, including
+on branches where another model fits better. Search-wide calibration is
+reported separately.
+
+Set `wgd_count_rate_model="relaxed"` and `wgd_count_bootstrap=0` with
+an NWKIT runtime that supports `wgd-count --rate-model relaxed`. The scan fits
+partially pooled branch-specific duplication and loss rates and compares
+the background with one added genome pulse. The tree and ranking report the
+two-model marginal comparison. Set `wgd_count_background_adequacy_draws` to
+check simulated counts at the fitted background branch rates. The default
+`wgd_count_rate_model=""` retains the existing count workflow's settings.
+
 To redraw a completed result without refitting or realigning, run in the
 GeneGalleon runtime:
 
@@ -571,15 +595,50 @@ It preserves original missingness and selection, and writes descriptive ranges
 and joint discrepancies into `count_model.json`, without changing WGD calls.
 Use `wgd_count_bootstrap_workers` with a NWKIT runtime that supports
 `wgd-count --bootstrap-workers` to run more than one null refit at a time.
+For the relaxed count model, `wgd_count_scan_workers` also bounds the
+number of gamma-rate categories processed in parallel during the background
+fit. Set `wgd_count_fit_checkpoint` outside the stage output to resume a fit.
+Set `wgd_count_max_joint_events` above 1 with
+`wgd_count_rate_model="relaxed"` and `wgd_count_bootstrap=0` to infer multiple
+pulses together. NWKIT adds one pulse at a time and tests removing selected
+pulses. Each fit re-estimates all inferred retentions together. The default
+count plot marks only the retained branches in this mode, and the ranking uses
+the effect of removing each pulse and refitting. The count TSV preserves the
+single-pulse comparisons and adds joint selection, retention, position, and
+removal scores. The count JSON reports the final fit and event limit. Use the
+persistent fit checkpoint to resume completed joint fits. With a memory
+target or a large species tree, keep the checkpoint's `.joint.sqlite3`
+companion file alongside the JSON.
+
+For larger relaxed fits, set `wgd_count_memory_gb` to a job memory target in
+GiB and use `wgd_count_scan_workers` as an upper bound on concurrent fits.
+Set `wgd_count_family_batch_size` to cap families per likelihood block, or
+leave it at zero for automatic sizing. Allow memory headroom in the scheduler
+request for latent state expansion. Set `wgd_max_count_families=0` to retain
+all families that satisfy ascertainment.
+
+`wgd_count_joint_search=screened` ranks additions by the one-sided retention
+score and by single-pulse marginal AIC. It fully refits all positions for the
+top `wgd_count_joint_screen_branches` branches in each ranking. If none improves marginal AIC, the round fits the remaining branches
+before stopping. A successful shortlist can change the sequence of selected
+events. The default `exhaustive` compares all additions every round. Both modes
+perform exhaustive single-pulse scans and removal tests.
+
+Increase `wgd_count_relaxed_hyper_iterations` to resume an unfinished
+background update sequence. Zero uses the NWKIT default.
+
 Use `wgd_count_scan_workers` with `wgd-count --scan-workers` to parallelize
 the preceding observed candidate fits. The two phases run in sequence and
 each defaults to one worker. Do not exceed the allocated CPUs or memory
 for concurrent fits. Set `wgd_count_fit_checkpoint` to a persistent file outside
 managed outputs and scratch to reuse the observed background and completed
 branches across retries with identical inputs, search settings, and runtime.
-NWKIT 0.47.8 also saves each finished position and branch-burst fit within a
-branch. The checkpoint remains separate from the output bundle and needs an
-existing parent directory. With a runtime supporting `wgd-count --bootstrap-checkpoint`,
+NWKIT 0.47.17 supports different hosts that use the same numerical build and
+explicit numerical settings. GeneGalleon limits each WGD count worker to one
+numerical-library thread and carries that setting across retries. NWKIT saves
+each finished position and branch-burst fit within a branch. The checkpoint
+remains separate from the output bundle and needs an existing parent directory.
+With a runtime supporting `wgd-count --bootstrap-checkpoint`,
 set `wgd_count_bootstrap_checkpoint` to a file in an existing directory outside
 curated inputs, task scratch, and managed WGD outputs. Reusing the same path
 with unchanged input, settings, and NWKIT runtime refits only unfinished
@@ -769,10 +828,14 @@ Genome results are in `output/genome_evolution/wgd_ssd/`:
 
 - `count_candidates.tsv`, `count_model.json`, `counts.tsv`, and
   `count_family_selection.tsv`: model fits, conditional calibration, and inputs.
-  With `wgd_count_copy_number_cap=100`, NWKIT caps individual observed and
-  simulated counts at 100. The selected input counts in `counts.tsv` remain
-  available as supplied to NWKIT. The model records the cap and affected cell
-  count. Zero disables clipping.
+  With `wgd_count_copy_number_cap=100` the default mode `clip` fits counts
+  above 100 as exactly 100. Set `wgd_count_copy_number_cap_mode=censored`
+  to fit all counts ≥100 as a single right-censored category, including 100
+  itself. This mode requires a positive cap and gene-count input. The same
+  rule applies after detection in simulations. The selected counts in
+  `counts.tsv` stay unchanged. Model JSON distinguishes cells above the
+  cap from those at or above it. The scan plot reports the observation rule.
+  A zero cap disables the cap in the default mode.
 - `self_synteny/<species>/`: unquota raw/lifted anchors, block/depth tables,
   summary, selected-ID mapping, and tool logs. Valid zero-block outputs are
   distinct from failed alignment/scan commands.

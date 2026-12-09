@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from Bio.Data import CodonTable
 
+from workflow.support.wgd_count_plot import compare_count_models
 from workflow.support.wgd_evidence import branch_for_ks, read_table
 from workflow.support.wgd_ssd import classify, normalized_counts, replot, species_tree
 
@@ -77,6 +78,28 @@ def replot_with_custom_style(args):
         assert matplotlib.rcParams["axes.facecolor"] == "lightgray"
 
 
+@pytest.mark.parametrize("gain, burst_minus_pulse, winner, gap", [
+    ("0", "-1", "background", 1),
+    ("0", "-3", "burst", 1),
+    ("1.8", "0.5", "background", 0.2),
+    ("10", "15", "pulse", 8),
+    ("10", "1", "pulse", 1),
+    ("10", "-4", "burst", 4),
+    ("1.8", "-0.2", "tie", 0),
+    ("2", "1", "tie", 0),
+    ("10", "0", "tie", 0),
+])
+def test_count_scan_compares_three_aics(gain, burst_minus_pulse, winner, gap):
+    row = {"likelihood_ratio_statistic": gain, "burst_minus_event_aic": burst_minus_pulse}
+    assert compare_count_models(row) == (winner, gap)
+
+
+@pytest.mark.parametrize("delta,winner", [("-1.5", "pulse"), ("2", "background"), ("0", "tie")])
+def test_relaxed_count_chart_has_two_model_comparison(delta, winner):
+    result = compare_count_models({"comparison": "relaxed-background-vs-pulse", "delta_marginal_aic": delta})
+    assert result == (winner, abs(float(delta)))
+
+
 def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace)
@@ -102,6 +125,16 @@ def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_pat
     assert (root / "wgd_species_tree.pdf").stat().st_size > 1000
     assert (root / "wgd_species_tree.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert {"wgd_species_tree.pdf", "wgd_species_tree.png"}.issubset(summary["plot_hashes"])
+    assert {"wgd_count_scan.pdf", "wgd_count_scan.png"}.issubset(summary["plot_hashes"])
+    assert (root / "wgd_count_scan.pdf").read_bytes().startswith(b"%PDF-")
+    source_png = (root / "wgd_count_scan.png").read_bytes()
+    assert source_png.startswith(b"\x89PNG\r\n\x1a\n")
+    redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw",
+                             count_overlay_table=None, count_overlay_model=None)
+    replot_with_custom_style(redraw)
+    assert (redraw.output / "wgd_count_scan.png").read_bytes() == source_png
+    provenance = json.loads((redraw.output / "plot_provenance.json").read_text())
+    assert str(root / "count_candidates.tsv") in provenance["input_hashes"]
     assert sentinel.read_text() == "keep existing orthofinder outputs"
     mtime = (root / "summary.json").stat().st_mtime_ns
     result = run_core(workspace)
@@ -128,6 +161,65 @@ def test_real_native_count_synteny_ds_and_node_classification_with_cache(tmp_pat
     result = run_core(workspace)
     assert result.returncode != 0
     assert (root / "summary.json").stat().st_mtime_ns == mtime
+
+
+def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
+    pytest.importorskip("nwkit.wgd_count_relaxed", reason="requires the relaxed count backend in NWKIT")
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",
+                      wgd_count_family_gamma_shape="none", wgd_count_relaxed_hyper_iterations="80")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    rows = read_table(root / "count_candidates.tsv")
+    assert rows and all(row["comparison"] == "relaxed-background-vs-pulse" for row in rows)
+    assert all(row["burst_minus_event_aic"] == "NA" for row in rows)
+    assert (root / "wgd_count_scan.pdf").is_file()
+
+
+def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    invalid = run_core(workspace, wgd_count_max_joint_events="2")
+    assert invalid.returncode and "require relaxed count rates" in invalid.stderr
+    result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",
+                      wgd_count_family_gamma_shape="none", wgd_count_relaxed_hyper_iterations="80",
+                      wgd_count_max_joint_events="2", wgd_count_memory_gb="2",
+                      wgd_count_family_batch_size="4", wgd_count_joint_search="screened",
+                      wgd_count_joint_screen_branches="1", wgd_max_count_families="0")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    params = json.loads((root / "summary.json").read_text())["plan"]["parameters"]
+    assert params["count_memory_gb"] == 2
+    assert params["count_family_batch_size"] == 4
+    assert params["max_count_families"] == 0
+    selection = json.loads((root / "count_model.json").read_text())["joint_selection"]
+    assert selection["max_events"] == 2
+    assert selection["search"] == "screened" and selection["screen_branches"] == 1
+    rows = read_table(root / "count_candidates.tsv")
+    assert {int(row["branch_id"]) for row in rows if row["joint_selected"] == "True"} == {
+        event["branch_id"] for event in selection["events"]
+    }
+    redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw", count_overlay_table=None, count_overlay_model=None)
+    replot(redraw)
+    assert (redraw.output / "wgd_count_scan.png").read_bytes() == (root / "wgd_count_scan.png").read_bytes()
+
+
+def test_wgd_count_right_censoring(tmp_path):
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    result = run_core(workspace, wgd_count_copy_number_cap_mode="censored")
+    assert result.returncode != 0 and "positive copy-number cap" in result.stderr
+    result = run_core(workspace, wgd_count_copy_number_cap_mode="censored", wgd_count_copy_number_cap="2",
+                      wgd_count_event_fractions="0.5", wgd_count_family_gamma_shape="none", wgd_count_scan_workers="2",
+                      GG_TASK_CPUS="2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    model = json.loads((root / "count_model.json").read_text())
+    plan = json.loads((root / "summary.json").read_text())["plan"]
+    assert plan["parameters"]["count_copy_number_cap_mode"] == model["copy_number_cap_mode"] == "censored"
+    assert model["num_censored_cells"] == 4 and model["num_clipped_cells"] == 0
+    assert (root / "wgd_count_scan.pdf").is_file()
 
 
 def test_count_selection_keeps_missing_separate_from_zero(tmp_path):

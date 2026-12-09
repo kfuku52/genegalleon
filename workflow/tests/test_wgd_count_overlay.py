@@ -51,6 +51,25 @@ def test_overlay_reuses_bootstrap_threshold_and_prior_alpha(count_bundle):
     assert row["overlay_status"] == "count_supported"
 
 
+def test_relaxed_overlay_uses_marginal_scores(count_bundle):
+    model, row, bundle = count_bundle
+    comparison = "relaxed-background-vs-pulse"
+    model.update(comparison=comparison, calibration="not-run", bootstrap_max_statistics=[])
+    model["background"]["relaxed"] = {"marginal_log_likelihood": -30.}
+    candidate = model["candidates"][0]
+    del candidate["branch_burst"]
+    candidate["event"]["relaxed"] = {"marginal_log_likelihood": -26.}
+    row.update(comparison=comparison, delta_marginal_aic=-6., likelihood_ratio_statistic=8.,
+               burst_minus_event_aic="NA", num_bootstrap=0, p_value_method="not-run",
+               count_support="not_calibrated", p_value="NA", branch_burst_nuisance_bound_reached="NA")
+    (result,), _ = load_count_overlay(*bundle())
+    assert result["likelihood_ratio_statistic"] == 8.
+    assert result["overlay_status"] == "not_calibrated"
+    row["delta_marginal_aic"] = -5.
+    with pytest.raises(ValueError, match="same fit"):
+        load_count_overlay(*bundle())
+
+
 def test_overlay_rejects_mismatched_fit_and_tree(count_bundle):
     model, row, bundle = count_bundle
     row["p_value"] = .025
