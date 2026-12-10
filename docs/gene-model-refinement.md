@@ -1353,3 +1353,5 @@ seed and parameters accompany results. Exact-source proteins make this an
 interval-prediction/admission benchmark; it does not estimate whole-cohort
 discovery precision or test independent interspecies/RNA support. Reference
 annotations supply comparison truth, not independent experimental validation.
+
+Automatic coding-path changes that introduce a CDS intron shorter than the species minimum (15 bp by default) are withheld. The comparison uses junction coordinates on the same contig and strand as the source models. Existing short junctions remain available for independent review.

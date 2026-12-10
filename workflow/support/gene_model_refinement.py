@@ -59,7 +59,7 @@ try:
         write_catalog,
     )
     from gene_model_selection import _baseline, pair_score, select_representatives
-    from gene_model_species_profiles import parameters_for, read_profiles
+    from gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from gene_model_store import _connection as store_connection
     from gene_model_store import build_store, iter_loci, iter_locus_keys, load_locus, select_from_store
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -96,7 +96,7 @@ except ImportError:
         write_catalog,
     )
     from .gene_model_selection import _baseline, pair_score, select_representatives
-    from .gene_model_species_profiles import parameters_for, read_profiles
+    from .gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from .gene_model_store import _connection as store_connection
     from .gene_model_store import build_store, iter_loci, iter_locus_keys, load_locus, select_from_store
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -1557,6 +1557,20 @@ def apply_same_coordinate_repairs(selection, prediction_rows):
     return selection
 
 
+def introduces_short_intron(path, originals, minimum):
+    """Compare half-open CDS junction coordinates on the same contig and strand."""
+    short = {(a, b) for a, b in transcript_repairs_module.junctions(path['cds'])
+             if 0 < b - a < minimum}
+    if not short:
+        return False
+    for original in originals:
+        if original.get('seqid') == path['seqid'] and original.get('strand') == path['strand']:
+            short.difference_update(transcript_repairs_module.junctions(original['blocks']))
+            if not short:
+                return False
+    return True
+
+
 def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
     """Require target ownership, intact genomic ORF and independent support."""
     rna_rows = rna_path_index(rna_rows)
@@ -1662,6 +1676,9 @@ def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
             candidate.update(candidate_id=identifier, source_transcript_id=identifier,
                              coding_key=hashlib.sha256(json.dumps(shape).encode()).hexdigest())
             candidate['quality'] = validate_candidate(candidate, catalog.get('genetic_code', 1))
+            if introduces_short_intron(m, (c for c in g['candidates'] if c.get('origin') == 'original'),
+                                       params.get('min_intron', DEFAULT_MIN_INTRON)):
+                problems.append('short_coding_intron')
             rna_paths = rna_support(candidate, catalog['species'], rna_rows)
             candidate['quality']['rna_supported'] = bool(rna_paths)
             from gene_model_source_retention import source_structure_retention
@@ -3578,6 +3595,13 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                     row = {**previous, 'accession_rna_support': row['accession_rna_support']}
                 by_shape[shape] = row, checked
             automatic = list(by_shape.values())
+        minimum_intron = parameters.get('min_intron', DEFAULT_MIN_INTRON)
+        def eligible_path(row):
+            parents = (model for hit in row['owner_overlap'] for model in owners[hit['gene_id']]['candidates']
+                       if model['origin'] == 'original')
+            return not introduces_short_intron(row, parents, minimum_intron)
+
+        automatic = [(row, checked) for row, checked in automatic if eligible_path(row)]
         owner_groups = {row['candidate_id']: frozenset(h['gene_id'] for h in row['owner_overlap'])
                         for row, _ in automatic} if preferred else {}
         automatic_paths = rescue.OwnershipIndex([{**repair_coordinates(row), 'gene_id': row['candidate_id']}
@@ -3685,7 +3709,7 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             # New native repairs are selected after the shared search. Their
             # footprints still take precedence over a competing split.
             blocked = rescue.OwnershipIndex([{**repair_coordinates(row), 'gene_id': row['candidate_id']}
-                                             for row, _ in chain(native_choices, accession_choices)])
+                                             for row, _ in chain(native_choices, accession_choices) if eligible_path(row)])
             proposals = {key: candidate for key, candidate in split_proposals.items()
                          if not refinement_native_splits.fission_overlaps(
                              candidate, split_originals[candidate['owner']], blocked)}
@@ -3726,7 +3750,9 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                               source_transcript_id=original['source_transcript_id'],
                               replaced_splice=proposal['bridge'],
                               oriongeno_transcripts=[p['native_transcript_id'] for p in proposal['paths']])
-                if key in checked:
+                if any(introduces_short_intron(path, [original], minimum_intron) for path in proposal['paths']):
+                    record['reason'] = 'short_coding_intron'
+                elif key in checked:
                     count = counts.get(witness_key, 0)
                     local = junction_counts.get(key, 0)
                     record['rna_witnesses'] = count
@@ -3777,6 +3803,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
         existing = {coding_shape(row) for row in repair_audit}
         remaining = {}
         for shape, proposal in projected_transcripts.items():
+            if introduces_short_intron(proposal['checked'], proposal['models'], minimum_intron):
+                continue
             gene = owners[proposal['models'][0]['source_gene_id']]
             if shape in existing or gene['gene_id'] in retired:
                 continue

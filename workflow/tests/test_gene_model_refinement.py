@@ -216,6 +216,32 @@ def test_weak_donor_cannot_supply_independent_support():
     assert result["problems"] == ["insufficient_independent_support"]
 
 
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_new_short_junction_needs_review_but_inherited_junction_survives(strand):
+    def model(blocks, **kwargs):
+        return {"seqid": "chr1", "strand": strand, **kwargs, "blocks": blocks}
+
+    blocks = [[40, 50, 0], [17, 25, 0], [0, 10, 0]]
+    path = {"seqid": "chr1", "strand": strand, "cds": blocks}
+    baseline = model([[0, 10, 0], [17, 25, 1]])
+    check = refinement.introduces_short_intron
+    assert check(path, [], 15)
+    assert not check(path, [baseline], 15)
+    assert check(path, [model(blocks, seqid="chr2")], 15)
+    assert check(path, [model(blocks, strand="-" if strand == "+" else "+")], 15)
+    assert not check(path, [], 7)
+    assert check(path, [baseline], 16)
+
+
+def test_classification_keeps_new_short_intron_as_proposal():
+    catalog, models, edges = classification_fixture()
+    for model in models:
+        model["cds"] = [[100, 130, 0], [137, 167, 0]]
+    row, = classify(catalog, models, edges)
+    assert row["status"] == "proposal"
+    assert "short_coding_intron" in row["problems"]
+
+
 def test_classification_reuses_quality_only_for_identical_sequences(monkeypatch):
     catalog, models, edges = classification_fixture()
     changed = {**models[1], 'sequence': models[1]['sequence'][:-3] + 'AAA'}
