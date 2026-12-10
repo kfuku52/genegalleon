@@ -2260,7 +2260,8 @@ def _gff_source_graph(original, *, retain_attributes=True):
     return records, parents, implicit
 
 
-def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False, synthetic_parents_only=False):
+def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False, synthetic_parents_only=False,
+                              canonical_cds_phases=None):
     """Render a selected or complete view without mutating the parsed graph."""
     if synthetic_parents_only and not retain_all:
         raise ValueError('Synthetic parent export requires the complete source graph')
@@ -2329,6 +2330,7 @@ def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False,
         structural = identifier in transcript_ids or identifier in ancestors
         keep = retain_all or structural or identifier in descendants or (identifier not in coding_owners and bool(descendants.intersection(parent_ids)))
         if keep:
+            retained = parent_ids
             if parent_ids and not retain_all:
                 retained = [parent for parent in parent_ids if parent in (structural_parents if structural else descendants)]
                 if not retained:
@@ -2337,6 +2339,13 @@ def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False,
                 parts = fields[8].split(';')
                 fields[8] = ';'.join('Parent=' + ','.join(quote(parent, safe='._-:') for parent in retained) if part.startswith('Parent=') else part for part in parts)
                 line = '\t'.join(fields) + '\n'
+            if canonical_cds_phases and fields[2] == 'CDS' and retained:
+                axis = fields[0], fields[6], int(fields[3]) - 1, int(fields[4])
+                proven = {canonical_cds_phases.get((parent, *axis, fields[7])) for parent in retained}
+                if len(proven) == 1 and None not in proven:
+                    fields = fields[:]
+                    fields[7] = proven.pop()
+                    line = '\t'.join(fields) + '\n'
             lines.append(line)
     return ''.join(lines)
 
@@ -2344,6 +2353,19 @@ def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False,
 def selected_gff_rows(original, transcript_ids, *, retain_all=False):
     """Canonicalize source relationships, retaining selected or all features."""
     return _selected_gff_source_rows(_gff_source_graph(original), transcript_ids, retain_all=retain_all)
+
+
+def record_canonical_source_phases(phases, candidate):
+    """Collect phase-only changes backed by an admitted source sequence."""
+    source_blocks = candidate.get('source_blocks')
+    if source_blocks is None:
+        return
+    axis = candidate['source_transcript_id'], candidate['seqid'], candidate['strand']
+    for source, canonical in zip(source_blocks, candidate['blocks'], strict=True):
+        if source[:2] != canonical[:2]:
+            raise ValueError('Canonical source phase changed CDS geometry')
+        old = str(source[2]) if source[2] in (0, 1, 2) else '.'
+        phases[(*axis, *source[:2], old)] = str(canonical[2])
 
 
 def extend_gene_bounds(original, bounds):
@@ -4084,6 +4106,7 @@ def finalize(root, value, *, cpus=1):
             directive = re.search(r'^##FASTA(?:\r?\n|$)', original, flags=re.MULTILINE)
             sep, embedded = ('##FASTA', original[directive.start() + len('##FASTA'):]) if directive else ('', '')
             additions, predicted_rows, original_transcripts, expanded_bounds, analysis_candidates = [], [], set(), {}, []
+            canonical_cds_phases = {}
             with paths['cds'].open('w') as cds, paths['protein'].open('w') as pep, paths['gff'].open('w') as gff, \
                     paths['analysis_cds'].open('w') as analysis_cds, \
                     (tmp / 'all_candidates' / (name + '.fa')).open('w') as all_cds:
@@ -4134,6 +4157,8 @@ def finalize(root, value, *, cpus=1):
                     if admitted:
                         pep.write(f">{gene['gene_id']}\n{candidate['protein']}\n")
                         coding_candidate = analysis_coding_candidate(candidate, projection=True)
+                        if candidate['origin'] == 'original':
+                            record_canonical_source_phases(canonical_cds_phases, candidate)
                         coding_sequence = coding_candidate.pop('cds')
                         analysis_cds.write(f">{gene['gene_id']}\n{coding_sequence}\n")
                         analysis_candidates.append(coding_candidate)
@@ -4152,8 +4177,9 @@ def finalize(root, value, *, cpus=1):
                     else:
                         predicted_rows.append(candidate_gff(gene, candidate, name))
                     changes.append({**chosen, 'selected_origin': candidate['origin']})
-                gff.write(_selected_gff_source_rows(source_graph, original_transcripts) + ''.join(predicted_rows))
-            del original_transcripts, predicted_rows
+                gff.write(_selected_gff_source_rows(source_graph, original_transcripts,
+                                                    canonical_cds_phases=canonical_cds_phases) + ''.join(predicted_rows))
+            del original_transcripts, predicted_rows, canonical_cds_phases
             # Both annotation views now have their source rows. Release the
             # graph before building transcript sequences and the analysis GFF.
             derived_original, bound_changes = extend_gene_bounds(_selected_gff_source_rows(source_graph, set(), retain_all=True), expanded_bounds)

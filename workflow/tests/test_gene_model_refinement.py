@@ -466,6 +466,27 @@ def test_analysis_direct_gene_cds_keeps_existing_identity_without_synthetic_tran
     assert derived.count("ID=g\n") == 1
 
 
+def test_representative_gff_publishes_proven_source_phases_without_rewriting_source():
+    gff = ("##gff-version 3\n"
+           "chr1\ts\tgene\t1\t20\t.\t-\t.\tID=g\n"
+           "chr1\ts\tmRNA\t1\t20\t.\t-\t.\tID=a;Parent=g\n"
+           "chr1\ts\tmRNA\t1\t20\t.\t-\t.\tID=b;Parent=g\n"
+           "chr1\ts\tCDS\t11\t20\t.\t-\t.\tID=hi;Parent=a,b;Note=source\n"
+           "chr1\ts\tCDS\t1\t8\t.\t-\t1\tID=lo;Parent=a,b;Note=source\n")
+    graph = refinement._gff_source_graph(gff, retain_attributes=False)
+    proof = {}
+    refinement.record_canonical_source_phases(proof, {
+        "source_transcript_id": "a", "seqid": "chr1", "strand": "-",
+        "source_blocks": [[10, 20, -1], [0, 8, 1]], "blocks": [[10, 20, 0], [0, 8, 2]],
+    })
+    representative = refinement._selected_gff_source_rows(graph, {"a"}, canonical_cds_phases=proof)
+    assert "\tCDS\t11\t20\t.\t-\t0\tID=hi;Parent=a;Note=source" in representative
+    assert "\tCDS\t1\t8\t.\t-\t2\tID=lo;Parent=a;Note=source" in representative
+    shared = refinement._selected_gff_source_rows(graph, {"a", "b"}, canonical_cds_phases=proof)
+    assert "\tCDS\t11\t20\t.\t-\t.\tID=hi;Parent=a,b" in shared
+    assert refinement._selected_gff_source_rows(graph, set(), retain_all=True) == gff
+
+
 def test_analysis_shared_cds_splits_per_owner_phase_and_avoids_active_gene_id_collisions():
     a = analysis_source("ATGAATGAAATAAC", [[0, 4, 0], [10, 20, 2]], owner="ta,1")
     b = analysis_source("ATGAAATAAC", [[10, 20, 2]], owner="tb%raw")

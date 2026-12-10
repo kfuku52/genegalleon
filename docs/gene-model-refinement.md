@@ -1101,6 +1101,11 @@ The existing BUSCO comparison and Swiss-Prot diagnostic interfaces remain availa
 `effective/inputs.tsv` binds paths, hashes and genetic codes for:
 
 - `species_cds`, `species_protein`, `species_gff`, `species_genome`;
+  the representative GFF carries source CDS phases proven by the admitted
+  coding sequence, with source coordinates, IDs and attributes preserved.
+  A shared CDS row is updated only when all retained owners support the same
+  phase. This export keeps the complete source CDS blocks, including partial
+  ends, and preserves the original phase fields in `source_annotation`;
 - `analysis_cds`, `analysis_gff`, `coding_admission.tsv.gz`: admitted coding paths
   with known first-phase bases and terminal incomplete codon bases removed;
   CDS coordinates and phases agree with the analysis sequence and protein;
