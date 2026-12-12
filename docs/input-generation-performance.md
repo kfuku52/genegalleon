@@ -137,7 +137,10 @@ reports under `output/versions` are retained independently of cache eviction.
 Docker inventories use the currently resolved immutable image ID and collect
 with that ID, so replacing a tag invalidates its cached inventory.
 
-Ordinary SIFs are fully SHA-256 hashed on every invocation. An already-enabled
+Ordinary SIFs are fully SHA-256 hashed on every invocation with a reusable
+buffer of at most 1 MiB. The same helper process computes the version context.
+The cache reader checks its private directory before verifying a report.
+Only a miss needs the collection lock path. An already-enabled
 Linux fs-verity image can use its kernel-enforced content identity in constant
 time. GeneGalleon only measures it and never enables fs-verity or changes an
 image. The verity identity is explicitly labelled and is distinct from a normal

@@ -146,6 +146,19 @@ individually.
 GeneGalleon outputs and `genegalleon.sif` remain on the shared filesystem.
 Runtime workflows may use job-local `/tmp` for transient work.
 
+For jobs with sufficient execution-node scratch, select AGE's job-specific
+`TMPDIR` at submission time. Verify the filesystem, available bytes and
+retention for the target node class first.
+
+```bash
+qsub -terse -v GG_COMMON_TMP_ROOT=env workflow/gg_genome_evolution_entrypoint.sh
+```
+
+The entrypoint resolves the variable on the compute node. The default
+`auto` keeps workspace storage on SHIROKANE. Shared checkpoints and final
+outputs stay in the workspace with either setting. See
+[temporary storage](temporary-storage.md) for validation and cleanup.
+
 ## Expected startup evidence
 
 A successful AGE launch should report values similar to:

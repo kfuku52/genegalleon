@@ -1553,20 +1553,25 @@ case "${mode_gene_evolution}" in
       echo "Invalid GG_ARRAY_TASK_ID value (must be a positive integer): ${GG_ARRAY_TASK_ID}"
       exit 1
     fi
-    if ! num_orthogroups=$(awk -F'\t' '
+    # Remember the selected ID, but validate the entire catalog before using it.
+    # Match IDs byte-for-byte. Only the tab-delimited first field is needed.
+    if ! catalog_selection=$(LC_ALL=C awk -F'\t' -v row="${GG_ARRAY_TASK_ID}" '
       NR > 1 {
-        sub(/\r$/, "", $1)
-        if ($1 == "" || seen[$1]++) {
-          print "Invalid or duplicate orthogroup family identity at row " (NR - 1) ": " $1 > "/dev/stderr"
+        id = $1
+        sub(/\r$/, "", id)
+        if (id == "" || seen[id]++) {
+          print "Invalid or duplicate orthogroup family identity at row " (NR - 1) ": " id > "/dev/stderr"
           bad = 1
           exit 1
         }
+        if (NR == row + 1) selected = id
       }
-      END { if (!bad) print (NR > 0 ? NR - 1 : 0) }
+      END { if (!bad) printf "%d\t%s\n", (NR > 0 ? NR - 1 : 0), selected }
     ' "${file_orthogroup_genecount_selected}"); then
       echo "Refusing to start gg_gene_evolution with an ambiguous orthogroup catalog." >&2
       exit 1
     fi
+    IFS=$'\t' read -r num_orthogroups og_id <<< "${catalog_selection}"
     if [[ ${num_orthogroups} -le 0 ]]; then
       echo "No orthogroup rows were found in: ${file_orthogroup_genecount_selected}"
       exit 1
@@ -1575,7 +1580,6 @@ case "${mode_gene_evolution}" in
       echo "GG_ARRAY_TASK_ID=${GG_ARRAY_TASK_ID} is out of range for ${num_orthogroups} orthogroups in: ${file_orthogroup_genecount_selected}"
       exit 1
     fi
-    og_id=$(awk -F'\t' -v row="${GG_ARRAY_TASK_ID}" 'NR == (row + 1) { print $1; exit }' "${file_orthogroup_genecount_selected}")
     if [[ -z "${og_id}" ]]; then
       echo "Failed to read OrthoGroup ID at row ${GG_ARRAY_TASK_ID} from: ${file_orthogroup_genecount_selected}"
       exit 1
@@ -1693,9 +1697,6 @@ if [[
   || -d "${dir_output_active}/.gg_store"
   || -d "${dir_output_active}/.gg_archives"
 ]]; then
-  gene_family_lock_path=$(python "${gene_family_store_script}" lock-path \
-    --root "${dir_output_active}" \
-    --family-id "${og_id}")
   gene_family_gate_path=$(python "${gene_family_store_script}" lock-path \
     --root "${dir_output_active}" --family-id "${og_id}" --gate)
   if ! gg_advisory_shared_lock_acquire \
@@ -7353,11 +7354,22 @@ if [[ -z "${frozen_plot_runtime:-}" ]]; then
   file_params+=("${species_tree}" "${species_tree_pruned}")
 fi
 for file_from in "${file_params[@]}"; do
-  file_to="${file_og_parameters_dir}/$(basename "${file_from}")"
+  file_to="${file_og_parameters_dir}/${file_from##*/}"
   if [[ ! -e "${file_from}" || "${file_from}" -ef "${file_to}" ]]; then
     continue
   fi
   lock_file="${file_to}.lock"
+  # Identical published copies may be read concurrently. Fence the byte
+  # comparison against replacement or a writer, and recheck under the original
+  # lock whenever the observation is inconclusive.
+  if [[ -f "${file_from}" && ! -L "${file_from}" && -f "${file_to}" && ! -L "${file_to}" &&
+        ! -e "${lock_file}" && ! -L "${lock_file}" ]] &&
+     before_copy=$(stat -c '%d:%i:%s:%y:%z' -- "${file_from}" "${file_to}") &&
+     cmp -s -- "${file_from}" "${file_to}" &&
+     after_copy=$(stat -c '%d:%i:%s:%y:%z' -- "${file_from}" "${file_to}") &&
+     [[ "${before_copy}" == "${after_copy}" && ! -e "${lock_file}" && ! -L "${lock_file}" ]]; then
+    continue
+  fi
   (
     if ! gg_shared_lock_acquire "${lock_file}" "parameter artifact copy (${file_to})"; then
       exit 1
@@ -7407,6 +7419,7 @@ if [[ ${gene_family_outputs_complete} -eq 1 && ${gg_debug_mode:-0} -eq 0 ]]; the
   echo "${file_og_stat_tree}"
   echo "${file_og_tree_plot}"
   echo "$(date): Exiting Singularity environment"
+  gg_resource_event complete gg_gene_evolution
   exit 8
 elif [[ ${gene_family_outputs_complete} -eq 1 && ${gg_debug_mode:-0} -eq 1 ]]; then
   echo "Output files detected & debug mode."

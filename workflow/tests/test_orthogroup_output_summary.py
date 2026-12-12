@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas
+import pytest
 
 from workflow.support.gene_family_output_store import archive_completed_outputs, family_context
 
@@ -42,6 +43,38 @@ def test_extract_orthogroup_id_accepts_prefixed_filenames():
     assert mod._extract_orthogroup_id("OG0001234_alignment_stats.original.tsv") == "OG0001234"
     assert mod._extract_orthogroup_id("SP0000001.treefile") == "SP0000001"
     assert mod._extract_orthogroup_id("README.txt") is None
+
+
+@pytest.mark.parametrize("ncpu", [1, 4])
+def test_batched_statistics_match_individual_pandas_reads(tmp_path, ncpu):
+    mod = load_module()
+    columns = mod._alignment_stats_columns()
+    expected = {}
+    for i in range(280):
+        family = f"OG{i:07d}"
+        path = tmp_path / f"{family}_stats.tsv"
+        row = [str(i + 1), "21", "42", "2", "0.09999999999999996", "6", "4", "0.4"]
+        if i > 260:
+            row[-1] = ["", "NA", "nan", "1e-4", '"0.5"', "NaN"][i % 6]
+        order = list(range(8)) if i % 2 else list(reversed(range(8)))
+        header = "\t".join(["Name", *(columns[j] for j in order)])
+        record = "\t".join([family, *(row[j] for j in order)])
+        if i == 279:
+            record += "\nsecond\t100\t101\t102\t103\t104\t105\t106\t107"
+        path.write_bytes(f"{header}\r\n{record}\r\n".encode())
+        expected[family] = pandas.read_csv(path, sep="\t", usecols=columns, nrows=1,
+                                           low_memory=False)[columns].iloc[0].to_list()
+    frame = pandas.DataFrame({"Total": 1}, index=list(expected))
+    result = mod.get_alignment_stats(frame, str(tmp_path), "original", ncpu)
+    reference = pandas.DataFrame.from_dict(expected, orient="index", columns=[f"{c}_original" for c in columns])
+    assert result[reference.columns].to_csv(sep="\t") == reference.to_csv(sep="\t")
+
+
+def test_batched_statistics_still_reject_missing_columns(tmp_path):
+    mod = load_module()
+    (tmp_path / "OG1_stats.tsv").write_text("No_of_taxa\tGC_content\n2\t0.4\n")
+    with pytest.raises(ValueError, match="Usecols"):
+        mod.get_alignment_stats(pandas.DataFrame({"Total": [1]}, index=["OG1"]), str(tmp_path), "original", 1)
 
 
 def test_extract_orthogroup_id_requires_boundary_after_numeric_id():

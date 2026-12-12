@@ -53,6 +53,29 @@ These memory estimates are initial policy values, not guaranteed peak usage.
 Use larger per-worker estimates for large alignments. The normal registered
 environment overrides expose the new settings under `GG_GENOME_EVOLUTION_`.
 
+### Single-copy alignments and trees
+
+Concatenation shares the CPU budget between SeqKit concat and sort. The
+former gets the extra thread for odd allocations. On a single slot both
+commands use one thread and share that slot. Sort and translation write
+compressed output directly. Individual-tree workers process larger compressed
+inputs first when multiple slots are available. Size is a scheduling hint.
+Each IQ-TREE invocation still gets one thread and the original memory limit.
+
+Interrupted individual-tree stages keep private records under
+`output/species_tree/.gg-individual-{pep,dna}-v1/records/`. Allow one file
+per completed tree, plus up to 256 shard directories per stage and room for
+the assembled output. Each retry checks the input name and content, model,
+mode, genetic code, resource arguments, producer scripts, tool binaries,
+available runtime identifiers and tree checksum. Debug runs and explicit
+rebuild policies bypass reuse. Inputs below the sequence threshold are checked
+again. A change to any input during the stage blocks publication.
+
+The stage verifies the complete set before replacing the output directory.
+It removes the private records after recording provenance. The public tree
+names, ZIP layout and downstream ordering are unchanged. Keep the workspace
+on persistent storage even when using [node-local scratch](temporary-storage.md).
+
 ## Execution evidence
 
 The standard `exec` container bridge records each core attempt under
@@ -61,12 +84,26 @@ with inherited stdin/stdout/stderr and preserves failure and signal status.
 Non-core helpers and legacy shell-only site adapters keep their existing path.
 `GG_RESOURCE_METRICS=0` disables the wrapper for a controlled comparison.
 
-Records include wall time, child CPU time, allocated CPU/total memory, exit code,
-and the OS-reported maximum **per-process** RSS. This RSS is not simultaneous
-aggregate memory across parallel workers and must not be used to reduce an
-array's total memory budget. Stage boundaries record elapsed time and reaped
-child CPU deltas from the owning shell; overlapping/background stages are not
-separately attributed, and stage peak RSS is not available.
+The `attempt_id` identifies the corresponding `events-<id>.jsonl` file.
+The fields `job_id`, `array_job_id` and `array_task_id` contain scheduler
+identifiers when available. Records include wall time, child CPU time,
+allocated CPU/total memory, exit code, and the OS-reported maximum
+**per-process** RSS. This RSS excludes simultaneous usage across workers
+and must not be used to reduce an array's total memory budget.
+
+On Bash 5 the owning shell writes a temporary trace using shell builtins.
+The monitor produces the event JSONL after the core exits. A truncated or
+ill-ordered trace disqualifies the attempt from resource learning. Gene
+summary and progress summary measure explicit start and end times for tasks
+such as table creation and archive queue processing. Other steps and interrupted
+tasks are timed until the next start or core exit, including intervening checks
+and cleanup. The JSONL retains the original start and skip events.
+Reaped child CPU deltas can include background work. Stage peak RSS is unavailable.
+
+`execution_accepted` records whether the core returned zero or reached the
+normal `gg_gene_evolution` completion marker and returned 8. An earlier tool
+failure returning 8 does not qualify. The original status remains in `exit_code`
+and is passed through to the entrypoint.
 
 For comparable history, supply `GG_RESOURCE_PROFILE` (a container-visible path),
 `GG_RESOURCE_RUNTIME_ID` (the exact runtime identity), and

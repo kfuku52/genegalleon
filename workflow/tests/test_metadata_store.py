@@ -347,6 +347,7 @@ def test_sqlite_version_cache_and_bounded_context_retention(tmp_path, monkeypatc
     before = versions.environment_identity()
     monkeypatch.setenv("GG_OBSERVATION_ATTEMPT_DIR", "/other/run-id")
     monkeypatch.setenv("GG_RESOURCE_EVENT_FILE", "/other/events-id")
+    monkeypatch.setenv("GG_RESOURCE_TRACE_FILE", "/other/events-id.trace")
     monkeypatch.setenv("GG_ARRAY_JOB_ID", "123456")
     assert versions.environment_identity() == before
     monkeypatch.setenv("PYTHONPATH", "/different/library")

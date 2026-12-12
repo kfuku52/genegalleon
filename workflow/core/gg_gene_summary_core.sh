@@ -607,12 +607,14 @@ run_family_completion_summary_for_source() {
       echo "Skipping query2family summary because query_gene input directory was not found: ${dir_query_gene}"
       return 0
     fi
+    gg_resource_event start "Query family completion"
     python "${gg_support_dir}/query2family_output_summary.py" \
       --dir_query2family "${dir_gene_family}" \
       --dir_query_gene "${dir_query_gene}" \
       --ncpu "${GG_TASK_CPUS:-1}" \
       --out_search_settings "${summary_output_dir}/query2family_search_settings.tsv" \
       --out "${summary_output_dir}/query2family_summary.tsv"
+    gg_resource_event end "Query family completion"
   else
     echo "Generating orthogroup completion summary."
     if [[ ! -d "${dir_gene_family}" ]]; then
@@ -623,12 +625,14 @@ run_family_completion_summary_for_source() {
       echo "Skipping orthogroup summary because no selected gene-count table was found under workspace/output/orthofinder."
       return 0
     fi
+    gg_resource_event start "Orthogroup completion"
     python "${gg_support_dir}/orthogroup_output_summary.py" \
       --dir_og "${dir_gene_family}" \
       --genecount "${file_orthogroup_genecount_selected}" \
       --ncpu "${GG_TASK_CPUS:-1}" \
       --updated-genecount-out "${summary_output_dir}/orthogroup_genecount.alignment_stats.tsv" \
       --out "${summary_output_dir}/orthogroup_summary.tsv"
+    gg_resource_event end "Orthogroup completion"
   fi
 }
 
@@ -753,7 +757,9 @@ run_presence_absence_summary_for_source() {
       collect_args+=(--family_file "${presence_absence_family_file}")
     fi
 
+    gg_resource_event start "Presence and copy number"
     python "${gg_support_dir}/gene_family_presence_absence.py" "${collect_args[@]}"
+    gg_resource_event end "Presence and copy number"
 
     local plot_args=(
       "${plot_common_args[@]}"
@@ -886,11 +892,13 @@ run_presence_absence_summary_for_source() {
 
     fi
     if [[ ${#ortholog_jobs[@]} -gt 0 ]]; then
+      gg_resource_event start "Ortholog summary"
       python "${gg_support_dir}/query_gene_orthologs.py" --batch "${ortholog_jobs[@]}"
       local file_labelled_mapping_tree="${summary_output_dir}/query2family_species_mapping.nwk"
       python "${gg_support_dir}/presence_absence_mapping.py" \
         "${file_species_mapping_tree}" "${file_labelled_mapping_tree}"
       file_species_mapping_tree="${file_labelled_mapping_tree}"
+      gg_resource_event end "Ortholog summary"
     fi
     if [[ ${render_reference} -eq 1 ]]; then
       if [[ $(wc -l < "${file_reference_columns}") -gt 1 && $(wc -l < "${file_reference_glyphs}") -gt 1 ]]; then
@@ -955,11 +963,13 @@ run_presence_absence_summary_for_source() {
     fi
   fi
   if [[ ${#presence_plot_jobs[@]} -gt 0 ]]; then
+    gg_resource_event start "Presence plots"
     if [[ ${presence_plot_count} -gt 1 ]]; then
       Rscript "${gg_support_dir}/plot_query2family_presence_absence.R" --batch "${presence_plot_jobs[@]}"
     else
       Rscript "${gg_support_dir}/plot_query2family_presence_absence.R" "${presence_plot_jobs[@]}"
     fi
+    gg_resource_event end "Presence plots"
   fi
 }
 
@@ -1060,7 +1070,9 @@ run_gene_family_database_for_source() {
   for argument in "${database_args[@]}"; do pipeline_args+=("--database=${argument}"); done
   for argument in "${database_provenance_args[@]}"; do pipeline_args+=("--record=${argument}"); done
   echo "Auditing and generating gene-family database: ${file_gene_family_db}"
+  gg_resource_event start "Audited family database"
   python "${gg_support_dir}/gene_family_database_pipeline.py" "${pipeline_args[@]}"
+  gg_resource_event end "Audited family database"
 
 }
 
@@ -1084,7 +1096,9 @@ run_gene_annotation_database_for_source() {
     # gg_tmp_dir variable in the core bootstrap.
     local annotation_args=(--source-db "${file_gene_family_db}" --manifest "${gene_annotation_manifest}" --output-db "${target}")
     for argument in "${args[@]}"; do annotation_args+=("--record=${argument}"); done
+    gg_resource_event start "Gene annotation database"
     python "${gg_support_dir}/gene_annotation_database.py" "${annotation_args[@]}" || return $?
+    gg_resource_event end "Gene annotation database"
   fi
   file_gene_family_db="${target}"
 }
@@ -1113,7 +1127,9 @@ run_reconciliation_summary_for_source() {
   local summary_args=(--dbpath "${file_gene_family_db}" --config "${reconciliation_summary_config}" --output-dir "${out_dir}")
   local argument
   for argument in "${args[@]}"; do summary_args+=("--record=${argument}"); done
+  gg_resource_event start "Reconciliation summary"
   python "${gg_support_dir}/reconciliation_summary.py" "${summary_args[@]}"
+  gg_resource_event end "Reconciliation summary"
 }
 
 run_csubst_scan_aa_change_summary_for_source() {
@@ -1178,8 +1194,10 @@ run_csubst_scan_aa_change_summary_for_source() {
       echo "Orthogroup annotated gene-count table was not found; writing CSUBST summaries without besthit columns."
     fi
   fi
+  gg_resource_event start "CSUBST scan summary"
   python "${gg_support_dir}/plot_csubst_aa_change_summary.py" "${summary_args[@]}"
   gg_artifact_record "${aa_summary_provenance_args[@]}"
+  gg_resource_event end "CSUBST scan summary"
 }
 
 run_csubst_scan_candidate_sites_for_source() {
@@ -1196,6 +1214,7 @@ run_csubst_scan_candidate_sites_for_source() {
     return 1
   fi
   echo "Packaging significant CSUBST scan candidates for gene_family_source=${gene_family_source}."
+  gg_resource_event start "CSUBST candidate packaging"
   python "${gg_support_dir}/csubst_scan_candidate_sites.py" \
     --summary_prefix "${summary_output_dir}/${gene_family_source}_csubst_aa_change" \
     --dir_orthogroup "${dir_gene_family}" \
@@ -1209,6 +1228,7 @@ run_csubst_scan_candidate_sites_for_source() {
     --ncpu "${GG_TASK_CPUS:-1}" \
     --csubst_nonsyn_recode "${csubst_site_nonsyn_recode}" \
     --pdb "${csubst_scan_candidate_sites_pdb}"
+  gg_resource_event end "CSUBST candidate packaging"
 }
 
 run_hgt_summary_for_source() {
@@ -1216,6 +1236,7 @@ run_hgt_summary_for_source() {
     echo "Skipping HGT summary because run_hgt_candidate_summary=0 and run_hgt_summary_plots=0."
     return 0
   fi
+  gg_resource_event start "HGT summary"
   echo "Running HGT summary for gene_family_source=${gene_family_source}."
   hgt_retained_context="${scoped_retained_context:-}" \
   hgt_summary_checkpoint_dir="${scoped_checkpoint_dir:-}" \
@@ -1255,6 +1276,7 @@ run_hgt_summary_for_source() {
   hgt_promoter_bp="${hgt_summary_promoter_bp:-2000}" \
   hgt_fimo_qvalue="${hgt_summary_fimo_qvalue:-0.05}" \
     bash "${gg_core_dir}/gg_hgt_core.sh"
+  gg_resource_event end "HGT summary"
 }
 
 run_csubst_site_convergence_summary_for_source() {
@@ -1300,6 +1322,7 @@ run_csubst_site_convergence_summary_for_source() {
     echo "Skipping convergent-site summary because its artifact provenance is current or stale reuse was requested."
     return 0
   fi
+  gg_resource_event start "Convergent site summary"
   echo "Running convergent-site summary for gene_family_source=${gene_family_source}."
   (
     local csubst_site_work_dir
@@ -1325,6 +1348,7 @@ run_csubst_site_convergence_summary_for_source() {
     mv_out_bundle "${csubst_site_work_dir}/results" "${csubst_site_output_dir}" || exit $?
   ) || return $?
   gg_artifact_record "${csubst_site_provenance_args[@]}"
+  gg_resource_event end "Convergent site summary"
 }
 
 echo "gene_family_source=${gene_family_source}"
@@ -1333,6 +1357,7 @@ echo "summary_output_dir=${summary_output_dir}"
 
 # Species taxonomy uses the current input set and preserves completed output on failure.
 if [[ ${run_species_taxonomy} -eq 1 ]]; then
+  gg_resource_event start "Species taxonomy"
   ensure_ete_taxonomy_db "${gg_workspace_dir}" || exit 1
   python "${gg_support_dir}/species_taxonomy.py" \
     --workspace "${gg_workspace_dir}" \
@@ -1341,6 +1366,7 @@ if [[ ${run_species_taxonomy} -eq 1 ]]; then
     --plot-clades "${taxonomy_plot_clades}" \
     --taxid-map "${taxonomy_taxid_map}" \
     --taxid-override "${taxonomy_taxid_override}" || exit $?
+  gg_resource_event end "Species taxonomy"
 fi
 
 run_family_completion_summary_for_source

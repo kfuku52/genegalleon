@@ -50,7 +50,8 @@ def test_summary_core_forwards_both_support_bounds_and_records_filtered_outputs(
     validation_end = core.index('case "${csubst_scan_candidate_sites_pdb}"', validation_start)
     support = REPO_ROOT / "workflow/support"
     # Force the stage on; use the real artifact recorder to inspect its contract.
-    shell = '''gg_artifact_prepare_stage() { printf -v "$1" '%s' 1; }
+    shell = '''source "$gg_support_dir/gg_util/07_execution_runtime.sh"
+gg_artifact_prepare_stage() { printf -v "$1" '%s' 1; }
 gg_artifact_record() { python "${gg_support_dir}/artifact_provenance.py" record "$@"; }
 ''' + core[validation_start:validation_end] + core[start:end] + "\nrun_csubst_scan_aa_change_summary_for_source\n"
     environment = dict(os.environ, summary_output_dir=str(tmp_path / "summary"), gene_family_source="query2family",

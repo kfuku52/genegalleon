@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import uuid
+from itertools import pairwise
 from pathlib import Path
 
 
@@ -36,6 +37,51 @@ def read_events(path):
         return []
 
 
+def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
+    """Convert the owner shell's private observations to the usual JSONL."""
+    try:
+        raw = trace_path.read_bytes()
+    except FileNotFoundError:
+        return read_events(event_path), False
+    except OSError:
+        return [], False
+    try:
+        fields = raw.decode().split("\0")
+        if fields.pop() or len(fields) % 4:
+            raise ValueError("truncated resource trace")
+        events = []
+        complete = False
+        previous = 0.0
+        for offset in range(0, len(fields), 4):
+            epoch, kind, name, times = fields[offset:offset + 4]
+            elapsed = float(epoch) - started_at
+            # Anchor shell timestamps to the monitor's monotonic start. Refuse
+            # a clock jump or a partial observation instead of learning from it.
+            if not previous <= elapsed <= wall + 0.01 or complete:
+                raise ValueError("inconsistent event order")
+            previous = elapsed
+            values = re.findall(r"(\d+)m(\d+\.\d+)s", times)
+            if len(values) != 4:
+                raise ValueError("invalid shell times")
+            if kind == "complete" and name == "gg_gene_evolution":
+                complete = True
+                continue
+            if kind == "end" and (not events or events[-1]["kind"] != "start" or events[-1]["stage"] != name):
+                raise ValueError("unmatched stage end")
+            if kind not in {"start", "skip", "end"}:
+                raise ValueError("invalid stage observation")
+            cpu = sum(int(minutes) * 60 + float(seconds) for minutes, seconds in values)
+            events.append(dict(stage=name, kind=kind, at=start + elapsed, cpu=cpu))
+        with event_path.open("x") as stream:
+            for row in events:
+                if row["kind"] != "end":
+                    stream.write(json.dumps(row, allow_nan=False) + "\n")
+        return events, complete
+    except (ValueError, OverflowError, OSError) as exc:
+        print(f"Resource observations unavailable: {exc}", file=sys.stderr)
+        return [], False
+
+
 def run(command, directory, *, workflow, input_sha256, cpus, memory_gb,
         runtime_id, stage="workflow", server_id="local", expected_stages=()):
     if cpus < 1 or memory_gb <= 0 or not command:
@@ -49,14 +95,18 @@ def run(command, directory, *, workflow, input_sha256, cpus, memory_gb,
         print(f"Resource metrics unavailable: {exc}", file=sys.stderr)
     start = time.monotonic()
     started_at = time.time()
-    event_path = directory / ("events-" + uuid.uuid4().hex + ".jsonl")
+    attempt_id = uuid.uuid4().hex
+    event_path = directory / ("events-" + attempt_id + ".jsonl")
     times_path = event_path.with_suffix(".times")
+    trace_path = event_path.with_suffix(".trace")
     env = dict(os.environ)
     if writable:
-        env.update(GG_RESOURCE_EVENT_FILE=str(event_path), GG_RESOURCE_TIMES_FILE=str(times_path))
+        env.update(GG_RESOURCE_EVENT_FILE=str(event_path), GG_RESOURCE_TIMES_FILE=str(times_path),
+                   GG_RESOURCE_TRACE_FILE=str(trace_path))
     else:
         env.pop("GG_RESOURCE_EVENT_FILE", None)
         env.pop("GG_RESOURCE_TIMES_FILE", None)
+        env.pop("GG_RESOURCE_TRACE_FILE", None)
     # Keep scratch locked by the actual computation even if this monitor dies.
     scratch_lock = env.get("GG_TMP_LOCK_FD")
     inherited_fds = () if scratch_lock is None else (int(scratch_lock),)
@@ -86,35 +136,44 @@ def run(command, directory, *, workflow, input_sha256, cpus, memory_gb,
               "peak_process_rss_gb": usage.ru_maxrss / (1024**3 if sys.platform == "darwin" else 1024**2),
               "exit_code": child.returncode}
     record["cpu_efficiency"] = record["cpu_seconds"] / (wall * cpus)
-    observations = read_events(event_path)
+    record.update(attempt_id=attempt_id, job_id=env.get("GG_JOB_ID"),
+                  array_job_id=env.get("GG_ARRAY_JOB_ID"), array_task_id=env.get("GG_ARRAY_TASK_ID"))
+    observations, complete = collect_shell_events(trace_path, event_path, start=start, started_at=started_at, wall=wall)
+    # Exit 8 is accepted by this one entrypoint. A failed child tool could
+    # independently return 8, so require the core's final completion marker.
+    accepted = child.returncode == 0 or (child.returncode == 8 and workflow == "gg_gene_evolution" and complete)
+    record["execution_accepted"] = accepted
     events = [row for row in observations if row["kind"] == "start"]
     record["expected_stages"] = sorted(expected_stages)
     record["skipped_stages"] = [row["stage"] for row in observations if row["kind"] == "skip"]
-    record["learning_eligible"] = bool(expected_stages) and (
+    record["learning_eligible"] = accepted and bool(expected_stages) and (
         sorted(row["stage"] for row in events) == sorted(expected_stages)
         and not set(record["skipped_stages"]).intersection(expected_stages))
+    # Summary tasks have explicit ends. Other steps retain the original
+    # start-to-start (or start-to-exit) attribution.
     boundaries = []
-    for before, after in zip(events, events[1:], strict=False):
+    points = [row for row in observations if row["kind"] != "skip"]
+    points.append({"at": start + wall, "cpu": record["cpu_seconds"]})
+    for before, after in pairwise(points):
+        if before["kind"] != "start":
+            continue
         boundaries.append({"stage": before["stage"],
                            "wall_seconds": max(0, after["at"] - before["at"]),
                            "cpu_seconds_reaped": max(0, after["cpu"] - before["cpu"])})
-    if events:
-        boundaries.append({"stage": events[-1]["stage"],
-                           "wall_seconds": max(0, time.monotonic() - events[-1]["at"]),
-                           "cpu_seconds_reaped": max(0, record["cpu_seconds"] - events[-1]["cpu"])})
     record["stage_boundaries"] = boundaries
-    try:
-        times_path.unlink(missing_ok=True)
-    except OSError:
-        pass
-    target = directory / ("attempt-" + uuid.uuid4().hex + ".json")
+    for temporary_path in (times_path, trace_path):
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    target = directory / ("attempt-" + attempt_id + ".json")
     temporary = target.with_suffix(".tmp")
     try:
         with temporary.open("x") as stream:
             json.dump(record, stream, sort_keys=True, allow_nan=False)
             stream.write("\n")
         temporary.replace(target)
-        if child.returncode == 0 and record["learning_eligible"] and input_sha256 and runtime_id != "unidentified" and server_id != "unidentified":
+        if record["learning_eligible"] and input_sha256 and runtime_id != "unidentified" and server_id != "unidentified":
             key = {"workflow": workflow, "input_sha256": input_sha256,
                    "runtime_id": runtime_id, "server_id": server_id, "stage": stage}
             key_hash = hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
