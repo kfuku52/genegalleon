@@ -4,6 +4,7 @@ import io
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import numpy
 import pandas
@@ -108,17 +109,33 @@ def append_alignment_stats(df, dir_alignment_stats, extension, ncpu, extract_id,
         for column in alignment_stats_new_cols:
             df[column] = numpy.nan
 
-    if columns_before_check:
-        initialize_columns()
-    if store is None and not os.path.isdir(dir_alignment_stats):
-        print(f"{extension}: {dir_alignment_stats} was not found. Skipping.", flush=True)
-        return df, False
-    if store is not None and logical_subdir not in store.logical_subdirs():
-        print(f"{extension}: logical subdirectory {logical_subdir} was not found. Skipping.", flush=True)
-        return df, False
-    if not columns_before_check:
-        initialize_columns()
+    with store.read_batch() if store is not None else nullcontext():
+        if store is None and not os.path.isdir(dir_alignment_stats):
+            print(f"{extension}: {dir_alignment_stats} was not found. Skipping.", flush=True)
+            result_rows = None
+        elif store is not None and logical_subdir not in store.logical_subdirs():
+            print(f"{extension}: logical subdirectory {logical_subdir} was not found. Skipping.", flush=True)
+            result_rows = None
+        else:
+            result_rows = _summary_rows(df, dir_alignment_stats, ncpu, extract_id, store, logical_subdir, alignment_stats_cols)
 
+    if columns_before_check or result_rows is not None:
+        initialize_columns()
+    if result_rows is None:
+        return df, False
+    if result_rows:
+        result_df = pandas.DataFrame.from_records(
+            [values for _, values in result_rows],
+            index=[og_id for og_id, _ in result_rows],
+            columns=alignment_stats_new_cols,
+        )
+        df.loc[result_df.index, alignment_stats_new_cols] = result_df
+
+    print(f"{extension}: {len(result_rows)} alignment-statistics results were appended.", flush=True)
+    return df, True
+
+
+def _summary_rows(df, dir_alignment_stats, ncpu, extract_id, store, logical_subdir, alignment_stats_cols):
     files = sorted(_visible_entries(dir_alignment_stats)) if store is None else store.file_names(logical_subdir)
     queued = []
     seen_ogs = set()
@@ -143,17 +160,5 @@ def append_alignment_stats(df, dir_alignment_stats, extension, ncpu, extract_id,
         max_workers = min(ncpu, len(queued))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             rows = bounded_results(executor, _read_summary_row, arguments, max_workers * 8)
-            result_rows = list(_parse_summary_rows(rows))
-    else:
-        result_rows = list(_parse_summary_rows(_read_summary_row(*args) for args in arguments))
-
-    if result_rows:
-        result_df = pandas.DataFrame.from_records(
-            [values for _, values in result_rows],
-            index=[og_id for og_id, _ in result_rows],
-            columns=alignment_stats_new_cols,
-        )
-        df.loc[result_df.index, alignment_stats_new_cols] = result_df
-
-    print(f"{extension}: {len(result_rows)} alignment-statistics results were appended.", flush=True)
-    return df, True
+            return list(_parse_summary_rows(rows))
+    return list(_parse_summary_rows(_read_summary_row(*args) for args in arguments))

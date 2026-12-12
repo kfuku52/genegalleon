@@ -770,6 +770,21 @@ Timing covers the reader only. Peak RSS includes fixture generation. The ZIP
 case used 472 KiB more median peak RSS. These fixtures do not establish
 end-to-end or shared-filesystem performance.
 
+### Reading a summary from one archive generation
+
+The orthogroup and query2family commands now check the archive index at the
+start and end of a summary. Workers share bounded ZIP directory caches. Both
+alignment tables, file counts and any requested search settings use the same
+snapshot. A standalone call to the alignment reader takes its own snapshot.
+An archive update or interrupted index publication detected at the final
+check stops the command before it replaces any summary tables. Retry after
+the producer has finished. The snapshot covers archive metadata. Keep live
+files stable while reading them.
+
+The shared producer lock now spans the read phase. Archive maintenance that
+requires exclusive access may wait until the workers finish. The lock is
+released before output serialization.
+
 ## Verification
 
 `workflow_api.py capabilities` advertises

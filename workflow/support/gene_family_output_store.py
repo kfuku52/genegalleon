@@ -904,6 +904,7 @@ class GeneFamilyOutputStore:
         self._cache_epoch: Optional[str] = None
         self._index_update_active = False
         self._read_snapshot_epoch: Optional[str] = None
+        self._snapshot_owner: Optional[threading.Thread] = None
         self._snapshot_zip_readers: OrderedDict[Path, tuple[zipfile.ZipFile, int, int, int]] = OrderedDict()
         self._cache_lock = threading.RLock()
         self._zip_reader_cache: weakref.WeakKeyDictionary[
@@ -1231,6 +1232,19 @@ class GeneFamilyOutputStore:
         return artifact
 
     @contextlib.contextmanager
+    def _claim_snapshot(self):
+        # Serialize ownership only. Joined workers still need the cache lock.
+        with self._cache_lock:
+            if self._snapshot_owner is not None:
+                raise ArchiveStoreError("Nested store read snapshots are unsupported")
+            self._snapshot_owner = threading.current_thread()
+        try:
+            yield
+        finally:
+            with self._cache_lock:
+                self._snapshot_owner = None
+
+    @contextlib.contextmanager
     def read_snapshot(self, *, validate_changed=None) -> Iterator[None]:
         """Fence one complete read operation instead of checking each member.
 
@@ -1241,11 +1255,8 @@ class GeneFamilyOutputStore:
         """
         if validate_changed is not None and self.family_filter is None:
             raise ArchiveStoreError("Selective publication requires one exact family")
-        if self._read_snapshot_epoch is not None:
-            raise ArchiveStoreError("Nested store read snapshots are unsupported")
-        with producer_read_lock(self.archive_root):
-            self._refresh_if_index_changed()
-            expected = self._read_index_epoch()
+        with self._claim_snapshot(), producer_read_lock(self.archive_root):
+            expected = self._refresh_if_index_changed()
             self._read_snapshot_epoch = expected
             try:
                 yield
@@ -1264,13 +1275,23 @@ class GeneFamilyOutputStore:
             if changed:
                 self._reset_cache()
                 if validate_changed is None:
-                    raise ArchiveStoreError("Archive changed during the full audit; retry the audit")
+                    raise ArchiveStoreError("Archive changed during the read. Retry the operation.")
                 # Re-resolve only guarded dependencies. The original content
                 # checks still apply and the lock covers this metadata recheck,
                 # rather than the full family audit.
                 with archive_lock(self.archive_root):
                     self._assert_no_pending_index_update()
                     validate_changed()
+
+    def read_batch(self):
+        """Join an enclosing summary snapshot or fence an independent batch.
+
+        The owner must join all workers before exiting the enclosing snapshot.
+        Only the owner can publish results after that context exits successfully.
+        """
+        if self._read_snapshot_epoch is not None and self._snapshot_owner is threading.current_thread():
+            return contextlib.nullcontext()
+        return self.read_snapshot()
 
     def _read_lock(self):
         return (contextlib.nullcontext() if self._read_snapshot_epoch is not None
@@ -2902,14 +2923,15 @@ class GeneFamilyOutputStore:
             self._index_catalog = None
             self._cache_epoch = None
 
-    def _refresh_if_index_changed(self) -> None:
+    def _refresh_if_index_changed(self) -> str:
         if self._read_snapshot_epoch is not None:
-            return
+            return self._read_snapshot_epoch
         self._assert_no_pending_index_update()
         epoch = self._read_index_epoch()
         with self._cache_lock:
             if self._cache_epoch is not None and epoch != self._cache_epoch:
                 self._reset_cache()
+        return epoch
 
     def _append_tombstone(self, logical_path: str, operation: str) -> None:
         self._append_tombstones([(logical_path, operation)])

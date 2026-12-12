@@ -37,8 +37,39 @@ gg_tmp_validate_nig_data1() {
   [[ -z "${reason}" ]]
 }
 
+# AGE creates a disposable job directory. Check the execution host before
+# creating caches or passing any path to the container.
+gg_validate_age_tmp() {
+  local root=$1 minimum_gib=$2
+  local device mode fs blocks block_size inodes available_gib info
+  if [[ "${SGE_ROOT:-}" != /home/geadmin/N1GE || "${GG_SITE_PROFILE:-shirokane}" != shirokane ||
+        ! "${JOB_ID:-}" =~ ^[1-9][0-9]*$ || "${root##*/}" != "${JOB_ID}."* || ! -O "${root}" ]]; then
+    echo "AGE scratch requires a SHIROKANE job with its own job-specific TMPDIR." >&2
+    return 1
+  fi
+  info=$(stat -c '%d %a' -- "${root}") || return 1
+  read -r device mode <<< "${info}"
+  local system_device workspace_device
+  system_device=$(stat -c %d /) || return 1
+  workspace_device=$(stat -Lc %d -- "${gg_workspace_dir:?Workspace is required for AGE scratch}") || return 1
+  if [[ "${device}" == "${system_device}" || "${device}" == "${workspace_device}" ]] ||
+     (( 8#${mode} & 0022 )); then
+    echo "AGE scratch must be separate from the system and workspace devices and not writable by others." >&2
+    return 1
+  fi
+  info=$(stat -f -c '%T %a %S %d' -- "${root}") || return 1
+  read -r fs blocks block_size inodes <<< "${info}"
+  available_gib=$((blocks * block_size / 1073741824))
+  printf 'AGE scratch path=%s filesystem=%s available_GiB=%s minimum_GiB=%s free_inodes=%s\n' \
+    "${root}" "${fs}" "${available_gib}" "${minimum_gib}" "${inodes}" >&2
+  if [[ "${fs}" != xfs ]] || (( available_gib < minimum_gib || inodes == 0 )); then
+    echo "AGE scratch requires node-local XFS with sufficient free space and inodes." >&2
+    return 1
+  fi
+}
+
 gg_resolve_tmp_root() {
-  local requested="${GG_COMMON_TMP_ROOT:-auto}"
+  local requested="${GG_COMMON_TMP_ROOT:-auto}" age_gib=""
   case "${requested}" in
     auto)
       if gg_tmp_is_nig; then
@@ -46,6 +77,14 @@ gg_resolve_tmp_root() {
         requested=/data1
       else
         requested=workspace
+      fi
+      ;;
+    age:*)
+      age_gib=${requested#age:}
+      requested="${TMPDIR:-}"
+      if [[ ! "${age_gib}" =~ ^[1-9][0-9]{0,9}$ || "${requested}" != /* || -L "${requested}" ]]; then
+        echo "Use GG_COMMON_TMP_ROOT=age:<positive GiB> with a job TMPDIR on SHIROKANE." >&2
+        return 1
       fi
       ;;
     env)
@@ -74,6 +113,9 @@ gg_resolve_tmp_root() {
   if [[ "${resolved}" == *[:,]* || "${resolved}" == *$'\n'* ]]; then
     echo "Resolved scratch root contains a container bind delimiter: ${resolved}" >&2
     return 1
+  fi
+  if [[ -n "${age_gib}" ]]; then
+    gg_validate_age_tmp "${resolved}" "${age_gib}" || return 1
   fi
   printf '%s\n' "${resolved}"
 }

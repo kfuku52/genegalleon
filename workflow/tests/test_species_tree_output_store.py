@@ -969,3 +969,44 @@ def test_progress_summary_reports_managed_species_tree_storage():
 def test_invalid_compression_level_is_rejected():
     with pytest.raises(STORE.SpeciesTreeArchiveError, match="from 0 through 9"):
         STORE._validate_options("adaptive", 10)
+
+
+def test_species_directory_guard_reuses_server_and_keeps_checks(tmp_path):
+    root = tmp_path / "species_tree"
+    root.mkdir()
+    raw = root / "single_copy_cds_fasta"
+    raw.mkdir()
+    (raw / "file").write_text("payload")
+    _write_marked_archive(root, raw.name, [(f"{raw.name}/other", b"archive")])
+    linked = root / "single_copy_mafft"
+    linked.mkdir()
+    (linked / "broken").symlink_to(tmp_path / "absent")
+    _write_marked_archive(root, "single_copy_trimal", [("single_copy_trimal/../unexpected", b"unsafe")])
+    (root / "single_copy_iqtree_pep.zip").symlink_to(tmp_path / "absent")
+    (root / "single_copy_iqtree_dna.zip").write_bytes(b"broken")
+
+    # Exercise the exact core guard in the owning shell, including after errors.
+    core = CORE_PATH.read_text()
+    guard = core[core.index("species_tree_check_directory() {"):core.index("species_tree_archive_directory() {")]
+    program = r'''set -euo pipefail
+gg_support_dir=$1
+dir_species_tree=$2
+source "$gg_support_dir/gg_util.sh"
+''' + guard + r'''
+species_tree_check_directory "$dir_species_tree/single_copy_cds_fasta"
+pid=$GG_ARTIFACT_SERVER_PROCESS_PID
+for name in single_copy_mafft single_copy_trimal single_copy_iqtree_pep single_copy_iqtree_dna; do
+    if species_tree_check_directory "$dir_species_tree/$name"; then exit 9; fi
+    test "$pid" = "$GG_ARTIFACT_SERVER_PROCESS_PID"
+done
+species_tree_check_directory "$dir_species_tree/single_copy_cds_fasta"
+'''
+    proc = subprocess.run(["bash", "-c", program, "guard", str(MODULE_PATH.parent), str(root)],
+                          text=True, capture_output=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Symlinked source file" in proc.stderr
+    assert "Unsafe ZIP member" in proc.stderr
+    assert "Symlinked ZIP archive" in proc.stderr
+    assert "Failed to inspect" in proc.stderr
+    assert (raw / "file").read_text() == "payload"
+    assert STORE.count_matching_files(root, raw.name, "*") == 2

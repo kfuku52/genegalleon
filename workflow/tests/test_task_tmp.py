@@ -416,3 +416,66 @@ def test_workspace_runtime_tmp_symlink_is_rejected(tmp_path):
     result = shell('gg_configure_task_tmp_mount', env)
     assert result.returncode != 0
     assert not list(elsewhere.iterdir())
+
+
+# AGE mounts and devices are available only on the compute node.
+AGE_STAT = """
+stat() {
+    case "$1" in
+        -Lc) echo "$WORKSPACE_DEVICE" ;;
+        -f) echo "$JOB_FS" ;;
+        -c) if [[ "$3" == / ]]; then echo 1; else echo "2 $JOB_MODE"; fi ;;
+        *) return 1 ;;
+    esac
+}
+"""
+
+
+def age_env(tmp_path):
+    job = tmp_path / '123.1.ljobs.q'
+    job.mkdir()
+    return run_env(tmp_path, GG_COMMON_TMP_ROOT='age:2', gg_workspace_dir=str(tmp_path),
+                   JOB_ID='123', SGE_ROOT='/home/geadmin/N1GE', GG_SITE_PROFILE='shirokane',
+                   TMPDIR=str(job), JOB_FS='xfs 524288 4096 100000', JOB_MODE='755', WORKSPACE_DEVICE='3')
+
+
+def test_age_scratch_checks_capacity_before_mounting_and_isolates_cache(tmp_path):
+    env = age_env(tmp_path)
+    result = shell(AGE_STAT + '''
+        gg_set_python_pycacheprefix &&
+        gg_configure_task_tmp_mount &&
+        test "$PYTHONPYCACHEPREFIX" = "$GG_TMP_HOST_ROOT/.genegalleon-runtime-$(id -u)/pycache" &&
+        test "$APPTAINERENV_GG_TMP_MOUNT" = /gg_tmp &&
+        test "$APPTAINERENV_TMPDIR" = "/gg_tmp/.genegalleon-runtime-$(id -u)/tmp" &&
+        test "$SINGULARITYENV_GG_COMMON_TMP_ROOT" = "$GG_TMP_HOST_ROOT"
+    ''', env)
+    assert result.returncode == 0, result.stderr
+    assert 'available_GiB=2 minimum_GiB=2' in result.stderr
+    assert f'selected={env["TMPDIR"]}' in result.stdout
+    assert not (tmp_path / f'.genegalleon-runtime-{os.getuid()}').exists()
+
+
+@pytest.mark.parametrize('key,value', [
+    ('GG_COMMON_TMP_ROOT', 'age:0'), ('GG_COMMON_TMP_ROOT', 'age:1.5'),
+    ('GG_COMMON_TMP_ROOT', 'age:9999999999999999999999'),
+    ('TMPDIR', ''), ('TMPDIR', 'workspace'), ('JOB_ID', '124'), ('SGE_ROOT', ''),
+    ('GG_SITE_PROFILE', 'nig'), ('JOB_MODE', '775'), ('WORKSPACE_DEVICE', '2'),
+    ('JOB_FS', 'lustre 524288 4096 100000'), ('JOB_FS', 'xfs 524287 4096 100000'),
+    ('JOB_FS', 'xfs 524288 4096 0'),
+])
+def test_age_scratch_refuses_unsafe_or_small_roots(tmp_path, key, value):
+    env = age_env(tmp_path)
+    env[key] = value
+    result = shell(AGE_STAT + 'gg_configure_task_tmp_mount', env)
+    assert result.returncode != 0, result.stdout
+    assert not list(tmp_path.rglob('.genegalleon-runtime-*'))
+
+
+def test_age_scratch_rejects_symlink_and_system_device(tmp_path):
+    env = age_env(tmp_path)
+    link = tmp_path / '123.alias'
+    link.symlink_to(env['TMPDIR'])
+    assert shell(AGE_STAT + 'gg_resolve_tmp_root', dict(env, TMPDIR=str(link))).returncode != 0
+    result = shell(AGE_STAT.replace('then echo 1;', 'then echo 2;') + 'gg_resolve_tmp_root', env)
+    assert result.returncode != 0
+    assert 'separate' in result.stderr

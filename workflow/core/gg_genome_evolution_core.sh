@@ -2632,15 +2632,11 @@ species_tree_publish_individual() {
   exec {tree_lock_fd}<&-
 }
 
-species_tree_matching_file_count() {
-  local directory_path=$1
-  local name_pattern=$2
-  local directory_name
-  directory_name=$(basename "${directory_path}")
-  python "${gg_support_dir}/species_tree_output_store.py" count \
-    --root "${dir_species_tree}" \
-    --directory "${directory_name}" \
-    --pattern "${name_pattern}"
+species_tree_check_directory() {
+  # Keep this guard even for disabled stages and dangling symlinks. A cached
+  # artifact digest cannot establish that the current directory is safe.
+  gg_artifact_server_request "${gg_support_dir}/artifact_provenance.py" check-species-directory \
+    --root "${dir_species_tree}" --directory "${1##*/}"
 }
 
 species_tree_archive_directory() {
@@ -3278,8 +3274,7 @@ task="Collecting IDs of common BUSCO genes"
 run_shared_busco_summary_stage
 
 task="Generating FASTA files for species-tree BUSCO genes"
-num_busco_ids=$(get_busco_summary_gene_count "${file_species_busco_summary_table}")
-num_singlecopy_fasta=$(species_tree_matching_file_count "${dir_single_copy_fasta}" "${single_copy_fasta_glob}")
+species_tree_check_directory "${dir_single_copy_fasta}" || exit $?
 extract_species_tree_fasta_needs_update=0
 gg_artifact_contract_init extract_species_tree_fasta_provenance_args "species_tree_extract_fasta" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.extract_fasta.json"
 extract_species_tree_fasta_provenance_args+=(
@@ -3420,8 +3415,7 @@ else
 fi
 
 task="MAFFT alignment"
-num_busco_ids=$(get_busco_summary_gene_count "${file_species_busco_summary_table}")
-num_mafft_fasta=$(species_tree_matching_file_count "${dir_single_copy_mafft}" "${single_copy_aln_glob}")
+species_tree_check_directory "${dir_single_copy_mafft}" || exit $?
 individual_mafft_needs_update=0
 gg_artifact_contract_init individual_mafft_provenance_args "species_tree_mafft" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.mafft.json"
 individual_mafft_provenance_args+=(
@@ -3510,7 +3504,7 @@ fi
 species_tree_archive_directory "${dir_single_copy_fasta}"
 
 task="TrimAl"
-num_trimal_fasta=$(species_tree_matching_file_count "${dir_single_copy_trimal}" "${single_copy_trimal_glob}")
+species_tree_check_directory "${dir_single_copy_trimal}" || exit $?
 individual_trimal_needs_update=0
 gg_artifact_contract_init individual_trimal_provenance_args "species_tree_trimal" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.trimal.json"
 individual_trimal_provenance_args+=(
@@ -3890,7 +3884,7 @@ else
 fi
 
 task="IQ-TREE for individual single-copy protein trees"
-num_iqtree_pep=$(species_tree_matching_file_count "${dir_single_copy_iqtree_pep}" "*.nwk")
+species_tree_check_directory "${dir_single_copy_iqtree_pep}" || exit $?
 individual_iqtree_pep_needs_update=0
 gg_artifact_contract_init individual_iqtree_pep_provenance_args "species_tree_individual_iqtree_pep" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.individual_iqtree_pep.json"
 individual_iqtree_pep_provenance_args+=(
@@ -3913,7 +3907,9 @@ if [[ ${individual_iqtree_pep_needs_update} -eq 1 && ${run_individual_iqtree_pep
     local infile=$1 checksum=$2 key=$3
     local infile_base=${infile%%.*}
     local snapshot="${tree_attempt}/${key}.fa.gz" actual num_seq
-    cp -- "${dir_single_copy_trimal}/${infile}" "${snapshot}"
+    if [[ ! -e "${snapshot}" ]]; then
+      cp -- "${dir_single_copy_trimal}/${infile}" "${snapshot}"
+    fi
     actual=$(sha256sum < "${snapshot}")
     [[ "${actual%% *}" == "${checksum}" ]] || { echo "Changed alignment: ${infile}" >&2; return 1; }
     if [[ "${input_sequence_mode}" == "protein" ]]; then
@@ -4056,7 +4052,7 @@ fi
 species_tree_archive_directory "${dir_single_copy_iqtree_pep}"
 
 task="IQ-TREE for individual single-copy DNA trees"
-num_iqtree_dna=$(species_tree_matching_file_count "${dir_single_copy_iqtree_dna}" "*.nwk")
+species_tree_check_directory "${dir_single_copy_iqtree_dna}" || exit $?
 individual_iqtree_dna_needs_update=0
 gg_artifact_contract_init individual_iqtree_dna_provenance_args "species_tree_individual_iqtree_dna" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.individual_iqtree_dna.json"
 individual_iqtree_dna_provenance_args+=(
@@ -4077,7 +4073,9 @@ if [[ ${individual_iqtree_dna_needs_update} -eq 1 && ${run_individual_iqtree_dna
     local infile=$1 checksum=$2 key=$3
     local infile_base=${infile%%.*}
     local snapshot="${tree_attempt}/${key}.fa.gz" actual num_seq
-    cp -- "${dir_single_copy_trimal}/${infile}" "${snapshot}"
+    if [[ ! -e "${snapshot}" ]]; then
+      cp -- "${dir_single_copy_trimal}/${infile}" "${snapshot}"
+    fi
     actual=$(sha256sum < "${snapshot}")
     [[ "${actual%% *}" == "${checksum}" ]] || { echo "Changed alignment: ${infile}" >&2; return 1; }
     num_seq=$(gg_count_fasta_records "${snapshot}")

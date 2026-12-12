@@ -2318,6 +2318,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    species_parser = subparsers.add_parser(
+        "check-species-directory", help="Validate a managed species-tree directory and its ZIP"
+    )
+    species_parser.add_argument("--root", type=Path, required=True)
+    species_parser.add_argument("--directory", required=True)
+
     needs_parser = subparsers.add_parser(
         "needs-run", help="Return 0 when a declared artifact must be regenerated and 1 when current"
     )
@@ -2389,6 +2395,14 @@ def dispatch(argv: list[str]) -> int:
         os.environ["GG_CONTENT_DIGEST_CACHE"] = str(cache_path)
         configure_digest_cache(cache_path)
     try:
+        if args.command == "check-species-directory":
+            from species_tree_output_store import SpeciesTreeArchiveError, validate_directory
+
+            try:
+                validate_directory(args.root, args.directory)
+            except SpeciesTreeArchiveError as exc:
+                raise ProvenanceError(str(exc)) from exc
+            return 0
         if args.command in {"needs-run", "record"}:
             observation = logical_observation(args) if getattr(args, "dry_run", False) else contextlib.nullcontext()
             with observation, artifact_manifest_lock(args):

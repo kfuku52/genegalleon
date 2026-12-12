@@ -3031,7 +3031,7 @@ def test_individual_tree_interruption_preserves_previous_output_and_reuses_verif
     core = CORE_PATH.read_text()
     functions = core[core.index("species_tree_materialize_directory() {"):
                      core.index("species_tree_materialize_managed_directories_for_files_mode() {")]
-    functions += core[core.index("species_tree_prepare_individual() {"):core.index("species_tree_matching_file_count() {")]
+    functions += core[core.index("species_tree_prepare_individual() {"):core.index("species_tree_check_directory() {")]
     label = "protein" if kind == "pep" else "DNA"
     start = core.index(f'task="IQ-TREE for individual single-copy {label} trees"')
     stage = core[start:core.index('task="ASTRAL', start)]
@@ -3083,7 +3083,7 @@ single_copy_trimal_glob='*.trimal.fa.gz'
 gg_artifact_contract_init() { :; }
 gg_artifact_prepare_stage() { printf -v "$1" "%s" 1; }
 gg_artifact_record() { echo published >> "$TEST_ROOT/publications"; }
-species_tree_matching_file_count() { echo 0; }
+species_tree_check_directory() { :; }
 ''' + functions + stage
 
     def execute(fail=True, model="A", policy="stop"):
@@ -3187,3 +3187,43 @@ def test_individual_tree_inventory_rejects_changed_inputs_and_collisions(tmp_pat
     (inputs / "sample.other.trimal.fa.gz").write_bytes(b"duplicate prefix")
     with pytest.raises(ValueError, match="Ambiguous"):
         checkpoints.inventory(options)
+
+
+def test_individual_tree_stages_only_bounded_first_attempt_inputs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from workflow.support import individual_tree_checkpoints as checkpoints
+
+    inputs, cache, attempt = (tmp_path / name for name in ("inputs", "cache", "attempt"))
+    for folder in (inputs, cache, attempt):
+        folder.mkdir()
+    options = SimpleNamespace(inputs=inputs, pattern="*.trimal.fa.gz", workers=2, kind="pep",
+                              attempt=attempt, cache=cache, core=CORE_PATH, parameters=["LG"], rebuild=False)
+    samples = {"a": b"\x00abc", "b": b"\x00def", "big": b"x" * (2**20 + 1)}
+    for name, data in samples.items():
+        (inputs / f"{name}.trimal.fa.gz").write_bytes(data)
+    expected = checkpoints.inventory(options)
+    assert not list(attempt.iterdir())
+    assert checkpoints.inventory(options, stage=True) == expected
+    for name, data in samples.items():
+        _, _, checksum, key = expected[name]
+        assert checksum == hashlib.sha256(data).hexdigest()
+        staged = attempt / f"{key}.fa.gz"
+        if name == "big":
+            assert not staged.exists()
+        else:
+            assert staged.read_bytes() == data
+            staged.unlink()
+    # Space for just one snapshot. Selection order depends on the filesystem.
+    space = SimpleNamespace(f_bavail=16, f_frsize=1, f_favail=100)
+    monkeypatch.setattr(os, "statvfs", lambda path: space)
+    assert checkpoints.inventory(options, stage=True) == expected
+    only, = attempt.glob("*.fa.gz")
+    only.unlink()
+    space.f_favail = 0
+    assert checkpoints.inventory(options, stage=True) == expected
+    assert not list(attempt.iterdir())
+    space.f_favail = 100
+    checkpoints.prepare(options, expected)
+    assert checkpoints.inventory(options, stage=True) == expected
+    assert not list(attempt.glob("*.fa.gz"))

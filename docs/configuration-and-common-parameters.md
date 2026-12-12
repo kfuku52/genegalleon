@@ -191,6 +191,7 @@ species after ancient duplications or polyploidy.
 
 `workflow/gg_common_params.sh` currently defines:
 
+- `GG_COMMON_TMP_ROOT` (default `auto`, see [temporary storage](temporary-storage.md) for external scratch and SHIROKANE `age:N`)
 - `GG_COMMON_GENETIC_CODE` (default `1`)
 - `GG_COMMON_BUSCO_LINEAGE` (default `eukaryota_odb12`; set `auto` to infer a lineage from species names)
 - `GG_COMMON_REFERENCE_SPECIES` (default `auto`)

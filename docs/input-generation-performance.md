@@ -146,6 +146,14 @@ time. GeneGalleon only measures it and never enables fs-verity or changes an
 image. The verity identity is explicitly labelled and is distinct from a normal
 file SHA-256. See the [Linux fs-verity documentation](https://docs.kernel.org/filesystems/fsverity.html).
 
+Before copying a shared SIF to node-local storage, measure the transfer and
+verification time as well as the saving per subsequent full read. For example,
+on one SHIROKANE node a 3.83 GB file took 2.75 s to copy and 2.56 s to verify.
+Median SHA-256 times were 2.78 s on Lustre and 2.56 s on XFS. At those rates,
+recovering the setup cost takes about 24 more reads of the same local copy.
+These are file I/O timings, independent of container startup. The default
+continues to use the configured image in place.
+
 ## Comparisons
 
 Use the same qualified container and filesystem, without concurrent tests or

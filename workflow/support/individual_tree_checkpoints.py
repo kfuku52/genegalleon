@@ -11,9 +11,9 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from .input_generation_array_state import digest
+    from .input_generation_array_state import digest, digest_with_small_content
 else:
-    from input_generation_array_state import digest
+    from input_generation_array_state import digest, digest_with_small_content
 
 
 def _fingerprint(values):
@@ -35,8 +35,15 @@ def _contract(args):
                          os.environ.get("GG_RESOURCE_RUNTIME_ID"), os.environ.get("GG_VERSION")])
 
 
-def inventory(args):
+def inventory(args, *, stage=False):
     contract = _contract(args)
+    # Reuse the first read on a clean attempt only. Avoid filling scratch
+    # with snapshots of completed work on retries or during final validation.
+    remaining_bytes = remaining_files = 0
+    if stage and not (args.cache / "records").exists():
+        space = os.statvfs(args.attempt)
+        remaining_bytes = min(64 << 20, space.f_bavail * space.f_frsize // 4)
+        remaining_files = min(1024, space.f_favail // 4)
     rows = {}
     with os.scandir(args.inputs) as entries:
         for entry in entries:
@@ -47,8 +54,13 @@ def inventory(args):
             base = name.split(".", 1)[0]
             if any(c in name for c in "\t\r\n") or base in rows:
                 raise ValueError(f"Ambiguous individual-tree input: {name!r}")
-            checksum = digest(entry.path)
+            checksum, content = digest_with_small_content(entry.path)
             key = _fingerprint([contract, name, checksum])
+            if remaining_files > 0 and content is not None and len(content) <= remaining_bytes:
+                with (args.attempt / f"{key}.fa.gz").open("xb") as snapshot:
+                    snapshot.write(content)
+                remaining_bytes -= len(content)
+                remaining_files -= 1
             rows[base] = (name, entry.stat().st_size, checksum, key)
     return rows
 
@@ -124,7 +136,7 @@ def main():
     args = parser.parse_args()
     if args.cache.is_symlink() or args.attempt.is_symlink():
         raise ValueError("Unsafe checkpoint or attempt directory")
-    rows = inventory(args)
+    rows = inventory(args, stage=args.action == "prepare")
     if args.action == "prepare":
         prepare(args, rows)
     else:

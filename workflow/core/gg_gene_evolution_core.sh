@@ -2683,6 +2683,10 @@ primary_fasta_provenance_args=(
 )
 if [[ "${mode_gene_evolution}" == "orthogroup" ]]; then
   primary_fasta_provenance_args+=(--input "orthogroups=${file_og}")
+  # Invalidate receipts only for IDs subject to awk numeric or escape conversion.
+  if [[ "${og_id}" =~ ^[+0-9.-] || "${og_id}" == *\\* ]]; then
+    primary_fasta_provenance_args+=(--parameter "orthogroup_id_matching=literal")
+  fi
 else
   primary_fasta_provenance_args+=(--input "query_blast=${file_og_query_blast}")
   primary_fasta_provenance_args+=(--parameter "query_subject_ids=literal")
@@ -2746,7 +2750,23 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
 
   if [[ "${mode_gene_evolution}" == "orthogroup" ]]; then
     genes=()
-    read -r -a genes <<< "$(awk -v og="${og_id}" '$1==og {$1=""; sub(/^[[:space:]]+/, "", $0); gsub(",", "", $0); gsub(/\t/, " ", $0); sub(/[[:space:]]*$/, "", $0); gsub(/\047|"/, "", $0); print; exit}' "${file_og}")"
+    # The membership table may be in a different order from GeneCount.
+    # Only interpolate plain IDs in a regex. Compare all others literally,
+    # including backslashes, without awk's -v escape processing.
+    if [[ "${og_id}" =~ ^[a-zA-Z0-9_]+$ ]]; then
+      membership_reader=(grep -m 1 -E "^[[:blank:]]*${og_id}([[:space:]]|$)" --)
+    else
+      membership_reader=(awk '("x" $1) == ("x" ENVIRON["GG_OG_ID"]) {print; exit}')
+    fi
+    if ! gene_list=$(LC_ALL=C GG_OG_ID="${og_id}" "${membership_reader[@]}" "${file_og}" | awk '
+      { $1=""; sub(/^[[:space:]]+/, ""); gsub(/,/, ""); sub(/[[:space:]]*$/, ""); gsub(/\047|"/, ""); print }
+      END { if (!NR) exit 1 }
+    '); then
+      echo "Cannot read orthogroup ${og_id} from ${file_og}" >&2
+      exit 1
+    fi
+    read -r -a genes <<< "${gene_list}"
+    unset membership_reader gene_list
   elif [[ "${mode_gene_evolution}" == "query2family" ]]; then
     query_family_hit_args=(--max_num_gene_blast_hit_retrieval "${max_num_gene_blast_hit_retrieval}")
     if [[ "${query_family_filter}" == swissprot_interpro ]]; then

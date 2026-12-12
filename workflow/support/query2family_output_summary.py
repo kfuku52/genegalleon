@@ -117,7 +117,7 @@ def _search_evalue(store, search):
 
 def search_settings(store, query_ids):
     rows = []
-    with store.read_snapshot():
+    with store.read_batch():
         names = set(store.file_names("artifact_provenance"))
         for task_id, query in enumerate(query_ids, 1):
             row = {"query": query, "GG_ARRAY_TASK_ID": task_id}
@@ -162,51 +162,53 @@ def run(args):
     df.index.name = "query"
     store = GeneFamilyOutputStore(args.dir_query2family)
 
-    df = get_alignment_stats(
-        df,
-        os.path.join(args.dir_query2family, "alignment_stats_original"),
-        "original",
-        query_id_matchers,
-        args.ncpu,
-        store=store,
-        logical_subdir="alignment_stats_original",
-    )
-    df = get_alignment_stats(
-        df,
-        os.path.join(args.dir_query2family, "alignment_stats_cleaned"),
-        "clean",
-        query_id_matchers,
-        args.ncpu,
-        store=store,
-        logical_subdir="alignment_stats_cleaned",
-    )
-
-    df.insert(0, "GG_ARRAY_TASK_ID", numpy.arange(df.shape[0]) + 1)
-
-    subdirs = [subdir for subdir in store.logical_subdirs() if subdir not in SHARED_OUTPUT_SUBDIRS]
-    df = pandas.concat([df, pandas.DataFrame(data=0, index=df.index, columns=subdirs, dtype=int)], axis=1)
-    valid_query_ids = set(df.index.astype(str))
-    for subdir in subdirs:
-        files = store.file_names(subdir)
-        query_ids_in_files = sorted(
-            {
-                query_id
-                for query_id in (extract_query_id(f) for f in files)
-                if query_id is not None and query_id in valid_query_ids
-            }
+    with store.read_snapshot():
+        df = get_alignment_stats(
+            df,
+            os.path.join(args.dir_query2family, "alignment_stats_original"),
+            "original",
+            query_id_matchers,
+            args.ncpu,
+            store=store,
+            logical_subdir="alignment_stats_original",
         )
-        if query_ids_in_files:
-            df.loc[query_ids_in_files, subdir] = 1
-        num_missing = (df.loc[:, subdir] == 0).sum()
-        txt = "Subdirectory {}: {:,} / {:,} files are missing."
-        print(txt.format(subdir, num_missing, df.shape[0]))
+        df = get_alignment_stats(
+            df,
+            os.path.join(args.dir_query2family, "alignment_stats_cleaned"),
+            "clean",
+            query_id_matchers,
+            args.ncpu,
+            store=store,
+            logical_subdir="alignment_stats_cleaned",
+        )
+
+        df.insert(0, "GG_ARRAY_TASK_ID", numpy.arange(df.shape[0]) + 1)
+
+        subdirs = [subdir for subdir in store.logical_subdirs() if subdir not in SHARED_OUTPUT_SUBDIRS]
+        df = pandas.concat([df, pandas.DataFrame(data=0, index=df.index, columns=subdirs, dtype=int)], axis=1)
+        valid_query_ids = set(df.index.astype(str))
+        for subdir in subdirs:
+            files = store.file_names(subdir)
+            query_ids_in_files = sorted(
+                {
+                    query_id
+                    for query_id in (extract_query_id(f) for f in files)
+                    if query_id is not None and query_id in valid_query_ids
+                }
+            )
+            if query_ids_in_files:
+                df.loc[query_ids_in_files, subdir] = 1
+            num_missing = (df.loc[:, subdir] == 0).sum()
+            txt = "Subdirectory {}: {:,} / {:,} files are missing."
+            print(txt.format(subdir, num_missing, df.shape[0]))
+        if settings_path := getattr(args, "out_search_settings", None):
+            settings = search_settings(store, query_ids)
 
     print("Writing output file:", args.out, flush=True)
-    if settings_path := getattr(args, "out_search_settings", None):
+    if settings_path:
         from nwkit.output_transaction import output_transaction
 
         completion_path, settings_path = Path(args.out), Path(settings_path)
-        settings = search_settings(store, query_ids)
         print("Writing query2family search settings:", settings_path, flush=True)
         with output_transaction([completion_path, settings_path]) as staged:
             df.to_csv(staged[completion_path], index=True, sep="\t")

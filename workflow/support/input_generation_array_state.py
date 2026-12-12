@@ -23,7 +23,13 @@ def _stat_identity(info):
 
 
 def digest(path):
+    return digest_with_small_content(path)[0]
+
+
+def digest_with_small_content(path):
+    """Return the digest and, for a single-buffer read, the verified bytes."""
     result = hashlib.sha256()
+    content = None
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as handle:
         before = os.fstat(handle.fileno())
         if not stat.S_ISREG(before.st_mode):
@@ -33,13 +39,14 @@ def digest(path):
         buffer = memoryview(bytearray(min(1024 * 1024, max(1, before.st_size))))
         while size := handle.readinto(buffer):
             result.update(buffer[:size])
+            content = buffer if size == before.st_size else None
             count("sha256_bytes", size)
         after = os.fstat(handle.fileno())
         current = os.stat(path)
         if _stat_identity(before) != _stat_identity(after) or _stat_identity(before) != _stat_identity(current):
             raise OSError("File changed while hashing: " + str(path))
     count("sha256_reads")
-    return result.hexdigest()
+    return result.hexdigest(), content
 
 
 class FreshDigestBatch:

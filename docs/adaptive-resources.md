@@ -71,6 +71,13 @@ available runtime identifiers and tree checksum. Debug runs and explicit
 rebuild policies bypass reuse. Inputs below the sequence threshold are checked
 again. A change to any input during the stage blocks publication.
 
+On a first attempt, the inventory can stage compressed inputs up to 1 MiB
+from the same buffer used to hash them. This uses at most 64 MiB and 1,024
+files in the private attempt directory, capped at a quarter of the available
+space and inodes measured at startup. Workers copy other inputs on demand,
+including on retries with a records directory. They check the SHA-256 of every
+snapshot before use. The final inventory always reads the original inputs again.
+
 The stage verifies the complete set before replacing the output directory.
 It removes the private records after recording provenance. The public tree
 names, ZIP layout and downstream ordering are unchanged. Keep the workspace

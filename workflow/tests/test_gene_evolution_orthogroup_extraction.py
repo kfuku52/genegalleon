@@ -186,3 +186,33 @@ def test_requested_extraction_fails_instead_of_silently_skipping_missing_root(
         "Refusing to continue without extraction."
     ) in completed.stderr
     assert not (tmp_path / "provenance-args.txt").exists()
+
+
+@pytest.mark.parametrize("family,expected", [
+    ("001", ["zero_a", "zero_b"]),
+    ("1", ["one"]),
+    ("OG.1", ["dot"]),
+    ("OG+1", ["plus"]),
+    ("OG", ["short"]),
+    ("NA", ["label"]),
+    ("Aα", ["unicode"]),
+    ("absent", None),
+    ("absent.1", None),
+])
+def test_orthogroup_membership_reads_only_the_exact_family(tmp_path, family, expected):
+    catalog = tmp_path / "Orthogroups.selected.tsv"
+    catalog.write_bytes(("Orthogroup\tSpecies_a\tSpecies_b\n"
+                         "1\tone\n001\tzero_a, zero_b\nOG10\tprefix\nOGx1\twildcard\n"
+                         "OG.1\tdot\nOG+1\tplus\nOG\tshort\nNA\tlabel\nAα\tunicode\n").encode())
+    core = CORE_PATH.read_text()
+    start = core.index('    genes=()', core.index('gg_artifact_prepare_stage primary_fasta_needs_update'))
+    body = core[start:core.index('  elif ', start)]
+    result = subprocess.run(["bash", "-c", 'set -eu\nfile_og=$1\nog_id=$2\n' + body
+                             + '\nfor gene in "${genes[@]}"; do echo "$gene"; done', 'test', str(catalog), family],
+                            text=True, capture_output=True)
+    if expected is None:
+        assert result.returncode != 0
+        assert "Cannot read orthogroup" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == expected
