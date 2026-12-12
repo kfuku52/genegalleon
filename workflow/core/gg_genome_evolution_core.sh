@@ -42,6 +42,10 @@ wgd_count_copy_number_cap="${wgd_count_copy_number_cap:-0}"
 wgd_count_copy_number_cap_mode="${wgd_count_copy_number_cap_mode:-clip}"
 wgd_count_background_adequacy_draws="${wgd_count_background_adequacy_draws:-0}"
 wgd_count_detection_tsv="${wgd_count_detection_tsv:-}"
+wgd_count_og_detection="${wgd_count_og_detection:-}"
+wgd_count_og_panel_fraction="${wgd_count_og_panel_fraction:-0.2}"
+wgd_count_busco_detection="${wgd_count_busco_detection:-}"
+wgd_count_busco_manifest="${wgd_count_busco_manifest:-}"
 wgd_count_rate_model="${wgd_count_rate_model:-}"
 wgd_count_rate_groups_tsv="${wgd_count_rate_groups_tsv:-}"
 wgd_count_fixed_events_tsv="${wgd_count_fixed_events_tsv:-}"
@@ -471,6 +475,8 @@ run_wgd_ssd_stage() (
     --count-copy-number-cap-mode "${wgd_count_copy_number_cap_mode}" \
     --count-background-adequacy-draws "${wgd_count_background_adequacy_draws}" \
     --count-rate-model "${wgd_count_rate_model}" \
+    --count-og-detection "${wgd_count_og_detection}" --count-og-panel-fraction "${wgd_count_og_panel_fraction}" \
+    --count-busco-detection "${wgd_count_busco_detection}" --count-busco-manifest "${wgd_count_busco_manifest}" \
     --count-detection-tsv "${wgd_count_detection_tsv}" --count-rate-groups-tsv "${wgd_count_rate_groups_tsv}" \
     --count-fixed-events-tsv "${wgd_count_fixed_events_tsv}" \
     --count-overlay-table "${wgd_count_overlay_table}" --count-overlay-model "${wgd_count_overlay_model}" \

@@ -496,12 +496,101 @@ Optionally supply `wgd_count_detection_tsv` with `leaf_name` and
 `detection_probability` columns, covering every tip exactly once with a
 known probability in `(0, 1]`. It models independently missed copies;
 it does not correct extra annotation copies or turn a missing value into
-zero. Do not treat BUSCO completeness as a per-copy probability without
-independent justification. Supply `wgd_count_rate_groups_tsv` with `branch_id`
+zero. With all detection options empty, the model uses `p=1` for every tip.
+Supply `wgd_count_rate_groups_tsv` with `branch_id`
 and `regime` columns to replace the terminal/internal background groups.
 Include every non-root branch of the input tree once. Specify groups and
 probabilities before inspecting candidate support; rerunning with a different
 table is a sensitivity analysis with its own null fit and bootstrap.
+
+### Estimate relative detection from conserved orthogroups
+
+In count mode, set `wgd_count_og_detection="estimate"` to infer a relative
+observation probability for every species. Leave the option empty to keep
+the usual family set. For an uncorrected comparison with **identical fit
+families**, run `wgd_count_og_detection="control"` in a separate result
+workspace with the same inputs, `wgd_seed`, `wgd_count_og_panel_fraction`
+(default 0.2) and family limit. Use different checkpoint paths. Either OG
+mode excludes explicit detection tables, BUSCO proxies and gene-tree mode.
+
+GeneGalleon uses the unfiltered OrthoFinder
+`output/orthofinder/Orthogroups/Orthogroups.GeneCount.tsv` by default
+and checks every cell against the corresponding `Orthogroups.tsv` membership.
+Custom `wgd_counts_file` and `wgd_members_file` inputs must describe the same
+unfiltered universe and exact species tree. Supply at least three species
+and complete integer counts. A zero means observed absence. Missing cells
+cannot be used for calibration.
+
+NWKIT reserves a seeded fraction of sorted family IDs before the root-clade
+filter and family subsampling. For each tip independently, a panel member
+must occur in at least 90% of the **other** tips and be single-copy in at
+least 80% of those other tips. All reserved families are excluded from
+both count fits. The panel does not need a list of suspect species.
+The estimator assumes the conserved families were truly present and
+copies were independently detected. It accounts for multiple observed
+copies, divides the estimated probabilities by the species median and
+caps them at one. See the [NWKIT derivation and standalone command](https://github.com/kfuku52/nwkit/blob/master/docs/guides/WGD_COUNT.md#relative-detection-from-conserved-orthogroups).
+
+Inspect `count_family_selection.tsv` for `held_out_for_detection` and
+`count_og_detection.tsv` for per-species panel sizes, occupancy,
+uncalibrated estimates and relative probabilities. Only `estimate`
+writes and applies `count_detection.tsv`. The matched control applies
+one everywhere. Compare panel sizes and repeat with other seeds when
+few markers survive. Empty panels and unresolved estimates stop the run.
+
+Treat these estimates as sensitivity proxies. Real losses, shared deficits,
+misgrouping, isoforms and tissue-dependent expression can distort them.
+Bootstrap draws condition on the supplied probabilities. They do not
+include uncertainty from selecting the panel or estimating completeness.
+
+### BUSCO detection
+
+For a BUSCO sensitivity analysis, set `wgd_count_busco_detection` to `complete`
+or `complete+fragmented` and set `wgd_count_busco_manifest` to a TSV with these
+four required columns and one optional column.
+
+| Column | Value |
+| --- | --- |
+| `leaf_name` | Exact tip and OG column name, once per species |
+| `protein_fasta` | Final protein FASTA used both for orthogroup inference and for BUSCO |
+| `protein_sha256` | SHA-256 of the FASTA file from the reviewed BUSCO run inputs |
+| `short_summary` | Native BUSCO text short summary for that FASTA |
+| `apply_busco` | Optional. Use `1` for the selected proxy and `0` to hold the tip at `p=1`. Omitting the column applies the proxy to all tips. |
+
+Paths in the TSV are relative to the manifest directory unless absolute.
+Set the manifest path relative to the workspace or use an absolute path.
+The entrypoint also accepts `GG_GENOME_EVOLUTION_WGD_COUNT_BUSCO_DETECTION`
+and `GG_GENOME_EVOLUTION_WGD_COUNT_BUSCO_MANIFEST`. Leave
+`wgd_count_detection_tsv` empty when using these settings.
+
+Reuse protein-mode BUSCO reports with documented links to the final FASTAs.
+For OrthoFinder runs from CDS input, use the translated proteins that fed
+OrthoFinder. Reports from a genome, a CDS-mode BUSCO run, or an earlier
+annotation describe a different observation process. Verify each match before
+creating the manifest. Keep the FASTA basename recorded in the BUSCO input
+header. The directory can differ across container mounts. A matching filename
+alone cannot establish that the sequence content is identical. GeneGalleon
+checks this name, FASTA hashes, counted protein IDs, exact tip coverage, BUSCO
+mode, and consistent lineage release and marker count for every tip, including
+controls. It uses raw marker counts to calculate `C/n` (with `C = S + D`) or
+`(C+F)/n`. The result bundle contains `count_detection.tsv` passed to NWKIT
+and `count_busco_detection.tsv` with source paths, hashes, marker counts,
+the raw `proxy_probability`, and the applied `detection_probability`.
+
+To isolate the effect of one incomplete transcriptome, set `apply_busco` to
+`1` for that tip and `0` for each genome control. Compare that run with the
+all-tip proxy and the unadjusted run. Choose the controls by input provenance
+before inspecting the fitted events. For a thinning check, retain the original
+OG assignments, thin protein copies with a fixed seed, and rerun protein BUSCO
+on the retained FASTA. Reapply the root-clade filter after thinning. Compare
+the known probability and both proxies using the same rate and event model
+as the unthinned reference. A change of model requires its own reference.
+
+Treat these values as alternative proxies for the probability of observing a
+copy. The binomial model assumes independent omissions and cannot account for
+gene- or tissue-dependent expression, extra transcript isoforms, or biased
+gene-family assignment. Compare against `p=1` with the same tree, counts and
+fit settings. Give each probability table its own fit and bootstrap checkpoints.
 
 The scan searches every positive-length non-root branch at fractions
 0.25, 0.5, and 0.75 by default. Set `wgd_count_event_fractions` to a specific
@@ -563,6 +652,13 @@ the background with one added genome pulse. The tree and ranking report the
 two-model marginal comparison. Set `wgd_count_background_adequacy_draws` to
 check simulated counts at the fitted background branch rates. The default
 `wgd_count_rate_model=""` retains the existing count workflow's settings.
+
+Relaxed fits write `count_terminal_rates.tsv` with the detection probability,
+branch length, duplication rate and loss rate for each tip. The `background`
+rows describe the fit before adding candidate pulses. A joint search also
+writes `joint` rows for the selected model. Rates are per unit of input tree
+length. Zero-length tips have `NA` rates. Compare the same fit and clade
+across runs, and check whether joint selection changed the set of pulses.
 
 To redraw a completed result without refitting or realigning, run in the
 GeneGalleon runtime:
@@ -666,9 +762,8 @@ Count-only candidates do not assign individual genes a WGD origin.
 Only families observed in every root-child clade are retained; the likelihood
 and simulations condition on this rule separately for each missingness mask.
 This does not correct all OrthoFinder clustering, annotation, or other
-selection errors. Detection probabilities and detailed branch-rate regimes
-are available in the standalone NWKIT model; BUSCO percentages are not
-automatically treated as known per-gene detection probabilities.
+selection errors. Use the explicit, conserved-OG or BUSCO detection options above
+to assess sensitivity to independent omissions at the tips.
 
 Counts, single-copy comparison families, and self-anchor pairs have explicit
 uniform-sampling limits (`wgd_max_count_families`, `wgd_max_ks_families`,

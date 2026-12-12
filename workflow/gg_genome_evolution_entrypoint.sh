@@ -148,6 +148,10 @@ wgd_count_copy_number_cap=0 # Cap each observed and simulated species-by-family 
 wgd_count_copy_number_cap_mode="clip" # clip: exact at the cap. censored: at least the cap (positive cap required).
 wgd_count_background_adequacy_draws=0 # Optional count-mode model checks, 0 or >=4; independent of WGD P-values.
 wgd_count_detection_tsv="" # Optional known per-species copy detection probabilities for count mode.
+wgd_count_og_detection="" # Empty disables the split. Use estimate or control on the same held-out OG panel.
+wgd_count_og_panel_fraction=0.2 # Fraction of unfiltered families reserved before root filtering in either OG mode.
+wgd_count_busco_detection="" # Set complete or complete+fragmented for BUSCO sensitivity analysis.
+wgd_count_busco_manifest="" # Reviewed leaf-to-final-proteome and BUSCO short-summary TSV.
 wgd_count_rate_model="" # Set relaxed for partially pooled branch rates with wgd_count_bootstrap=0.
 wgd_count_rate_groups_tsv="" # Optional complete branch-to-background-rate-group table for count mode.
 wgd_count_fixed_events_tsv="" # Optional fixed background genome events in count mode; scan the other branches.

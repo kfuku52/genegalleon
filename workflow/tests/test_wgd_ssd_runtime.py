@@ -174,6 +174,8 @@ def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
     rows = read_table(root / "count_candidates.tsv")
     assert rows and all(row["comparison"] == "relaxed-background-vs-pulse" for row in rows)
     assert all(row["burst_minus_event_aic"] == "NA" for row in rows)
+    rates = read_table(root / "count_terminal_rates.tsv")
+    assert [(r["leaf_name"], r["fit"]) for r in rates] == [(name, "background") for name in NAMES]
     assert (root / "wgd_count_scan.pdf").is_file()
 
 
@@ -189,11 +191,22 @@ def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
                       wgd_count_joint_screen_branches="1", wgd_max_count_families="0")
     assert result.returncode == 0, result.stdout + result.stderr
     root = workspace / "output/genome_evolution/wgd_ssd"
-    params = json.loads((root / "summary.json").read_text())["plan"]["parameters"]
+    summary = json.loads((root / "summary.json").read_text())
+    assert "stepwise event selection" in summary["interpretation"]
+    params = summary["plan"]["parameters"]
     assert params["count_memory_gb"] == 2
     assert params["count_family_batch_size"] == 4
     assert params["max_count_families"] == 0
-    selection = json.loads((root / "count_model.json").read_text())["joint_selection"]
+    model = json.loads((root / "count_model.json").read_text())
+    selection = model["joint_selection"]
+    assert "count_terminal_rates.tsv" in summary["output_hashes"]
+    rates = read_table(root / "count_terminal_rates.tsv")
+    assert len(rates) == 2 * len(NAMES)
+    for row in rates:
+        fit = {"joint": selection["fit"], "background": model["background"]}[row["fit"]]
+        index = model["species_event_ids"].index(row["species_event_id"]) - 1
+        assert [float(row["duplication_rate"]), float(row["loss_rate"])] == fit["rates"][index]
+        assert float(row["detection_probability"]) == 1
     assert selection["max_events"] == 2
     assert selection["search"] == "screened" and selection["screen_branches"] == 1
     rows = read_table(root / "count_candidates.tsv")
@@ -300,6 +313,126 @@ def test_wgd_stage_forwards_known_observation_probabilities_and_rate_groups(tmp_
     result = run_core(workspace, **options)
     assert result.returncode != 0
     assert (root / "summary.json").read_bytes() == initial
+
+
+@pytest.mark.parametrize("proxy,alpha_probability,focal_only", [
+    ("complete", .8, False), ("complete+fragmented", .9, False), ("complete", .8, True),
+])
+def test_wgd_stage_derives_detection_from_final_protein_busco(tmp_path, proxy, alpha_probability, focal_only):
+    from hashlib import sha256
+
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    manifest = workspace / "busco.tsv"
+    members = read_table(workspace / "output/orthofinder/Orthogroups/Orthogroups.tsv")
+    scope = "\tapply_busco" if focal_only else ""
+    rows = [f"leaf_name\tprotein_fasta\tprotein_sha256\tshort_summary{scope}\n"]
+    for name in reversed(NAMES):
+        protein = workspace / f"{name}.faa"
+        ids = [gene for row in members for gene in row[name].split(", ")]
+        protein.write_text("".join(f">{gene}\nMAA\n" for gene in ids))
+        short = workspace / f"{name}.busco.short.txt"
+        complete = 8 if name == "Alpha_one" else 9
+        fragmented = 1 if name == "Alpha_one" else 0
+        short.write_text(
+            "# BUSCO version is: 6.1.0\n"
+            "# The lineage dataset is: embryophyta_odb12 (Creation date: 2026-05-22)\n"
+            f"# Summarized benchmarking in BUSCO notation for file /container/input/{protein.name}\n"
+            "# BUSCO was run in mode: proteins\n"
+            f"\tC:{complete * 10}%[S:{(complete - 1) * 10}%,D:10%],F:{fragmented * 10}%,M:10%,n:10\n"
+            f"\t{complete}\tComplete BUSCOs (C)\n"
+            f"\t{complete - 1}\tComplete and single-copy BUSCOs (S)\n"
+            "\t1\tComplete and duplicated BUSCOs (D)\n"
+            f"\t{fragmented}\tFragmented BUSCOs (F)\n"
+            "\t1\tMissing BUSCOs (M)\n"
+            "\t10\tTotal BUSCO groups searched\n"
+        )
+        flag = f"\t{int(name == 'Alpha_one')}" if focal_only else ""
+        rows.append(f"{name}\t{protein.name}\t{sha256(protein.read_bytes()).hexdigest()}\t{short.name}{flag}\n")
+    manifest.write_text("".join(rows))
+    opts = dict(wgd_count_busco_detection=proxy, wgd_count_busco_manifest=manifest.name,
+                wgd_count_event_fractions="0.5", wgd_count_family_gamma_shape="none")
+    result = run_core(workspace, **opts)
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    summary = json.loads((root / "summary.json").read_text())
+    assert str(manifest) in summary["plan"]["input_hashes"]
+    assert {"count_busco_detection.tsv", "count_detection.tsv"} <= summary["output_hashes"].keys()
+    assert "sensitivity proxies" in summary["interpretation"]
+    model = json.loads((root / "count_model.json").read_text())
+    controls = 1 if focal_only else .9
+    assert dict(zip(model["tip_names"], model["detection_probabilities"], strict=True)) == {
+        "Alpha_one": alpha_probability, "Beta_two": controls, "Gamma_three": controls,
+    }
+    audit = read_table(root / "count_busco_detection.tsv")
+    assert {row["lineage"] for row in audit} == {"embryophyta_odb12"}
+    assert audit[0]["complete"] == "8" and audit[0]["fragmented"] == "1"
+    assert audit[0]["proxy"] == proxy
+    assert audit[1]["apply_busco"] == ("0" if focal_only else "1")
+    assert audit[1]["proxy_probability"] == "0.9"
+    assert audit[1]["busco_input"] == "/container/input/Beta_two.faa"
+    assert float(audit[1]["detection_probability"]) == controls
+
+    result = run_core(workspace, **opts, wgd_count_detection_tsv="external.tsv")
+    assert result.returncode != 0 and "without an explicit detection TSV" in result.stderr
+    short.write_text(short.read_text().replace("embryophyta_odb12", "eukaryota_odb12"))
+    result = run_core(workspace, **opts)
+    assert result.returncode != 0 and "same lineage release" in result.stderr
+
+
+def test_wgd_og_detection_and_matched_control(tmp_path):
+    outputs = {}
+    for mode in ("estimate", "control"):
+        workspace = tmp_path / mode
+        fixture(workspace, genomes=False)
+        # Seed 1 holds out 1, 10, 18, 16. Family 10 lacks the entire
+        # Gamma root clade and must still contribute to its detection estimate.
+        tables = workspace / "output/orthofinder/Orthogroups"
+        counts, members = [], []
+        for i in range(20):
+            a = 2 if i in (0, 2, 3, 4) else 1
+            c = int(i != 10)
+            counts.append(f"OG{i:03d}\t{a}\t1\t{c}\t{a + 1 + c}\n")
+            genes = ", ".join(f"Alpha_one_{i}_{j}" for j in range(a))
+            gamma = f"Gamma_three_{i}" if c else ""
+            members.append(f"OG{i:03d}\t{genes}\tBeta_two_{i}\t{gamma}\n")
+        header = "Orthogroup\t" + "\t".join(NAMES)
+        (tables / "Orthogroups.GeneCount.tsv").write_text(header + "\tTotal\n" + "".join(counts))
+        (tables / "Orthogroups.tsv").write_text(header + "\n" + "".join(members))
+        opts = dict(wgd_count_og_detection=mode, wgd_count_og_panel_fraction="0.2", wgd_seed="1",
+                    wgd_count_event_fractions="0.5", wgd_count_family_gamma_shape="none")
+        result = run_core(workspace, **opts)
+        assert result.returncode == 0, result.stdout + result.stderr
+        root = workspace / "output/genome_evolution/wgd_ssd"
+        model = json.loads((root / "count_model.json").read_text())
+        applied = dict(zip(model["tip_names"], model["detection_probabilities"], strict=True))
+        assert applied == {"Alpha_one": 1, "Beta_two": 1, "Gamma_three": .75 if mode == "estimate" else 1}
+        assert (root / "count_detection.tsv").exists() == (mode == "estimate")
+        audit = {r["leaf_name"]: r for r in read_table(root / "count_og_detection.tsv")}
+        assert float(audit["Gamma_three"]["detection_probability"]) == .75
+        assert audit["Gamma_three"]["panel_size"] == "4"
+        held = {r["family_id"] for r in read_table(root / "count_family_selection.tsv")
+                if r["selection"] == "held_out_for_detection"}
+        assert held == {"OG001", "OG010", "OG016", "OG018"}
+        fitted = {r["family_id"] for r in read_table(root / "counts.tsv")}
+        assert not held & fitted and len(fitted) == 16
+        summary = json.loads((root / "summary.json").read_text())
+        assert summary["plan"]["parameters"]["count_og_detection"] == mode
+        assert "count_og_detection.tsv" in summary["output_hashes"]
+        outputs[mode] = (root / "counts.tsv").read_bytes()
+    assert outputs["estimate"] == outputs["control"]
+
+
+@pytest.mark.parametrize("options,message", [
+    ({"wgd_count_detection_tsv": "explicit.tsv"}, "without BUSCO"),
+    ({"wgd_count_busco_detection": "complete"}, "without BUSCO"),
+    ({"wgd_count_og_panel_fraction": "1"}, "panel fraction"),
+])
+def test_wgd_rejects_conflicting_og_detection(tmp_path, options, message):
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    result = run_core(workspace, wgd_count_og_detection="estimate", **options)
+    assert result.returncode != 0 and message in result.stderr
 
 
 def test_wgd_stage_forwards_fixed_background_events(tmp_path):

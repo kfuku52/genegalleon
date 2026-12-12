@@ -21,6 +21,7 @@ from math import isfinite
 from pathlib import Path
 
 try:
+    import wgd_busco_detection
     from content_digest_cache import cached_sha256_file
     from pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -95,6 +96,7 @@ try:
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
 except ImportError:
+    from . import wgd_busco_detection
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from .pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -443,6 +445,20 @@ def make_plan(args):
         if hyper_iterations < 0 or count_rate_model != "relaxed":
             raise ValueError("A positive relaxed background update limit requires the relaxed count model")
         parameters["count_relaxed_hyper_iterations"] = hyper_iterations
+    proxy = getattr(args, "count_busco_detection", "")
+    busco_manifest = getattr(args, "count_busco_manifest", "")
+    og_mode = getattr(args, "count_og_detection", "")
+    if og_mode:
+        if tree_archive is not None or proxy or busco_manifest or getattr(args, "count_detection_tsv", ""):
+            raise ValueError("OG detection requires gene-count mode without BUSCO or an explicit detection TSV")
+        if not 0 < args.count_og_panel_fraction < 1:
+            raise ValueError("OG panel fraction must be strictly between zero and one")
+        parameters.update(count_og_detection=og_mode, count_og_panel_fraction=args.count_og_panel_fraction)
+    if proxy or busco_manifest:
+        if tree_archive is not None or getattr(args, "count_detection_tsv", ""):
+            raise ValueError("BUSCO detection requires gene-count mode without an explicit detection TSV")
+        if not proxy or not busco_manifest:
+            raise ValueError("BUSCO detection requires both a proxy and a reviewed manifest")
     count_inputs = {}
     for kind in ("detection", "rate_groups", "fixed_events"):
         value = getattr(args, f"count_{kind}_tsv", "")
@@ -452,6 +468,14 @@ def make_plan(args):
             path = resolve(value, "")
             inputs[str(path)] = digest(path)
             count_inputs[f"count_{kind}_tsv"] = str(path)
+    if proxy:
+        manifest = resolve(busco_manifest, "")
+        rows, sources = wgd_busco_detection.detection_rows(manifest, proxy, names)
+        for key in ("wgd_busco_detection.py", "busco_quality_metadata.py", "species_labeling.py"):
+            source = Path(__file__).with_name(key).resolve()
+            sources[str(source)] = digest(source)
+        inputs.update(sources)
+        count_inputs.update(count_busco_manifest=str(manifest), count_busco_detection=rows)
     checkpoints = {
         key: str(resolve(path, "")) for key in ("count_bootstrap_checkpoint", "count_fit_checkpoint")
         if (path := getattr(args, key, ""))
@@ -673,7 +697,12 @@ def contract(plan):
             "--output", f"results={root / 'output/genome_evolution/wgd_ssd'}"]
     for index, path in enumerate(sorted(plan["input_hashes"])):
         args += ["--input", f"source{index}={path}"]
-    return args + ["--parameter", "configuration=" + json.dumps(plan, sort_keys=True)]
+    configuration = json.dumps(plan, sort_keys=True)
+    if plan.get("count_busco_detection"):
+        # The full plan (including per-proteome audits) is saved in summary.json.
+        # A single argv entry can exceed Linux's per-argument limit on real panels.
+        return args + ["--parameter", "configuration_sha256=" + hashlib.sha256(configuration.encode()).hexdigest()]
+    return args + ["--parameter", "configuration=" + configuration]
 
 
 _COUNT_THREAD_ENV = dict.fromkeys(
@@ -731,12 +760,26 @@ def validated_counts(plan):
     return result
 
 
-def normalized_counts(plan, directory, tree=None, count_rows=None, minimum_families=2):
+def og_detection(parameters, names, count_rows):
+    from nwkit.wgd_detection import estimate_detection
+
+    if any(value is None for row in count_rows.values() for value in row.values()):
+        raise ValueError("OG detection requires complete counts. Missing values cannot be treated as zero.")
+    return estimate_detection(
+        list(count_rows), names, [[int(row[name]) for name in names] for row in count_rows.values()],
+        seed=parameters["seed"], panel_fraction=parameters["count_og_panel_fraction"],
+    )
+
+
+def normalized_counts(plan, directory, tree=None, count_rows=None, minimum_families=2, held_out=()):
     names = plan["species"]
     tree = tree if tree is not None else species_tree(plan["species_tree"])
     clades = [{leaf.name for leaf in child.leaves()} for child in tree.children]
     selected, audit = [], []
     for family, values in validated_counts(plan) if count_rows is None else count_rows.items():
+        if family in held_out:
+            audit.append({"family_id": family, "selection": "held_out_for_detection"})
+            continue
         retained = all(any(values[name] is not None and values[name] > 0 for name in group) for group in clades)
         audit.append({"family_id": family, "selection": "root_clades_present" if retained else "excluded_root_clade_absence"})
         if retained:
@@ -752,6 +795,34 @@ def normalized_counts(plan, directory, tree=None, count_rows=None, minimum_famil
         raise ValueError("At least two root-clade-present families are required")
     write_table(directory / "counts.tsv", selected, ["family_id", *names])
     write_table(directory / "count_family_selection.tsv", audit, ["family_id", "selection"])
+
+
+def relaxed_terminal_rates(tree, model):
+    """Map NWKIT's positive-length preorder rate rows back to named tips."""
+    from nwkit.wgd_count import _count_tree
+
+    design, _, _ = _count_tree(tree)
+    if (model.get("comparison") != "relaxed-background-vs-pulse"
+            or model["species_event_ids"] != list(design.clade_ids)
+            or model["branch_ids"] != list(design.branch_ids)
+            or model["tip_names"] != list(design.tip_names)
+            or model["species_tree"]["lengths"] != list(design.lengths)):
+        raise ValueError("Relaxed count model and species tree disagree")
+    active = [i for i, length in enumerate(design.lengths) if length > 0]
+    fits = {"background": model["background"]}
+    if "joint_selection" in model:
+        fits["joint"] = model["joint_selection"]["fit"]
+    rows = []
+    for label, fit in fits.items():
+        if fit["rate_column_order"] != ["duplication", "loss"]:
+            raise ValueError("Unexpected NWKIT rate columns")
+        rates = dict(zip(active, fit["rates"], strict=True))
+        for name, node, p in zip(design.tip_names, design.tip_nodes, model["detection_probabilities"], strict=True):
+            duplication, loss = rates.get(node, ("NA", "NA"))
+            rows.append({"leaf_name": name, "branch_id": design.branch_ids[node], "species_event_id": design.clade_ids[node],
+                         "fit": label, "detection_probability": p, "branch_length": design.lengths[node],
+                         "duplication_rate": duplication, "loss_rate": loss})
+    return rows
 
 
 def raw_anchors(path, species):
@@ -1492,6 +1563,9 @@ def run_analysis(plan, output, cpus):
     family_tables = _validated_family_tables(plan)
     members, family_key, count_rows = family_tables
     validate_annotation_counts(plan, members)
+    busco_rows = plan.get("count_busco_detection")
+    if busco_rows:
+        wgd_busco_detection.verify_counted_proteins(busco_rows, members)
     tree = species_tree(plan["species_tree"])
     count_overlay, count_alpha = (), .05
     if "count_overlay_table" in plan:
@@ -1499,7 +1573,22 @@ def run_analysis(plan, output, cpus):
     output.mkdir(parents=True, exist_ok=False)
     if count_overlay:
         write_table(output / "count_overlay.tsv", count_overlay, COUNT_OVERLAY_FIELDS)
-    normalized_counts(plan, output, tree, count_rows, minimum_families=0 if tree_mode else 2)
+    held_out = ()
+    detection_rows = busco_rows
+    og_mode = p.get("count_og_detection")
+    if og_mode:
+        held_out, estimates = og_detection(p, plan["species"], count_rows)
+        write_table(output / "count_og_detection.tsv", estimates, tuple(estimates[0]))
+        if og_mode == "estimate":
+            detection_rows = estimates
+    if busco_rows:
+        write_table(output / "count_busco_detection.tsv", busco_rows, wgd_busco_detection.AUDIT_FIELDS)
+    if detection_rows:
+        detection = output / "count_detection.tsv"
+        detection_fields = ("leaf_name", "detection_probability")
+        write_table(detection, ({key: row[key] for key in detection_fields} for row in detection_rows), detection_fields)
+        count_input_args.extend(("--detection-tsv", detection))
+    normalized_counts(plan, output, tree, count_rows, minimum_families=0 if tree_mode else 2, held_out=held_out)
     cross_evidence = None
     cross_ks = terminal = rooted_copy = None
     region_summary = ()
@@ -1680,6 +1769,9 @@ def run_analysis(plan, output, cpus):
                   "--model-out", output / "count_model.json", *worker_args, *count_input_args], output, "wgd-count",
                  stream_log=True, env_overrides=_COUNT_THREAD_ENV)
         raw_candidates = read_table(output / "count_candidates.tsv")
+        if p.get("count_rate_model") == "relaxed":
+            rates = relaxed_terminal_rates(tree, json.loads((output / "count_model.json").read_text()))
+            write_table(output / "count_terminal_rates.tsv", rates, tuple(rates[0]))
         num_trees = None
     positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
     reports, contrasts = estimate_ks(plan, output, sequences, anchors, cpus, family_tables)
@@ -1763,7 +1855,13 @@ def run_analysis(plan, output, cpus):
         "synteny_method": "cross_block_correspondence" if cross_evidence is not None else "self_synteny_ks",
         "candidate_model": "rooted_gene_tree_duplication_score" if tree_mode else "native_gene_count",
         "interpretation": ("Exploratory rooted gene-tree duplication scores. " if tree_mode else
+                           "Experimental joint gene-count scan with stepwise event selection. "
+                           if p.get("count_max_joint_events", 1) > 1 else
                            "Experimental one-event-at-a-time gene-count scan. ") +
+                          ("Held-out OG detection estimates are relative sensitivity proxies. "
+                           if og_mode == "estimate" else "Matched OG control uses detection probability one. "
+                           if og_mode == "control" else "") +
+                          ("BUSCO detection probabilities are sensitivity proxies. " if busco_rows else "") +
                           "Branch candidates are not gene-node origin labels or posterior probabilities. "
                           "Missing synteny is not SSD evidence."})
 
@@ -2046,6 +2144,10 @@ def main():
     plan.add_argument("--ks-sister-panels", type=int, choices=(0, 1), default=0)
     plan.add_argument("--ks-rooted-copies", type=int, choices=(0, 1), default=0)
     plan.add_argument("--cross-ks-method", choices=CROSS_DS_METHODS, default="yn00")
+    plan.add_argument("--count-og-detection", choices=("", "estimate", "control"), default="")
+    plan.add_argument("--count-og-panel-fraction", type=float, default=0.2)
+    plan.add_argument("--count-busco-detection", choices=("", *wgd_busco_detection.PROXIES), default="")
+    plan.add_argument("--count-busco-manifest", default="")
     plan.add_argument("--count-copy-number-cap-mode", choices=("clip", "censored"), default="clip")
     plan.add_argument("--count-memory-gb", type=float, default=0)
     plan.add_argument("--count-family-batch-size", type=int, default=0)
