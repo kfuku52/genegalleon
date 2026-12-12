@@ -1558,12 +1558,13 @@ case "${mode_gene_evolution}" in
     if ! catalog_selection=$(LC_ALL=C awk -F'\t' -v row="${GG_ARRAY_TASK_ID}" '
       NR > 1 {
         id = $1
-        sub(/\r$/, "", id)
-        if (id == "" || seen[id]++) {
+        if (index(id, "\r")) sub(/\r$/, "", id)
+        if (id == "" || id in seen) {
           print "Invalid or duplicate orthogroup family identity at row " (NR - 1) ": " id > "/dev/stderr"
           bad = 1
           exit 1
         }
+        seen[id] = 1
         if (NR == row + 1) selected = id
       }
       END { if (!bad) printf "%d\t%s\n", (NR > 0 ? NR - 1 : 0), selected }

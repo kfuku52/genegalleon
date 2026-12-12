@@ -468,7 +468,12 @@ gg_artifact_prepare_stage() {
     return 0
   fi
 
+  # Only decide whether the full contract needs checking. Always forward
+  # every argument to that check, including outputs after the first match.
   for argument in "$@"; do
+    if [[ ${relevant} -eq 1 ]]; then
+      break
+    fi
     if [[ "${previous}" == "--manifest" ]]; then
       [[ -s "${argument}" ]] && relevant=1
     elif [[ "${previous}" == "--output" || "${previous}" == "--optional-output" ]]; then

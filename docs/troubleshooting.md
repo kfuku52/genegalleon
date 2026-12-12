@@ -210,6 +210,12 @@ old summary database whose historical inputs are unknown. Preserve previous
 results before requesting a rebuild. This setting does not force current,
 tracked artifacts to run again.
 
+During adoption, GeneGalleon checks visible required outputs while it builds
+the manifest. If an input is missing, it checks the required outputs before
+allowing reuse without a manifest. A partial output set still triggers the
+stale-output policy. When both a managed directory and its ZIP exist, their
+contents must agree.
+
 Only declared data content and output-affecting parameters participate in the
 freshness decision. Tool, container, and GeneGalleon versions are retained as
 diagnostics and do not cause regeneration. Raw and ZIP-backed managed output

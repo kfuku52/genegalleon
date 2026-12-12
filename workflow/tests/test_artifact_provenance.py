@@ -1838,3 +1838,159 @@ file_concat_iqtree_{kind}={str(tree)!r}
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before} == before
     if mode != "all":
         assert "historical producer selection retained" in result.stdout + result.stderr
+
+
+@pytest.fixture
+def isolated_provenance(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    monkeypatch.setenv("GG_CONTENT_DIGEST_CACHE", str(tmp_path / "digests.sqlite3"))
+    import artifact_provenance as provenance
+    import content_digest_cache
+
+    monkeypatch.setattr(content_digest_cache, "_CACHE", None)
+    try:
+        yield provenance
+    finally:
+        provenance.configure_digest_cache(None)
+
+
+def test_server_reuses_parser_without_carrying_request_state(isolated_provenance, tmp_path, monkeypatch, capsys):
+    import io
+    from types import SimpleNamespace
+
+    provenance = isolated_provenance
+    manifest = tmp_path / "manifest.json"
+    src, out = tmp_path / "src", tmp_path / "out"
+    src.write_bytes(b"input")
+    out.write_bytes(b"output")
+    args = list(map(str, contract_args(tmp_path, manifest, src, out)))
+    requests = [
+        ["needs-run", *args, "--dry-run", "--output", f"absent={tmp_path / 'missing'}"],
+        ["needs-run", "--unknown-option"],
+        ["record", *args],
+        ["needs-run", *args, "--dry-run", "--parameter", "extra=value"],
+        ["needs-run", *args],
+    ]
+    data = b"".join(("\0".join(row) + "\0\0").encode() for row in requests)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data)))
+    original = provenance.build_parser
+    built = []
+
+    def build():
+        built.append(True)
+        return original()
+
+    monkeypatch.setattr(provenance, "build_parser", build)
+    assert provenance.serve() == 0
+    assert capsys.readouterr().out.splitlines() == ["3", "2", "0", "3", "1"]
+    assert len(built) == 1
+    assert len(json.loads(manifest.read_text())["outputs"]) == 1
+
+
+@pytest.mark.parametrize("layout", ["raw", "zip", "mixed"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_legacy_adoption_reads_required_outputs_once(isolated_provenance, tmp_path, monkeypatch, layout, dry_run):
+    provenance = isolated_provenance
+    src = tmp_path / "input"
+    manifest = tmp_path / "manifest.json"
+    src.write_bytes(b"data")
+    path = tmp_path / "results"
+    if layout != "zip":
+        path.mkdir()
+        (path / "item").write_bytes(b"output")
+    if layout != "raw":
+        with zipfile.ZipFile(path.with_suffix(".zip"), "w") as archive:
+            archive.writestr("results/item", b"output")
+    args = list(map(str, contract_args(tmp_path, manifest, src, path)))
+    if layout != "raw":
+        args[args.index("--output")] = "--output-logical-directory"
+    if dry_run:
+        args.append("--dry-run")
+    name = "_directory_digest" if layout == "raw" else "raw_or_zip_directory_digest"
+    original = getattr(provenance, name)
+    reads = []
+
+    def counted(target):
+        reads.append(target)
+        return original(target)
+
+    monkeypatch.setattr(provenance, name, counted)
+    assert provenance.dispatch(["needs-run", *args]) == provenance.CURRENT
+    assert reads == [path]
+    assert manifest.exists() == (not dry_run)
+    if not dry_run:
+        assert json.loads(manifest.read_text())["outputs"][0]["size_bytes"] == 6
+
+
+@pytest.mark.parametrize("failure", ["corrupt", "divergent", "symlink"])
+@pytest.mark.parametrize("missing_input", [False, True])
+def test_legacy_adoption_never_ignores_invalid_outputs(tmp_path, failure, missing_input):
+    src = tmp_path / "input"
+    if not missing_input:
+        src.write_bytes(b"data")
+    manifest = tmp_path / "manifest.json"
+    output = tmp_path / "results"
+    args = contract_args(tmp_path, manifest, src, output)
+    if failure == "symlink":
+        other = tmp_path / "other"
+        other.write_bytes(b"output")
+        output.symlink_to(other)
+    else:
+        args[args.index("--output")] = "--output-logical-directory"
+        archive = output.with_suffix(".zip")
+        if failure == "corrupt":
+            archive.write_bytes(b"damaged")
+        else:
+            output.mkdir()
+            (output / "item").write_bytes(b"modified")
+            with zipfile.ZipFile(archive, "w") as handle:
+                handle.writestr("results/item", b"output")
+    result = run_cli("needs-run", *args)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert not manifest.exists()
+
+
+def test_legacy_output_lost_during_input_check_cannot_be_adopted(isolated_provenance, tmp_path, monkeypatch, capsys):
+    provenance = isolated_provenance
+    manifest = tmp_path / "manifest.json"
+    src, first, second = tmp_path / "input", tmp_path / "first", tmp_path / "second"
+    for path in (src, first, second):
+        path.write_text("payload")
+    args = list(map(str, contract_args(tmp_path, manifest, src, first)))
+    args.extend(["--output", f"second={second}"])
+    original = provenance.sha256_path
+
+    def remove_on_read(path):
+        if path == src:
+            second.unlink()
+        return original(path)
+
+    monkeypatch.setattr(provenance, "sha256_path", remove_on_read)
+    assert provenance.dispatch(["needs-run", *args]) == 3
+    assert "missing required output(s): second" in capsys.readouterr().err
+    assert not manifest.exists()
+
+
+@pytest.mark.parametrize("enabled", [0, 1])
+def test_shell_preflight_still_checks_later_required_outputs(tmp_path, enabled):
+    src, first, second = tmp_path / "source", tmp_path / "one", tmp_path / "two"
+    for path in (src, first, second):
+        path.write_text("content")
+    manifest = tmp_path / "manifest.json"
+    args = contract_args(tmp_path, manifest, src, first)
+    args.extend(["--output", f"second={second}"])
+    assert run_cli("record", *args).returncode == 0
+    second.write_text("changed")
+    code = '''set -euo pipefail
+source "$1"
+gg_support_dir=$2
+run=$3
+shift 3
+artifact_stale_policy=rebuild
+gg_artifact_prepare_stage update run "$@"
+echo "update=$update run=$run"
+'''
+    result = subprocess.run(["bash", "-c", code, "stage", GG_UTIL, SCRIPT.parent, str(enabled), *args],
+                            text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "update=1 run=1" in result.stdout

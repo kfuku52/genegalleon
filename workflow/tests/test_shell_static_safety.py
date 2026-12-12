@@ -2339,8 +2339,10 @@ def test_gene_evolution_core_guards_array_task_id_range_before_input_indexing():
     start = text.index("    if ! catalog_selection=$(")
     selection = text[start:text.index("    run_extract_query_fasta=0", start)]
     assert selection.count("awk ") == 1
-    assert 'if (id == "" || seen[id]++)' in selection
-    assert "if (NR == row + 1) selected = id" in selection
+    duplicate_guard = selection.index('if (id == "" || id in seen)')
+    remember_id = selection.index("seen[id] = 1")
+    select_id = selection.index("if (NR == row + 1) selected = id")
+    assert duplicate_guard < remember_id < select_id
     assert "if [[ ${GG_ARRAY_TASK_ID} -gt ${num_orthogroups} ]]; then" in selection
     assert "df=pandas.read_csv(sys.argv[1],sep='\\t',header=0); print(df.loc[int(sys.argv[2]),:].iloc[0])" not in text
 

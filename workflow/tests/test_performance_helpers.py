@@ -1217,3 +1217,32 @@ def test_busco_reuse_requires_matching_content_and_resolved_lineage(tmp_path: Pa
         tmp_path / "digests.sqlite3",
     )
     assert changed_content.returncode == 1
+
+
+def test_digest_lookup_rechecks_only_candidate_hits(tmp_path, monkeypatch):
+    spec = spec_from_file_location("digest_lookup_test", SUPPORT / "content_digest_cache.py")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    path = tmp_path / "file"
+    path.write_bytes(b"abc")
+    signature = (1, 2, 3, 4, 5)
+    changed = (1, 2, 3, 4, 6)
+    digest = hashlib.sha256(b"abc").hexdigest()
+    cache = module.ContentDigestCache(tmp_path / "digests.sqlite3")
+    try:
+        monkeypatch.setattr(cache, "signature", lambda p: signature)
+        cache.put("file_sha256", path, digest, 3)
+
+        def lookup(key, sequence):
+            observations = iter(sequence)
+            monkeypatch.setattr(cache, "signature", lambda p: next(observations))
+            result = cache.get(key, path)
+            assert not list(observations)
+            return result
+
+        assert lookup("absent", [signature]) is None
+        assert lookup("file_sha256", [changed]) is None
+        assert lookup("file_sha256", [signature, changed]) is None
+        assert lookup("file_sha256", [signature, signature]) == (digest, 3, None)
+    finally:
+        cache.close()

@@ -362,15 +362,16 @@ def sha256_path(path: Path) -> tuple[str, int, str]:
     if transcriptome_quant_archive_exists(path):
         digest, size, _count = raw_or_zip_directory_digest(path)
         return digest, size, "directory"
-    if not path.exists() and archived_exists(path, observe=observe_path):
+    missing = not path.exists()
+    if missing and archived_exists(path, observe=observe_path):
         with open_declared_binary(path) as handle:
             digest, size = sha256_stream(handle)
         return digest, size, "file"
-    if not path.exists() and managed_directory_exists(path, observe=observe_path):
+    if missing and managed_directory_exists(path, observe=observe_path):
         digest, size, _count = raw_or_zip_directory_digest(path)
         return digest, size, "directory"
     memo = _DIGEST_OBSERVATION.get()
-    if not path.exists() and observation_artifact(path) is None:
+    if missing and observation_artifact(path) is None:
         location = managed_file_location(path, observe=observe_path)
         if location is not None:
             root, name, relative, namespace = location
@@ -385,13 +386,12 @@ def sha256_path(path: Path) -> tuple[str, int, str]:
             return digest, size, "file"
     if memo is not None:
         compute = scoped_digest_reader(lambda: sha256_path(path)[:2])
-        if path.is_file() or path.is_dir():
-            directory = path.is_dir()
-            if directory:
-                digest, size, _count = _directory_digest(path)
-            else:
-                digest, size = memo.read(path, compute)
-            return digest, size, "directory" if directory else "file"
+        if path.is_file():
+            digest, size = memo.read(path, compute)
+            return digest, size, "file"
+        if path.is_dir():
+            digest, size, _count = _directory_digest(path)
+            return digest, size, "directory"
         artifact = observation_artifact(path)
         if artifact is not None:
             store = _LOGICAL_OBSERVATION_STORE.get()
@@ -1482,6 +1482,31 @@ def frozen_family_summary_current(args: argparse.Namespace) -> int:
     return CURRENT
 
 
+def _legacy_output_status(args, output_pairs, logical_output_pairs) -> int | None:
+    """Check the complete set before reporting missing outputs or a policy decision."""
+    missing_outputs = []
+    for pairs, read in ((output_pairs, sha256_path), (logical_output_pairs, raw_or_zip_directory_digest)):
+        for label, raw_path in pairs:
+            try:
+                read(Path(raw_path))
+            except FileNotFoundError:
+                missing_outputs.append(label)
+    if len(missing_outputs) == len(output_pairs) + len(logical_output_pairs):
+        print(f"Artifact will be generated because no declared outputs exist: {args.manifest}")
+        return NEEDS_RUN
+    if missing_outputs:
+        return stale_policy_result(
+            args,
+            "legacy output set is incomplete; missing required output(s): "
+            + ", ".join(missing_outputs),
+            reusable=False,
+        )
+
+    if args.legacy_policy != "adopt":
+        return legacy_policy_result(args)
+    return None
+
+
 def needs_run(args: argparse.Namespace) -> int:
     if getattr(args, "frozen_family_summary", False):
         return frozen_family_summary_current(args)
@@ -1541,37 +1566,29 @@ def needs_run(args: argparse.Namespace) -> int:
                 write_manifest_atomic(args.manifest, adopted)
             print(f"{'Would adopt' if args.dry_run else 'Adopted'} legacy optional artifact with an adoption-time provenance baseline: {args.manifest}")
             return CURRENT
-        present_outputs = []
-        missing_outputs = []
-        for label, raw_path in output_pairs:
-            try:
-                sha256_path(Path(raw_path))
-                present_outputs.append(label)
-            except FileNotFoundError:
-                missing_outputs.append(label)
-        for label, raw_path in logical_output_pairs:
-            try:
-                raw_or_zip_directory_digest(Path(raw_path))
-                present_outputs.append(label)
-            except FileNotFoundError:
-                missing_outputs.append(label)
-        if missing_outputs and not present_outputs:
-            print(f"Artifact will be generated because no declared outputs exist: {args.manifest}")
-            return NEEDS_RUN
-        if missing_outputs:
-            return stale_policy_result(
-                args,
-                "legacy output set is incomplete; missing required output(s): "
-                + ", ".join(missing_outputs),
-                reusable=False,
-            )
-
-        if args.legacy_policy != "adopt":
-            return legacy_policy_result(args)
+        # When all required paths are visible, build_contract will read and
+        # validate every output after the inputs. Presence alone never permits
+        # adoption. Keep full classification for absent or virtual paths.
+        defer_output_check = (
+            args.legacy_policy == "adopt"
+            and all(_runtime_path(Path(path)).exists() for _, path in output_pairs)
+            and all(Path(path).exists() or Path(path + ".zip").exists()
+                    for _, path in logical_output_pairs)
+        )
+        if not defer_output_check:
+            status = _legacy_output_status(args, output_pairs, logical_output_pairs)
+            if status is not None:
+                return status
 
         try:
             adopted = build_contract(args, include_diagnostics=False)
         except FileNotFoundError as exc:
+            # A missing input may have stopped the contract before it even
+            # reached the outputs. Also handle outputs removed since the probe.
+            if defer_output_check:
+                status = _legacy_output_status(args, output_pairs, logical_output_pairs)
+                if status is not None:
+                    return status
             print(
                 "Reusing legacy artifact without a provenance manifest; the manifest could not "
                 f"be backfilled because a declared input is missing: {exc.filename or exc}"
@@ -2384,8 +2401,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def dispatch(argv: list[str]) -> int:
-    parser = build_parser()
+def dispatch(argv: list[str], *, parser: argparse.ArgumentParser | None = None) -> int:
+    if parser is None:
+        parser = build_parser()
     args = parser.parse_args(argv)
     workspace_root = getattr(args, "workspace_root", None)
     if getattr(args, "dry_run", False):
@@ -2430,6 +2448,7 @@ def dispatch(argv: list[str]) -> int:
 def serve() -> int:
     """Serve NUL-delimited argv requests for one workflow shell process."""
 
+    parser = None
     pending = bytearray()
     arguments: list[str] = []
     discarding_request = False
@@ -2463,7 +2482,9 @@ def serve() -> int:
             # provenance diagnostics remain visible through stderr.
             try:
                 with contextlib.redirect_stdout(sys.stderr):
-                    status = dispatch(arguments)
+                    if parser is None:
+                        parser = build_parser()
+                    status = dispatch(arguments, parser=parser)
             except SystemExit as exc:
                 print(
                     f"Artifact provenance server request was rejected by argument parsing: {exc}",
