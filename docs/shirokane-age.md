@@ -146,6 +146,26 @@ individually.
 GeneGalleon outputs and `genegalleon.sif` remain on the shared filesystem.
 Runtime workflows may use job-local `/tmp` for transient work.
 
+For disposable work, `age:32` selects the AGE job directory on the execution
+node and requires at least 32 GiB free. Replace 32 with the working space
+needed by **all workers in one job** plus headroom. Verify the submission
+before running it.
+
+```bash
+qsub -verify -v GG_COMMON_TMP_ROOT=age:32 workflow/gg_genome_evolution_entrypoint.sh
+qsub -terse -v GG_COMMON_TMP_ROOT=age:32 workflow/gg_genome_evolution_entrypoint.sh
+```
+
+Look for `AGE scratch` with the resolved path, filesystem, free GiB and inode
+count. The job directory must belong to the user, start with the job number
+and a dot, and reside on XFS separate from the system and workspace devices.
+The check does not reserve space. Use `GG_COMMON_TMP_ROOT=env` for an
+independently verified execution-node `TMPDIR` on other layouts.
+
+The default `auto` keeps workspace storage on SHIROKANE. Checkpoints and
+final outputs stay in the shared workspace. Use `workspace` if scratch must
+survive job termination. See [temporary storage](temporary-storage.md).
+
 ## Expected startup evidence
 
 A successful AGE launch should report values similar to:

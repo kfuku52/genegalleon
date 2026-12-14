@@ -29,7 +29,10 @@ while producer execution continues to require its own recorded tool identities.
 
 ### Re-evaluate UTRs after coding-model completion
 
-UTR interpretation is automatic during finalization. CoGe annotations whose
+UTR interpretation is automatic during finalization. A projected terminal UTR
+ends at the first ambiguous exonic base encountered when scanning away from
+the CDS. Ranking uses the retained UTR length and the audit records each
+trimmed candidate. CoGe annotations whose
 `exon` rows encode terminal noncoding segments separately from CDS rows are
 recognized only with matching CoGe feature identity, unique parents, terminal
 segments and consistent declared transcript bounds. Their exon path is the
@@ -1098,6 +1101,11 @@ The existing BUSCO comparison and Swiss-Prot diagnostic interfaces remain availa
 `effective/inputs.tsv` binds paths, hashes and genetic codes for:
 
 - `species_cds`, `species_protein`, `species_gff`, `species_genome`;
+  the representative GFF carries source CDS phases proven by the admitted
+  coding sequence, with source coordinates, IDs and attributes preserved.
+  A shared CDS row is updated only when all retained owners support the same
+  phase. This export keeps the complete source CDS blocks, including partial
+  ends, and preserves the original phase fields in `source_annotation`;
 - `analysis_cds`, `analysis_gff`, `coding_admission.tsv.gz`: admitted coding paths
   with known first-phase bases and terminal incomplete codon bases removed;
   CDS coordinates and phases agree with the analysis sequence and protein;
@@ -1197,11 +1205,27 @@ these are implementation evidence, not population-level precision estimates.
 Real annotation admission and actual synteny/miniprot/reader behavior are tested
 separately from pure selector performance.
 
+## Review shared introns in an annotation export
+
+```bash
+python workflow/support/gene_model_refinement.py curate-shared-introns \
+  --gff final.gff3.gz --output shared-intron-review
+```
+
+The command creates a separate GFF3 and a JSON report. It omits the repeated
+standalone rows at a same-strand coordinate only when every original parent
+transcript has adjacent explicit exons that prove the same intron. Intron rows
+with additional attributes or unverified parents stay in the GFF3. Transcript,
+exon and CDS rows stay byte-identical. The report records the source digest,
+source line numbers and candidate pairs at distinct loci, including contained
+CDS coordinates and frame agreement where supported. Use the report to review
+overlapping gene models with independent RNA or protein evidence.
+
 ## Explicit species profiles and genome staging
 
 `GG_INPUT_GENE_MODEL_SPECIES_PROFILES` forwards a TSV to rescue and refinement;
 both CLIs accept `--species-profiles FILE`. The first column is `species`.
-Optional columns are `max_intron`, `max_interval`, `padding`,
+Optional columns are `min_intron`, `max_intron`, `max_interval`, `padding`,
 `minimum_coverage`, `minimum_identity`, `min_support`, and `candidate_limit`.
 Blank cells retain global defaults. Duplicate/unknown species, unknown columns
 and invalid values fail. `min_support` and `candidate_limit` concern refinement.
@@ -1329,3 +1353,5 @@ seed and parameters accompany results. Exact-source proteins make this an
 interval-prediction/admission benchmark; it does not estimate whole-cohort
 discovery precision or test independent interspecies/RNA support. Reference
 annotations supply comparison truth, not independent experimental validation.
+
+Automatic coding-path changes that introduce a CDS intron shorter than the species minimum (15 bp by default) are withheld. The comparison uses junction coordinates on the same contig and strand as the source models. Existing short junctions remain available for independent review.

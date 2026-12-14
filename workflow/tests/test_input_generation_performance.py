@@ -477,3 +477,15 @@ def test_scoped_batch_checks_requested_paths_then_fences_every_member(tmp_path, 
     batch.read([tmp_path / '31'])
     with pytest.raises(OSError, match='changed while hashing'):
         batch.check()
+
+
+def test_combined_image_context_preserves_full_hash_and_environment(tmp_path):
+    image = tmp_path / "multi chunk.sif"
+    data = bytes(range(256)) * 10000 + b"partial"
+    image.write_bytes(data)
+    helper = Path(identity.__file__)
+    command = [sys.executable, str(helper), "context", "--command", "runtime exec --cleanenv",
+               "--versions-script-sha256", "a" * 64]
+    single = subprocess.check_output(command, text=True).strip()
+    combined = subprocess.check_output([*command, "--image", str(image)], text=True).strip()
+    assert combined == "sha256:" + hashlib.sha256(data).hexdigest() + "\t" + single

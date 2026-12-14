@@ -7,6 +7,9 @@ biopython
 cython
 matplotlib
 numpy>=1.26.4,<2
+# imagecodecs 2026.3.6+ needs NumPy 2. Conda can still select it on NumPy 1.26,
+# which fails pip check. Remove this constraint when the base supports NumPy 2.
+imagecodecs<2026.3.6
 pandas
 pypdf
 reportlab

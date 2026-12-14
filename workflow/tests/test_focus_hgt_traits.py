@@ -581,6 +581,7 @@ def test_focused_gene_tree_folder_audits_missing_families_and_preserves_inputs(t
     assert report["rendered_family_count"] == report["selected_event_count"] == 1
     assert table.read_bytes() == original
     assert (output / "OG1_focused_hgt_tree_plot.pdf").is_file()
+    assert (output / "README.md").read_bytes() == (SUPPORT / "hgt_tree_plot_legend.md").read_bytes()
     missing = dict(events[0], orthogroup="OG2")
     report = export_gene_trees(tmp_path / "missing", [missing], [], root, renderer=renderer)
     assert report["selected_event_count"] == 0
@@ -811,6 +812,10 @@ def test_category1_gene_tree_export_receives_only_aggregate_events(source, monke
         figure_calls.append(kwargs)
         assert kwargs['uniprot_fasta'] == str(reference)
         assert kwargs['direction_filter'] == direction
+        overview_tree = kwargs['overview_tree_options']
+        assert overview_tree['species_tree_path'] == str(source[2].resolve())
+        assert Path(overview_tree['species_trait_path']).name == 'species_trait_category1.tsv'
+        assert Path(overview_tree['edges_tsv']).name == 'transfer_edges.tsv'
         if direction == 'any':
             assert kwargs['direction_selected'] is None
         else:
@@ -2020,6 +2025,7 @@ def test_distribution_only_annotates_the_selected_events(tmp_path):
 
     from Bio import Phylo
     from focus_hgt_figures import export_figures
+    from pypdf import PdfReader
     stat, events, links = focused_node_source()
     root = tmp_path/'families'
     write_tsv(root/'stat_branch/OG1_stat.branch.tsv', list(stat[0]), stat)
@@ -2029,11 +2035,26 @@ def test_distribution_only_annotates_the_selected_events(tmp_path):
     other = dict(events[0], event_id='OG1:3:2', event_index='2', generax_transfer='Y@D@B')
     links.append(dict(links[1], event_id=other['event_id'], gene_id='A_missing',
                       swissprot_best_hit_protein_name='Unselected product'))
-    tree = Phylo.read(StringIO('(A:1,D:1)root;'), 'newick')
+    tree_source = '(A:1,D:1)root;'
+    tree = Phylo.read(StringIO(tree_source), 'newick')
+    tree_path = tmp_path/'species.nwk'
+    tree_path.write_text(tree_source)
+    indicator = tmp_path/'trait.tsv'
+    indicator.write_text('species\tgall\nA\t1\nD\t0\n')
     output = tmp_path/'plots'
-    export_figures(output, events + [other], events, links, tree, {'A': 1, 'D': 0}, root, 'gall')
+    edges = tmp_path/'transfer_edges.tsv'
+    report = export_figures(output, events + [other], events, links, tree, {'A': 1, 'D': 0}, root, 'gall',
+                            overview_tree_options=dict(species_tree_path=str(tree_path), species_trait_path=str(indicator),
+                                                       edges_tsv=str(edges)))
     assert all(row['protein_product'] == 'Annotation unavailable'
                for row in read_tsv(output/'orthogroup_species_distribution.tsv')[1])
+    assert report['pdf_count'] == 4
+    pages = PdfReader(output/'overview.pdf').pages
+    assert len(pages) == 2
+    assert pages[0].extract_text() == PdfReader(output/'filtering_flow.pdf').pages[0].extract_text()
+    assert 'displayed events: 1' in pages[1].extract_text()
+    assert edges.is_file()
+    assert not (output/'transfer_tree.pdf').exists()
 
 
 def test_pfam_family_index_keeps_reused_gene_names_and_event_pairs_separate(tmp_path):
@@ -2266,6 +2287,33 @@ def test_generic_direction_accepts_saved_rank_arrays_and_explicit_branch_sets(tm
     assert len(filter_events(events, nodes, '', 'custom', rules)[0]) == 1
     events[0]['mapping_status'] = 'unresolved'
     assert not filter_events(events, nodes, '', 'custom', rules)[0]
+
+
+def test_recipient_specific_direction_requires_every_tip_pair(tmp_path):
+    from focus_hgt_direction import filter_events
+
+    rules = tmp_path/'host-rules.json'
+    rules.write_text(json.dumps(dict(schema_version=2, donor_tips_by_recipient={
+        'A': ['D', 'E'], 'B': ['E'], 'C': [],
+    })))
+    nodes = {name: (name,) for name in 'ABCDE'}
+    nodes.update(AB=('A', 'B'), BC=('B', 'C'), DE=('D', 'E'))
+    pairs = [('D', 'A'), ('DE', 'A'), ('D', 'B'), ('DE', 'AB'),
+             ('E', 'AB'), ('E', 'BC'), ('missing', 'A')]
+    events = [dict(event_id=str(i), generax_donor_node=donor, generax_recipient_node=recipient,
+                   generax_transfer=f'Y@{donor}@{recipient}')
+              for i, (donor, recipient) in enumerate(pairs)]
+    selected, audit, branches, taxonomy_sha = filter_events(events, nodes, '', 'custom', rules)
+    assert [r['event_id'] for r in selected] == ['0', '1', '4']
+    assert [r['direction_filter_status'] for r in audit] == [
+        'passed', 'passed', 'excluded_direction', 'withheld', 'passed', 'withheld', 'withheld',
+    ]
+    assert next(r for r in branches if r['species_branch'] == 'AB')['allowed_donor_tips'] == 'E'
+    assert all(r['direction_rules_sha256'] for r in audit)
+    assert not taxonomy_sha
+    del nodes['C'], nodes['BC']
+    with pytest.raises(ValueError, match='absent.*C'):
+        filter_events(events, nodes, '', 'custom', rules)
 
 
 @pytest.mark.parametrize('value', [

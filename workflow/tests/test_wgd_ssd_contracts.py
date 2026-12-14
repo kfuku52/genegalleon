@@ -82,6 +82,98 @@ def test_wgd_checkpoints_reject_aliases_and_result_bundle(tmp_path):
         )
 
 
+def test_relaxed_terminal_rates_skip_zero_length_edges_and_preserve_tip_identity(tmp_path):
+    from nwkit.wgd_count import _count_tree
+
+    path = tmp_path / "tree.nwk"
+    path.write_text("((Z:0,B:1):2,A:3);\n")
+    tree = wgd_ssd.species_tree(path)
+    design, _, _ = _count_tree(tree)
+    model = dict(comparison="relaxed-background-vs-pulse", species_event_ids=list(design.clade_ids),
+                 tip_names=list(design.tip_names), branch_ids=list(design.branch_ids),
+                 species_tree={"lengths": list(design.lengths)}, detection_probabilities=[.8, .9, 1],
+                 background={"rate_column_order": ["duplication", "loss"], "rates": [[1, 2], [3, 4], [5, 6]]})
+    rows = wgd_ssd.relaxed_terminal_rates(tree, model)
+    assert [(r["leaf_name"], r["detection_probability"], r["loss_rate"]) for r in rows] == [
+        ("A", .8, 6), ("B", .9, 4), ("Z", 1, "NA")]
+    model["tip_names"].reverse()
+    with pytest.raises(ValueError, match="disagree"):
+        wgd_ssd.relaxed_terminal_rates(tree, model)
+
+
+def test_og_detection_does_not_treat_missing_values_as_zero():
+    with pytest.raises(ValueError, match="Missing values cannot be treated as zero"):
+        wgd_ssd.og_detection({"seed": 1, "count_og_panel_fraction": .2}, ["A", "B", "C"],
+                             {"x": {"A": None, "B": 1, "C": 1}})
+
+
+def test_busco_contract_binds_detection_and_keeps_large_plans_off_argv(tmp_path):
+    plan = dict(workspace=str(tmp_path), input_hashes={str(tmp_path / "proteins.fa"): "hash"},
+                count_busco_detection=[{"leaf_name": "A", "apply_busco": 1}], tools={"sources": "x" * 140000})
+    first = wgd_ssd.contract(plan)
+    assert first[-1].startswith("configuration_sha256=")
+    assert f"source0={tmp_path / 'proteins.fa'}" in first
+    assert max(map(len, first)) < 131072
+    plan["count_busco_detection"][0]["apply_busco"] = 0
+    assert wgd_ssd.contract(plan)[-1] != first[-1]
+
+
+def test_wgd_busco_manifest_binds_reports_and_rejects_invalid_control_flags(tmp_path):
+    from hashlib import sha256
+
+    from workflow.support.wgd_busco_detection import MANIFEST_FIELDS, detection_rows
+
+    manifest = tmp_path / "inputs.tsv"
+    rows = []
+    for name in ("B", "A"):
+        protein = tmp_path / f"{name}.faa"
+        protein.write_text(f">{name}_gene\nMAA\n")
+        report = tmp_path / f"{name}.txt"
+        report.write_text(
+            "# BUSCO version is: 6.1.0\n"
+            "# The lineage dataset is: embryophyta_odb12 (Creation date: 2026-05-22)\n"
+            f"# Summarized benchmarking in BUSCO notation for file /other/mount/{name}.faa\n"
+            "# BUSCO was run in mode: proteins\n"
+            "C:66.7%[S:33.3%,D:33.3%],F:33.3%,M:0.0%,n:3\n"
+            "2\tComplete BUSCOs (C)\n1\tComplete and single-copy BUSCOs (S)\n"
+            "1\tComplete and duplicated BUSCOs (D)\n1\tFragmented BUSCOs (F)\n"
+            "0\tMissing BUSCOs (M)\n3\tTotal BUSCO groups searched\n"
+        )
+        rows.append(dict(leaf_name=name, protein_fasta=protein.name, protein_sha256=sha256(protein.read_bytes()).hexdigest(),
+                         short_summary=report.name, apply_busco="1" if name == "A" else "0"))
+
+    def load():
+        write_rows(manifest, (*MANIFEST_FIELDS, "apply_busco"), rows)
+        return detection_rows(manifest, "complete", ("A", "B"))[0]
+
+    assert [(row["leaf_name"], row["detection_probability"]) for row in load()] == [("A", 2 / 3), ("B", 1)]
+    for flag in ("", "yes", "0.5", "2"):
+        rows[0]["apply_busco"] = flag
+        with pytest.raises(ValueError, match="apply_busco"):
+            load()
+    rows[0]["apply_busco"] = "0"
+    rows[0]["short_summary"], rows[1]["short_summary"] = rows[1]["short_summary"], rows[0]["short_summary"]
+    with pytest.raises(ValueError, match="input filename does not match"):
+        load()
+    rows[0]["short_summary"], rows[1]["short_summary"] = rows[1]["short_summary"], rows[0]["short_summary"]
+    report.write_text(report.read_text().replace("# Summarized benchmarking", "# Removed"))
+    with pytest.raises(ValueError, match="one BUSCO input filename"):
+        load()
+
+
+def test_wgd_busco_matches_distinct_exact_ids_before_using_species_prefix_aliases(tmp_path):
+    from workflow.support.wgd_busco_detection import verify_counted_proteins
+
+    path = tmp_path / "species.faa"
+    row = {"leaf_name": "Alpha_one", "protein_fasta": str(path)}
+    members = [{"Alpha_one": "Alpha_one_g, Alpha_one_Alpha_one_g"}]
+    path.write_text(">Alpha_one_g\nMAA\n>Alpha_one_Alpha_one_g\nMAA\n")
+    verify_counted_proteins([row], members)
+    path.write_text(">Alpha_one_g\nMAA\n")
+    with pytest.raises(ValueError, match="needs a unique match"):
+        verify_counted_proteins([row], members)
+
+
 @pytest.mark.parametrize("observability,reverse_windows,status,b_support", [
     ("assessed", 1, "orientation_dependent_support", 0),
     ("insufficient_cross_anchors", 1, "orientation_dependent_observability", "NA"),

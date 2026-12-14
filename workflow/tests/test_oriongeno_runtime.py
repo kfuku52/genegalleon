@@ -207,7 +207,7 @@ def test_native_failure_preserves_previous_complete_pair(local_runtime, tmp_path
     assert gff.read_text() == 'previous GFF' and receipt.read_text() == 'previous receipt'
 
 
-@pytest.mark.parametrize('compression', ['plain', 'gzip-suffix', 'gzip-magic', 'gzip-upper'])
+@pytest.mark.parametrize('compression', ['plain', 'gzip-suffix', 'gzip-magic', 'gzip-upper', 'plain-gaps', 'gzip-gaps'])
 @pytest.mark.parametrize('auto_selected', [False, True])
 def test_successful_native_publication_binds_actual_gff_and_genome(local_runtime, tmp_path, monkeypatch, compression, auto_selected):
     from test_transcript_utrs import model
@@ -215,15 +215,21 @@ def test_successful_native_publication_binds_actual_gff_and_genome(local_runtime
     setup, _package, _model = local_runtime
     runtime = native.prepare(setup)
     original_execute = native.execute
-    compressed = compression != 'plain'
+    compressed = compression.startswith('gzip')
+    masked_gaps = compression.endswith('-gaps')
     filename = {'gzip-suffix': 'genome.fa.gz', 'gzip-upper': 'genome.fa.GZ'}.get(compression, 'genome.fa')
     genome = tmp_path/filename
     sequence = b'>chr\nCCCATGAAATAACCC\n'
-    genome.write_bytes(gzip.compress(sequence) if compressed else sequence)
+    repaired = b'>chr header-with-dash\rCCNATGAAATAACNC\r' if masked_gaps else sequence
+    original = b'>chr header-with-dash\rCC-ATGAAATAAC-C\r' if masked_gaps else repaired
+    contents = gzip.compress(original) if compressed else original
+    genome.write_bytes(contents)
     gff, receipt = tmp_path/'native.gff3', tmp_path/'separate-receipts/native.json'
     def execute(argv, env, **kwargs):
         if '--output' in argv:
-            assert Path(argv[argv.index('--genome')+1]).read_bytes() == sequence
+            model_input = Path(argv[argv.index('--genome')+1])
+            assert model_input.read_bytes() == repaired
+            assert (model_input == genome) is (not compressed and not masked_gaps)
             write_prediction(argv, model(cds=((3, 12),), exons=((0, 15),)))
             return subprocess.CompletedProcess(argv, 0, '')
         if '-c' in argv and 'gpu_verified' in argv[argv.index('-c')+1]:
@@ -237,7 +243,7 @@ def test_successful_native_publication_binds_actual_gff_and_genome(local_runtime
 
         selected = fixture(tmp_path, 3702)
         # The fixture creates a genome too; retain the sequence under test.
-        genome.write_bytes(gzip.compress(sequence) if compressed else sequence)
+        genome.write_bytes(contents)
         selected.genome = str(genome)
         record = selection.select(selected)
         args.selection_receipt, args.species = selected.output, selected.species
@@ -245,6 +251,14 @@ def test_successful_native_publication_binds_actual_gff_and_genome(local_runtime
     assert json.loads(receipt.read_text()) == value
     assert value['kind'] == 'genegalleon-oriongeno-native-prediction'
     assert value['genome_sha256'] == native.file_sha(genome)
+    assert genome.read_bytes() == contents
+    normalized = tmp_path/'normalized.fa'
+    normalized.write_bytes(repaired)
+    assert value['genome_sequence_sha256'] == native.genome_sequence_digest(normalized)
+    if masked_gaps:
+        assert value['genome_gap_masking'] == {'symbol': '-', 'replacement': 'N', 'contigs': {'chr': 2}}
+    else:
+        assert 'genome_gap_masking' not in value
     assert value['GFF_sha256'] == native.file_sha(gff)
     assert value['runtime_digest'] == runtime['runtime_digest']
     assert value['feature_counts']['CDS'] == 1

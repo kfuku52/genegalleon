@@ -43,6 +43,27 @@ reconstruction. Category-1 trait selection remains a separate subsequent stage.
 The same ancestral event counts once by event ID in the aggregate; its per-tip
 context reports must not be summed as independent acquisitions.
 
+Use rule schema version 2 when allowed donors depend on the recipient, for
+example for a curated host–parasite association table:
+
+```json
+{
+  "schema_version": 2,
+  "donor_tips_by_recipient": {
+    "Parasite_one": ["Host_one", "Host_two"],
+    "Parasite_two": ["Host_two"],
+    "Parasite_with_no_verified_hosts": []
+  }
+}
+```
+
+Use exact sampled tree-tip labels. An event passes when every donor tip is
+allowed for every recipient tip. An empty list records a recipient with no
+eligible donor evidence, so an event involving that recipient is withheld.
+The branch audit lists each recipient branch's common allowed donors. A
+passing ancestral branch describes compatibility among sampled extant tips.
+Keep observation sources and taxonomic scope alongside the rule file.
+
 The existing Pfam, protein-length and scaffold evidence rules are unchanged.
 They remain separate from direction and trait membership. Mixed/missing evidence
 is not converted to a passing score, and no new support threshold is imposed.

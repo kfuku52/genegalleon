@@ -39,7 +39,9 @@ PARAMS = {"minimum_coverage": .95, "minimum_identity": .5, "max_intron": 20000}
 
 
 def spliced_model(payload, strand, *, first="ATGAAA", last="CCCTAA"):
-    sequence = first + "GT" + payload + "AG" + last
+    # Keep ambiguity-count fixtures outside the short-intron rejection range.
+    padding = "A" * max(0, rescue.DEFAULT_MIN_INTRON - 4 - len(payload))
+    sequence = first + "GT" + payload + padding + "AG" + last
     cds = [[0, 6, 0], [len(sequence) - 6, len(sequence), 0]]
     if strand == "-":
         # Preserve arbitrary Unicode intronic code points; coding and splice

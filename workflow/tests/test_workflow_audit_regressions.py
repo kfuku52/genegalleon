@@ -182,9 +182,26 @@ def test_parameter_snapshot_updates_equal_size_edits_and_keeps_identical_files(t
     assert (saved / traits.name).read_bytes() == traits.read_bytes()
     assert (saved / tree.name).read_bytes() == tree.read_bytes()
     before = {path: path.stat().st_mtime_ns for path in saved.iterdir() if path.is_file()}
-    result = run_shell(script, timeout=30)
+    result = run_shell('gg_shared_lock_acquire() { echo "unexpected lock" >&2; return 1; }\n' + script, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert before == {path: path.stat().st_mtime_ns for path in before}
+
+    # Swap out the destination after cmp read it. The post-read identity
+    # fence must send this through the regular locked comparison and copy.
+    replace_once = r'''
+cmp() {
+  command cmp "$@" || return $?
+  if [[ ! -f "$file_og_parameters_dir/swapped" ]]; then
+    touch "$file_og_parameters_dir/swapped"
+    printf 'changed\n' > "$file_to.replacement"
+    mv "$file_to.replacement" "$file_to"
+  fi
+}
+'''
+    result = run_shell(replace_once + script, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (saved / "swapped").exists()
+    assert (saved / traits.name).read_bytes() == traits.read_bytes()
 
 
 def test_failed_site_summary_rebuild_preserves_completed_result_and_manifest(tmp_path):

@@ -2336,11 +2336,15 @@ def test_gene_evolution_core_guards_array_task_id_range_before_input_indexing():
     assert "mapfile -t files < <(find \"${dir_genelist}\" -mindepth 1 -maxdepth 1 -type f ! -name '.*' | sort)" in text
     assert 'files=( "${dir_genelist}"/* )' not in text
     assert 'if [[ ! "${GG_ARRAY_TASK_ID}" =~ ^[0-9]+$ ]] || [[ ${GG_ARRAY_TASK_ID} -lt 1 ]]; then' in text
-    assert "if ! num_orthogroups=$(awk -F'\\t'" in text
-    assert "END { if (!bad) print (NR > 0 ? NR - 1 : 0) }" in text
-    assert "if [[ ${GG_ARRAY_TASK_ID} -gt ${num_orthogroups} ]]; then" in text
+    start = text.index("    if ! catalog_selection=$(")
+    selection = text[start:text.index("    run_extract_query_fasta=0", start)]
+    assert selection.count("awk ") == 1
+    duplicate_guard = selection.index('if (id == "" || id in seen)')
+    remember_id = selection.index("seen[id] = 1")
+    select_id = selection.index("if (NR == row + 1) selected = id")
+    assert duplicate_guard < remember_id < select_id
+    assert "if [[ ${GG_ARRAY_TASK_ID} -gt ${num_orthogroups} ]]; then" in selection
     assert "df=pandas.read_csv(sys.argv[1],sep='\\t',header=0); print(df.loc[int(sys.argv[2]),:].iloc[0])" not in text
-    assert "og_id=$(awk -F'\\t' -v row=\"${GG_ARRAY_TASK_ID}\" 'NR == (row + 1) { print $1; exit }'" in text
 
     idx_guard = "if [[ ${idx} -ge ${#files[@]} ]]; then"
     idx_use = 'file_query_gene="${files[${idx}]}"'

@@ -7,7 +7,10 @@ import math
 import re
 from pathlib import Path
 
-from species_labeling import strip_species_label_terminal_suffixes
+if __package__:
+    from .species_labeling import strip_species_label_terminal_suffixes
+else:
+    from species_labeling import strip_species_label_terminal_suffixes
 
 COLUMNS = ("species", "busco_complete_pct", "busco_duplicated_pct", "lineage", "mode", "busco_version", "source")
 

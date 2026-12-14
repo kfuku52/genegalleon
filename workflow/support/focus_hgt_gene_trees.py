@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -243,7 +244,8 @@ def render_native_batch(requests, workspace):
 
 
 def export_gene_trees(directory, events, links, family_root, renderer=None, gff_root='', context_annotations='',
-                      mmseqs2_taxonomy_dir='', scaffold_taxonomy_dir='', taxonomy_dbfile='', minimum_ufboot=None, uniprot_fasta=''):
+                      mmseqs2_taxonomy_dir='', scaffold_taxonomy_dir='', taxonomy_dbfile='', minimum_ufboot=None,
+                      uniprot_fasta='', nonself_taxonomy_tsv=''):
     """Export one native PDF per family; unavailable mappings remain in the audit."""
     links = validated_event_links(events, links)
     csv.field_size_limit(100_000_000)
@@ -262,7 +264,8 @@ def export_gene_trees(directory, events, links, family_root, renderer=None, gff_
 
     coordinates = GenomeCoordinates(gff_root)
     annotations = ContextAnnotations(context_annotations, mmseqs2_taxonomy_dir=mmseqs2_taxonomy_dir,
-                                     scaffold_taxonomy_dir=scaffold_taxonomy_dir, taxonomy_dbfile=taxonomy_dbfile, uniprot_fasta=uniprot_fasta)
+                                     scaffold_taxonomy_dir=scaffold_taxonomy_dir, taxonomy_dbfile=taxonomy_dbfile,
+                                     uniprot_fasta=uniprot_fasta, nonself_taxonomy_tsv=nonself_taxonomy_tsv)
     index, audit, sources, context_audit, configurations = [], [], {}, [], {}
     with read_only_observation():
         store = GeneFamilyOutputStore(family_root)
@@ -349,6 +352,7 @@ def export_gene_trees(directory, events, links, family_root, renderer=None, gff_
         write(directory / 'context_annotation_audit.tsv', list(annotations.display_audit[0]), annotations.display_audit)
     (directory / 'renderer_settings.json').write_text(json.dumps(configurations, indent=2) + '\n')
     coordinates.verify()
+    shutil.copyfile(Path(__file__).with_name("hgt_tree_plot_legend.md"), directory / "README.md")
     (directory / "README.txt").write_text(
         "Native GeneGalleon gene trees for observed category-1 recipients\n\n"
         "Orange diamonds and HGT labels mark exact gene-tree transfer nodes, including internal nodes.\n"
@@ -383,7 +387,9 @@ def export_gene_trees(directory, events, links, family_root, renderer=None, gff_
         "context_annotation_audit.tsv retains the per-gene input fields, sources and exact event/context mapping.\n"
         "This is whole-scaffold context, not conserved gene order or proof of physical integration.\n"
         "All event IDs, branch/node IDs and selection/withholding reasons are in event_node_audit.tsv.\n"
-        "No sequence or phylogenetic analysis is run. The parent focused event tables are unchanged.\n")
+        "No sequence or phylogenetic analysis is run. The parent focused event tables are unchanged.\n"
+        + ("The displayed non-self MMseqs2 LCA excludes the query species. Original host matches are labelled.\n"
+           if nonself_taxonomy_tsv else ""))
     return dict(profile=dict(PROFILE, minimum_ufboot=minimum_ufboot), family_source_sha256=sources, gff_source_sha256=coordinates.sources,
                 context_annotation_source_sha256=annotations.sources,
                 context_neighbor_family_source_sha256=annotations.family_sources,

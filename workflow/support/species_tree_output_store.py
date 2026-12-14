@@ -143,7 +143,7 @@ def _compression_for(path: Path, compression: str) -> int:
     return zipfile.ZIP_DEFLATED
 
 
-def _source_inventory(raw_path: Path) -> tuple[list[Path], list[Path]]:
+def _source_inventory(raw_path: Path, *, validate_only: bool = False) -> tuple[list[Path], list[Path]]:
     _assert_regular_path(raw_path, "managed directory")
     directories: list[Path] = [raw_path]
     files: list[Path] = []
@@ -156,13 +156,15 @@ def _source_inventory(raw_path: Path) -> tuple[list[Path], list[Path]]:
         for directory_name in directory_names:
             directory = current / directory_name
             _assert_regular_path(directory, "source directory")
-            directories.append(directory)
+            if not validate_only:
+                directories.append(directory)
         for file_name in file_names:
             path = current / file_name
             _assert_regular_path(path, "source file")
             if not path.is_file():
                 raise SpeciesTreeArchiveError(f"Non-regular source file is not supported: {path}")
-            files.append(path)
+            if not validate_only:
+                files.append(path)
     return (
         sorted(
             directories,
@@ -863,6 +865,15 @@ def status(root: Path, names: Iterable[str]) -> list[dict]:
 
 def count_matching_files(root: Path, name: str, pattern: str) -> int:
     """Count non-hidden, top-level files across raw and archived forms."""
+    return _inspect_directory(root, name, pattern)
+
+
+def validate_directory(root: Path, name: str) -> None:
+    """Check both forms under the store lock without collecting matching names."""
+    _inspect_directory(root, name, None)
+
+
+def _inspect_directory(root: Path, name: str, pattern: str | None) -> int:
     name = _directory_name(name)
     raw_path = _raw_path(root, name)
     archive_path = _archive_path(root, name)
@@ -873,7 +884,7 @@ def count_matching_files(root: Path, name: str, pattern: str) -> int:
         if raw_path.exists():
             if not raw_path.is_dir():
                 raise SpeciesTreeArchiveError(f"Managed path is not a directory: {raw_path}")
-            _, raw_files = _source_inventory(raw_path)
+            _, raw_files = _source_inventory(raw_path, validate_only=pattern is None)
             for path in raw_files:
                 relative = path.relative_to(raw_path)
                 if (
@@ -888,6 +899,8 @@ def count_matching_files(root: Path, name: str, pattern: str) -> int:
             try:
                 with zipfile.ZipFile(archive_path, "r") as archive:
                     members, _ = _validated_members(archive, archive_path, name)
+                    if pattern is None:
+                        return 0
                     for info in members:
                         relative = PurePosixPath(info.filename).relative_to(name)
                         if (

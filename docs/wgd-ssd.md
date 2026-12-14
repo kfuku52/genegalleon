@@ -496,12 +496,101 @@ Optionally supply `wgd_count_detection_tsv` with `leaf_name` and
 `detection_probability` columns, covering every tip exactly once with a
 known probability in `(0, 1]`. It models independently missed copies;
 it does not correct extra annotation copies or turn a missing value into
-zero. Do not treat BUSCO completeness as a per-copy probability without
-independent justification. Supply `wgd_count_rate_groups_tsv` with `branch_id`
+zero. With all detection options empty, the model uses `p=1` for every tip.
+Supply `wgd_count_rate_groups_tsv` with `branch_id`
 and `regime` columns to replace the terminal/internal background groups.
 Include every non-root branch of the input tree once. Specify groups and
 probabilities before inspecting candidate support; rerunning with a different
 table is a sensitivity analysis with its own null fit and bootstrap.
+
+### Estimate relative detection from conserved orthogroups
+
+In count mode, set `wgd_count_og_detection="estimate"` to infer a relative
+observation probability for every species. Leave the option empty to keep
+the usual family set. For an uncorrected comparison with **identical fit
+families**, run `wgd_count_og_detection="control"` in a separate result
+workspace with the same inputs, `wgd_seed`, `wgd_count_og_panel_fraction`
+(default 0.2) and family limit. Use different checkpoint paths. Either OG
+mode excludes explicit detection tables, BUSCO proxies and gene-tree mode.
+
+GeneGalleon uses the unfiltered OrthoFinder
+`output/orthofinder/Orthogroups/Orthogroups.GeneCount.tsv` by default
+and checks every cell against the corresponding `Orthogroups.tsv` membership.
+Custom `wgd_counts_file` and `wgd_members_file` inputs must describe the same
+unfiltered universe and exact species tree. Supply at least three species
+and complete integer counts. A zero means observed absence. Missing cells
+cannot be used for calibration.
+
+NWKIT reserves a seeded fraction of sorted family IDs before the root-clade
+filter and family subsampling. For each tip independently, a panel member
+must occur in at least 90% of the **other** tips and be single-copy in at
+least 80% of those other tips. All reserved families are excluded from
+both count fits. The panel does not need a list of suspect species.
+The estimator assumes the conserved families were truly present and
+copies were independently detected. It accounts for multiple observed
+copies, divides the estimated probabilities by the species median and
+caps them at one. See the [NWKIT derivation and standalone command](https://github.com/kfuku52/nwkit/blob/master/docs/guides/WGD_COUNT.md#relative-detection-from-conserved-orthogroups).
+
+Inspect `count_family_selection.tsv` for `held_out_for_detection` and
+`count_og_detection.tsv` for per-species panel sizes, occupancy,
+uncalibrated estimates and relative probabilities. Only `estimate`
+writes and applies `count_detection.tsv`. The matched control applies
+one everywhere. Compare panel sizes and repeat with other seeds when
+few markers survive. Empty panels and unresolved estimates stop the run.
+
+Treat these estimates as sensitivity proxies. Real losses, shared deficits,
+misgrouping, isoforms and tissue-dependent expression can distort them.
+Bootstrap draws condition on the supplied probabilities. They do not
+include uncertainty from selecting the panel or estimating completeness.
+
+### BUSCO detection
+
+For a BUSCO sensitivity analysis, set `wgd_count_busco_detection` to `complete`
+or `complete+fragmented` and set `wgd_count_busco_manifest` to a TSV with these
+four required columns and one optional column.
+
+| Column | Value |
+| --- | --- |
+| `leaf_name` | Exact tip and OG column name, once per species |
+| `protein_fasta` | Final protein FASTA used both for orthogroup inference and for BUSCO |
+| `protein_sha256` | SHA-256 of the FASTA file from the reviewed BUSCO run inputs |
+| `short_summary` | Native BUSCO text short summary for that FASTA |
+| `apply_busco` | Optional. Use `1` for the selected proxy and `0` to hold the tip at `p=1`. Omitting the column applies the proxy to all tips. |
+
+Paths in the TSV are relative to the manifest directory unless absolute.
+Set the manifest path relative to the workspace or use an absolute path.
+The entrypoint also accepts `GG_GENOME_EVOLUTION_WGD_COUNT_BUSCO_DETECTION`
+and `GG_GENOME_EVOLUTION_WGD_COUNT_BUSCO_MANIFEST`. Leave
+`wgd_count_detection_tsv` empty when using these settings.
+
+Reuse protein-mode BUSCO reports with documented links to the final FASTAs.
+For OrthoFinder runs from CDS input, use the translated proteins that fed
+OrthoFinder. Reports from a genome, a CDS-mode BUSCO run, or an earlier
+annotation describe a different observation process. Verify each match before
+creating the manifest. Keep the FASTA basename recorded in the BUSCO input
+header. The directory can differ across container mounts. A matching filename
+alone cannot establish that the sequence content is identical. GeneGalleon
+checks this name, FASTA hashes, counted protein IDs, exact tip coverage, BUSCO
+mode, and consistent lineage release and marker count for every tip, including
+controls. It uses raw marker counts to calculate `C/n` (with `C = S + D`) or
+`(C+F)/n`. The result bundle contains `count_detection.tsv` passed to NWKIT
+and `count_busco_detection.tsv` with source paths, hashes, marker counts,
+the raw `proxy_probability`, and the applied `detection_probability`.
+
+To isolate the effect of one incomplete transcriptome, set `apply_busco` to
+`1` for that tip and `0` for each genome control. Compare that run with the
+all-tip proxy and the unadjusted run. Choose the controls by input provenance
+before inspecting the fitted events. For a thinning check, retain the original
+OG assignments, thin protein copies with a fixed seed, and rerun protein BUSCO
+on the retained FASTA. Reapply the root-clade filter after thinning. Compare
+the known probability and both proxies using the same rate and event model
+as the unthinned reference. A change of model requires its own reference.
+
+Treat these values as alternative proxies for the probability of observing a
+copy. The binomial model assumes independent omissions and cannot account for
+gene- or tissue-dependent expression, extra transcript isoforms, or biased
+gene-family assignment. Compare against `p=1` with the same tree, counts and
+fit settings. Give each probability table its own fit and bootstrap checkpoints.
 
 The scan searches every positive-length non-root branch at fractions
 0.25, 0.5, and 0.75 by default. Set `wgd_count_event_fractions` to a specific
@@ -540,6 +629,37 @@ phase-limited branches shown on the left, even when their count P-value is
 large. Absent candidate branches have no mark. This overlay neither changes
 the branch colors nor combines the statistical evidence across analyses.
 
+Gene-count mode writes `wgd_count_scan.pdf` and `wgd_count_scan.png` by default.
+Circles on the tree mark branches where the genome pulse has the lowest AIC.
+The legend counts marked branches. Relative to the
+best pulse fit, the three AICs are zero for the pulse, `burst_minus_event_aic`
+for the branch burst, and `likelihood_ratio_statistic - 2` for the background.
+NWKIT fits one extra retention parameter at each fixed pulse position. The
+position search carries no additional AIC penalty. At zero retention the
+pulse has the background likelihood and an AIC two units higher.
+
+The lower panel ranks up to ten branches by the pulse log-likelihood gain
+over background (2Δℓ). Bar colors show the three-model comparison. The AIC
+gap is the second-lowest AIC minus the lowest. Retention is the estimated
+fraction of additional copies retained under the pulse model, including
+on branches where another model fits better. Search-wide calibration is
+reported separately.
+
+Set `wgd_count_rate_model="relaxed"` and `wgd_count_bootstrap=0` with
+an NWKIT runtime that supports `wgd-count --rate-model relaxed`. The scan fits
+partially pooled branch-specific duplication and loss rates and compares
+the background with one added genome pulse. The tree and ranking report the
+two-model marginal comparison. Set `wgd_count_background_adequacy_draws` to
+check simulated counts at the fitted background branch rates. The default
+`wgd_count_rate_model=""` retains the existing count workflow's settings.
+
+Relaxed fits write `count_terminal_rates.tsv` with the detection probability,
+branch length, duplication rate and loss rate for each tip. The `background`
+rows describe the fit before adding candidate pulses. A joint search also
+writes `joint` rows for the selected model. Rates are per unit of input tree
+length. Zero-length tips have `NA` rates. Compare the same fit and clade
+across runs, and check whether joint selection changed the set of pulses.
+
 To redraw a completed result without refitting or realigning, run in the
 GeneGalleon runtime:
 
@@ -571,15 +691,50 @@ It preserves original missingness and selection, and writes descriptive ranges
 and joint discrepancies into `count_model.json`, without changing WGD calls.
 Use `wgd_count_bootstrap_workers` with a NWKIT runtime that supports
 `wgd-count --bootstrap-workers` to run more than one null refit at a time.
+For the relaxed count model, `wgd_count_scan_workers` also bounds the
+number of gamma-rate categories processed in parallel during the background
+fit. Set `wgd_count_fit_checkpoint` outside the stage output to resume a fit.
+Set `wgd_count_max_joint_events` above 1 with
+`wgd_count_rate_model="relaxed"` and `wgd_count_bootstrap=0` to infer multiple
+pulses together. NWKIT adds one pulse at a time and tests removing selected
+pulses. Each fit re-estimates all inferred retentions together. The default
+count plot marks only the retained branches in this mode, and the ranking uses
+the effect of removing each pulse and refitting. The count TSV preserves the
+single-pulse comparisons and adds joint selection, retention, position, and
+removal scores. The count JSON reports the final fit and event limit. Use the
+persistent fit checkpoint to resume completed joint fits. With a memory
+target or a large species tree, keep the checkpoint's `.joint.sqlite3`
+companion file alongside the JSON.
+
+For larger relaxed fits, set `wgd_count_memory_gb` to a job memory target in
+GiB and use `wgd_count_scan_workers` as an upper bound on concurrent fits.
+Set `wgd_count_family_batch_size` to cap families per likelihood block, or
+leave it at zero for automatic sizing. Allow memory headroom in the scheduler
+request for latent state expansion. Set `wgd_max_count_families=0` to retain
+all families that satisfy ascertainment.
+
+`wgd_count_joint_search=screened` ranks additions by the one-sided retention
+score and by single-pulse marginal AIC. It fully refits all positions for the
+top `wgd_count_joint_screen_branches` branches in each ranking. If none improves marginal AIC, the round fits the remaining branches
+before stopping. A successful shortlist can change the sequence of selected
+events. The default `exhaustive` compares all additions every round. Both modes
+perform exhaustive single-pulse scans and removal tests.
+
+Increase `wgd_count_relaxed_hyper_iterations` to resume an unfinished
+background update sequence. Zero uses the NWKIT default.
+
 Use `wgd_count_scan_workers` with `wgd-count --scan-workers` to parallelize
 the preceding observed candidate fits. The two phases run in sequence and
 each defaults to one worker. Do not exceed the allocated CPUs or memory
 for concurrent fits. Set `wgd_count_fit_checkpoint` to a persistent file outside
 managed outputs and scratch to reuse the observed background and completed
 branches across retries with identical inputs, search settings, and runtime.
-NWKIT 0.47.8 also saves each finished position and branch-burst fit within a
-branch. The checkpoint remains separate from the output bundle and needs an
-existing parent directory. With a runtime supporting `wgd-count --bootstrap-checkpoint`,
+NWKIT 0.47.17 supports different hosts that use the same numerical build and
+explicit numerical settings. GeneGalleon limits each WGD count worker to one
+numerical-library thread and carries that setting across retries. NWKIT saves
+each finished position and branch-burst fit within a branch. The checkpoint
+remains separate from the output bundle and needs an existing parent directory.
+With a runtime supporting `wgd-count --bootstrap-checkpoint`,
 set `wgd_count_bootstrap_checkpoint` to a file in an existing directory outside
 curated inputs, task scratch, and managed WGD outputs. Reusing the same path
 with unchanged input, settings, and NWKIT runtime refits only unfinished
@@ -607,9 +762,8 @@ Count-only candidates do not assign individual genes a WGD origin.
 Only families observed in every root-child clade are retained; the likelihood
 and simulations condition on this rule separately for each missingness mask.
 This does not correct all OrthoFinder clustering, annotation, or other
-selection errors. Detection probabilities and detailed branch-rate regimes
-are available in the standalone NWKIT model; BUSCO percentages are not
-automatically treated as known per-gene detection probabilities.
+selection errors. Use the explicit, conserved-OG or BUSCO detection options above
+to assess sensitivity to independent omissions at the tips.
 
 Counts, single-copy comparison families, and self-anchor pairs have explicit
 uniform-sampling limits (`wgd_max_count_families`, `wgd_max_ks_families`,
@@ -769,10 +923,14 @@ Genome results are in `output/genome_evolution/wgd_ssd/`:
 
 - `count_candidates.tsv`, `count_model.json`, `counts.tsv`, and
   `count_family_selection.tsv`: model fits, conditional calibration, and inputs.
-  With `wgd_count_copy_number_cap=100`, NWKIT caps individual observed and
-  simulated counts at 100. The selected input counts in `counts.tsv` remain
-  available as supplied to NWKIT. The model records the cap and affected cell
-  count. Zero disables clipping.
+  With `wgd_count_copy_number_cap=100` the default mode `clip` fits counts
+  above 100 as exactly 100. Set `wgd_count_copy_number_cap_mode=censored`
+  to fit all counts ≥100 as a single right-censored category, including 100
+  itself. This mode requires a positive cap and gene-count input. The same
+  rule applies after detection in simulations. The selected counts in
+  `counts.tsv` stay unchanged. Model JSON distinguishes cells above the
+  cap from those at or above it. The scan plot reports the observation rule.
+  A zero cap disables the cap in the default mode.
 - `self_synteny/<species>/`: unquota raw/lifted anchors, block/depth tables,
   summary, selected-ID mapping, and tool logs. Valid zero-block outputs are
   distinct from failed alignment/scan commands.

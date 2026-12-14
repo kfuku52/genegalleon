@@ -21,18 +21,24 @@ def mask_genome_sequence(sequence):
     return _NON_DNA.sub('N', sequence).upper()
 
 
-def genome_contig_fingerprints(path):
-    """Return each FASTA identifier's sequence length and SHA-256."""
+def genome_contig_fingerprints(path, *, gap_counts=None):
+    """Return lengths and SHA-256, optionally accounting for dash-to-N masking."""
+    if gap_counts:
+        raise ValueError('Gap count destination must initially be empty')
     path = Path(path)
     with path.open('rb') as stream:
         compressed = stream.read(2) == b'\x1f\x8b'
     entries, identifier, sequence, length = {}, None, None, 0
     opener = gzip.open if compressed else open
     fragments, fragment_length = [], 0
+    gaps = {}
     def flush():
         nonlocal length, fragment_length
         if fragments:
             chunk = ''.join(fragments).upper()
+            if gap_counts is not None and '-' in chunk:
+                gaps[identifier] = gaps.get(identifier, 0) + chunk.count('-')
+                chunk = chunk.replace('-', 'N')
             if chunk.translate(_DNA):
                 raise ValueError('Invalid genomic DNA symbol')
             sequence.update(chunk.encode('ascii'))
@@ -72,11 +78,13 @@ def genome_contig_fingerprints(path):
     finish()
     if not entries:
         raise ValueError('Genome has no contigs')
+    if gap_counts is not None:
+        gap_counts.update(gaps)
     return entries
 
 
-def genome_sequence_digest(path, *, contig_lengths=None):
-    entries = genome_contig_fingerprints(path)
+def genome_sequence_digest(path, *, contig_lengths=None, gap_counts=None):
+    entries = genome_contig_fingerprints(path, gap_counts=gap_counts)
     if contig_lengths is not None:
         if contig_lengths:
             raise ValueError('Contig length destination must initially be empty')

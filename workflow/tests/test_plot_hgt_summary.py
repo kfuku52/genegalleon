@@ -131,6 +131,35 @@ def test_invalid_arrow_alpha_does_not_write_outputs(tmp_path, alpha):
     assert not out.exists() and not edges.exists()
 
 
+def test_wide_transfer_arrowhead_reaches_recipient_branch(tmp_path, monkeypatch):
+    import numpy
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    tree_path = tmp_path / "tree.nwk"
+    tree_path.write_text("(A:1,B:1)root;")
+    tree, x_by_id, y_by_id, _ = plotter.load_species_tree_layout(str(tree_path))
+    recipient = next(tip for tip in tree.get_terminals() if tip.name == "B")
+    anchor = plotter.species_branch_anchors(tree, x_by_id, y_by_id)[id(recipient)]
+
+    def check_contact(self, fig, **kwargs):
+        ax = fig.axes[0]
+        for line in ax.lines:
+            line.set_visible(False)
+        fig.set_dpi(216)
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+        pixels = numpy.asarray(canvas.buffer_rgba())
+        x, y = numpy.round(ax.transData.transform(anchor)).astype(int)
+        y = pixels.shape[0] - 1 - y
+        # At 216 dpi, two pixels allow for rounding and antialiasing at the tip.
+        assert pixels[y - 2:y + 3, x - 2:x + 3, :3].min() < 230
+
+    monkeypatch.setattr(PdfPages, "savefig", check_contact)
+    plotter.plot_transfer_tree(pandas.DataFrame({"generax_transfer": ["Y@A@B"]}),
+                               str(tmp_path / "tree.pdf"), str(tree_path), arrow_alpha=1)
+
+
 def test_plot_hgt_summary_generates_overview_and_taxonomy_flow_pdfs(tmp_path: Path):
     branch_tsv = tmp_path / "hgt_branch_candidates.tsv"
     gene_tsv = tmp_path / "hgt_gene_candidates.tsv"

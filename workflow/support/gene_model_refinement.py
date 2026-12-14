@@ -59,7 +59,7 @@ try:
         write_catalog,
     )
     from gene_model_selection import _baseline, pair_score, select_representatives
-    from gene_model_species_profiles import parameters_for, read_profiles
+    from gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from gene_model_store import _connection as store_connection
     from gene_model_store import build_store, iter_loci, iter_locus_keys, load_locus, select_from_store
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -96,7 +96,7 @@ except ImportError:
         write_catalog,
     )
     from .gene_model_selection import _baseline, pair_score, select_representatives
-    from .gene_model_species_profiles import parameters_for, read_profiles
+    from .gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from .gene_model_store import _connection as store_connection
     from .gene_model_store import build_store, iter_loci, iter_locus_keys, load_locus, select_from_store
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -1557,6 +1557,20 @@ def apply_same_coordinate_repairs(selection, prediction_rows):
     return selection
 
 
+def introduces_short_intron(path, originals, minimum):
+    """Compare half-open CDS junction coordinates on the same contig and strand."""
+    short = {(a, b) for a, b in transcript_repairs_module.junctions(path['cds'])
+             if 0 < b - a < minimum}
+    if not short:
+        return False
+    for original in originals:
+        if original.get('seqid') == path['seqid'] and original.get('strand') == path['strand']:
+            short.difference_update(transcript_repairs_module.junctions(original['blocks']))
+            if not short:
+                return False
+    return True
+
+
 def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
     """Require target ownership, intact genomic ORF and independent support."""
     rna_rows = rna_path_index(rna_rows)
@@ -1662,6 +1676,9 @@ def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
             candidate.update(candidate_id=identifier, source_transcript_id=identifier,
                              coding_key=hashlib.sha256(json.dumps(shape).encode()).hexdigest())
             candidate['quality'] = validate_candidate(candidate, catalog.get('genetic_code', 1))
+            if introduces_short_intron(m, (c for c in g['candidates'] if c.get('origin') == 'original'),
+                                       params.get('min_intron', DEFAULT_MIN_INTRON)):
+                problems.append('short_coding_intron')
             rna_paths = rna_support(candidate, catalog['species'], rna_rows)
             candidate['quality']['rna_supported'] = bool(rna_paths)
             from gene_model_source_retention import source_structure_retention
@@ -2260,7 +2277,8 @@ def _gff_source_graph(original, *, retain_attributes=True):
     return records, parents, implicit
 
 
-def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False, synthetic_parents_only=False):
+def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False, synthetic_parents_only=False,
+                              canonical_cds_phases=None):
     """Render a selected or complete view without mutating the parsed graph."""
     if synthetic_parents_only and not retain_all:
         raise ValueError('Synthetic parent export requires the complete source graph')
@@ -2329,6 +2347,7 @@ def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False,
         structural = identifier in transcript_ids or identifier in ancestors
         keep = retain_all or structural or identifier in descendants or (identifier not in coding_owners and bool(descendants.intersection(parent_ids)))
         if keep:
+            retained = parent_ids
             if parent_ids and not retain_all:
                 retained = [parent for parent in parent_ids if parent in (structural_parents if structural else descendants)]
                 if not retained:
@@ -2337,6 +2356,13 @@ def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False,
                 parts = fields[8].split(';')
                 fields[8] = ';'.join('Parent=' + ','.join(quote(parent, safe='._-:') for parent in retained) if part.startswith('Parent=') else part for part in parts)
                 line = '\t'.join(fields) + '\n'
+            if canonical_cds_phases and fields[2] == 'CDS' and retained:
+                axis = fields[0], fields[6], int(fields[3]) - 1, int(fields[4])
+                proven = {canonical_cds_phases.get((parent, *axis, fields[7])) for parent in retained}
+                if len(proven) == 1 and None not in proven:
+                    fields = fields[:]
+                    fields[7] = proven.pop()
+                    line = '\t'.join(fields) + '\n'
             lines.append(line)
     return ''.join(lines)
 
@@ -2344,6 +2370,19 @@ def _selected_gff_source_rows(source_graph, transcript_ids, *, retain_all=False,
 def selected_gff_rows(original, transcript_ids, *, retain_all=False):
     """Canonicalize source relationships, retaining selected or all features."""
     return _selected_gff_source_rows(_gff_source_graph(original), transcript_ids, retain_all=retain_all)
+
+
+def record_canonical_source_phases(phases, candidate):
+    """Collect phase-only changes backed by an admitted source sequence."""
+    source_blocks = candidate.get('source_blocks')
+    if source_blocks is None:
+        return
+    axis = candidate['source_transcript_id'], candidate['seqid'], candidate['strand']
+    for source, canonical in zip(source_blocks, candidate['blocks'], strict=True):
+        if source[:2] != canonical[:2]:
+            raise ValueError('Canonical source phase changed CDS geometry')
+        old = str(source[2]) if source[2] in (0, 1, 2) else '.'
+        phases[(*axis, *source[:2], old)] = str(canonical[2])
 
 
 def extend_gene_bounds(original, bounds):
@@ -3556,6 +3595,13 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                     row = {**previous, 'accession_rna_support': row['accession_rna_support']}
                 by_shape[shape] = row, checked
             automatic = list(by_shape.values())
+        minimum_intron = parameters.get('min_intron', DEFAULT_MIN_INTRON)
+        def eligible_path(row):
+            parents = (model for hit in row['owner_overlap'] for model in owners[hit['gene_id']]['candidates']
+                       if model['origin'] == 'original')
+            return not introduces_short_intron(row, parents, minimum_intron)
+
+        automatic = [(row, checked) for row, checked in automatic if eligible_path(row)]
         owner_groups = {row['candidate_id']: frozenset(h['gene_id'] for h in row['owner_overlap'])
                         for row, _ in automatic} if preferred else {}
         automatic_paths = rescue.OwnershipIndex([{**repair_coordinates(row), 'gene_id': row['candidate_id']}
@@ -3663,7 +3709,7 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             # New native repairs are selected after the shared search. Their
             # footprints still take precedence over a competing split.
             blocked = rescue.OwnershipIndex([{**repair_coordinates(row), 'gene_id': row['candidate_id']}
-                                             for row, _ in chain(native_choices, accession_choices)])
+                                             for row, _ in chain(native_choices, accession_choices) if eligible_path(row)])
             proposals = {key: candidate for key, candidate in split_proposals.items()
                          if not refinement_native_splits.fission_overlaps(
                              candidate, split_originals[candidate['owner']], blocked)}
@@ -3704,7 +3750,9 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                               source_transcript_id=original['source_transcript_id'],
                               replaced_splice=proposal['bridge'],
                               oriongeno_transcripts=[p['native_transcript_id'] for p in proposal['paths']])
-                if key in checked:
+                if any(introduces_short_intron(path, [original], minimum_intron) for path in proposal['paths']):
+                    record['reason'] = 'short_coding_intron'
+                elif key in checked:
                     count = counts.get(witness_key, 0)
                     local = junction_counts.get(key, 0)
                     record['rna_witnesses'] = count
@@ -3755,6 +3803,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
         existing = {coding_shape(row) for row in repair_audit}
         remaining = {}
         for shape, proposal in projected_transcripts.items():
+            if introduces_short_intron(proposal['checked'], proposal['models'], minimum_intron):
+                continue
             gene = owners[proposal['models'][0]['source_gene_id']]
             if shape in existing or gene['gene_id'] in retired:
                 continue
@@ -4084,6 +4134,7 @@ def finalize(root, value, *, cpus=1):
             directive = re.search(r'^##FASTA(?:\r?\n|$)', original, flags=re.MULTILINE)
             sep, embedded = ('##FASTA', original[directive.start() + len('##FASTA'):]) if directive else ('', '')
             additions, predicted_rows, original_transcripts, expanded_bounds, analysis_candidates = [], [], set(), {}, []
+            canonical_cds_phases = {}
             with paths['cds'].open('w') as cds, paths['protein'].open('w') as pep, paths['gff'].open('w') as gff, \
                     paths['analysis_cds'].open('w') as analysis_cds, \
                     (tmp / 'all_candidates' / (name + '.fa')).open('w') as all_cds:
@@ -4134,6 +4185,8 @@ def finalize(root, value, *, cpus=1):
                     if admitted:
                         pep.write(f">{gene['gene_id']}\n{candidate['protein']}\n")
                         coding_candidate = analysis_coding_candidate(candidate, projection=True)
+                        if candidate['origin'] == 'original':
+                            record_canonical_source_phases(canonical_cds_phases, candidate)
                         coding_sequence = coding_candidate.pop('cds')
                         analysis_cds.write(f">{gene['gene_id']}\n{coding_sequence}\n")
                         analysis_candidates.append(coding_candidate)
@@ -4152,8 +4205,9 @@ def finalize(root, value, *, cpus=1):
                     else:
                         predicted_rows.append(candidate_gff(gene, candidate, name))
                     changes.append({**chosen, 'selected_origin': candidate['origin']})
-                gff.write(_selected_gff_source_rows(source_graph, original_transcripts) + ''.join(predicted_rows))
-            del original_transcripts, predicted_rows
+                gff.write(_selected_gff_source_rows(source_graph, original_transcripts,
+                                                    canonical_cds_phases=canonical_cds_phases) + ''.join(predicted_rows))
+            del original_transcripts, predicted_rows, canonical_cds_phases
             # Both annotation views now have their source rows. Release the
             # graph before building transcript sequences and the analysis GFF.
             derived_original, bound_changes = extend_gene_bounds(_selected_gff_source_rows(source_graph, set(), retain_all=True), expanded_bounds)
@@ -4595,10 +4649,19 @@ def parser():
     utr.add_argument('--output', required=True, type=Path)
     utr.add_argument('--source-receipt-sha256', required=True)
     utr.add_argument('--species', action='append', help='Repeat for a subset; defaults to the complete source cohort')
+    shared = sub.add_parser('curate-shared-introns', help='Review shared introns and omit rows represented by exons')
+    shared.add_argument('--gff', required=True, type=Path)
+    shared.add_argument('--output', required=True, type=Path)
     return p
 
 
 def _main(args):
+    if args.command == 'curate-shared-introns':
+        import curate_shared_introns
+
+        report = curate_shared_introns.curate(args.gff, args.output)
+        print(json.dumps({'shared_sites': len(report['shared_sites']), 'omitted_rows': report['omitted_rows']}))
+        return
     if args.command == 'prepare-transcriptome':
         transcriptome.prepare(args.assembly, args.species, args.output, args.genetic_code, args.cpus,
                               args.assembler, args.corset_clusters, args.gene_map)

@@ -216,6 +216,32 @@ def test_weak_donor_cannot_supply_independent_support():
     assert result["problems"] == ["insufficient_independent_support"]
 
 
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_new_short_junction_needs_review_but_inherited_junction_survives(strand):
+    def model(blocks, **kwargs):
+        return {"seqid": "chr1", "strand": strand, **kwargs, "blocks": blocks}
+
+    blocks = [[40, 50, 0], [17, 25, 0], [0, 10, 0]]
+    path = {"seqid": "chr1", "strand": strand, "cds": blocks}
+    baseline = model([[0, 10, 0], [17, 25, 1]])
+    check = refinement.introduces_short_intron
+    assert check(path, [], 15)
+    assert not check(path, [baseline], 15)
+    assert check(path, [model(blocks, seqid="chr2")], 15)
+    assert check(path, [model(blocks, strand="-" if strand == "+" else "+")], 15)
+    assert not check(path, [], 7)
+    assert check(path, [baseline], 16)
+
+
+def test_classification_keeps_new_short_intron_as_proposal():
+    catalog, models, edges = classification_fixture()
+    for model in models:
+        model["cds"] = [[100, 130, 0], [137, 167, 0]]
+    row, = classify(catalog, models, edges)
+    assert row["status"] == "proposal"
+    assert "short_coding_intron" in row["problems"]
+
+
 def test_classification_reuses_quality_only_for_identical_sequences(monkeypatch):
     catalog, models, edges = classification_fixture()
     changed = {**models[1], 'sequence': models[1]['sequence'][:-3] + 'AAA'}
@@ -464,6 +490,27 @@ def test_analysis_direct_gene_cds_keeps_existing_identity_without_synthetic_tran
     assert "\tmRNA\t" not in derived
     assert "\tCDS\t2\t10\t.\t+\t0\tID=c;Parent=g" in derived
     assert derived.count("ID=g\n") == 1
+
+
+def test_representative_gff_publishes_proven_source_phases_without_rewriting_source():
+    gff = ("##gff-version 3\n"
+           "chr1\ts\tgene\t1\t20\t.\t-\t.\tID=g\n"
+           "chr1\ts\tmRNA\t1\t20\t.\t-\t.\tID=a;Parent=g\n"
+           "chr1\ts\tmRNA\t1\t20\t.\t-\t.\tID=b;Parent=g\n"
+           "chr1\ts\tCDS\t11\t20\t.\t-\t.\tID=hi;Parent=a,b;Note=source\n"
+           "chr1\ts\tCDS\t1\t8\t.\t-\t1\tID=lo;Parent=a,b;Note=source\n")
+    graph = refinement._gff_source_graph(gff, retain_attributes=False)
+    proof = {}
+    refinement.record_canonical_source_phases(proof, {
+        "source_transcript_id": "a", "seqid": "chr1", "strand": "-",
+        "source_blocks": [[10, 20, -1], [0, 8, 1]], "blocks": [[10, 20, 0], [0, 8, 2]],
+    })
+    representative = refinement._selected_gff_source_rows(graph, {"a"}, canonical_cds_phases=proof)
+    assert "\tCDS\t11\t20\t.\t-\t0\tID=hi;Parent=a;Note=source" in representative
+    assert "\tCDS\t1\t8\t.\t-\t2\tID=lo;Parent=a;Note=source" in representative
+    shared = refinement._selected_gff_source_rows(graph, {"a", "b"}, canonical_cds_phases=proof)
+    assert "\tCDS\t11\t20\t.\t-\t.\tID=hi;Parent=a,b" in shared
+    assert refinement._selected_gff_source_rows(graph, set(), retain_all=True) == gff
 
 
 def test_analysis_shared_cds_splits_per_owner_phase_and_avoids_active_gene_id_collisions():

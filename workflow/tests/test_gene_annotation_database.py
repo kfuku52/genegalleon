@@ -414,6 +414,7 @@ def test_native_annotation_launch_under_nounset_uses_runtime_scratch(cohort, tmp
                   gg_workspace_dir=str(tmp_path))
     script = 'set -euo pipefail\nunset gg_tmp_dir\n'
     script += '\n'.join(key + '=' + shlex.quote(value) for key, value in values.items()) + '\n'
+    script += 'source "$gg_support_dir/gg_util/07_execution_runtime.sh"\n'
     script += 'gg_artifact_prepare_stage() { printf -v "$1" "%s" 1; }\n'
     script += function + '\nrun_gene_annotation_database_for_source\n'
     original_sha = annotation.sha256(cohort['db'])

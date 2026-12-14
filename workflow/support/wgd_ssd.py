@@ -4,6 +4,7 @@
 import argparse
 import csv
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
@@ -20,6 +21,7 @@ from math import isfinite
 from pathlib import Path
 
 try:
+    import wgd_busco_detection
     from content_digest_cache import cached_sha256_file
     from pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -33,6 +35,7 @@ try:
         reuse_likelihood_report,
     )
     from wgd_count_overlay import COUNT_OVERLAY_FIELDS, draw_count_overlay, load_count_overlay
+    from wgd_count_plot import plot_count_scan, tree_layout
     from wgd_cross_ks import CrossKs, cross_ks_cds_sources, plot_cross_ks
     from wgd_cross_node import CROSS_PATH_FIELDS, NODE_PATH_FIELDS, cross_node_rows, cross_paths, load_family_paths
     from wgd_cross_overlap import OVERLAP_FIELDS, duplication_synteny_overlap
@@ -93,6 +96,7 @@ try:
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
 except ImportError:
+    from . import wgd_busco_detection
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from .pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -106,6 +110,7 @@ except ImportError:
         reuse_likelihood_report,
     )
     from .wgd_count_overlay import COUNT_OVERLAY_FIELDS, draw_count_overlay, load_count_overlay
+    from .wgd_count_plot import plot_count_scan, tree_layout
     from .wgd_cross_ks import CrossKs, cross_ks_cds_sources, plot_cross_ks
     from .wgd_cross_node import CROSS_PATH_FIELDS, NODE_PATH_FIELDS, cross_node_rows, cross_paths, load_family_paths
     from .wgd_cross_overlap import OVERLAP_FIELDS, duplication_synteny_overlap
@@ -215,9 +220,13 @@ def owned_identity():
     # Shared parsers/tree utilities also affect branch IDs and scientific fits.
     for root in (Path(nwkit.__file__).parent, Path(locuskit.__file__).parent, Path(kffractbias.io.__file__).parent):
         files.extend(root.rglob("*.py"))
+    relaxed = Path(nwkit.wgd_count.__file__).with_name("wgd_count_relaxed.py")
+    if relaxed.is_file():
+        files.append(relaxed)
     files += [Path(__file__).resolve(), Path(__file__).with_name("wgd_evidence.py").resolve(),
               Path(__file__).with_name("wgd_alignment_reuse.py").resolve(),
               Path(__file__).with_name("wgd_count_overlay.py").resolve(),
+              Path(__file__).with_name("wgd_count_plot.py").resolve(),
               Path(__file__).with_name("wgd_mul_diagnostics.py").resolve(),
               Path(__file__).with_name("wgd_tree_scan.py").resolve(),
               Path(__file__).with_name("wgd_taxon_holdout.py").resolve(),
@@ -386,6 +395,11 @@ def make_plan(args):
         if copy_number_cap < 0 or tree_archive is not None:
             raise ValueError("A copy-number cap must be positive and requires gene-count mode")
         parameters["count_copy_number_cap"] = copy_number_cap
+    cap_mode = getattr(args, "count_copy_number_cap_mode", "clip")
+    if cap_mode != "clip":
+        if cap_mode != "censored" or not copy_number_cap:
+            raise ValueError("Right censoring requires a positive copy-number cap")
+        parameters["count_copy_number_cap_mode"] = cap_mode
     adequacy = getattr(args, "count_background_adequacy_draws", 0)
     if adequacy:
         if adequacy < 4 or tree_archive is not None:
@@ -397,6 +411,54 @@ def make_plan(args):
             if tree_archive is not None:
                 raise ValueError("Count event fractions and family gamma shape require gene-count mode")
             parameters[key] = value
+    count_rate_model = getattr(args, "count_rate_model", "")
+    if count_rate_model:
+        if tree_archive is not None or count_rate_model not in {"homogeneous", "terminal-internal", "relaxed"}:
+            raise ValueError("Count rate model requires gene-count mode and a supported model name")
+        if count_rate_model == "relaxed":
+            if parameters["count_bootstrap"]:
+                raise ValueError("Use wgd_count_bootstrap=0 for the relaxed count rate model")
+            if importlib.util.find_spec("nwkit.wgd_count_relaxed") is None:
+                raise ValueError("The relaxed count rate model requires an NWKIT runtime with relaxed WGD support")
+        parameters["count_rate_model"] = count_rate_model
+    max_joint_events = getattr(args, "count_max_joint_events", 1)
+    if max_joint_events < 1 or (max_joint_events > 1 and count_rate_model != "relaxed"):
+        raise ValueError("The joint WGD limit must be positive and values above 1 require relaxed count rates")
+    if max_joint_events > 1:
+        parameters["count_max_joint_events"] = max_joint_events
+    memory = getattr(args, "count_memory_gb", 0)
+    batch = getattr(args, "count_family_batch_size", 0)
+    search = getattr(args, "count_joint_search", "exhaustive")
+    shortlist = getattr(args, "count_joint_screen_branches", 24)
+    if (not isfinite(memory) or memory < 0 or batch < 0 or shortlist < 1
+            or ((memory or batch) and count_rate_model != "relaxed")
+            or (search == "screened" and max_joint_events <= 1)):
+        raise ValueError("Invalid relaxed count resource or joint search settings")
+    if memory:
+        parameters["count_memory_gb"] = memory
+    if batch:
+        parameters["count_family_batch_size"] = batch
+    if search == "screened":
+        parameters.update(count_joint_search=search, count_joint_screen_branches=shortlist)
+    hyper_iterations = getattr(args, "count_relaxed_hyper_iterations", 0)
+    if hyper_iterations:
+        if hyper_iterations < 0 or count_rate_model != "relaxed":
+            raise ValueError("A positive relaxed background update limit requires the relaxed count model")
+        parameters["count_relaxed_hyper_iterations"] = hyper_iterations
+    proxy = getattr(args, "count_busco_detection", "")
+    busco_manifest = getattr(args, "count_busco_manifest", "")
+    og_mode = getattr(args, "count_og_detection", "")
+    if og_mode:
+        if tree_archive is not None or proxy or busco_manifest or getattr(args, "count_detection_tsv", ""):
+            raise ValueError("OG detection requires gene-count mode without BUSCO or an explicit detection TSV")
+        if not 0 < args.count_og_panel_fraction < 1:
+            raise ValueError("OG panel fraction must be strictly between zero and one")
+        parameters.update(count_og_detection=og_mode, count_og_panel_fraction=args.count_og_panel_fraction)
+    if proxy or busco_manifest:
+        if tree_archive is not None or getattr(args, "count_detection_tsv", ""):
+            raise ValueError("BUSCO detection requires gene-count mode without an explicit detection TSV")
+        if not proxy or not busco_manifest:
+            raise ValueError("BUSCO detection requires both a proxy and a reviewed manifest")
     count_inputs = {}
     for kind in ("detection", "rate_groups", "fixed_events"):
         value = getattr(args, f"count_{kind}_tsv", "")
@@ -406,6 +468,14 @@ def make_plan(args):
             path = resolve(value, "")
             inputs[str(path)] = digest(path)
             count_inputs[f"count_{kind}_tsv"] = str(path)
+    if proxy:
+        manifest = resolve(busco_manifest, "")
+        rows, sources = wgd_busco_detection.detection_rows(manifest, proxy, names)
+        for key in ("wgd_busco_detection.py", "busco_quality_metadata.py", "species_labeling.py"):
+            source = Path(__file__).with_name(key).resolve()
+            sources[str(source)] = digest(source)
+        inputs.update(sources)
+        count_inputs.update(count_busco_manifest=str(manifest), count_busco_detection=rows)
     checkpoints = {
         key: str(resolve(path, "")) for key in ("count_bootstrap_checkpoint", "count_fit_checkpoint")
         if (path := getattr(args, key, ""))
@@ -447,8 +517,8 @@ def make_plan(args):
     if parameters["max_ks_quartets"] and not cross_ks_sources:
         raise ValueError("Four-copy dS diagnostics require --cross-ks-cds")
     if (args.count_bootstrap < 0 or args.ks_bootstrap < 0 or args.seed < 0
-            or parameters["max_ks_quartets"] < 0
-            or any(parameters[key] < 1 for key in ("max_pairs", "max_ks_families", "max_count_families",
+            or min(parameters["max_ks_quartets"], parameters["max_count_families"]) < 0
+            or any(parameters[key] < 1 for key in ("max_pairs", "max_ks_families",
                                                   "diagonal_bound", "min_blocks", "max_iterations",
                                                   "count_bootstrap_workers", "count_scan_workers"))
             or not 0 < args.cscore <= 1 or not 0 < args.minimum_mapping_fraction <= 1
@@ -627,15 +697,26 @@ def contract(plan):
             "--output", f"results={root / 'output/genome_evolution/wgd_ssd'}"]
     for index, path in enumerate(sorted(plan["input_hashes"])):
         args += ["--input", f"source{index}={path}"]
-    return args + ["--parameter", "configuration=" + json.dumps(plan, sort_keys=True)]
+    configuration = json.dumps(plan, sort_keys=True)
+    if plan.get("count_busco_detection"):
+        # The full plan (including per-proteome audits) is saved in summary.json.
+        # A single argv entry can exceed Linux's per-argument limit on real panels.
+        return args + ["--parameter", "configuration_sha256=" + hashlib.sha256(configuration.encode()).hexdigest()]
+    return args + ["--parameter", "configuration=" + configuration]
 
 
-def run_tool(argv, directory, label, *, stream_log=False):
+_COUNT_THREAD_ENV = dict.fromkeys(
+    ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"), "1"
+)
+
+
+def run_tool(argv, directory, label, *, stream_log=False, env_overrides=None):
     logs = directory / "logs"
     logs.mkdir(exist_ok=True)
     with (logs / f"{label}.log").open("w", encoding="utf-8") as handle:
         command = [str(value) for value in argv]
-        options = dict(cwd=directory, stderr=subprocess.STDOUT, env={**os.environ, "MPLBACKEND": "Agg"})
+        env = {**os.environ, "MPLBACKEND": "Agg", **(env_overrides or {})}
+        options = dict(cwd=directory, stderr=subprocess.STDOUT, env=env)
         if stream_log:
             with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                   errors="replace", **options) as process:
@@ -679,18 +760,32 @@ def validated_counts(plan):
     return result
 
 
-def normalized_counts(plan, directory, tree=None, count_rows=None, minimum_families=2):
+def og_detection(parameters, names, count_rows):
+    from nwkit.wgd_detection import estimate_detection
+
+    if any(value is None for row in count_rows.values() for value in row.values()):
+        raise ValueError("OG detection requires complete counts. Missing values cannot be treated as zero.")
+    return estimate_detection(
+        list(count_rows), names, [[int(row[name]) for name in names] for row in count_rows.values()],
+        seed=parameters["seed"], panel_fraction=parameters["count_og_panel_fraction"],
+    )
+
+
+def normalized_counts(plan, directory, tree=None, count_rows=None, minimum_families=2, held_out=()):
     names = plan["species"]
     tree = tree if tree is not None else species_tree(plan["species_tree"])
     clades = [{leaf.name for leaf in child.leaves()} for child in tree.children]
     selected, audit = [], []
     for family, values in validated_counts(plan) if count_rows is None else count_rows.items():
+        if family in held_out:
+            audit.append({"family_id": family, "selection": "held_out_for_detection"})
+            continue
         retained = all(any(values[name] is not None and values[name] > 0 for name in group) for group in clades)
         audit.append({"family_id": family, "selection": "root_clades_present" if retained else "excluded_root_clade_absence"})
         if retained:
             selected.append({"family_id": family, **{name: "NA" if values[name] is None else int(values[name]) for name in names}})
     limit = plan["parameters"]["max_count_families"]
-    if len(selected) > limit:
+    if limit and len(selected) > limit:
         selected = sorted(random.Random(plan["parameters"]["seed"]).sample(selected, limit), key=lambda row: row["family_id"])
     chosen = {row["family_id"] for row in selected}
     for row in audit:
@@ -700,6 +795,34 @@ def normalized_counts(plan, directory, tree=None, count_rows=None, minimum_famil
         raise ValueError("At least two root-clade-present families are required")
     write_table(directory / "counts.tsv", selected, ["family_id", *names])
     write_table(directory / "count_family_selection.tsv", audit, ["family_id", "selection"])
+
+
+def relaxed_terminal_rates(tree, model):
+    """Map NWKIT's positive-length preorder rate rows back to named tips."""
+    from nwkit.wgd_count import _count_tree
+
+    design, _, _ = _count_tree(tree)
+    if (model.get("comparison") != "relaxed-background-vs-pulse"
+            or model["species_event_ids"] != list(design.clade_ids)
+            or model["branch_ids"] != list(design.branch_ids)
+            or model["tip_names"] != list(design.tip_names)
+            or model["species_tree"]["lengths"] != list(design.lengths)):
+        raise ValueError("Relaxed count model and species tree disagree")
+    active = [i for i, length in enumerate(design.lengths) if length > 0]
+    fits = {"background": model["background"]}
+    if "joint_selection" in model:
+        fits["joint"] = model["joint_selection"]["fit"]
+    rows = []
+    for label, fit in fits.items():
+        if fit["rate_column_order"] != ["duplication", "loss"]:
+            raise ValueError("Unexpected NWKIT rate columns")
+        rates = dict(zip(active, fit["rates"], strict=True))
+        for name, node, p in zip(design.tip_names, design.tip_nodes, model["detection_probabilities"], strict=True):
+            duplication, loss = rates.get(node, ("NA", "NA"))
+            rows.append({"leaf_name": name, "branch_id": design.branch_ids[node], "species_event_id": design.clade_ids[node],
+                         "fit": label, "detection_probability": p, "branch_length": design.lengths[node],
+                         "duplication_rate": duplication, "loss_rate": loss})
+    return rows
 
 
 def raw_anchors(path, species):
@@ -1040,20 +1163,11 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
     from nwkit.clade_index import CladeIndex
 
     clades = CladeIndex(tree)
-    nodes = list(tree.traverse("preorder"))
+    nodes, leaves, x, y = tree_layout(tree)
     index = {clades.clade_id_for_node(node): node for node in nodes}
     events = {index[row["species_event_id"]]: row for row in rows}
     if len(events) != len(rows) or tree in events:
         raise ValueError("WGD candidates must map uniquely to non-root species branches")
-    x = {tree: 0.0}
-    for node in nodes[1:]:
-        x[node] = x[node.up] + node.dist
-    leaves = list(tree.leaves())
-    y = {node: len(leaves) - i - 1 for i, node in enumerate(leaves)}
-    for node in reversed(nodes):
-        if not node.is_leaf:
-            children = [y[child] for child in node.children]
-            y[node] = (min(children) + max(children)) / 2
     by_node = defaultdict(list)
     trios = {(row["focal"], row["species_event_id"]): row for row in matched_trios}
     closed = {(row["focal"], row["species_event_id"]): row for row in copy_holdout
@@ -1259,14 +1373,17 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
     plt.close(fig)
 
 
-def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), **options):
+def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), count_scan=(), copy_number_cap=0,
+                      copy_number_cap_mode="clip", **options):
     from matplotlib import style
 
     # Match the original and redrawn PNGs even in a process that rendered other plots.
     with style.context("default"):
         plot_candidates(rows, output, tree=tree, focal_rows=focal_rows, **options)
         cross_plots = plot_cross_ks(focal_rows, output)
-    return ["wgd_candidates.pdf", "wgd_species_tree.pdf", "wgd_species_tree.png", *cross_plots]
+        count_plots = plot_count_scan(count_scan, output, tree, copy_number_cap=copy_number_cap,
+                                      copy_number_cap_mode=copy_number_cap_mode) if count_scan else ()
+    return ["wgd_candidates.pdf", "wgd_species_tree.pdf", "wgd_species_tree.png", *cross_plots, *count_plots]
 
 
 def replot(args):
@@ -1314,6 +1431,7 @@ def replot(args):
         raise ValueError("WGD plot species tree differs from the original analysis")
     tree = species_tree(tree_path)
     candidates = rows("wgd_events.tsv", required=True)
+    count_scan = rows("count_candidates.tsv", required=True) if summary["candidate_model"] == "native_gene_count" else ()
     focal = rows("cross_ks_focals.tsv")
     params = plan["parameters"]
     overlay_alpha = params["alpha"]
@@ -1342,7 +1460,7 @@ def replot(args):
         "copy_holdout": rows("cross_ks_component_holdout.tsv", numeric=("drop_component_min", "drop_component_max")),
     }
     modules = (Path(__file__), *(Path(__file__).with_name(name) for name in
-                                ("wgd_count_overlay.py", "wgd_cross_ks.py", "wgd_cross_phase.py")))
+                                ("wgd_count_overlay.py", "wgd_count_plot.py", "wgd_cross_ks.py", "wgd_cross_phase.py")))
     implementation = {path: digest(path) for path in modules}
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".wgd-replot-", dir=output.parent) as scratch:
@@ -1351,7 +1469,9 @@ def replot(args):
         plot_wgd_evidence(candidates, staged, tree, alpha=params["alpha"],
                           duplication_threshold=params["min_duplication_score"] if plan.get("gene_trees") else None,
                           focal_rows=focal, ds_method=params.get("cross_ks_method", "yn00"),
-                          count_overlay=overlay, count_alpha=overlay_alpha, **render)
+                          count_overlay=overlay, count_alpha=overlay_alpha,
+                          count_scan=count_scan, copy_number_cap=params.get("count_copy_number_cap", 0),
+                          copy_number_cap_mode=params.get("count_copy_number_cap_mode", "clip"), **render)
         if overlay:
             write_table(staged / "count_overlay.tsv", overlay, COUNT_OVERLAY_FIELDS)
         for hashes, subject in ((inputs, "input"), (implementation, "implementation")):
@@ -1391,11 +1511,25 @@ def run_analysis(plan, output, cpus):
     p = plan["parameters"]
     tree_mode = bool(plan.get("gene_trees"))
     count_input_args = []
+    for setting in ("memory_gb", "family_batch_size", "joint_search", "joint_screen_branches"):
+        if f"count_{setting}" in p:
+            count_input_args.extend(("--" + setting.replace("_", "-"), str(p[f"count_{setting}"])))
+    if p.get("count_rate_model"):
+        count_input_args.extend(("--rate-model", p["count_rate_model"]))
+    if p.get("count_max_joint_events", 1) > 1:
+        count_input_args.extend(("--max-joint-events", str(p["count_max_joint_events"])))
+    if hyper_iterations := p.get("count_relaxed_hyper_iterations"):
+        count_input_args.extend(("--relaxed-hyper-iterations", str(hyper_iterations)))
     copy_number_cap = p.get("count_copy_number_cap", 0)
     if copy_number_cap:
         if copy_number_cap < 0 or tree_mode:
             raise ValueError("A copy-number cap must be positive and requires gene-count mode")
         count_input_args.extend(("--copy-number-cap", str(copy_number_cap)))
+    cap_mode = p.get("count_copy_number_cap_mode", "clip")
+    if cap_mode != "clip":
+        if cap_mode != "censored" or not copy_number_cap:
+            raise ValueError("Right censoring requires a positive copy-number cap")
+        count_input_args.extend(("--copy-number-cap-mode", cap_mode))
     for key, option in (("count_detection_tsv", "--detection-tsv"), ("count_rate_groups_tsv", "--rate-groups-tsv"),
                         ("count_fixed_events_tsv", "--fixed-events-tsv")):
         if plan.get(key):
@@ -1429,6 +1563,9 @@ def run_analysis(plan, output, cpus):
     family_tables = _validated_family_tables(plan)
     members, family_key, count_rows = family_tables
     validate_annotation_counts(plan, members)
+    busco_rows = plan.get("count_busco_detection")
+    if busco_rows:
+        wgd_busco_detection.verify_counted_proteins(busco_rows, members)
     tree = species_tree(plan["species_tree"])
     count_overlay, count_alpha = (), .05
     if "count_overlay_table" in plan:
@@ -1436,7 +1573,22 @@ def run_analysis(plan, output, cpus):
     output.mkdir(parents=True, exist_ok=False)
     if count_overlay:
         write_table(output / "count_overlay.tsv", count_overlay, COUNT_OVERLAY_FIELDS)
-    normalized_counts(plan, output, tree, count_rows, minimum_families=0 if tree_mode else 2)
+    held_out = ()
+    detection_rows = busco_rows
+    og_mode = p.get("count_og_detection")
+    if og_mode:
+        held_out, estimates = og_detection(p, plan["species"], count_rows)
+        write_table(output / "count_og_detection.tsv", estimates, tuple(estimates[0]))
+        if og_mode == "estimate":
+            detection_rows = estimates
+    if busco_rows:
+        write_table(output / "count_busco_detection.tsv", busco_rows, wgd_busco_detection.AUDIT_FIELDS)
+    if detection_rows:
+        detection = output / "count_detection.tsv"
+        detection_fields = ("leaf_name", "detection_probability")
+        write_table(detection, ({key: row[key] for key in detection_fields} for row in detection_rows), detection_fields)
+        count_input_args.extend(("--detection-tsv", detection))
+    normalized_counts(plan, output, tree, count_rows, minimum_families=0 if tree_mode else 2, held_out=held_out)
     cross_evidence = None
     cross_ks = terminal = rooted_copy = None
     region_summary = ()
@@ -1614,8 +1766,12 @@ def run_analysis(plan, output, cpus):
                   "--bootstrap", p["count_bootstrap"], "--seed", p["seed"], "--alpha", p["alpha"],
                   "--max-states", p["max_states"], "--max-iterations", p["max_iterations"],
                   "--multiplicity", p["multiplicity"], "--outfile", output / "count_candidates.tsv",
-                  "--model-out", output / "count_model.json", *worker_args, *count_input_args], output, "wgd-count", stream_log=True)
+                  "--model-out", output / "count_model.json", *worker_args, *count_input_args], output, "wgd-count",
+                 stream_log=True, env_overrides=_COUNT_THREAD_ENV)
         raw_candidates = read_table(output / "count_candidates.tsv")
+        if p.get("count_rate_model") == "relaxed":
+            rates = relaxed_terminal_rates(tree, json.loads((output / "count_model.json").read_text()))
+            write_table(output / "count_terminal_rates.tsv", rates, tuple(rates[0]))
         num_trees = None
     positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
     reports, contrasts = estimate_ks(plan, output, sequences, anchors, cpus, family_tables)
@@ -1679,6 +1835,7 @@ def run_analysis(plan, output, cpus):
         terminal_rows=cross_ks.terminal_rows if cross_ks else (), orientation_rows=orientation,
         copy_holdout=cross_ks.copy_holdout_rows if cross_ks else (), ds_method=p.get("cross_ks_method", "yn00"),
         count_overlay=count_overlay, count_alpha=count_alpha,
+        count_scan=() if tree_mode else raw_candidates, copy_number_cap=copy_number_cap, copy_number_cap_mode=cap_mode,
     )
     verify(plan)
     write_json(output / "summary.json", {"schema_version": 1, "plan": plan,
@@ -1698,7 +1855,13 @@ def run_analysis(plan, output, cpus):
         "synteny_method": "cross_block_correspondence" if cross_evidence is not None else "self_synteny_ks",
         "candidate_model": "rooted_gene_tree_duplication_score" if tree_mode else "native_gene_count",
         "interpretation": ("Exploratory rooted gene-tree duplication scores. " if tree_mode else
+                           "Experimental joint gene-count scan with stepwise event selection. "
+                           if p.get("count_max_joint_events", 1) > 1 else
                            "Experimental one-event-at-a-time gene-count scan. ") +
+                          ("Held-out OG detection estimates are relative sensitivity proxies. "
+                           if og_mode == "estimate" else "Matched OG control uses detection probability one. "
+                           if og_mode == "control" else "") +
+                          ("BUSCO detection probabilities are sensitivity proxies. " if busco_rows else "") +
                           "Branch candidates are not gene-node origin labels or posterior probabilities. "
                           "Missing synteny is not SSD evidence."})
 
@@ -1963,7 +2126,7 @@ def main():
     for field in ("species-tree", "counts", "members", "genomes", "gene-trees", "cross-synteny", "cross-ks-cds",
                   "cross-tree-support", "count-bootstrap-checkpoint", "count-fit-checkpoint", "count-detection-tsv",
                   "count-rate-groups-tsv", "count-fixed-events-tsv", "count-event-fractions", "count-family-gamma-shape",
-                  "count-overlay-table", "count-overlay-model"):
+                  "count-overlay-table", "count-overlay-model", "count-rate-model"):
         plan.add_argument("--" + field, default="")
     plan.add_argument("--cross-ks-reuse-summary", action="append", default=[], metavar="SUMMARY_JSON")
     plan.add_argument("--sequence-mode", choices=("cds", "protein"), default="cds")
@@ -1981,8 +2144,18 @@ def main():
     plan.add_argument("--ks-sister-panels", type=int, choices=(0, 1), default=0)
     plan.add_argument("--ks-rooted-copies", type=int, choices=(0, 1), default=0)
     plan.add_argument("--cross-ks-method", choices=CROSS_DS_METHODS, default="yn00")
+    plan.add_argument("--count-og-detection", choices=("", "estimate", "control"), default="")
+    plan.add_argument("--count-og-panel-fraction", type=float, default=0.2)
+    plan.add_argument("--count-busco-detection", choices=("", *wgd_busco_detection.PROXIES), default="")
+    plan.add_argument("--count-busco-manifest", default="")
+    plan.add_argument("--count-copy-number-cap-mode", choices=("clip", "censored"), default="clip")
+    plan.add_argument("--count-memory-gb", type=float, default=0)
+    plan.add_argument("--count-family-batch-size", type=int, default=0)
+    plan.add_argument("--count-joint-search", choices=("exhaustive", "screened"), default="exhaustive")
+    plan.add_argument("--count-joint-screen-branches", type=int, default=24)
     for field, default in (("genetic-code", 1), ("count-bootstrap", 199), ("count-bootstrap-workers", 1), ("count-scan-workers", 1),
                            ("count-background-adequacy-draws", 0), ("count-copy-number-cap", 0),
+                           ("count-relaxed-hyper-iterations", 0), ("count-max-joint-events", 1),
                            ("ks-bootstrap", 199), ("seed", 1),
                            ("max-pairs", 5000), ("max-ks-families", 500), ("max-ks-quartets", 0), ("max-ks-outgroup-families", 0),
                            ("max-terminal-ks-families", 0),

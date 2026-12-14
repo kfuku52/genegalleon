@@ -316,24 +316,36 @@ gg_test_shell_commands() {
   done
 }
 
-gg_step_start() {
-  local task_name=$1
-  if [[ -n "${GG_RESOURCE_EVENT_FILE:-}" && "${GG_RESOURCE_OWNER_PID:-}" == "${BASHPID:-$$}" ]]; then
-    if ! { times > "${GG_RESOURCE_TIMES_FILE}" && python "${gg_support_dir}/resource_metrics.py" event "${task_name}"; }; then
-      echo "Resource stage observation unavailable: ${task_name}" >&2
+gg_resource_event() {
+  local kind=$1 task_name=$2 LC_ALL=C
+  [[ -n "${GG_RESOURCE_EVENT_FILE:-}" && "${GG_RESOURCE_OWNER_PID:-}" == "${BASHPID:-$$}" ]] || return 0
+  if [[ -n "${GG_RESOURCE_TRACE_FILE:-}" && -n "${EPOCHREALTIME:-}" ]]; then
+    # Keep times in the owning shell. NUL separates arbitrary names, including
+    # tabs and newlines. The monitor formats all observations in one pass.
+    if { printf '%s\0%s\0%s\0' "${EPOCHREALTIME}" "${kind}" "${task_name}" && times && printf '\0'; } >> "${GG_RESOURCE_TRACE_FILE}"; then
+      return 0
     fi
+  elif [[ "${kind}" == end || "${kind}" == complete ]]; then
+    # The legacy JSONL writer supports only start and skip events.
+    return 0
+  elif times > "${GG_RESOURCE_TIMES_FILE}" &&
+       python "${gg_support_dir}/resource_metrics.py" event "${task_name}" "${kind}"; then
+    return 0
   fi
-  echo "$(date): Start: ${task_name}"
-  echo "$(date): Start: ${task_name}" >&2
+  echo "Resource stage observation unavailable: ${task_name}" >&2
+}
+
+gg_step_start() {
+  local task_name=$1 message
+  gg_resource_event start "${task_name}"
+  message="$(date): Start: ${task_name}"
+  echo "${message}"
+  echo "${message}" >&2
 }
 
 gg_step_skip() {
   local task_name=$1
-  if [[ -n "${GG_RESOURCE_EVENT_FILE:-}" && "${GG_RESOURCE_OWNER_PID:-}" == "${BASHPID:-$$}" ]]; then
-    if ! { times > "${GG_RESOURCE_TIMES_FILE}" && python "${gg_support_dir}/resource_metrics.py" event "${task_name}" skip; }; then
-      echo "Resource stage observation unavailable: ${task_name}" >&2
-    fi
-  fi
+  gg_resource_event skip "${task_name}"
   echo "$(date): Skipped: ${task_name}"
 }
 

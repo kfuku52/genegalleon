@@ -22,6 +22,7 @@ from busco_quality_metadata import parse_short_summary
 from dated_tree_presentation import STATUS, STATUS_COLOURS, STATUS_LABELS
 from gene_model_refinement import verified_input_rows
 from input_generation_array_state import FreshDigestBatch, atomic_json, digest
+from rescue_coding_paths import alignment_support
 from rescue_model_store import frozen_model_store_key, iter_accepted_models
 from rescue_oriongeno_admission import BASIS as ORIONGENO_WITHOUT_DONOR
 from rescue_swissprot_evidence import COLOURS as SWISSPROT_COLOURS
@@ -337,12 +338,21 @@ def classify_rescue_support(models, species, rescued, plan, *, method_intersecti
                         and entry.get("target") == species and entry.get("oriongeno")):
                     methods.add("oriongeno")
                     continue
-                if (entry.get("target") != species
-                        or (donor not in allowed and not (donor == species and entry.get("comparison") in self_comparisons))):
+                retained_self = (
+                    donor == species and entry.get("comparison") is None
+                    and entry.get("retained_annotation_candidate") is True
+                    and entry.get("genome_only") is True and path.get("retained_coding_path")
+                    and isinstance(entry.get("alignment"), dict)
+                    and bool(alignment_support({"support": [entry]}))
+                )
+                if (entry.get("target") != species or
+                        (donor not in allowed and not (donor == species and (
+                            entry.get("comparison") in self_comparisons or retained_self)))):
                     raise ValueError("Rescue support donor/target differs from the frozen plan")
                 path_donors.add(donor)
                 if method_intersections is not None:
-                    methods.add("annevo" if entry.get("annevo") else
+                    methods.add("retained_annotation" if retained_self else
+                                "annevo" if entry.get("annevo") else
                                 "oriongeno" if entry.get("oriongeno") else
                                 "synteny_based" if entry.get("comparison") else "miniprot")
             path_support[path_id] = sorted(path_donors)

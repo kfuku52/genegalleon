@@ -249,13 +249,15 @@ the aggregate counts it once by event ID. Do not sum per-tip totals as independe
 acquisitions. Mixed/missing recipient clades remain outside the focused cohort
 with explicit reasons. Empty targets are retained as zero-result reports.
 
-With `run_hgt_summary_plots=1`, each trait aggregate's `plots/` contains three
-single-page PDFs: `filtering_flow.pdf`, `orthogroup_species_distribution.pdf`
-and `donor_recipient_counts.pdf`. The distribution includes an existing protein
+With `run_hgt_summary_plots=1` and gene-family inputs, each trait aggregate's
+`plots/overview.pdf` has two pages: the filtering flow and the selected transfers
+on the species tree, with category-1 recipients highlighted. The aggregate also
+contains `filtering_flow.pdf`, `orthogroup_species_distribution.pdf` and
+`donor_recipient_counts.pdf`. The distribution includes an existing protein
 product/annotation label, its source gene and evidence basis in the accompanying
 TSV. Counts distinguish event IDs, gene-tree tip copies and orthogroups. All
-bundles retain their directed edge TSVs; focused species-tree and per-recipient
-PDFs are not produced.
+bundles retain their directed edge TSVs. The combined species-tree page belongs
+to the aggregate overview for the configured direction and recipient trait.
 
 Each trait aggregate also has a `tree_plot/` folder with one native gene-tree PDF
 per qualifying orthogroup. Orange diamonds mark the exact transfer nodes.
@@ -365,8 +367,38 @@ helper in its provenance, so annotation changes invalidate cached plots.
 Standalone calls supply `--mmseqs2_taxonomy_dir` and `--scaffold_taxonomy_dir`.
 They optionally supply `--taxonomy_dbfile` for existing query rank names;
 the workflow forwards its existing workspace database and records its hash.
-No taxonomy search is enabled. Source paths/hashes and exact gene matches are
-retained in `context_annotation_audit.tsv` and plot provenance.
+Source paths/hashes and exact gene matches are retained in
+`context_annotation_audit.tsv` and plot provenance.
+
+#### MMseqs2 classification with the query species excluded
+
+For a supplementary classification, run `focus_hgt_nonself_taxonomy.py` in the
+GeneGalleon runtime. It batches the displayed focal and neighboring CDS IDs by
+species, excludes the NCBI species clade from the existing MMseqs2 taxonomy
+reference before running the standard CDS taxonomy workflow, and writes a
+separate TSV. Supply a `species`, `cds_fasta` table for the exact CDS inputs.
+An optional `cds_sha256` column binds each CDS input to a saved checksum.
+When the reference has a compatible MMseqs2 prefilter index, the search
+uses the shared index with per-species taxonomy filtering.
+
+```bash
+python workflow/support/focus_hgt_nonself_taxonomy.py \
+  --context-dir path/to/trait/tree_plot \
+  --cds-sources cds_sources.tsv --target-db path/to/UniRef90_DB \
+  --taxonomy-dbfile path/to/taxa.sqlite --reference-id 'UniRef90 2026_03' \
+  --output context_nonself_taxonomy.tsv --threads 8 --split-memory-limit 24G
+```
+
+Pass the result with `hgt_summary_focus_nonself_taxonomy_tsv` or standalone
+`--nonself_taxonomy_tsv`. An empty value uses the original display. The context
+page labels the reclassified LCA separately and identifies the original LCA
+and host matches. Undefined host species, unavailable CDS, CDS with no
+searchable ORF, and unclassified queries have explicit status codes.
+Mixed-cluster or higher-rank assignments
+may leave the source species unresolved, so use this evidence to inspect
+sequence similarity and the existing gene tree. Candidate selection and the
+scaffold background use the original taxonomy. Both classifications and the
+excluded taxid are present in the annotation audit.
 Neighbor selection reserves two loci on each genomic side before adding up to
 two overlapping/intron-hosting loci, so at most six neighbors are annotated.
 Distribution product labels use eligible retained recipient descendants;

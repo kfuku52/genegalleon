@@ -85,46 +85,47 @@ def run(args):
         df = df_original
 
     store = GeneFamilyOutputStore(args.dir_og)
-    dir_alignment_stats = os.path.join(args.dir_og, "alignment_stats_original")
-    df = get_alignment_stats(
-        df,
-        dir_alignment_stats,
-        "original",
-        args.ncpu,
-        store=store,
-        logical_subdir="alignment_stats_original",
-    )
-    dir_alignment_stats = os.path.join(args.dir_og, "alignment_stats_cleaned")
-    df = get_alignment_stats(
-        df,
-        dir_alignment_stats,
-        "clean",
-        args.ncpu,
-        store=store,
-        logical_subdir="alignment_stats_cleaned",
-    )
-    df.to_csv(updated_genecount, index=True, sep="\t")
-
-    df.loc[:, "GG_ARRAY_TASK_ID"] = numpy.arange(df.shape[0]) + 1
-
-    subdirs = [subdir for subdir in store.logical_subdirs() if subdir not in SHARED_OUTPUT_SUBDIRS]
-    df = pandas.concat([df, pandas.DataFrame(data=0, index=df.index, columns=subdirs, dtype=int)], axis=1)
-    valid_og_ids = set(df.index.astype(str))
-    for subdir in subdirs:
-        files = store.file_names(subdir)
-        og_ids = sorted(
-            {
-                og_id
-                for og_id in (_extract_orthogroup_id(f) for f in files)
-                if og_id is not None and og_id in valid_og_ids
-            }
+    with store.read_snapshot():
+        dir_alignment_stats = os.path.join(args.dir_og, "alignment_stats_original")
+        df = get_alignment_stats(
+            df,
+            dir_alignment_stats,
+            "original",
+            args.ncpu,
+            store=store,
+            logical_subdir="alignment_stats_original",
         )
-        if og_ids:
-            df.loc[og_ids, subdir] = 1
-        num_missing = (df.loc[:, subdir] == 0).sum()
-        txt = "Subdirectory {}: {:,} / {:,} files are missing."
-        print(txt.format(subdir, num_missing, df.shape[0]))
+        dir_alignment_stats = os.path.join(args.dir_og, "alignment_stats_cleaned")
+        df = get_alignment_stats(
+            df,
+            dir_alignment_stats,
+            "clean",
+            args.ncpu,
+            store=store,
+            logical_subdir="alignment_stats_cleaned",
+        )
+        augmented = df
+        df = df.assign(GG_ARRAY_TASK_ID=numpy.arange(df.shape[0]) + 1)
 
+        subdirs = [subdir for subdir in store.logical_subdirs() if subdir not in SHARED_OUTPUT_SUBDIRS]
+        df = pandas.concat([df, pandas.DataFrame(data=0, index=df.index, columns=subdirs, dtype=int)], axis=1)
+        valid_og_ids = set(df.index.astype(str))
+        for subdir in subdirs:
+            files = store.file_names(subdir)
+            og_ids = sorted(
+                {
+                    og_id
+                    for og_id in (_extract_orthogroup_id(f) for f in files)
+                    if og_id is not None and og_id in valid_og_ids
+                }
+            )
+            if og_ids:
+                df.loc[og_ids, subdir] = 1
+            num_missing = (df.loc[:, subdir] == 0).sum()
+            txt = "Subdirectory {}: {:,} / {:,} files are missing."
+            print(txt.format(subdir, num_missing, df.shape[0]))
+
+    augmented.to_csv(updated_genecount, index=True, sep="\t")
     print("Writing output file:", args.out, flush=True)
     df.to_csv(args.out, index=True, sep="\t")
     print("Done. Elapsed time: {:,} sec".format(int(time.time() - start)))

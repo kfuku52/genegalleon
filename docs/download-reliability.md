@@ -3,7 +3,8 @@
 Input generation retains one bounded retry budget per downloaded file, including
 body interruptions. `GG_DOWNLOAD_ATTEMPTS` defaults to four consecutive failures
 without meaningful resumable progress. A stable ETag/Last-Modified transfer
-replenishes this budget after `GG_DOWNLOAD_MIN_PROGRESS_BYTES` (default 1 MiB).
+replenishes this budget after `GG_DOWNLOAD_MIN_PROGRESS_BYTES` (default 1 MiB
+for most transfers, 16 KiB for validator-bound CNCB ranges).
 `GG_DOWNLOAD_STALL_SECONDS` (default 900) rejects a tiny trickle or no progress,
 and `GG_DOWNLOAD_MAX_TOTAL_SECONDS` (default 21600) bounds total recovery time.
 These settings must be finite and positive. Unvalidated restarts and failed
@@ -49,7 +50,7 @@ from the byte count alone.
 
 CNGB transfers use sequential 128 MiB ranges and CNCB/GWH transfers use 8 MiB
 ranges when the server supports validated ranges. Repeated transient CNCB failures
-reduce the range ceiling toward 1 MiB within the existing recovery budget.
+reduce the range ceiling toward 256 KiB within the existing recovery budget.
 The verified representation and partial bytes are retained for the next attempt.
 These bounded responses avoid
 repeatedly restarting long connections while retaining ETag/Last-Modified and

@@ -303,10 +303,12 @@ add_scale_bar = function(g, args, tree) {
     return(g)
 }
 
+treevis_event_node_stroke <- 0.5
+
 add_node_points = function(g, args) {
     g = g + geom_nodepoint(
         mapping=aes(subset=!isTip, color=node_category), 
-        size = args[['nodepoint_size']],
+        size = args[['nodepoint_size']], shape=19, stroke=treevis_event_node_stroke,
         position='identity', 
         show.legend=TRUE
     ) + 

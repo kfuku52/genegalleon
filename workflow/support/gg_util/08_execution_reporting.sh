@@ -11,7 +11,7 @@ gg_trigger_versions_dump() {
   local container_key_seed
   local container_key_hash
   local inspect_snapshot
-  local image_file_hash
+  local image_file_hash="" image_context
   local versions_script_hash=""
   local identity_python identity_helper environment_hash command_context cache_dir cache_file docker_image_id=""
   local log_file
@@ -85,6 +85,7 @@ gg_trigger_versions_dump() {
       container_key_seed="${container_key_seed};versions_script_cksum=${versions_script_hash}"
     fi
   fi
+  command_context=$(gg_container_shell_command_display || true)
   # The installer can copy the adapter when the filesystem rejects symlinks.
   if [[ "${container_runtime_bin}" -ef "$(gg_docker_singularity_shim_source_path)" ]] \
     || cmp -s "${container_runtime_bin}" "$(gg_docker_singularity_shim_source_path)"; then
@@ -96,12 +97,16 @@ gg_trigger_versions_dump() {
     image_file_hash="docker:${docker_image_id}"
     container_key_seed="${container_key_seed};image_identity=${image_file_hash}"
   elif [[ -s "${gg_container_image_path}" ]]; then
-    image_file_hash=$(GG_PERFORMANCE_DIR="${versions_dir}/performance" "${identity_python}" "${identity_helper}" image --image "${gg_container_image_path}") || return 1
+    image_context=$(GG_PERFORMANCE_DIR="${versions_dir}/performance" "${identity_python}" "${identity_helper}" context \
+      --image "${gg_container_image_path}" --command "${command_context}" --versions-script-sha256 "${versions_script_hash}") || return 1
+    IFS=$'\t' read -r image_file_hash environment_hash <<< "${image_context}"
+    [[ -n "${image_file_hash}" && -n "${environment_hash}" ]] || return 1
     container_key_seed="${container_key_seed};image_identity=${image_file_hash}"
   fi
-  command_context=$(gg_container_shell_command_display || true)
-  environment_hash=$("${identity_python}" "${identity_helper}" context \
-    --command "${command_context}" --versions-script-sha256 "${versions_script_hash}") || return 1
+  if [[ -z "${environment_hash:-}" ]]; then
+    environment_hash=$("${identity_python}" "${identity_helper}" context \
+      --command "${command_context}" --versions-script-sha256 "${versions_script_hash}") || return 1
+  fi
   container_key_seed="${container_key_seed};version_context=${environment_hash}"
   inspect_snapshot=""
   if inspect_snapshot=$("${container_runtime_bin}" inspect "${gg_container_image_path}" 2>/dev/null); then
@@ -125,9 +130,7 @@ gg_trigger_versions_dump() {
   log_file="${versions_dir}/container.${container_key_hash}.versions.log"
   tmp_log_file="${log_file}.tmp.$$"
   cache_dir="${GG_VERSIONS_CACHE_DIR:-$(workspace_downloads_root "${gg_workspace_dir}")/version_inventory}"
-  "${identity_python}" "${identity_helper}" private-cache --cache-file "${cache_dir}" || return 1
   cache_file="${cache_dir}/${container_key_hash}.log"
-  lock_file=$("${identity_python}" "${identity_helper}" collection-lock --cache-file "${cache_file}") || return 1
   # Preserve per-invocation host/time provenance even on an inventory cache hit.
   {
     echo "$(date): ${trigger_name}; image_identity=${image_file_hash:-unavailable}; context=${container_key_hash}"
@@ -137,7 +140,7 @@ gg_trigger_versions_dump() {
 
   # Reading a verified immutable inventory does not require the publisher's
   # singleton lock. Cold publication still rechecks under that lock below.
-  if "${identity_python}" "${identity_helper}" copy-cache --cache-file "${cache_file}" \
+  if "${identity_python}" "${identity_helper}" copy-cache --prepare-private --cache-file "${cache_file}" \
     --key "${container_key_hash}" --destination "${tmp_log_file}" --if-ready; then
     mv_out "${tmp_log_file}" "${log_file}" || return 1
     echo "gg_trigger_versions_dump: reused verified ${log_file}"
@@ -154,6 +157,7 @@ gg_trigger_versions_dump() {
   # the separate cache writer guard only after the inventory has been collected.
   # Keep environment setup in the caller and isolate EXIT cleanup ownership.
   (
+  lock_file=$("${identity_python}" "${identity_helper}" collection-lock --cache-file "${cache_file}") || return 1
   lock_python=$(gg_shared_lock_python) || return 1
   lock_helper="${gg_support_dir}/shared_namespace_lock.py"
   # Capture the owner before command substitution creates a shorter-lived shell.

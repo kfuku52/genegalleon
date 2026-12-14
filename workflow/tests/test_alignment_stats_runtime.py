@@ -204,3 +204,108 @@ def test_migration_preserves_legacy_outputs_when_alignment_is_invalid(tmp_path):
     assert result.returncode != 0
     assert old.read_text() == "No_of_taxa\n99\n"
     assert not (root / "alignment_stats_original").exists()
+
+
+@pytest.mark.parametrize('reader', ['orthogroup', 'query2family'])
+def test_summary_rejects_changed_archive_before_writing_any_table(tmp_path, monkeypatch, reader):
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location(reader, ROOT / f'workflow/support/{reader}_output_summary.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    from gene_family_output_store import ArchiveStoreError, convert_storage_to_zip
+
+    root = tmp_path / 'output' / reader
+    queries = tmp_path / 'queries'
+    queries.mkdir()
+    ids = ['HOG0000001', 'HOG0000002', 'HOG0000003']
+    counts = tmp_path / 'counts.tsv'
+    pandas.DataFrame({'Total': [1] * len(ids)}, index=ids).to_csv(counts, sep='\t')
+    out = tmp_path / 'summary.tsv'
+    extra = tmp_path / 'extra.tsv'
+    out.write_text('previous summary\n')
+    extra.write_text('id\tTotal\nHOG0000001\t1\n')
+    previous = extra.read_bytes()
+    args = SimpleNamespace(out=str(out), dir_og=str(root), dir_query_gene=str(queries),
+                           dir_query2family=str(root), genecount=str(counts),
+                           updated_genecount_out=str(extra), out_search_settings=str(extra), ncpu=2)
+    directory = root / 'alignment_stats_original'
+    directory.mkdir(parents=True)
+    for family in ids:
+        (queries / family).write_text('query\n')
+        (directory / f'{family}_alignment_stats.original.tsv').write_text(
+            '\t'.join(module._alignment_stats_columns()) + '\n7\t101\t707\t3\t0.2\t19\t11\t0.43\n')
+    convert_storage_to_zip(root, reader, ids, lambda name: name.split('_')[0])
+    original = module.get_alignment_stats
+
+    def publish_between_tables(*positional, **kwargs):
+        result = original(*positional, **kwargs)
+        if positional[2] == 'original':
+            module.GeneFamilyOutputStore(root)._write_index_epoch()
+        return result
+
+    monkeypatch.setattr(module, 'get_alignment_stats', publish_between_tables)
+    with pytest.raises(ArchiveStoreError, match='Archive changed'):
+        module.run(args)
+    assert out.read_text() == 'previous summary\n'
+    assert extra.read_bytes() == previous
+
+
+def test_single_batch_fences_mixed_live_and_zip_reads(tmp_path, monkeypatch):
+    from workflow.support.gene_family_output_store import GeneFamilyOutputStore, convert_storage_to_zip
+
+    spec = importlib.util.spec_from_file_location('orthogroup', ROOT / 'workflow/support/orthogroup_output_summary.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    root = tmp_path / 'output'
+    directory = root / 'alignment_stats_original'
+    directory.mkdir(parents=True)
+    families = [f'HOG{i:07d}' for i in range(20)]
+    header = '\t'.join(module._alignment_stats_columns()) + '\n'
+
+    def write_row(family, value):
+        (directory / f'{family}_alignment_stats.original.tsv').write_text(
+            header + f'{value}\t101\t707\t3\t0.2\t19\t11\t0.43\n')
+
+    for family in families:
+        write_row(family, 7)
+    convert_storage_to_zip(root, 'orthogroup', families, module._extract_orthogroup_id)
+    directory.mkdir()
+    write_row(families[0], 9)
+    store = GeneFamilyOutputStore(root)
+    reads = []
+    original = store._read_index_epoch
+
+    def count_epoch():
+        if store._read_snapshot_epoch is None:
+            reads.append(True)
+        return original()
+
+    monkeypatch.setattr(store, '_read_index_epoch', count_epoch)
+    result = module.get_alignment_stats(pandas.DataFrame({'Total': 1}, index=families),
+                                        str(directory), 'original', 4, store, directory.name)
+    assert result['No_of_taxa_original'].tolist() == [9] + [7] * 19
+    assert len(reads) == 2
+    assert store._read_snapshot_epoch is None
+    assert not store._snapshot_zip_readers
+
+
+def test_only_snapshot_owner_can_join_a_read_batch(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from workflow.support.gene_family_output_store import ArchiveStoreError, GeneFamilyOutputStore
+
+    store = GeneFamilyOutputStore(tmp_path)
+
+    def read_independently():
+        with store.read_batch():
+            return store.logical_subdirs()
+
+    with store.read_snapshot(), ThreadPoolExecutor(max_workers=1) as worker:
+        assert read_independently() == []
+        with pytest.raises(ArchiveStoreError, match='Nested'):
+            worker.submit(read_independently).result(timeout=5)
+        with pytest.raises(ArchiveStoreError, match='Nested'):
+            with store.read_snapshot():
+                pytest.fail('an explicit nested snapshot was accepted')
+    assert read_independently() == []

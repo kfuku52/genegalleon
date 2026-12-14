@@ -8,7 +8,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from pathlib import Path
 
-from focus_hgt_direction import classify_custom_branches, read_rules
+from focus_hgt_direction import compile_custom_direction, read_rules
 from focus_hgt_gene_trees import PROFILE, background_supported, number, validate_link_identity
 from hgt_species_tree import event_species_branch, read_species_tree
 
@@ -50,11 +50,6 @@ def measured_support(row):
     return value if row['support_status'] == 'measured' and value is not None and 0 <= value <= 100 else None
 
 
-def matches(states, expected, donor, recipient):
-    return (states.get(donor, {}).get('donor_status'),
-            states.get(recipient, {}).get('recipient_status')) == expected
-
-
 def categorize(event_path, nodes, profiles):
     groups = {name: {'forward': {}, 'reverse': {}} for name in profiles}
     seen = set()
@@ -70,10 +65,10 @@ def categorize(event_path, nodes, profiles):
         donor, recipient = (event_species_branch(event, side) for side in ('donor', 'recipient'))
         if not event['analysis_donor_node'] or not event['analysis_recipient_node'] or donor == recipient:
             continue
-        for name, (states, expected) in profiles.items():
-            if matches(states, expected, donor, recipient):
+        for name, (endpoint_status, expected) in profiles.items():
+            if endpoint_status(donor, recipient) == expected:
                 groups[name]['forward'][event_id] = event
-            elif matches(states, expected, recipient, donor):
+            elif endpoint_status(recipient, donor) == expected:
                 # Nested species branches cannot independently establish opposite endpoints.
                 if not set(nodes[donor]).intersection(nodes[recipient]):
                     groups[name]['reverse'][event_id] = event
@@ -204,8 +199,8 @@ def review(event_path, link_path, tree_path, taxonomy_path, gff_root, rules_path
         rules, rules_hashes[path.stem] = read_rules(path)
         if path.stem in profiles:
             raise ValueError('Duplicate profile name: ' + path.stem)
-        states, _, _ = classify_custom_branches(nodes, rules, taxonomy_path)
-        profiles[path.stem] = (states, tuple(rules[side].get('match', 'within') for side in ('donor', 'recipient')))
+        endpoint_status, expected, _, _ = compile_custom_direction(nodes, rules, taxonomy_path)
+        profiles[path.stem] = endpoint_status, expected
     groups = categorize(event_path, nodes, profiles)
     # Only cohorts containing reverse candidates need the large event-gene table.
     evidence_events = {event_id: row for group in groups.values() if group['reverse']

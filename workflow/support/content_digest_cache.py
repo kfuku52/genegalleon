@@ -112,10 +112,11 @@ class ContentDigestCache:
                         """,
                         (namespace, str(path.absolute())),
                     ).fetchone()
-            signature_after = self.signature(path)
-            if signature_before != signature_after:
+            # A missing or stale row can never be used. Only a candidate
+            # hit needs a second stat to fence changes during the lookup.
+            if row is None or tuple(int(value) for value in row[:5]) != signature_before:
                 return None
-            if row is None or tuple(int(value) for value in row[:5]) != signature_after:
+            if self.signature(path) != signature_before:
                 return None
             digest = str(row[5])
             if re.fullmatch(r"[0-9a-f]{64}", digest) is None:

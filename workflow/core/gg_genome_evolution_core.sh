@@ -32,9 +32,21 @@ wgd_count_bootstrap_workers="${wgd_count_bootstrap_workers:-1}"
 wgd_count_bootstrap_checkpoint="${wgd_count_bootstrap_checkpoint:-}"
 wgd_count_fit_checkpoint="${wgd_count_fit_checkpoint:-}"
 wgd_count_scan_workers="${wgd_count_scan_workers:-1}"
+wgd_count_memory_gb="${wgd_count_memory_gb:-0}"
+wgd_count_family_batch_size="${wgd_count_family_batch_size:-0}"
+wgd_count_joint_search="${wgd_count_joint_search:-exhaustive}"
+wgd_count_joint_screen_branches="${wgd_count_joint_screen_branches:-24}"
+wgd_count_max_joint_events="${wgd_count_max_joint_events:-1}"
+wgd_count_relaxed_hyper_iterations="${wgd_count_relaxed_hyper_iterations:-0}"
 wgd_count_copy_number_cap="${wgd_count_copy_number_cap:-0}"
+wgd_count_copy_number_cap_mode="${wgd_count_copy_number_cap_mode:-clip}"
 wgd_count_background_adequacy_draws="${wgd_count_background_adequacy_draws:-0}"
 wgd_count_detection_tsv="${wgd_count_detection_tsv:-}"
+wgd_count_og_detection="${wgd_count_og_detection:-}"
+wgd_count_og_panel_fraction="${wgd_count_og_panel_fraction:-0.2}"
+wgd_count_busco_detection="${wgd_count_busco_detection:-}"
+wgd_count_busco_manifest="${wgd_count_busco_manifest:-}"
+wgd_count_rate_model="${wgd_count_rate_model:-}"
 wgd_count_rate_groups_tsv="${wgd_count_rate_groups_tsv:-}"
 wgd_count_fixed_events_tsv="${wgd_count_fixed_events_tsv:-}"
 wgd_count_overlay_table="${wgd_count_overlay_table:-}"
@@ -453,8 +465,18 @@ run_wgd_ssd_stage() (
     --count-bootstrap-checkpoint "${wgd_count_bootstrap_checkpoint}" \
     --count-fit-checkpoint "${wgd_count_fit_checkpoint}" \
     --count-scan-workers "${wgd_count_scan_workers}" \
+    --count-memory-gb "${wgd_count_memory_gb}" \
+    --count-family-batch-size "${wgd_count_family_batch_size}" \
+    --count-joint-search "${wgd_count_joint_search}" \
+    --count-joint-screen-branches "${wgd_count_joint_screen_branches}" \
+    --count-max-joint-events "${wgd_count_max_joint_events}" \
+    --count-relaxed-hyper-iterations "${wgd_count_relaxed_hyper_iterations}" \
     --count-copy-number-cap "${wgd_count_copy_number_cap}" \
+    --count-copy-number-cap-mode "${wgd_count_copy_number_cap_mode}" \
     --count-background-adequacy-draws "${wgd_count_background_adequacy_draws}" \
+    --count-rate-model "${wgd_count_rate_model}" \
+    --count-og-detection "${wgd_count_og_detection}" --count-og-panel-fraction "${wgd_count_og_panel_fraction}" \
+    --count-busco-detection "${wgd_count_busco_detection}" --count-busco-manifest "${wgd_count_busco_manifest}" \
     --count-detection-tsv "${wgd_count_detection_tsv}" --count-rate-groups-tsv "${wgd_count_rate_groups_tsv}" \
     --count-fixed-events-tsv "${wgd_count_fixed_events_tsv}" \
     --count-overlay-table "${wgd_count_overlay_table}" --count-overlay-model "${wgd_count_overlay_model}" \
@@ -2558,15 +2580,63 @@ species_tree_clear_managed_directory() {
   rm -rf -- "${directory_path}" "${directory_path}.zip"
 }
 
-species_tree_matching_file_count() {
-  local directory_path=$1
-  local name_pattern=$2
-  local directory_name
-  directory_name=$(basename "${directory_path}")
-  python "${gg_support_dir}/species_tree_output_store.py" count \
-    --root "${dir_species_tree}" \
-    --directory "${directory_name}" \
-    --pattern "${name_pattern}"
+tree_attempt=""
+species_tree_prepare_individual() {
+  local kind=$1 model=$2 pattern=$3
+  tree_cache="${dir_species_tree}/.gg-individual-${kind}-v1"
+  mkdir -p -m 700 -- "${tree_cache}"
+  [[ ! -L "${tree_cache}" ]] || { echo "Symlinked checkpoint root: ${tree_cache}" >&2; exit 1; }
+  # Keep the descriptor in the parent and in-flight workers across signals.
+  exec {tree_lock_fd}<"${tree_cache}"
+  flock -x "${tree_lock_fd}"
+  tree_attempt=$(mktemp -d "${dir_tmp}/.individual-${kind}.XXXXXXXX")
+  tree_checkpoint_args=(
+    --kind "${kind}" --inputs "${dir_single_copy_trimal}" --pattern "${pattern}"
+    --attempt "${tree_attempt}" --cache "${tree_cache}" --workers "${GG_GENOME_PARALLEL_JOBS}"
+    --core "${gg_support_dir}/../core/gg_genome_evolution_core.sh"
+  )
+  if [[ "${artifact_stale_policy:-stop}" == rebuild || "${artifact_legacy_policy:-adopt}" == rebuild || ${gg_debug_mode:-0} == 1 ]]; then
+    tree_checkpoint_args+=(--rebuild)
+  fi
+  tree_checkpoint_args+=(-- "${model}" "${input_sequence_mode}" "${genetic_code}" "${iqtree_parallel_mem_args[@]}")
+  python "${gg_support_dir}/individual_tree_checkpoints.py" prepare "${tree_checkpoint_args[@]}"
+}
+
+species_tree_checkpoint_result() {
+  local tree=$1 key=$2 checksum record
+  [[ -s "${tree}" ]] || { echo "Missing individual tree: ${tree}" >&2; return 1; }
+  checksum=$(sha256sum < "${tree}") || return 1
+  record="${tree_cache}/records/${key:0:2}/${key}"
+  # The record and its checksum travel together in one atomic rename.
+  local temporary
+  temporary=$(mktemp "${record}.tmp.XXXXXXXX") || return 1
+  if ! { printf '%s %s\n' "${key}" "${checksum%% *}" && cat -- "${tree}"; } > "${temporary}" ||
+     ! mv -fT -- "${temporary}" "${record}"; then
+    rm -f -- "${temporary}"
+    return 1
+  fi
+}
+
+species_tree_publish_individual() {
+  local directory=$1
+  shift
+  wait_for_background_jobs || return 1
+  python "${gg_support_dir}/individual_tree_checkpoints.py" assemble "${tree_checkpoint_args[@]}" || return 1
+  if [[ -e "${directory}.zip" ]]; then
+    species_tree_materialize_directory "${directory}" || return 1
+  fi
+  mv_out_bundle "${tree_attempt}/trees" "${directory}" || return 1
+  gg_artifact_record "$@" || return 1
+  rm -rf -- "${tree_cache}/records" "${tree_attempt}"
+  tree_attempt=""
+  exec {tree_lock_fd}<&-
+}
+
+species_tree_check_directory() {
+  # Keep this guard even for disabled stages and dangling symlinks. A cached
+  # artifact digest cannot establish that the current directory is safe.
+  gg_artifact_server_request "${gg_support_dir}/artifact_provenance.py" check-species-directory \
+    --root "${dir_species_tree}" --directory "${1##*/}"
 }
 
 species_tree_archive_directory() {
@@ -2804,6 +2874,9 @@ cleanup_genome_evolution_on_exit() {
   if [[ -n "${active_background_jobs}" ]]; then
     echo "Warning: Background jobs are still active; leaving managed species-tree directories raw to avoid archiving files that may still be changing." >&2
   else
+    if [[ -n "${tree_attempt}" ]]; then
+      rm -rf -- "${tree_attempt}" || cleanup_status=1
+    fi
     species_tree_archive_managed_directories
     archive_status=$?
   fi
@@ -3201,8 +3274,7 @@ task="Collecting IDs of common BUSCO genes"
 run_shared_busco_summary_stage
 
 task="Generating FASTA files for species-tree BUSCO genes"
-num_busco_ids=$(get_busco_summary_gene_count "${file_species_busco_summary_table}")
-num_singlecopy_fasta=$(species_tree_matching_file_count "${dir_single_copy_fasta}" "${single_copy_fasta_glob}")
+species_tree_check_directory "${dir_single_copy_fasta}" || exit $?
 extract_species_tree_fasta_needs_update=0
 gg_artifact_contract_init extract_species_tree_fasta_provenance_args "species_tree_extract_fasta" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.extract_fasta.json"
 extract_species_tree_fasta_provenance_args+=(
@@ -3343,8 +3415,7 @@ else
 fi
 
 task="MAFFT alignment"
-num_busco_ids=$(get_busco_summary_gene_count "${file_species_busco_summary_table}")
-num_mafft_fasta=$(species_tree_matching_file_count "${dir_single_copy_mafft}" "${single_copy_aln_glob}")
+species_tree_check_directory "${dir_single_copy_mafft}" || exit $?
 individual_mafft_needs_update=0
 gg_artifact_contract_init individual_mafft_provenance_args "species_tree_mafft" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.mafft.json"
 individual_mafft_provenance_args+=(
@@ -3433,7 +3504,7 @@ fi
 species_tree_archive_directory "${dir_single_copy_fasta}"
 
 task="TrimAl"
-num_trimal_fasta=$(species_tree_matching_file_count "${dir_single_copy_trimal}" "${single_copy_trimal_glob}")
+species_tree_check_directory "${dir_single_copy_trimal}" || exit $?
 individual_trimal_needs_update=0
 gg_artifact_contract_init individual_trimal_provenance_args "species_tree_trimal" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.trimal.json"
 individual_trimal_provenance_args+=(
@@ -3536,34 +3607,27 @@ if [[ ${concat_alignment_needs_update} -eq 1 && ${run_concat_alignment} -eq 1 ]]
     exit 1
   fi
 
+  # Split the budget between concatenation and sorted output. Each side
+  # of the pipe needs at least one thread even on single-slot allocations.
+  concat_threads=$(( (GG_TASK_CPUS + 1) / 2 ))
+  sort_threads=$(( GG_TASK_CPUS > 1 ? GG_TASK_CPUS / 2 : 1 ))
+  concat_options=()
+  if [[ ${strictly_single_copy_only} -eq 0 ]]; then
+    concat_options=(--full --fill "-")
+  fi
   if [[ "${input_sequence_mode}" == "protein" ]]; then
-    if [[ ${strictly_single_copy_only} -eq 0 ]]; then
-      concat_pep_tmp="tmp.concat.pep.fa.gz"
-      seqkit concat --full --fill "-" --threads "${GG_TASK_CPUS}" "${trimal_files[@]}" |
-        seqkit sort --threads "${GG_TASK_CPUS}" |
-        seqkit seq --threads "${GG_TASK_CPUS}" --out-file "${concat_pep_tmp}"
-    else
-      concat_pep_tmp="tmp.concat.pep.fa.gz"
-      seqkit concat --threads "${GG_TASK_CPUS}" "${trimal_files[@]}" |
-        seqkit sort --threads "${GG_TASK_CPUS}" |
-        seqkit seq --threads "${GG_TASK_CPUS}" --out-file "${concat_pep_tmp}"
-    fi
-    mv_out "${concat_pep_tmp}" "${file_concat_pep}"
+    concat_tmp="tmp.concat.pep.fa.gz"
   else
-    if [[ ${strictly_single_copy_only} -eq 0 ]]; then
-      concat_cds_tmp="tmp.concat.cds.fa.gz"
-      seqkit concat --full --fill "-" --threads "${GG_TASK_CPUS}" "${trimal_files[@]}" |
-        seqkit sort --threads "${GG_TASK_CPUS}" |
-        seqkit seq --threads "${GG_TASK_CPUS}" --out-file "${concat_cds_tmp}"
-    else
-      concat_cds_tmp="tmp.concat.cds.fa.gz"
-      seqkit concat --threads "${GG_TASK_CPUS}" "${trimal_files[@]}" |
-        seqkit sort --threads "${GG_TASK_CPUS}" |
-        seqkit seq --threads "${GG_TASK_CPUS}" --out-file "${concat_cds_tmp}"
-    fi
-    mv_out "${concat_cds_tmp}" "${file_concat_cds}"
-    seqkit translate --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${file_concat_cds}" |
-      seqkit seq --threads "${GG_TASK_CPUS}" --out-file "tmp.concat.pep.fa.gz"
+    concat_tmp="tmp.concat.cds.fa.gz"
+  fi
+  seqkit concat "${concat_options[@]}" --threads "${concat_threads}" "${trimal_files[@]}" |
+    seqkit sort --threads "${sort_threads}" --out-file "${concat_tmp}"
+  if [[ "${input_sequence_mode}" == "protein" ]]; then
+    mv_out "${concat_tmp}" "${file_concat_pep}"
+  else
+    mv_out "${concat_tmp}" "${file_concat_cds}"
+    seqkit translate --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" \
+      "${file_concat_cds}" --out-file "tmp.concat.pep.fa.gz"
     mv_out "tmp.concat.pep.fa.gz" "${file_concat_pep}"
   fi
   gg_artifact_record "${concat_alignment_provenance_args[@]}"
@@ -3820,7 +3884,7 @@ else
 fi
 
 task="IQ-TREE for individual single-copy protein trees"
-num_iqtree_pep=$(species_tree_matching_file_count "${dir_single_copy_iqtree_pep}" "*.nwk")
+species_tree_check_directory "${dir_single_copy_iqtree_pep}" || exit $?
 individual_iqtree_pep_needs_update=0
 gg_artifact_contract_init individual_iqtree_pep_provenance_args "species_tree_individual_iqtree_pep" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.individual_iqtree_pep.json"
 individual_iqtree_pep_provenance_args+=(
@@ -3834,26 +3898,39 @@ individual_iqtree_pep_provenance_args+=(
 )
 gg_artifact_prepare_stage individual_iqtree_pep_needs_update run_individual_iqtree_pep "${individual_iqtree_pep_provenance_args[@]}" || exit $?
 if [[ ${individual_iqtree_pep_needs_update} -eq 1 && ${run_individual_iqtree_pep} -eq 1 ]]; then
-  species_tree_clear_managed_directory "${dir_single_copy_iqtree_pep}"
   species_tree_materialize_directory "${dir_single_copy_trimal}"
-  ensure_dir "${dir_single_copy_iqtree_pep}"
   ensure_dir "${dir_single_copy_trimal}"
   gg_step_start "${task}"
+  species_tree_prepare_individual pep "${protein_model}" "${single_copy_trimal_glob}"
 
   run_iqtree_pep() {
-    local infile=$1
+    local infile=$1 checksum=$2 key=$3
     local infile_base=${infile%%.*}
-    local outfile="${dir_single_copy_iqtree_pep}/${infile_base}.pep.nwk"
-    local num_seq
-    num_seq=$(gg_count_fasta_records "${dir_single_copy_trimal}/${infile}")
+    local snapshot="${tree_attempt}/${key}.fa.gz" actual num_seq
+    if [[ ! -e "${snapshot}" ]]; then
+      cp -- "${dir_single_copy_trimal}/${infile}" "${snapshot}"
+    fi
+    actual=$(sha256sum < "${snapshot}")
+    [[ "${actual%% *}" == "${checksum}" ]] || { echo "Changed alignment: ${infile}" >&2; return 1; }
+    if [[ "${input_sequence_mode}" == "protein" ]]; then
+      # Count the normalized output we already need, avoiding a second
+      # SeqKit process and another decompression of the same alignment.
+      seqkit seq --threads 1 "${snapshot}" > "tmp.${infile_base}.pep.fasta"
+      num_seq=$(awk '/^>/{n++} END{print n+0}' "tmp.${infile_base}.pep.fasta")
+    else
+      num_seq=$(gg_count_fasta_records "${snapshot}")
+    fi
     if [[ ${num_seq} -lt 3 ]]; then
       echo "Skipped. At least 3 sequences are necessary for IQ-TREE: ${infile}"
+      : > "${tree_attempt}/${key}.skipped"
+      rm -f -- "${snapshot}"
+      if [[ "${input_sequence_mode}" == "protein" ]]; then
+        rm -f -- "tmp.${infile_base}.pep.fasta"
+      fi
       return 0
     fi
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit seq --threads 1 "${dir_single_copy_trimal}/${infile}" > "tmp.${infile_base}.pep.fasta"
-    else
-      seqkit translate --transl-table "${genetic_code}" --threads 1 "${dir_single_copy_trimal}/${infile}" \
+    if [[ "${input_sequence_mode}" != "protein" ]]; then
+      seqkit translate --transl-table "${genetic_code}" --threads 1 "${snapshot}" \
         > "tmp.${infile_base}.pep.fasta"
     fi
     iqtree \
@@ -3864,20 +3941,16 @@ if [[ ${individual_iqtree_pep_needs_update} -eq 1 && ${run_individual_iqtree_pep
       --prefix "tmp.${infile_base}" \
       --seed 12345 \
       --redo
-    mv_out tmp."${infile_base}".treefile "${outfile}"
-    rm -f -- "tmp.${infile_base}."*
+    species_tree_checkpoint_result "tmp.${infile_base}.treefile" "${key}"
+    rm -f -- "${snapshot}" "tmp.${infile_base}."*
   }
 
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_single_copy_trimal}" "${single_copy_trimal_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
+  while IFS=$'\t' read -r input_alignment_file input_checksum tree_key; do
     wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_iqtree_pep "${input_alignment_file}" &
+    run_iqtree_pep "${input_alignment_file}" "${input_checksum}" "${tree_key}" &
     gg_background_register "$!"
-  done
-  wait_for_background_jobs
-  gg_artifact_record "${individual_iqtree_pep_provenance_args[@]}"
+  done < "${tree_attempt}/pending.tsv"
+  species_tree_publish_individual "${dir_single_copy_iqtree_pep}" "${individual_iqtree_pep_provenance_args[@]}"
 else
   gg_step_skip "${task}"
 fi
@@ -3979,7 +4052,7 @@ fi
 species_tree_archive_directory "${dir_single_copy_iqtree_pep}"
 
 task="IQ-TREE for individual single-copy DNA trees"
-num_iqtree_dna=$(species_tree_matching_file_count "${dir_single_copy_iqtree_dna}" "*.nwk")
+species_tree_check_directory "${dir_single_copy_iqtree_dna}" || exit $?
 individual_iqtree_dna_needs_update=0
 gg_artifact_contract_init individual_iqtree_dna_provenance_args "species_tree_individual_iqtree_dna" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.individual_iqtree_dna.json"
 individual_iqtree_dna_provenance_args+=(
@@ -3991,23 +4064,28 @@ individual_iqtree_dna_provenance_args+=(
 )
 gg_artifact_prepare_stage individual_iqtree_dna_needs_update run_individual_iqtree_dna "${individual_iqtree_dna_provenance_args[@]}" || exit $?
 if [[ ${individual_iqtree_dna_needs_update} -eq 1 && ${run_individual_iqtree_dna} -eq 1 ]]; then
-  species_tree_clear_managed_directory "${dir_single_copy_iqtree_dna}"
   species_tree_materialize_directory "${dir_single_copy_trimal}"
-  ensure_dir "${dir_single_copy_iqtree_dna}"
   ensure_dir "${dir_single_copy_trimal}"
   gg_step_start "${task}"
+  species_tree_prepare_individual dna "${nucleotide_model}" "*.trimal.fa.gz"
 
   run_iqtree_dna() {
-    local infile=$1
+    local infile=$1 checksum=$2 key=$3
     local infile_base=${infile%%.*}
-    local outfile="${dir_single_copy_iqtree_dna}/${infile_base}.dna.nwk"
-    local num_seq
-    num_seq=$(gg_count_fasta_records "${dir_single_copy_trimal}/${infile}")
+    local snapshot="${tree_attempt}/${key}.fa.gz" actual num_seq
+    if [[ ! -e "${snapshot}" ]]; then
+      cp -- "${dir_single_copy_trimal}/${infile}" "${snapshot}"
+    fi
+    actual=$(sha256sum < "${snapshot}")
+    [[ "${actual%% *}" == "${checksum}" ]] || { echo "Changed alignment: ${infile}" >&2; return 1; }
+    num_seq=$(gg_count_fasta_records "${snapshot}")
     if [[ ${num_seq} -lt 3 ]]; then
       echo "Skipped. At least 3 sequences are necessary for IQ-TREE: ${infile}"
+      : > "${tree_attempt}/${key}.skipped"
+      rm -f -- "${snapshot}"
       return 0
     fi
-    cp_out "${dir_single_copy_trimal}/${infile}" "./tmp.${infile_base}.input.fasta"
+    mv -- "${snapshot}" "./tmp.${infile_base}.input.fasta"
     iqtree \
       -s "./tmp.${infile_base}.input.fasta" \
       -m "${nucleotide_model}" \
@@ -4016,20 +4094,16 @@ if [[ ${individual_iqtree_dna_needs_update} -eq 1 && ${run_individual_iqtree_dna
       --prefix "tmp.${infile_base}" \
       --seed 12345 \
       --redo
-    mv_out tmp."${infile_base}".treefile "${outfile}"
-    rm -f -- "tmp.${infile_base}."*
+    species_tree_checkpoint_result "tmp.${infile_base}.treefile" "${key}"
+    rm -f -- "${snapshot}" "tmp.${infile_base}."*
   }
 
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_single_copy_trimal}" "*.trimal.fa.gz")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
+  while IFS=$'\t' read -r input_alignment_file input_checksum tree_key; do
     wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_iqtree_dna "${input_alignment_file}" &
+    run_iqtree_dna "${input_alignment_file}" "${input_checksum}" "${tree_key}" &
     gg_background_register "$!"
-  done
-  wait_for_background_jobs
-  gg_artifact_record "${individual_iqtree_dna_provenance_args[@]}"
+  done < "${tree_attempt}/pending.tsv"
+  species_tree_publish_individual "${dir_single_copy_iqtree_dna}" "${individual_iqtree_dna_provenance_args[@]}"
 else
   gg_step_skip "${task}"
 fi

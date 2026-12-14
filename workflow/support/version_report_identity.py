@@ -51,7 +51,7 @@ def _environment_context(environ):
     diagnostic = {"PWD", "OLDPWD", "SHLVL", "_", "GG_PERFORMANCE_DIR", "GG_JOB_ID", "GG_ARRAY_TASK_ID",
                   "JOB_ID", "GG_RESOURCE_OWNER_PID", "GG_ARRAY_JOB_ID", "GG_TASK_CPUS", "GG_MEM_TOTAL_GB",
                   "GG_OBSERVATION_ATTEMPT_DIR", "GG_RESOURCE_EVENT_FILE", "GG_RESOURCE_TIMES_FILE",
-                  "GG_RESOURCE_PROFILE"}
+                  "GG_RESOURCE_PROFILE", "GG_RESOURCE_TRACE_FILE"}
     context = {}
     for key, value in environ.items():
         suffix = key.removeprefix("SINGULARITYENV_").removeprefix("APPTAINERENV_")
@@ -298,6 +298,7 @@ def main():
     parser.add_argument("--command")
     parser.add_argument("--versions-script-sha256")
     parser.add_argument("--if-ready", action="store_true")
+    parser.add_argument("--prepare-private", action="store_true")
     parser.add_argument("--lock-publication", action="store_true")
     parser.add_argument("--lock-timeout", type=int, default=300)
     args = parser.parse_args()
@@ -311,6 +312,9 @@ def main():
     elif args.action == "context":
         if args.command is None or args.versions_script_sha256 is None:
             parser.error("--command and --versions-script-sha256 are required")
+        if args.image is not None:
+            with measure("version_image_identity"):
+                print(image_identity(args.image), end="\t")
         print(version_context_identity(args.command, args.versions_script_sha256))
     elif args.action == "private-cache":
         private_cache(args.cache_file)
@@ -321,6 +325,8 @@ def main():
     elif args.action == "cache-ready":
         raise SystemExit(0 if cache_ready(args.cache_file, args.key) else 1)
     elif args.action == "copy-cache":
+        if args.prepare_private:
+            private_cache(args.cache_file.parent)
         if not copy_verified_cache(args.cache_file, args.key, args.destination):
             if args.if_ready:
                 raise SystemExit(3)

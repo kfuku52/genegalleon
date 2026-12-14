@@ -184,6 +184,7 @@ hgt_summary_focus_event_tsv="${hgt_summary_focus_event_tsv:-auto}" # auto uses n
 hgt_summary_focus_event_gene_tsv="${hgt_summary_focus_event_gene_tsv:-auto}" # auto uses native event-gene links; an enriched TSV retains project annotations and quality flags.
 hgt_summary_focus_filter_audit_tsv="${hgt_summary_focus_filter_audit_tsv:-}" # Optional event-level direction/support audit (TSV or TSV.gz) for upstream filtering-flow counts.
 hgt_summary_focus_context_annotations_tsv="${hgt_summary_focus_context_annotations_tsv:-}" # Optional exact per-gene best-hit names, organisms and kingdom-to-genus ranks.
+hgt_summary_focus_nonself_taxonomy_tsv="${hgt_summary_focus_nonself_taxonomy_tsv:-}" # Optional precomputed MMseqs2 taxonomy TSV with the query species excluded. Empty uses the original classification.
 hgt_summary_focus_require_shared_pfam="${hgt_summary_focus_require_shared_pfam:-1}" # Require a shared query Pfam in a bilateral scaffold-supported event-gene pair.
 hgt_summary_focus_allow_both_no_pfam="${hgt_summary_focus_allow_both_no_pfam:-0}" # Allow two explicitly searched/no-hit genes; missing records never qualify.
 hgt_summary_focus_min_shared_pfam_coverage="${hgt_summary_focus_min_shared_pfam_coverage:-0.5}" # Shared-domain query coverage on both proteins of the same pair, inclusive fraction.

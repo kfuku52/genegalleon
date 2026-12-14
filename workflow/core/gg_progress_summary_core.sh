@@ -52,6 +52,7 @@ cleanup_gene_family_tmp_if_enabled() {
   ]]; then
     return 0
   fi
+  gg_resource_event start "Temporary cleanup (${output_root##*/})"
   if ! python "${gg_support_dir}/gene_family_output_store.py" cleanup-tmp \
     --root "${output_root}" \
     --older-than-days "${gene_family_tmp_retention_days}" \
@@ -62,6 +63,7 @@ cleanup_gene_family_tmp_if_enabled() {
   then
     echo "Warning: Failed to clean stale gene-family temporary directories below ${output_root}." >&2
   fi
+  gg_resource_event end "Temporary cleanup (${output_root##*/})"
 }
 
 if [[ -d "${dir_orthogroup}" ]]; then
@@ -71,13 +73,16 @@ if [[ -d "${dir_orthogroup}" ]]; then
   if [[ ! -s "${file_orthogroup_genecount_selected}" ]]; then
     echo "Skipping orthogroup summary because the gene-count table was not found: ${file_orthogroup_genecount_selected}"
   else
+    gg_resource_event start "Orthogroup completion"
     python "${gg_support_dir}/orthogroup_output_summary.py" \
       --dir_og "${dir_orthogroup}" \
       --genecount "${file_orthogroup_genecount_selected}" \
       --ncpu "${ncpu_progress_summary}" \
       --updated-genecount-out "${gg_workspace_dir}/orthogroup_genecount.alignment_stats.tsv" \
       --out "${gg_workspace_dir}/orthogroup_summary.tsv"
+    gg_resource_event end "Orthogroup completion"
     if [[ "${gene_family_output_storage}" == "zip" ]]; then
+      gg_resource_event start "Archive queue (orthogroup)"
       python "${gg_support_dir}/gene_family_output_store.py" drain-queue \
         --root "${dir_orthogroup}" \
         --mode orthogroup \
@@ -85,6 +90,7 @@ if [[ -d "${dir_orthogroup}" ]]; then
         "${gene_family_archive_write_args[@]}" \
         --max-batches 100 \
         --nonblocking
+      gg_resource_event end "Archive queue (orthogroup)"
     fi
   fi
   cleanup_gene_family_tmp_if_enabled "${dir_orthogroup}"
@@ -99,12 +105,15 @@ if [[ -d "${dir_query2family}" ]]; then
   elif [[ -z "$(find "${dir_query_gene}" -mindepth 1 -maxdepth 1 -type f ! -name '.*' -print -quit 2>/dev/null)" ]]; then
     echo "Skipping query2family summary because the query_gene input directory has no visible files: ${dir_query_gene}"
   else
+    gg_resource_event start "Query family completion"
     python "${gg_support_dir}/query2family_output_summary.py" \
       --dir_query2family "${dir_query2family}" \
       --dir_query_gene "${dir_query_gene}" \
       --ncpu "${ncpu_progress_summary}" \
       --out "${gg_workspace_dir}/query2family_summary.tsv"
+    gg_resource_event end "Query family completion"
     if [[ "${gene_family_output_storage}" == "zip" ]]; then
+      gg_resource_event start "Archive queue (query2family)"
       python "${gg_support_dir}/gene_family_output_store.py" drain-queue \
         --root "${dir_query2family}" \
         --mode query2family \
@@ -112,6 +121,7 @@ if [[ -d "${dir_query2family}" ]]; then
         "${gene_family_archive_write_args[@]}" \
         --max-batches 100 \
         --nonblocking
+      gg_resource_event end "Archive queue (query2family)"
     fi
   fi
   cleanup_gene_family_tmp_if_enabled "${dir_query2family}"
@@ -120,17 +130,21 @@ fi
 if [[ -d "${dir_species_tree}" ]]; then
   echo ""
   echo "Checking managed species-tree stage storage: ${dir_species_tree}"
+  gg_resource_event start "Species tree storage status"
   python "${gg_support_dir}/species_tree_output_store.py" status \
     --root "${dir_species_tree}"
+  gg_resource_event end "Species tree storage status"
 fi
 
 if [[ -d "${dir_transcriptome_assembly}" ]]; then
   echo ""
   echo "Checking directory: ${dir_transcriptome_assembly}"
+  gg_resource_event start "Transcriptome completion"
   python "${gg_support_dir}/transcriptome_assembly_output_summary.py" \
     --dir_transcriptome_assembly "${dir_transcriptome_assembly}" \
     --gg_workspace_input_dir "${gg_workspace_input_dir}" \
     --mode "${mode_transcriptome_assembly}" \
     --ncpu "${ncpu_progress_summary}" \
     --out "${gg_workspace_dir}/transcriptome_assembly_summary.tsv"
+  gg_resource_event end "Transcriptome completion"
 fi

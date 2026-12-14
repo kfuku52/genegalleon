@@ -188,6 +188,53 @@ amino_tile_fill <- amino_site_built[["data"]][[2]][["fill"]]
 if (!("#FF5005" %in% amino_tile_fill)) stop("add_amino_acid_site_column should use the ggmsa LETTER palette.")
 invisible(amino_site_built)
 
+# Posterior pies and observed tiles share the site's palette and keep the
+# requested site order even when it differs from the FASTA column order.
+read_selected <- read_site_state_alignment(site_state_fasta, c(5L, 1L, 9L, 5L))
+expected_selected <- site_state_tidy[site_state_tidy$position %in% c(1L, 5L), , drop = FALSE]
+rownames(expected_selected) <- NULL
+stopifnot(identical(read_selected, expected_selected))
+stopifnot(nrow(read_site_state_alignment(site_state_fasta, c(9L, 10L))) == 0L)
+aa <- strsplit("ACDEFGHIKLMNPQRSTVWY", "")[[1L]]
+posterior_fixture <- expand.grid(amino_acid = aa, site = c(5L, 1L), branch_id = 3L)
+posterior_fixture$posterior <- ifelse(posterior_fixture$amino_acid == "F", 0.25,
+                                    ifelse(posterior_fixture$amino_acid == "M", 0.75, 0))
+site_tips <- data.frame(isTip = c(TRUE, TRUE, FALSE), label = c("g1", "g2", "n3"),
+                       branch_id = 1:3, x = c(1, 1, 0.3), y = c(1, 2, 1.5))
+point_size <- 1.2
+posterior_event_plot <- ggplot(site_tips, aes(x=x, y=y)) + geom_blank() +
+  geom_point(data=site_tips[!site_tips$isTip, ], shape=19, stroke=0.5, size=point_size)
+site_with_pies <- add_site_state_column(
+  list(tree = posterior_event_plot), modifyList(args_site_state, list(nodepoint_size=point_size)),
+  read_selected, c(5L, 1L), posteriors = posterior_fixture
+)
+sector_fn <- getFromNamespace("treevis_posterior_sectors", "genegalleon.treevis")
+sectors <- sector_fn(posterior_fixture, c(5L, 1L))
+tile_data <- site_with_pies$site_state$layers[[2L]]$data
+stopifnot(identical(as.integer(sectors$site), c(5L, 5L, 1L, 1L)),
+          isTRUE(all.equal(sectors$end - sectors$start, rep(c(0.25, 0.75), 2))),
+          identical(tile_data$position[tile_data$original_position == 5L], c(1L, 1L)))
+posterior_grobs <- grob_descendants(ggplotGrob(site_with_pies$tree))
+grob <- Filter(function(x) identical(x$name, "treevis-ancestral-site-sectors"), posterior_grobs)
+outline <- Filter(function(x) identical(x$name, "treevis-ancestral-site-outlines"), posterior_grobs)[[1L]]
+event <- Filter(function(x) inherits(x, "points"), posterior_grobs)[[1L]]
+diameter <- 0.75 * (event$gp$fontsize + event$gp$lwd)
+grid::pushViewport(grid::viewport(xscale=c(0, 1), yscale=c(0, 1)))
+x <- grid::convertX(outline$x - event$x, "bigpts", valueOnly=TRUE)
+y <- grid::convertY(outline$y - event$y, "bigpts", valueOnly=TRUE)
+pie_diameter <- 2 * grid::convertWidth(outline$r, "bigpts", valueOnly=TRUE) + 0.75 * outline$gp$lwd
+grid::popViewport()
+stopifnot(isTRUE(all.equal(pie_diameter, diameter)), length(y) == 2L, all(abs(y) < 1e-8),
+          isTRUE(all.equal(x, (diameter + 0.1 * 72 / 25.4) * c(1, 2))))
+tile_palette <- site_with_pies$site_state$scales$get_scales("fill")$palette(0)
+stopifnot(length(grob) == 1L, identical(grob[[1L]]$gp$fill, unname(tile_palette[sectors$amino_acid])))
+stopifnot(inherits(try(sector_fn(posterior_fixture[-1L, ], c(5L, 1L)), silent=TRUE), "try-error"))
+posterior_tip <- transform(posterior_fixture, branch_id=1L)
+stopifnot(inherits(try(add_site_state_column(
+  list(tree = ggplot(site_tips, aes(x=x, y=y)) + geom_blank()),
+  args_site_state, read_selected, c(5L, 1L), posteriors=posterior_tip
+), silent=TRUE), "try-error"))
+
 # 3) get_df_trait: relative scaling should not produce Inf/NaN for all-zero rows.
 b <- data.frame(
   so_event = c("L", "L"),
@@ -625,7 +672,7 @@ if ("heatmap" %in% names(g_hm_na)) stop("add_heatmap_column should skip panel wh
 
 # 10b) stat_branch2tree_plot: missing optional traits should skip their panels,
 # while non-empty replicated traits should still render successfully.
-run_tree_plot_trait_case <- function(include_expression, heatmap_transform = "no") {
+run_tree_plot_trait_case <- function(include_expression, heatmap_transform = "no", include_pies = FALSE) {
   test_file_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
   if (length(test_file_arg) != 1L) stop("Unable to locate test_treevis_main.R for the tree-plot integration test.")
   test_file <- normalizePath(sub("^--file=", "", test_file_arg[[1]]), mustWork = TRUE)
@@ -670,6 +717,12 @@ run_tree_plot_trait_case <- function(include_expression, heatmap_transform = "no
     "--pie_chart_value_transformation=identity",
     "--long_branch_display=no"
   )
+  if (include_pies) {
+    writeLines(c(">g1", "FAAAQ", ">g2", "QAAAF", ">g3", "MAAAC"), "sites.fa")
+    posterior <- transform(posterior_fixture, branch_id = 2L)
+    write.table(posterior, "posterior.tsv", sep="\t", quote=FALSE, row.names=FALSE)
+    command_args <- c(command_args, "--panel4=site_state,aa_sites,5:1,sites.fa,Residues,posterior.tsv")
+  }
   output <- suppressWarnings(system2("Rscript", command_args, stdout = TRUE, stderr = TRUE))
   status <- attr(output, "status")
   if (is.null(status)) status <- 0L
@@ -699,7 +752,7 @@ run_tree_plot_trait_case <- function(include_expression, heatmap_transform = "no
 
 run_tree_plot_trait_case(include_expression = FALSE)
 run_tree_plot_trait_case(include_expression = TRUE)
-run_tree_plot_trait_case(include_expression = TRUE, heatmap_transform = "log2")
+run_tree_plot_trait_case(include_expression = TRUE, heatmap_transform = "log2", include_pies = TRUE)
 
 # Plot input reuse must preserve parsed values, reject changed sources and keep
 # a missing optional file optional. Evaluate just the actual reader definitions.

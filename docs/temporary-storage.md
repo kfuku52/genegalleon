@@ -24,6 +24,7 @@ by run. These auxiliary directories are caches, not scientific checkpoints.
 | `workspace` | Existing workflow-specific output `tmp` directories |
 | `/scratch/user` | Private GeneGalleon directories inside that existing directory |
 | `env` | Execution host's `TMPDIR`, resolved immediately before container launch |
+| `age:32` | SHIROKANE job `TMPDIR` with at least 32 GiB free at startup |
 | `/tmp` | Explicit opt-in; check its filesystem and capacity first |
 
 For example, in a job script running on the compute node:
@@ -33,6 +34,14 @@ GG_COMMON_TMP_ROOT=env bash workflow/gg_gene_evolution_entrypoint.sh
 # Or choose an existing writable directory explicitly:
 GG_COMMON_TMP_ROOT=/scratch/user bash workflow/gg_genome_evolution_entrypoint.sh
 ```
+
+On [SHIROKANE](shirokane-age.md#storage-checks), `age:N` performs an extra
+preflight before using the existing external scratch path. Set N to the
+required free GiB as a positive integer, allowing for concurrent workers and
+overhead. It checks the job ID, ownership, permissions, XFS filesystem,
+device separation from the workspace and system disk, available GiB and
+nonzero free inodes. Failure stops startup. Space is not reserved. AGE may
+delete the directory at job exit, including failed work and debug files.
 
 `env` fails when `TMPDIR` is unset. An explicit root must be absolute, existing,
 writable and searchable. Commas, colons and newlines are rejected because the

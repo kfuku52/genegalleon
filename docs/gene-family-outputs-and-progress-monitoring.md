@@ -945,6 +945,26 @@ The workflow records the layout version so existing plots are regenerated on
 the next enabled tree-plot run. Keys match column-name prefixes; absent optional columns add no width. A
 requested width below the content minimum never shrinks it. A wider requested
 expression-heatmap width increases the figure height to keep its tiles square.
+For selected internal branches, append a posterior table to an amino-acid
+site panel, for example:
+
+```text
+--panel12=site_state,aa_sites,78:176,protein_alignment.fa,Amino acid sites,posterior.tsv
+--panel12=amino_acid_site,1,78:176,codon_alignment.fa,posterior.tsv
+```
+
+The tab-separated table has columns `branch_id`, `site`, `amino_acid`, and
+`posterior`. Use the internal IDs from `stat_branch` after matching the
+ancestral reconstruction nodes to the plotted topology. Site numbers are
+one-based columns of the same amino-acid alignment as the panel. Include all
+20 canonical states per displayed branch and site, including zeros. The
+probabilities should sum to one apart from rounding. Pies render in the
+panel's site order immediately to the right of the corresponding node. They
+match the branching-event marker's diameter and share the residue palette of
+the tip cells. Supply posterior rows for every inferred internal node to
+annotate the full tree. Nodes without posterior rows retain their branching
+event marker. Tree branch labels can show bootstrap support alongside the pies.
+
 The former
 `--width` (inches) and nonempty `--rel_widths` options are rejected with a
 migration message. HGT uses `hgt_summary_tree_width_mm` (default 60), replacing

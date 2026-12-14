@@ -694,8 +694,10 @@ def render_bounded_context(path, rows, events, links, coordinates, max_genes_per
              'Shared exon/UTR kb scale: recorded blocks remain uncompressed. Noncoding gaps >5 kb (intergenic or intronic) are capped at 2 kb; numbered // marks identify omissions.\n'
              'Display priority: scaffold-supported, available GFF, background coverage, host compatibility, gene ID. Counts are distinct genes per side, not acquisitions.\n'
              'UFB = Ultrafast bootstrap. Candidate-free class background: at least 10 classified units, 50% coverage, 90% host compatibility. Best-hit taxonomy is annotation, not the modeled transfer donor.\n'
-             'MMseqs2 shows each focal/neighbor query classification and its saved host-class/species match; unavailable and unresolved are distinct. These labels do not alter candidate selection.\n'
-             'Swiss-Prot best hits provide predicted products and hit taxonomy, separately from MMseqs2 query classification. Full sources and gene/event mappings are in the annotation audit.\n'
+             + ('The displayed MMseqs2 LCA excludes the query species. Original LCA and host matches use the original reference.\n'
+                if annotations.nonself is not None else
+                'MMseqs2 shows each focal/neighbor query classification and its saved host-class/species match; unavailable and unresolved are distinct. These labels do not alter candidate selection.\n')
+             + 'Swiss-Prot best hits provide predicted products and hit taxonomy, separately from MMseqs2 query classification. Full sources and gene/event mappings are in the annotation audit.\n'
              'Distances across // marks and long introns are compressed, not physical genomic distances. Titles give total omitted lengths; audits retain each original interval and length. Neighbor order does not establish conserved synteny.',
              fontsize=8, color='#666666')
     fig.savefig(path, format='pdf')

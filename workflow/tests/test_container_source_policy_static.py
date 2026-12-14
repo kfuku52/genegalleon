@@ -453,6 +453,8 @@ def test_standard_container_builds_iqtree_cli_library_and_matching_nwkit_worker(
     assert "-DBUILD_LIB=ON" in builder
     assert "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON" in builder
     assert "nwkit/data_iqtree/worker.cpp" in builder
+    for action in ("build", "check"):
+        assert f'PYTHONPATH="${{wheel_path}}" micromamba run -n base python "${{adapter}}/iqtree_library.py" {action}' in builder
     assert "source.tar.gz" in builder
     assert "LICENSE.nwkit" in builder
     assert "iqtree3_library_worker.json" in installer

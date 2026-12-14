@@ -746,6 +746,45 @@ bash workflow/tests/run_in_runtime.sh python workflow/benchmarks/benchmark_align
 
 Use `--support-root` with a complete baseline support tree for comparison.
 
+### Parsing small statistics tables together
+
+Both readers group up to 256 simple, single-record numeric TSVs per pandas
+parse. The fast path checks the header and restores the requested column order.
+Quoted fields, multiple records, larger files (over 8 KiB), unsupported numbers
+and ambiguous headers go through the original individual reader. Concurrency
+and the limit on outstanding reads are unchanged.
+
+The commands above were repeated on 2026-12-12 with four workers in Linux
+arm64 Docker (`local/genegalleon:dev`, image `6c5e96f77c8a`, Python 3.12.15).
+The baseline used the pre-change local support tree at `3bb41ea4` with its
+existing uncommitted changes. Each pair alternated order in fresh processes.
+The medians exclude one warmup pair and include three measured pairs.
+
+| Input | Previous time | Batched time | Previous peak RSS | Batched peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 10,000 orthogroup TSVs | 5.910 s | 1.145 s | 90,372 KiB | 89,016 KiB |
+| 1,000 query2family ZIP members | 1.246 s | 0.754 s | 85,088 KiB | 85,560 KiB |
+
+The complete output TSV hashes matched across all runs of each workload.
+Timing covers the reader only. Peak RSS includes fixture generation. The ZIP
+case used 472 KiB more median peak RSS. These fixtures do not establish
+end-to-end or shared-filesystem performance.
+
+### Reading a summary from one archive generation
+
+The orthogroup and query2family commands now check the archive index at the
+start and end of a summary. Workers share bounded ZIP directory caches. Both
+alignment tables, file counts and any requested search settings use the same
+snapshot. A standalone call to the alignment reader takes its own snapshot.
+An archive update or interrupted index publication detected at the final
+check stops the command before it replaces any summary tables. Retry after
+the producer has finished. The snapshot covers archive metadata. Keep live
+files stable while reading them.
+
+The shared producer lock now spans the read phase. Archive maintenance that
+requires exclusive access may wait until the workers finish. The lock is
+released before output serialization.
+
 ## Verification
 
 `workflow_api.py capabilities` advertises
