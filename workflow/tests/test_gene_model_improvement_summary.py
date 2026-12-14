@@ -439,7 +439,10 @@ def test_cli_does_not_overwrite_its_source_or_accept_a_racing_input(tmp_path, mo
     assert not (tmp_path / "new" / "improvement_method_provenance.json").exists()
 
 
-def test_staged_output_uses_same_renderer_with_bound_omark(tmp_path, monkeypatch):
+@pytest.mark.parametrize("raw_mode, expected_mode", [
+    ("proteins", "proteins"), ("transcriptome", "transcriptome"), ("euk_tran", "transcriptome"),
+])
+def test_staged_output_uses_same_renderer_with_bound_omark(tmp_path, monkeypatch, raw_mode, expected_mode):
     plot = importlib.import_module("gene_model_improvement_plot")
     prepared = fixture(2026)
     changes = {"plan_sha256": "plan", "effective_receipt_sha256": "receipt", "species": {}}
@@ -447,7 +450,7 @@ def test_staged_output_uses_same_renderer_with_bound_omark(tmp_path, monkeypatch
     for entry in prepared["species"]:
         species = entry["species"]
         rows.append({"species": species, "refinement_status": "analysed" if entry["analysed"] else "not_analysed",
-                     **{f"{phase}_result": {**result, "total": 2026, "mode": "proteins", "lineage": "test"}
+                     **{f"{phase}_result": {**result, "total": 2026, "mode": raw_mode, "lineage": "test"}
                         for phase, result in entry["busco"].items()}})
         if entry["analysed"]:
             changes["species"][species] = {
@@ -469,6 +472,9 @@ def test_staged_output_uses_same_renderer_with_bound_omark(tmp_path, monkeypatch
     plot.plot_staged_comparison(rows, output, changes)
     data, destination, opts = calls.pop()
     assert destination == output
+    assert data["mode"] == expected_mode
+    assert rows[0]["before_result"]["mode"] == raw_mode
+    figure.validate(data)
     assert data["species"][0]["coding_paths"]["architecture"] == {"merges": 3, "splits": 4}
     assert opts["omark"] == {name: {"refined": ((10, 12), (9, 10))}}
     assert opts["gene_totals"] == {(name, "refined"): 13}
@@ -476,6 +482,11 @@ def test_staged_output_uses_same_renderer_with_bound_omark(tmp_path, monkeypatch
     omark.write_text(omark.read_text().replace("\tplan\treceipt", "\tplan\tstale"))
     plot.plot_staged_comparison(rows, output, changes)
     assert "omark" not in calls.pop()[2]
+
+
+def test_unknown_busco_figure_mode_is_rejected():
+    with pytest.raises(ValueError, match="Unsupported BUSCO figure mode: 'unknown'"):
+        figure.validate({**fixture(), "mode": "unknown"})
 
 
 def test_report_cli_accepts_relative_quality_paths(tmp_path, monkeypatch):

@@ -64,9 +64,10 @@ def layout(rows, omark=False, labelled=False, show_gene_totals=False):
 def validate(data):
     rows = data["species"]
     groups = data["groups"]
+    if data["mode"] not in {"proteins", "transcriptome"}:
+        raise ValueError(f"Unsupported BUSCO figure mode: {data['mode']!r}")
     if (
         data.get("schema_version", 1) != 1
-        or data["mode"] not in {"proteins", "transcriptome"}
         or type(groups) is not int
         or groups < 1
         or not isinstance(rows, list)

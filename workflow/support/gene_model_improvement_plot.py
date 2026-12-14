@@ -128,11 +128,14 @@ def plot_publication_summary(rows, output, changes):
         )
         data.append(entry)
     scores = rows[0]["before_result"]
+    # BUSCO 6 records the eukaryotic transcriptome workflow in its short summary.
+    # Keep the original mode in the verified rows for receipt checks and replotting.
+    mode = "transcriptome" if scores["mode"] == "euk_tran" else scores["mode"]
     quality = _publication_quality(output, changes) if "effective_receipt_sha256" in changes else {}
     if not quality:
         quality["omark_label"] = "BUSCO, top to bottom: input, after rescue, after refinement"
     plot_method_summary({
-        "mode": scores["mode"], "groups": scores["total"], "busco_dataset": scores["lineage"],
+        "mode": mode, "groups": scores["total"], "busco_dataset": scores["lineage"],
         "species": data, "utr_include_selected": True,
         "coding_path_legend": {"labels": list(PATH_METHOD_LABELS), "colours": list(ORIGIN_COLOURS)},
     }, output, **quality)
