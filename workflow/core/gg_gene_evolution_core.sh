@@ -81,16 +81,18 @@ query_blast_auto_evalue_maxlen_cutoffs="${query_blast_auto_evalue_maxlen_cutoffs
 
 
 # Native sequence dating; species ages remain fixed.
+radte_model="${radte_model:-auto}" # Complete NWKIT -m model. auto selects GY+F3X4+G4 for CDS or LG+G4 for protein.
+radte_sequence_threads="${radte_sequence_threads:-auto}" # Threads per fit, auto or a positive integer capped by the task and bootstrap allocation.
 radte_sequence_engine="${radte_sequence_engine:-native}" # native|iqtree; NWKIT handles dates for both.
 radte_iqtree_interface="${radte_iqtree_interface:-auto}" # auto|cli|library; library worker is an optional external installation.
 radte_iqtree_worker="${radte_iqtree_worker:-}" # Optional external worker executable.
-radte_iqtree_model="${radte_iqtree_model:-}" # Optional complete IQ-TREE model, e.g. GY+F3X4+R4.
-radte_substitution_model="${radte_substitution_model:-auto}"
-radte_codon_frequencies="${radte_codon_frequencies:-}"
+radte_iqtree_model="${radte_iqtree_model:-}" # Deprecated. Use radte_model.
+radte_substitution_model="${radte_substitution_model:-}" # Deprecated. Use radte_model.
+radte_codon_frequencies="${radte_codon_frequencies:-}" # Deprecated. Use radte_model.
 radte_kappa="${radte_kappa:-}"
 radte_omega="${radte_omega:-}"
 radte_gamma_shape="${radte_gamma_shape:-}"
-radte_gamma_categories="${radte_gamma_categories:-4}"
+radte_gamma_categories="${radte_gamma_categories:-}" # Deprecated. Use radte_model.
 radte_inference="${radte_inference:-auto}"
 radte_likelihood="${radte_likelihood:-auto}"
 radte_uncertainty="${radte_uncertainty:-profile}"
@@ -4527,12 +4529,38 @@ if [[ "${radte_sequence_engine}" == "iqtree" && "${run_tree_dating}" -eq 1 ]]; t
   fi
   radte_iqtree_library_identity=$(python -m nwkit.iqtree_library "${radte_iqtree_check_args[@]}") || exit $?
 fi
-radte_model_resolved="${radte_substitution_model}"
-if [[ "${radte_model_resolved}" == "auto" ]]; then
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    radte_model_resolved="lg"
-  else
-    radte_model_resolved="gy94"
+# A complete model has homogeneous rates unless a site-rate suffix is present.
+# Keep the old split options on their original four-category default.
+radte_model_resolved="${radte_model:-auto}"
+radte_model_interface=complete
+radte_default_base=gy94
+if [[ "${input_sequence_mode}" == "protein" ]]; then
+  radte_default_base=lg
+fi
+if [[ -n "${radte_iqtree_model}" || -n "${radte_codon_frequencies}" ||
+      -n "${radte_gamma_categories}" || -n "${radte_substitution_model}" ]]; then
+  if [[ "${run_tree_dating}" -eq 1 ]]; then
+    if [[ "${radte_model_resolved}" != auto ]]; then
+      echo "Do not combine radte_model with deprecated radte_substitution_model, radte_iqtree_model, radte_codon_frequencies or radte_gamma_categories." >&2
+      exit 1
+    fi
+    echo "Deprecation warning: use radte_model (e.g. GY+F3X4+G4) instead of separate RADTE model settings." >&2
+  fi
+  radte_model_interface=legacy
+elif [[ "${radte_model_resolved}" == auto && "${radte_sequence_engine}" == iqtree &&
+        -n "${radte_kappa}${radte_omega}${radte_gamma_shape}" ]]; then
+  # Preserve the IQ-TREE adapter's translation of fixed numerical parameters.
+  radte_model_interface=legacy
+fi
+if [[ "${radte_model_interface}" == legacy ]]; then
+  radte_model_resolved="${radte_substitution_model:-auto}"
+  if [[ "${radte_model_resolved}" == auto ]]; then
+    radte_model_resolved="${radte_default_base}"
+  fi
+elif [[ "${radte_model_resolved}" == auto ]]; then
+  radte_model_resolved="GY+F3X4+G4"
+  if [[ "${radte_default_base}" == lg ]]; then
+    radte_model_resolved="LG+G4"
   fi
 fi
 radte_nwkit_identity="unavailable"
@@ -4562,6 +4590,7 @@ tree_dating_provenance_args=(
   --parameter "nwkit_identity=${radte_nwkit_identity}"
   --parameter "generax_enabled=${run_generax}"
   --parameter "max_age=${radte_max_age}"
+  --parameter "model_interface=${radte_model_interface}"
   --parameter "substitution_model=${radte_model_resolved}"
   --parameter "codon_frequencies=${radte_codon_frequencies}"
   --parameter "genetic_code=${genetic_code}"
@@ -4639,8 +4668,12 @@ if [[ ${tree_dating_needs_update} -eq 1 && ${run_tree_dating} -eq 1 ]]; then
       radte_args+=("--${radte_option//_/-}=${!radte_variable}")
     fi
   done
-  case "${radte_model_resolved}" in
-    gy94|ecmk07|ecmrest)
+  # Check the actual base, including IQ-TREE parameter braces and + modifiers.
+  radte_base="${radte_iqtree_model:-${radte_model_resolved}}"
+  radte_base="${radte_base%%+*}"
+  radte_base="${radte_base%%\{*}"
+  case "${radte_base,,}" in
+    gy|gy94|mg|ecmk07|ecmrest)
       # Every species represented in this family must use the supported code.
       python - "${species_tree_pruned}" "${file_species_genetic_code}" "${genetic_code}" <<'PY'
 import csv
@@ -4661,23 +4694,33 @@ PY
       ;;
   esac
   radte_args+=("--sequence-engine=${radte_sequence_engine}")
+  radte_threads=$(gg_resolve_bootstrap_workers radte_sequence_threads "${radte_sequence_threads:-auto}") || exit $?
+  if (( radte_threads > GG_TASK_CPUS / radte_workers )); then
+    radte_threads=$((GG_TASK_CPUS / radte_workers))
+  fi
   if [[ "${radte_sequence_engine}" == "iqtree" ]]; then
-    radte_args+=("--iqtree-threads=$((GG_TASK_CPUS / radte_workers))" "--iqtree-interface=${radte_iqtree_interface}")
+    radte_args+=("--iqtree-threads=${radte_threads}" "--iqtree-interface=${radte_iqtree_interface}")
     if [[ -n "${radte_iqtree_worker}" ]]; then
       radte_args+=("--iqtree-worker=${radte_iqtree_worker}")
     fi
-  fi
-  if [[ -n "${radte_iqtree_model}" ]]; then
-    radte_args+=("--iqtree-model=${radte_iqtree_model}")
   else
-    radte_args+=("--gamma-categories=${radte_gamma_categories}")
+    radte_args+=("--sequence-threads=${radte_threads}")
+  fi
+  if [[ "${radte_model_interface}" == complete ]]; then
+    radte_args+=("--model=${radte_model_resolved}")
+  else
+    radte_args+=("--substitution-model=${radte_model_resolved}")
+    if [[ -n "${radte_iqtree_model}" ]]; then
+      radte_args+=("--iqtree-model=${radte_iqtree_model}")
+    else
+      radte_args+=("--gamma-categories=${radte_gamma_categories:-4}")
+    fi
   fi
   seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file radte.alignment.fasta
-  gg_run_with_bootstrap_threads "${radte_workers}" nwkit radte \
+  gg_run_with_bootstrap_threads "$((radte_workers * radte_threads))" nwkit radte \
     "${radte_args[@]}" \
     --backend native \
     --alignment radte.alignment.fasta \
-    --substitution-model "${radte_model_resolved}" \
     --max-age "${radte_max_age}" \
     --inference "${radte_inference}" \
     --likelihood "${radte_likelihood}" \

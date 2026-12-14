@@ -15,7 +15,7 @@ from scipy.linalg import expm
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _fixture(tmp_path, model, route, bad_codon=False, use_defaults=False, engine="native", iqtree_model="", iqtree_interface="auto", bootstrap_probe=False):
+def _fixture(tmp_path, model, route, bad_codon=False, use_defaults=False, engine="native", iqtree_model="", iqtree_interface="auto", bootstrap_probe=False, overrides=None):
 
     from nwkit.radte_codon import CODONS, codon_matrix
 
@@ -101,12 +101,12 @@ def _fixture(tmp_path, model, route, bad_codon=False, use_defaults=False, engine
     )
     if use_defaults:
         defaults.update(
-            radte_substitution_model="auto",
+            radte_substitution_model="",
             radte_codon_frequencies="",
             radte_kappa="",
             radte_omega="",
             radte_gamma_shape="",
-            radte_gamma_categories="4",
+            radte_gamma_categories="",
             radte_rate_sd="",
         )
     if iqtree_model:
@@ -128,6 +128,7 @@ def _fixture(tmp_path, model, route, bad_codon=False, use_defaults=False, engine
         )
         probe.chmod(0o755)
         env.update(PATH=f"{tmp_path}:{env['PATH']}", OPENBLAS_NUM_THREADS="5", OMP_NUM_THREADS="5")
+    defaults.update(overrides or {})
     core = (ROOT / "workflow/core/gg_gene_evolution_core.sh").read_text()
     start = core.index('task="Species-tree-guided divergence time estimation"')
     end = core.index('task="Expression matrix preparation"', start)
@@ -172,6 +173,7 @@ def test_native_dating_stage_publishes_complete_codon_bundle(tmp_path, model, ro
     assert result.returncode == 0, result.stdout + result.stderr
     prefix = tmp_path / "out/dated_tree_native/OG0000001_radte"
     manifest = json.loads(Path(str(prefix) + ".manifest.json").read_text())
+    assert "Deprecation warning: use radte_model" in result.stderr
     assert manifest["sequence_model"]["model"] == model
     assert manifest["options"]["backend"] == "native"
     assert manifest["uncertainty"].startswith("conditional-profile")
@@ -217,6 +219,8 @@ def test_default_cds_model_estimates_nuisance_parameters(tmp_path):
     result = _fixture(tmp_path, "gy94", "generax", use_defaults=True)
     assert result.returncode == 0, result.stdout + result.stderr
     manifest = json.loads((tmp_path / "out/dated_tree_native/OG0000001_radte.manifest.json").read_text())
+    assert "deprecat" not in result.stderr.lower()
+    assert manifest["options"]["model"] == "GY+F3X4+G4"
     model = manifest["sequence_model"]
     assert model["model"] == "gy94"
     assert model["codon_frequencies"] == "f3x4"
@@ -274,3 +278,67 @@ def test_external_iqtree_library_stage_preserves_outputs_and_provenance(tmp_path
     species = pd.read_csv(str(prefix) + ".species.tsv", sep="\t")
     root = species[species.node == "Root"].iloc[0]
     assert root.age == root.age_min == root.age_max == 10
+
+
+def test_deprecated_auto_selects_original_cds_defaults(tmp_path):
+    result = _fixture(
+        tmp_path, "gy94", "generax", use_defaults=True, bootstrap_probe=True,
+        overrides=dict(radte_substitution_model="auto"),
+    )
+    assert result.returncode == 27, result.stdout + result.stderr
+    assert "Deprecation warning: use radte_model" in result.stderr
+    assert {"--substitution-model=gy94", "--gamma-categories=4"}.issubset(result.stdout.splitlines())
+
+
+@pytest.mark.parametrize("model", ["GY+F3X4+R4", "GTR+R4"])
+def test_complete_model_native_free_rate(tmp_path, model):
+    result = _fixture(
+        tmp_path, "gy94", "lca", use_defaults=True,
+        overrides=dict(radte_model=model, radte_uncertainty="none", radte_likelihood="exact",
+                       GG_TASK_CPUS="2", radte_sequence_threads="8", radte_rate_sd="0.3"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "deprecat" not in result.stderr.lower()
+    manifest = json.loads((tmp_path / "out/dated_tree_native/OG0000001_radte.manifest.json").read_text())
+    assert manifest["options"]["model"] == model
+    assert manifest["options"]["sequence_threads"] == 2
+    assert manifest["options"]["genetic_code"] == (1 if model.startswith("GY") else None)
+    sequence = manifest["sequence_model"]
+    assert sequence["model"] == ("gy94" if model.startswith("GY") else "gtr")
+    assert sequence["free_rate_estimated"] and sequence["rate_categories"] == 4
+    assert f"substitution_model={model}" in (tmp_path / "recorded-provenance.txt").read_text()
+
+
+@pytest.mark.parametrize("engine,model,mode,expected", [
+    ("native", "auto", "protein", "LG+G4"),
+    ("native", "GY+R4", "cds", "GY+R4"),
+    ("iqtree", "GY+F3X4+R4", "cds", "GY+F3X4+R4"),
+    ("native", "GTR", "cds", "GTR"),
+])
+def test_complete_model_budget_and_forwarding(tmp_path, engine, model, mode, expected):
+    result = _fixture(
+        tmp_path, "gy94", "generax", engine=engine, iqtree_interface="cli",
+        use_defaults=True, bootstrap_probe=True,
+        overrides=dict(radte_model=model, input_sequence_mode=mode),
+    )
+    assert result.returncode == 27, result.stdout + result.stderr
+    flags = result.stdout.splitlines()
+    threads = "--iqtree-threads=2" if engine == "iqtree" else "--sequence-threads=2"
+    assert {f"--model={expected}", "--bootstrap-workers=2", threads, "BLAS=1", "OMP=1"}.issubset(flags)
+    assert not any(f.startswith(("--substitution-model", "--iqtree-model", "--gamma-categories", "--codon-frequencies")) for f in flags)
+    assert ("--genetic-code=1" in flags) == expected.startswith("GY")
+
+
+@pytest.mark.parametrize("settings,message", [
+    (dict(radte_gamma_categories="4"), "Do not combine radte_model"),
+    (dict(radte_sequence_threads="0"), "radte_sequence_threads must be"),
+    (dict(genetic_code="2"), "genetic code 1"),
+])
+def test_invalid_complete_model_settings_stop_before_dating(tmp_path, settings, message):
+    result = _fixture(
+        tmp_path, "gy94", "lca", use_defaults=True, bootstrap_probe=True,
+        overrides=dict(radte_model="GY+F3X4+R4", **settings),
+    )
+    assert result.returncode not in (0, 27)
+    assert message in result.stderr
+    assert not (tmp_path / "recorded-provenance.txt").exists()

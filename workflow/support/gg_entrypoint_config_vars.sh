@@ -208,6 +208,8 @@ query_blast_auto_evalue_maxlen_cutoffs
 query_blast_evalue
 query_blast_method
 radte_max_age
+radte_model
+radte_sequence_threads
 radte_sequence_engine
 radte_iqtree_interface
 radte_iqtree_worker

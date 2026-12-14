@@ -38,22 +38,35 @@ Edit `workflow/gg_gene_evolution_entrypoint.sh`, or use the corresponding
 
 ```sh
 export GG_GENE_EVOLUTION_RUN_TREE_DATING=1
-export GG_GENE_EVOLUTION_RADTE_SUBSTITUTION_MODEL=ecmk07
-# Empty uses ECM's published equilibrium frequencies; f uses smoothed codon counts.
-export GG_GENE_EVOLUTION_RADTE_CODON_FREQUENCIES=f
+export GG_GENE_EVOLUTION_RUN_RECONCILIATION=1  # for the LCA route
+export GG_GENE_EVOLUTION_RADTE_MODEL='GY+F3X4+R4'
+export GG_GENE_EVOLUTION_RADTE_SEQUENCE_THREADS=auto
 ```
+
+`radte_model` takes a complete model string and forwards it to `nwkit radte -m`.
+The native and IQ-TREE engines share this setting. The choice of engine
+remains explicit. A bare model uses homogeneous rates. Use `+G4` for four
+gamma categories or `+R4` to estimate four FreeRate rates and weights.
+Native examples for the same trimmed coding alignment include
+`GY+F3X4+R4` (codon sites) and `GTR+R4` (nucleotide sites). Their branch
+rates have different units. For protein alignments try `LG+R4` or
+`LG+F+I+R4`. Consult the [NWKIT model guide](https://github.com/kfuku52/nwkit/blob/master/docs/guides/RADTE.md)
+for engine-specific support.
+
+For a large family, `GG_GENE_EVOLUTION_RADTE_UNCERTAINTY=none` requests a
+point estimate only. The default profile intervals require repeated fits
+for each free age. Native automatic inference above the 600-edge quadratic
+limit uses exact likelihood with conditional joint MAP.
 
 | Parameter | Default | Meaning |
 |---|---|---|
+| `radte_model` | `auto` | `GY+F3X4+G4` for CDS, `LG+G4` for proteins, or set a complete model |
+| `radte_sequence_threads` | `auto` | Per-fit thread cap for the selected engine. A positive integer requests a smaller cap. |
 | `radte_sequence_engine` | `native` | `native` or `iqtree`; both use NWKIT dating constraints and conditional intervals |
 | `radte_iqtree_interface` | `auto` | Use an installed external library worker when available; `cli` selects standard exports, `library` requires the worker |
 | `radte_iqtree_worker` | empty | Optional path to an externally built `nwkit-iqtree-worker` |
-| `radte_iqtree_model` | empty | Complete IQ-TREE model such as `GY+F3X4+R4`; overrides the substitution model and gamma category setting |
-| `radte_substitution_model` | `auto` | GY94 for CDS, LG for protein; `gy94`, `ecmk07`, `ecmrest`, and NWKIT NT/AA models can be selected |
-| `radte_codon_frequencies` | empty | GY94: `f3x4`; ECM: published frequencies. Alternatives: `f`, `f1x4`, `f3x4`, `fq` |
 | `radte_kappa`, `radte_omega` | empty | Estimate supported parameters; numbers fix them. ω is only for GY94, κ for HKY/GY94 |
 | `radte_gamma_shape` | empty | Estimate gamma shape |
-| `radte_gamma_categories` | `4` | Site-rate categories; `1` disables gamma variation |
 | `radte_inference` | `auto` | `auto`, `marginal`, `joint-map` |
 | `radte_likelihood` | `auto` | `auto`, `exact`, `quadratic` |
 | `radte_uncertainty` | `profile` | `profile`, `laplace`, `bootstrap`, `none` |
@@ -64,10 +77,25 @@ export GG_GENE_EVOLUTION_RADTE_CODON_FREQUENCIES=f
 | `radte_maxiter`, `radte_seed` | `1000`, `1` | Optimizer iterations and random seed |
 | `radte_species_intervals_tsv` | empty | Workspace-relative or absolute external interval table |
 
-Worker counts are capped at the task's CPU allocation. When bootstrap workers
-run concurrently, IQ-TREE receives the task CPU count divided by the worker
-count, rounded down, as its threads per refit. Each worker needs memory for
-its own refit.
+GeneGalleon caps each fit at the allocated task CPUs divided by concurrent
+bootstrap workers, rounded down. For example, eight CPUs and two workers
+allow four native or IQ-TREE threads per worker. Each worker needs memory
+for its own refit. GeneGalleon limits nested BLAS threads to one during
+parallel execution.
+
+### Migrating existing runs
+
+Keep `radte_model=auto` to run a legacy configuration. The old settings
+emit a deprecation warning and preserve the previous gamma defaults.
+Clear the deprecated fields when switching to a complete model. Conflicting
+configurations fail before estimation.
+
+| Deprecated settings | Equivalent `radte_model` |
+|---|---|
+| `radte_substitution_model=gy94` with default frequencies and gamma | `GY+F3X4+G4` |
+| `radte_substitution_model=gtr` and `radte_gamma_categories=1` | `GTR` |
+| `radte_substitution_model=ecmk07` and `radte_codon_frequencies=f` | `ECMK07+F+G4` |
+| `radte_iqtree_model=GY+F3X4+R4` with the IQ-TREE engine | `GY+F3X4+R4` with the same engine |
 
 Codon models currently require standard genetic code 1 for every represented
 species, including per-species overrides. Complete in-frame codon gaps and IUPAC
@@ -82,16 +110,12 @@ pseudocounts.
 
 ```sh
 export GG_GENE_EVOLUTION_RADTE_SEQUENCE_ENGINE=iqtree
-# Optional: FreeRate instead of the default four-category gamma model.
-export GG_GENE_EVOLUTION_RADTE_IQTREE_MODEL='GY+F3X4+R4'
+export GG_GENE_EVOLUTION_RADTE_MODEL='GY+F3X4+R4'
 ```
 
-Leave `radte_iqtree_model` empty to translate the existing model settings into
-IQ-TREE syntax. When supplying a complete model, leave `radte_kappa`,
-`radte_omega`, `radte_codon_frequencies`, and `radte_gamma_shape` empty; put those
-controls in the model string instead. `radte_gamma_categories` is then unused.
-Switch `radte_sequence_engine` back to `native` and clear `radte_iqtree_model` to
-use the internal likelihood implementation.
+For an explicit IQ-TREE model, leave `radte_kappa`, `radte_omega`, and
+`radte_gamma_shape` empty and specify fixed parameters in the model string.
+Use `radte_sequence_engine=native` with a supported native model to switch back.
 
 IQ-TREE receives the reconciled topology and the same alignment used for dating.
 NWKIT retains the species-age constraints, clock optimization and CI computation.
@@ -101,7 +125,7 @@ model fit. For repeated branch evaluations, `auto` uses an installed external
 library worker when available, otherwise the CLI. `library` explicitly requires
 the worker. No analysis downloads or builds software. NWKIT computes full observed
 curvature from branch scores, caches repeated evaluations and retains shared
-marginal-profile matrices. Threads follow `GG_TASK_CPUS`. No MCMCTree process is
+marginal-profile matrices. Threads follow the per-fit CPU cap. No MCMCTree process is
 launched and no upstream source extension is needed.
 
 The adapter supports reversible NT models JC/HKY/GTR/F81, AA models
