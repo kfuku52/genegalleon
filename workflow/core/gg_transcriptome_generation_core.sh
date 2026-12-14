@@ -2311,6 +2311,44 @@ amalgkit_getfastq_log_has_fatal_message() {
   grep -Eq '^ERROR: ' "${log_file}"
 }
 
+# Only retry a complete, download-only failure summary. Keep acquisition,
+# processing and validation in amalgkit, including per-run resume checks.
+amalgkit_getfastq_download_interrupted() {
+  [[ -s "$1" ]] || return 1
+  python - "$1" <<'PY'
+import re
+import sys
+
+summary = re.compile(r"ERROR: getfastq failed for ([1-9]\d*)/([1-9]\d*) SRA runs\. (.+)")
+failure = re.compile(
+    r"([SED]RR[0-9]+): (?:"
+    r"(?:Original FASTQ download|ENA original FASTQ fallback) failed for \1\."
+    r"|SRA file download failed for \1\. Expected PATH: [^;\r\n]+\. "
+    r"Configured download sources were exhausted\.)"
+)
+seen = False
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    for line in log:
+        if not line.startswith("ERROR: "):
+            continue
+        match = summary.fullmatch(line.rstrip("\r\n"))
+        if seen or not match:
+            sys.exit(1)
+        failed, total = map(int, match.group(1, 2))
+        entries = match[3].split("; ")
+        if len(entries) != failed or failed > total:
+            sys.exit(1)
+        runs = set()
+        for entry in entries:
+            item = failure.fullmatch(entry)
+            if not item or item[1] in runs:
+                sys.exit(1)
+            runs.add(item[1])
+        seen = True
+sys.exit(0 if seen else 1)
+PY
+}
+
 run_amalgkit_getfastq_attempt() {
   local rrna_filter_value=$1
   local attempt_label=$2
@@ -3584,6 +3622,11 @@ run_amalgkit_getfastq_or_fallback() {
   if [[ "${amalgkit_use_prefetched_reads:-0}" == 1 ]]; then
     echo "Prefetched getfastq processing failed. Inspect ${initial_log}; repair the affected cached reads before retrying." >&2
     return 1
+  fi
+  if [[ ${status_amalgkit} -eq 2 ]] && amalgkit_getfastq_download_interrupted "${initial_log}"; then
+    echo "Retrying interrupted public read acquisition once with unchanged getfastq settings."
+    run_amalgkit_getfastq_attempt "${amalgkit_rrna_filter}" retry_download
+    return $?
   fi
   if [[ ${status_amalgkit} -eq 2 && "${amalgkit_rrna_filter}" != no ]]; then
     echo "Retrying amalgkit getfastq once with --rrna_filter no because the previous attempt logged a fatal error."
@@ -5768,6 +5811,7 @@ transcriptome_summary_provenance_args+=(
   --output "summary_pdf=${file_multispecies_summary}"
   --output "summary_directory=$(dirname "${file_multispecies_summary}")"
   --parameter "min_og_species=auto"
+  --parameter "busco_lineage_policy=separate_v1"
 )
 if [[ ${transcriptome_summary_finalizer_should_run} -eq 1 ]]; then
   gg_artifact_prepare_stage transcriptome_summary_needs_update run_multispecies_summary "${transcriptome_summary_provenance_args[@]}" || exit $?
@@ -5786,11 +5830,6 @@ if [[ ${transcriptome_summary_finalizer_should_run} -eq 1 && ${run_multispecies_
   transcriptome_summary_stage_dir="${transcriptome_summary_stage_parent}/annotation_summary"
   ensure_dir "${transcriptome_summary_stage_dir}"
   cd "${transcriptome_summary_stage_dir}" || exit 1
-
-  python "${gg_support_dir}/collect_common_BUSCO_genes.py" \
-    --busco_outdir "$(dirname "${file_busco_full_longest_cds}")" \
-    --ncpu "${GG_TASK_CPUS}" \
-    --outfile busco_table.tsv
 
   for dir_busco in \
     "$(dirname "${file_busco_full_cdna_isoforms}")" \
@@ -5815,7 +5854,8 @@ if [[ ${transcriptome_summary_finalizer_should_run} -eq 1 && ${run_multispecies_
     --dir_amalgkit_merge="${transcriptome_summary_merge_dir}" \
     --dir_busco_isoform="$(dirname "${file_busco_full_cdna_isoforms}")" \
     --dir_busco_longest_cds="$(dirname "${file_busco_full_longest_cds}")" \
-    --dir_myscript="${gg_support_dir}"
+    --dir_myscript="${gg_support_dir}" \
+    --ncpu="${GG_TASK_CPUS}"
 
   if [[ -d "${transcriptome_summary_merge_dir}" && -n $(find "${transcriptome_summary_merge_dir}" \
     -mindepth 2 -maxdepth 2 -type f -name '*_tpm.tsv' -print -quit) ]]; then

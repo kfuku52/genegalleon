@@ -8,12 +8,17 @@ SUPPORT = Path(__file__).resolve().parents[1] / "support"
 SPECIES = "Osmunda_regalis"
 
 
-def run_summary(tmp_path, busco_rows, *, file_prefix="", file_suffix=".fa.gz", with_filtered=False):
+def run_summary(tmp_path, busco_rows, *, file_prefix="", file_suffix=".fa.gz", with_filtered=False, mixed=False):
     inputs = {name: tmp_path / name for name in ("assembly", "metadata", "merge", "busco_isoform", "busco_cds")}
     for path in inputs.values():
         path.mkdir()
     source = inputs["busco_cds"] / f"{SPECIES}_busco.full.tsv"
-    source.write_text("# Busco id\tStatus\tSequence\tScore\tLength\n" + busco_rows)
+    header = "# Busco id\tStatus\tSequence\tScore\tLength\n"
+    source.write_text(("# The lineage dataset is: embryophyta_odb12\n" if mixed else "") + header + busco_rows)
+    if mixed:
+        (inputs["busco_cds"] / "Solanum_tarnii_busco.full.tsv").write_text(
+            "# The lineage dataset is: solanales_odb12\n" + header + "88at2759\tComplete\tSolanum_tarnii_g1\t50\t100\n"
+        )
     (inputs["merge"] / f"{SPECIES}_tpm.tsv").write_text(
         "target_id\tERR2040894\n" + f"{SPECIES}_g2\t7.5\n{SPECIES}_g1\t2.5\n"
     )
@@ -94,4 +99,20 @@ def test_detected_busco_keeps_expression_values_and_busco_order(tmp_path, second
     assert {row["busco_id"]: float(row["ERR2040894"]) for row in rows} == {
         "88at2759": 2.5, "844at2759": 7.5,
     }
+    assert not list(output.glob("multisp_*.pdf"))
+
+
+def test_mixed_lineages_keep_marker_sets_distinct(tmp_path):
+    rows = f"88at2759\tComplete\t{SPECIES}_g1\t50\t100\n"
+    output, result = run_summary(tmp_path, rows, mixed=True)
+    assert result.stdout.count("Starting collect_common_BUSCO_gene.py") == 1
+    assert "BUSCO lineages differ" in result.stdout
+    with (output / "busco_table.tsv").open() as handle:
+        markers = {row["busco_id"]: (row[SPECIES], row["Solanum_tarnii"])
+                   for row in csv.DictReader(handle, delimiter="\t")}
+    assert markers == {
+        "embryophyta_odb12::88at2759": (f"{SPECIES}_g1", "-"),
+        "solanales_odb12::88at2759": ("-", "Solanum_tarnii_g1"),
+    }
+    assert not (output / "expression.tsv").exists()
     assert not list(output.glob("multisp_*.pdf"))

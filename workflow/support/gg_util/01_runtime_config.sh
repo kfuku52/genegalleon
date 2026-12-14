@@ -511,6 +511,17 @@ gg_runtime_file_sha256() {
 	fi
 }
 
+gg_runtime_snapshot_storage() {
+	local interpreter=${GG_BOOTSTRAP_PYTHON:-}
+	if [[ -z "${interpreter}" ]]; then
+		interpreter=$(gg_find_python_exec) || {
+			echo "Runtime snapshot preparation requires python or python3 on the host." >&2
+			return 1
+		}
+	fi
+	"${interpreter}" "$(dirname "${BASH_SOURCE[0]}")/../runtime_snapshot_storage.py" "$@"
+}
+
 # The pool is immutable; old snapshots retain their public paths and bytes.
 # Replacing an existing copy is reserved for explicitly quiescent maintenance.
 gg_share_runtime_file() (
@@ -521,7 +532,7 @@ gg_share_runtime_file() (
 	[[ ! -L "${pool}" && ! -L "${destination}" ]] || return 1
 	# Default NAS ACLs can override mkdir/umask. Restrict the owned protocol
 	# directory through a descriptor; retain all object identity/hash checks.
-	"${GG_BOOTSTRAP_PYTHON:-python}" "$(dirname "${BASH_SOURCE[0]}")/../runtime_snapshot_storage.py" \
+	gg_runtime_snapshot_storage \
 		"${pool}" --prepare-pool || {
 		echo "Runtime code pool preparation failed: ${pool}" >&2
 		return 1
@@ -598,7 +609,7 @@ gg_prepare_entrypoint_runtime_snapshot() {
 		if [[ -n "${gg_workflow_dir:-}" ]]; then
 			runtime_sources+=("${gg_workflow_dir}/$(basename "${entrypoint_name}")" "${gg_workflow_dir}/gg_common_params.sh" "${gg_workflow_dir}/../VERSION")
 		fi
-		"${GG_BOOTSTRAP_PYTHON:-python}" "$(dirname "${BASH_SOURCE[0]}")/../runtime_snapshot_storage.py" \
+		gg_runtime_snapshot_storage \
 			"${runtime_dir}" "${runtime_sources[@]}" || return 1
 	fi
 	mkdir -p -- "${runtime_dir}"

@@ -3169,3 +3169,27 @@ def test_explicit_node_runtime_cache_freezes_the_verified_copy(tmp_path):
     finally:
         shutil.rmtree(cached)
         cached.with_name(cached.name + ".lock").unlink()
+
+
+def test_bootstrap_and_runtime_snapshot_use_python3_when_python_absent(tmp_path):
+    release = tmp_path / "release"
+    digest = _write_runtime_release_contract(release, "gg_genome_evolution")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "python3").symlink_to(sys.executable)
+    for name in ("dirname", "basename", "stat", "sha256sum", "shasum", "awk", "mktemp",
+                 "mkdir", "chmod", "cmp", "cp", "ln", "rm", "mv"):
+        executable = shutil.which(name)
+        if executable:
+            (tools / name).symlink_to(executable)
+    command = (
+        f"source {shlex.quote(str(release / 'workflow/support/gg_entrypoint_bootstrap.sh'))}; "
+        f"source {shlex.quote(str(GG_UTIL_PATH))}; "
+        f"export KFAUTO_RUNTIME_RELEASE_SNAPSHOT_SHA256={digest} PATH={shlex.quote(str(tools))}; "
+        "unset GG_BOOTSTRAP_PYTHON; "
+        "gg_validate_explicit_runtime_release release gg_genome_evolution && "
+        "gg_share_runtime_file release/VERSION snapshot pool"
+    )
+    result = run_bash(command, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "snapshot").read_bytes() == (release / "VERSION").read_bytes()

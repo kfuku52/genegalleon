@@ -250,6 +250,12 @@ switch between original FASTQ and SRA, set
 switch can change stored read qualities or extraction details. The options also
 apply when genome annotation invokes transcript quantification.
 
+The multispecies summary preserves each species' BUSCO counts and lineage.
+When lineages differ, the plots use separate count axes, and `busco_table.tsv`
+qualifies marker IDs with their lineage. The accompanying
+`busco_table.lineages.tsv` records the lineage of each species. Joint
+BUSCO-linked expression summaries and ordination require a common marker set.
+
 Main outputs:
 
 - `workspace/output/transcriptome_assembly/assembled_transcripts_with_isoforms`
