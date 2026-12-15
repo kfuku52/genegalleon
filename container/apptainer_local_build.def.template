@@ -97,7 +97,6 @@ From: mambaorg/micromamba@sha256:a0a4da2d5315f0d5b9d98196f2e9ecf50152c750bed4023
     smudgeplot_repo_sha="@@SMUDGEPLOT_REPO_SHA@@"
     kmc_repo_sha="@@KMC_REPO_SHA@@"
     genomescope_repo_sha="@@GENOMESCOPE_REPO_SHA@@"
-    testnh_tarball_sha256="@@TESTNH_TARBALL_SHA256@@"
     cafe5_tarball_sha256="@@CAFE5_TARBALL_SHA256@@"
 
     bash /opt/pg/scripts/install_system_packages.sh development
@@ -127,9 +126,8 @@ From: mambaorg/micromamba@sha256:a0a4da2d5315f0d5b9d98196f2e9ecf50152c750bed4023
         -r /opt/pg/pip-compatibility.requirements.txt
     micromamba run -n base python -c "import ete4, genomepy, lxml, ortools, PIL"
     micromamba run -n base python -m pip check
-    TESTNH_TARBALL_SHA256="${testnh_tarball_sha256}" \
     CAFE5_TARBALL_SHA256="${cafe5_tarball_sha256}" \
-        /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 mapnh astral r-cran verify-r
+        /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 astral r-cran verify-r
     rm -f "${reconciled_required}"
 
     runtime_required="/opt/pg/spec/required_commands.tsv"

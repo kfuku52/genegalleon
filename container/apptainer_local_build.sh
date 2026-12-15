@@ -106,7 +106,6 @@ render_definition() {
     -e "s|@@SMUDGEPLOT_REPO_SHA@@|$(escape_sed_replacement "${SMUDGEPLOT_REPO_SHA}")|g" \
     -e "s|@@KMC_REPO_SHA@@|$(escape_sed_replacement "${KMC_REPO_SHA}")|g" \
     -e "s|@@GENOMESCOPE_REPO_SHA@@|$(escape_sed_replacement "${GENOMESCOPE_REPO_SHA}")|g" \
-    -e "s|@@TESTNH_TARBALL_SHA256@@|$(escape_sed_replacement "${TESTNH_TARBALL_SHA256}")|g" \
     -e "s|@@CAFE5_TARBALL_SHA256@@|$(escape_sed_replacement "${CAFE5_TARBALL_SHA256}")|g" \
     "${template_path}" > "${definition_path}"
 }

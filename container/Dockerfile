@@ -71,7 +71,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Native tools and CRAN fallbacks change much less frequently than the Git
 # sources below, so give them an independent reusable layer.
-ARG TESTNH_TARBALL_SHA256="598337183d2cec9c61cd364fab255a270062844b0ba5172913f7cf97512c43e2"
 ARG CAFE5_TARBALL_SHA256="71871bdc74c2ffc7c1c0f4500f4742f2ff46a15cfaba78dc179d21bb1ba67ba8"
 ARG GG_BUILD_JOBS=2
 
@@ -79,9 +78,8 @@ COPY container/scripts/install_nonconda_fallbacks.sh /opt/pg/scripts/install_non
 
 RUN --mount=type=cache,target=/root/.cache/pip \
  chmod +x /opt/pg/scripts/install_nonconda_fallbacks.sh \
- && TESTNH_TARBALL_SHA256="${TESTNH_TARBALL_SHA256}" \
- CAFE5_TARBALL_SHA256="${CAFE5_TARBALL_SHA256}" \
- /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 mapnh astral r-cran verify-r
+ && CAFE5_TARBALL_SHA256="${CAFE5_TARBALL_SHA256}" \
+ /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 astral r-cran verify-r
 
 # Each moving source starts from this same environment. Only its own revision
 # is in scope; updating one source cannot invalidate another source's build.

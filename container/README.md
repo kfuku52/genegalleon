@@ -88,7 +88,6 @@ KFU52_CSUBST_REPO_SHA=<40-character-commit-sha> \
 BUSCO_REPO_SHA=<40-character-commit-sha> \
 PAML_REPO_SHA=<40-character-commit-sha> \
 IQTREE_REPO_SHA=<40-character-commit-sha> \
-TESTNH_TARBALL_SHA256=598337183d2cec9c61cd364fab255a270062844b0ba5172913f7cf97512c43e2 \
 CAFE5_TARBALL_SHA256=71871bdc74c2ffc7c1c0f4500f4742f2ff46a15cfaba78dc179d21bb1ba67ba8 \
 IMAGE=ghcr.io/<your-org>/genegalleon TAG=20260211 MODE=push ./container/buildx.sh
 ```
@@ -98,7 +97,7 @@ Default source behavior:
 - build wrappers resolve every branch once per build in parallel and pass the resulting commits into Docker; resolution fails before building if any source is unavailable
 - `/opt/pg/logs/source_revisions.tsv` records the effective source revision in both Docker and native Apptainer images
 - `BUSCO`, `paml` and official `iqtree3` follow their upstream `master` branches too
-- `BioPP/testnh` and `CAFE5` release archives are verified with SHA-256 before extraction
+- The `CAFE5` release archive is verified with SHA-256 before extraction
 - GitHub/GitLab source fetches normally prefer archives; IQ-TREE uses recursive Git checkout so its submodules match the selected revision
 
 Override rules:
@@ -286,7 +285,7 @@ SOURCE=docker-daemon IMAGE=local/genegalleon TAG=dev ./container/apptainer_from_
 - `BUSCO`, `paml` and official `iqtree3` are fetched from the current tips of their configured branches by default.
 - `amalgkit`, `cdskit`, `csubst`, `nwkit`, `locuskit`, `kftools`, and `rkftools`
   install from the moving branches in `source_branches.env` by default.
-- `BioPP/testnh` and `CAFE5` archives are checksum-verified during build.
+- The `CAFE5` archive is checksum-verified during build.
 
 ## Suggested validation per architecture
 
@@ -301,7 +300,7 @@ fi
 conda activate base
 hyphy --version
 iqtree --version
-mapnh --help
+nwkit mapdnds --help
 ```
 
 Then run one pipeline smoke workflow with minimal data.
