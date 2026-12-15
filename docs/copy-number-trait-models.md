@@ -145,9 +145,25 @@ estimates stay empty. No joint correction across variants is implied.
 | `tarone_k`, `tarone_testable`, `tarone_reject` | Tarone divisor, number of attainable tests and 0/1 decision at P ≤ alpha/k |
 | `discrete_bonferroni`, `minp` | Capped sum of conditional CDFs and shared-row minimum-P adjustment |
 
-The observed trait and all draws form a single pool. Every row receives
-both component ranks, including ties. Repeated configurations retain their
-multiplicity. The first group of comparisons targets false discovery rate.
+#### How recalibration works within one OG
+
+Pool the observed trait with all simulated traits. Treat each row in turn
+as the observation and compute its two inclusive tail ranks against the
+same pool. Divide the larger rank by the pool size to get the row's raw
+P-value. Use one if the signs disagree or either correlation is zero.
+Keep repeated rows, including ties with the observation.
+
+For example, suppose the two component P-values are 0.010 and 0.005 in a
+pool of 1,000 rows and the signs agree. The observed `pval` is 0.010.
+If just three rows, including the observation, have a combined raw value
+at most 0.010, then `ctmc_calibrated_p` is 3/1,000 = 0.003. This counts
+how often both components meet the cutoff with agreeing signs. It avoids
+assuming independence between the two weightings. Only after repeating
+this calculation for each OG does BH produce `ctmc_calibrated_bh`.
+
+#### Choosing an error criterion
+
+BH, BY and discrete BY target false discovery rate.
 Tarone and discrete Bonferroni target familywise error. Treat minP as a
 global-null comparison. The discrete BY bound allows dependent OGs given
 valid conditional null CDFs. Shared phenotypes, mixed alternatives and
