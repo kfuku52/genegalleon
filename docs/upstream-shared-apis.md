@@ -2,18 +2,18 @@
 
 GeneGalleon keeps workflow decisions, source evidence, stable identifiers and
 artifact publication. Generic tree and sequence operations live in NWKIT and
-CDSKIT. The compatibility modules in `workflow/support/` preserve existing
-commands and import names; they require the corresponding upstream APIs.
+CDSKIT. The workflows call the upstream CLIs directly for file conversion and
+use library APIs where GeneGalleon also manages workflow-specific data.
 
 | Audit group | Library implementation | GeneGalleon consumer |
 | --- | --- | --- |
-| N01 topology export | NWKIT `tool_trees.topology_newick` | `write_newick_topology.py` |
+| N01 topology export | NWKIT `tool_trees.topology_newick` | `python -m nwkit.tool_trees topology` |
 | N02 support/root transfer | NWKIT `branch_features.map_internal_support_by_split`, `transfer.transfer_properties`, `root.transfer_root_with_taxon_mode` | `orthogroup_statistics.py` |
 | N03 clade/CI/CAFE correspondence | NWKIT `numbered_tree.numbered_clade_keys`, `tree_features.projected_clade_candidates` | `tree_topology_helpers.R`, `cafe_branch_map.py` |
 | N04 parent/LCA/distance index | NWKIT `parent_index.ParentIndex`, `tree_features.patristic_distances` | `query_gene_orthologs.py`, `busco_reference_quality.py` |
 | N05 extended species names | NWKIT `SpeciesParser("extended-taxonomic")`, `taxonomic_labels` | `species_labeling.py`, common species-parser configuration |
-| N06 ASTRAL annotations | NWKIT `astral`, `tree_formats`, `convert` | `extract_astral_support_label.py` |
-| N07 plain tool trees | NWKIT `tool_trees`, `convert --comments drop` | `prepare_generax_species_tree.py`, `prepare_generax_ufboot_target.py` |
+| N06 ASTRAL annotations | NWKIT `astral`, `tree_formats`, `convert` | `python -m nwkit.tool_trees astral` |
+| N07 plain tool trees | NWKIT `tool_trees`, `convert --comments drop` | `python -m nwkit.tool_trees generax-species`, `python -m nwkit.tool_trees ufboot-target` |
 | N08 recPhyloXML | NWKIT `recphyloxml_records.read_event_records` | `reconciliation_database.py` |
 | N09 branch features | NWKIT `branch_features` | `orthogroup_statistics.py` |
 | N10 eligible roots | NWKIT `root_candidates.select_eligible_root` | `species_tree_guided_gene_tree_rooting.py` |
@@ -27,8 +27,8 @@ commands and import names; they require the corresponding upstream APIs.
 | C02 strict FASTA | CDSKIT `fasta_contract`, `validate --profile` | `fasta_sequence_contract.py` |
 | C03 GFF/CDS geometry | CDSKIT `coding_gff_stream`, `gff_attributes`, `gff_feature_structure`, `cds_features`, `transcript_coordinates` | annotation, CDS catalog and transcript UTR adapters |
 | C04 streaming selection | CDSKIT `sequence_selection` | `fasta_sequence_store.py`, `species_tree_constraint.py` |
-| C05 shared labels | CDSKIT `label_mapping`, NWKIT `rename` | `shorten_fasta_newick_names.py` and its shell compatibility entrypoint |
-| C06 model resolution | CDSKIT `latest_model`, `localize_models` | `resolve_cdskit_localize_model.py` |
+| C05 shared labels | CDSKIT `label_mapping`, NWKIT `rename` | `shorten_fasta_newick_names.py` (reads plain or compressed input) |
+| C06 model resolution | CDSKIT `latest_model`, `localize_models` | `gg_run_cdskit_localize` |
 | C07 coordinate mapping | CDSKIT `coordinates`, R coordinate resources | treevis alignment/intron data |
 | C08 protein/junction similarity | CDSKIT `protein_similarity`, `coordinates.pairwise_identity` | gene-model pair scoring and treevis identity data |
 | C09 alignment metrics | CDSKIT `alignment_metrics` | orthogroup alignment lengths |

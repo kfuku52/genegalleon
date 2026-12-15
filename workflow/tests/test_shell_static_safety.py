@@ -1797,7 +1797,7 @@ def test_gene_evolution_core_maps_unconstrained_bootstrap_splits_to_generax_tree
     assert '--parameter "bootstrap_topology_search=unconstrained"' in ufboot_block
     assert '--parameter "bootstrap_identical_sequences=keep"' in ufboot_block
     assert ' -g "${og_id}.generax_ufboot' not in ufboot_block
-    assert 'prepare_generax_ufboot_target.py" \\' in ufboot_block
+    assert 'python -m nwkit.tool_trees ufboot-target \\' in ufboot_block
     assert '--prefix "${og_id}.generax_ufboot.unconstrained"' in ufboot_block
     assert '-t "${og_id}.generax_ufboot.unconstrained.ufboot"' in ufboot_block
     assert '--support "${og_id}.generax_ufboot.target.nwk"' in ufboot_block
@@ -2469,3 +2469,11 @@ def test_genome_evolution_core_does_not_generate_unused_partitions_txt():
     ]
     for token in banned_tokens:
         assert token not in text
+
+
+def test_lca_summary_uses_the_reconciled_tree_even_after_expression_pruning():
+    text = _read_text(CORE_DIR / "gg_gene_evolution_core.sh")
+    assert text.index('lca_input_rooted_tree="${file_og_rooted_tree_analysis}"') < text.index('task="Tree pruning"')
+    assert '--input "rooted_tree=${lca_input_rooted_tree}"' in text
+    assert 'reconciliation_args=(--infile "${lca_input_rooted_tree}"' in text
+    assert '--gene-tree "${lca_input_rooted_tree}" --lca "${file_og_reconciliation}"' in text

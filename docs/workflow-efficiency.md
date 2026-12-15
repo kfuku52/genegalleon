@@ -29,7 +29,33 @@ order, and prunes by literal IDs with rooted event properties retained.
 BUSCO guide trees reuse the three disposable distance matrices and keep only
 the requested nearest tips. The full BioNJ matrix still uses quadratic space.
 
-## Species-tree trimming
+NWKIT keeps round-trip branch lengths when pruning. The dated tree retains
+the root-to-tip distances needed for native OU analysis. Species-branch
+summaries use the exact tree recorded by the LCA reconciliation step.
+The gene structure panel maps introns on the full MAFFT alignment because
+MaxAlign may already have removed columns from the analysis alignment.
+
+CodeML receives plain FASTA and an explicit PAML tree count, including
+when the alignment is compressed and no names need shortening. Long names
+use one mapping for both files. Foreground marks stay on the corresponding
+internal or terminal branches. The two-ratio fit omits unused ancestral
+reconstruction. HyPhy RELAX writes each report to a known path. A single
+Python process reads the reports and publishes one JSON object per direction.
+The workflow passes the allocated CPU count through HyPhy's global CPU option.
+
+For expression analyses, the species-tree PGLS adapter accepts current
+NWKIT `leaf` rows and older `tip` rows. The comparison table preserves the
+engine's `nwkit_estimand` alongside the workflow's `estimand` description.
+
+The localization command resolves the model in the prediction process.
+For `latest`, GeneGalleon keeps its existing `genegalleon-latest` cache.
+
+## Species-tree processing
+
+NWKIT exports all requested ASTRAL support trees in one call per source
+tree. Forced internal labels replace old names directly. Outgroup rooting
+checks exact tip names in the parsed tree. CDSKIT translation does
+not add SeqKit reading-frame suffixes, so no suffix cleanup is required.
 
 Species-tree alignments use CDSKIT `automated1` with protein scoring and
 projection onto the original triplets in CDS mode. Each worker processes

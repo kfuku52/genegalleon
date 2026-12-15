@@ -973,6 +973,7 @@ run_hyphy_relax_for_all_traits() {
       fi
       hyphy_relax_common_args=(
         --alignment "hyphy_input_${trait}${reversed_mark}.fasta"
+        --output "hyphy_input_${trait}${reversed_mark}.fasta.RELAX.json"
         --tree "${hyphy_tree_file}"
         --code "${hyphy_genetic_code}"
         --mode "Classic mode"
@@ -980,12 +981,11 @@ run_hyphy_relax_for_all_traits() {
         --models "Minimal"
         --srv "No"
         --rooted "Yes"
-        --CPU "${GG_TASK_CPUS}"
       )
-      if ! hyphy relax "${hyphy_relax_common_args[@]}" "${relax_multiple_hits_args[@]}"; then
+      if ! hyphy CPU="${GG_TASK_CPUS}" relax "${hyphy_relax_common_args[@]}" "${relax_multiple_hits_args[@]}"; then
         if [[ ${#relax_multiple_hits_args[@]} -gt 0 ]]; then
           echo "HyPhy RELAX failed with --multiple-hits=${relax_multiple_hits_value}. Retrying without --multiple-hits."
-          hyphy relax "${hyphy_relax_common_args[@]}"
+          hyphy CPU="${GG_TASK_CPUS}" relax "${hyphy_relax_common_args[@]}"
         else
           echo "HyPhy RELAX failed. Exiting."
           exit 1
@@ -997,42 +997,26 @@ run_hyphy_relax_for_all_traits() {
     fi
   done
 
-  # Combine all hyphy relax output files
-  missing_files=()
-  relax_output_files=()
-  for ((i = 1; i < ${#colname_array[@]}; i++)); do
-    trait="${colname_array[$i]}"
-    relax_output_file="hyphy_input_${trait}${reversed_mark}.fasta.RELAX.json"
-    if [[ ! -s "${relax_output_file}" ]]; then
-      relax_candidates=()
-      mapfile -t relax_candidates < <(find "." -maxdepth 1 -type f -name "hyphy_input_${trait}${reversed_mark}.fasta*.json" | sort)
-      if [[ ${#relax_candidates[@]} -gt 0 ]]; then
-        relax_output_file="${relax_candidates[0]}"
-      fi
-    fi
-    if [[ -s "${relax_output_file}" ]]; then
-      relax_output_files+=("${relax_output_file}")
-    else
-      missing_files+=("${relax_output_file}")
-    fi
-  done
-  if [[ ${#missing_files[@]} -gt 0 ]]; then
-    echo "The following HyPhy RELAX output files are missing:"
-    for f in "${missing_files[@]}"; do
-      echo "${f}"
-    done
-  else
-    echo "All HyPhy RELAX output files are generated. Combining them into a single JSON file: ${out_json}"
-    echo "{}" > "combined_relax_output${reversed_mark}.json"
-    for ((i = 0; i < ${#relax_output_files[@]}; i++)); do
-      file=${relax_output_files[$i]}
-      trait=${colname_array[$((i + 1))]}
-      jq --arg key "${trait}${reversed_mark}" --slurpfile value "${file}" '. + {($key): $value[0]}' "combined_relax_output${reversed_mark}.json" > "tmp${reversed_mark}.json"
-      mv_out "tmp${reversed_mark}.json" "combined_relax_output${reversed_mark}.json"
-    done
-    jq . "combined_relax_output${reversed_mark}.json" > "combined_relax_output${reversed_mark}.tmp.json"
-    mv_out "combined_relax_output${reversed_mark}.tmp.json" "${out_json}"
-  fi
+  # Serialize each trait once. Publish the bundle only after every input parses.
+  local combined="combined_relax_output${reversed_mark}.json"
+  python - "${combined}" "${reversed_mark}" "${colname_array[@]:1}" <<'PY' || return 1
+import json
+import sys
+
+output, suffix, *traits = sys.argv[1:]
+with open(output, "w", encoding="utf-8") as bundle:
+    bundle.write("{")
+    for i, trait in enumerate(traits):
+        key = trait + suffix
+        with open(f"hyphy_input_{key}.fasta.RELAX.json", encoding="utf-8") as stream:
+            report = json.load(stream)
+        if i:
+            bundle.write(",")
+        bundle.write(json.dumps(key) + ":")
+        json.dump(report, bundle, allow_nan=False)
+    bundle.write("}\n")
+PY
+  mv_out "${combined}" "${out_json}"
 }
 
 detect_hyphy_relax_multiple_hits_off_value() {
@@ -2133,8 +2117,8 @@ if [[ ${query_fasta_needs_update} -eq 1 && ${run_extract_query_fasta} -eq 1 ]]; 
     if [[ "${query_fasta_sequence_kind}" == "protein" ]]; then
       mv -- "${og_id}.query.cds.fasta" "${og_id}.query.cds.2.fasta"
     else
-      cdskit pad --normalize_unknown --codon_table "${genetic_code}" --seq_file "${og_id}.query.cds.fasta" |
-        sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' > "${og_id}.query.cds.2.fasta"
+      cdskit pad --normalize_unknown --codon_table "${genetic_code}" --seq_file "${og_id}.query.cds.fasta" \
+        --out_file "${og_id}.query.cds.2.fasta"
       rm -f -- "${og_id}.query.cds.fasta"
     fi
     num_query=${#genes[@]}
@@ -3775,7 +3759,7 @@ generax_provenance_args=(
   --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
   --input "starting_tree=${generax_starting_tree}"
   --input "species_tree=${species_tree_pruned}"
-  --input "species_tree_serializer=${gg_support_dir}/prepare_generax_species_tree.py"
+  --parameter "species_tree_serializer=${gene_nwkit_identity}"
   --output "generax_nwk=${file_og_generax_nwk}"
   --output "generax_xml=${file_og_generax_xml}"
   --output "generax_nhx=${file_og_generax_nhx}"
@@ -3808,7 +3792,7 @@ if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
   fi
   gg_step_start "${task}"
 
-  python "${gg_support_dir}/prepare_generax_species_tree.py" \
+  python -m nwkit.tool_trees generax-species \
     --input "${species_tree_pruned}" \
     --output generax_input_species_tree.nwk
 
@@ -3974,7 +3958,7 @@ if [[ ${run_generax} -eq 1 ]]; then
     else
       prepare_gene_tree_alignment || exit $?
 
-      python "${gg_support_dir}/prepare_generax_ufboot_target.py" \
+      python -m nwkit.tool_trees ufboot-target \
         --input "${file_og_generax_nwk}" \
         --output "${og_id}.generax_ufboot.target.nwk"
 
@@ -4040,8 +4024,11 @@ if { [[ ${run_generax} -eq 1 ]] || [[ ${statistics_reuse_generax} -eq 1 ]]; } &&
   set_analysis_file unrooted_tree "${file_og_iqtree_generax_ufboot}"
 fi
 
+# LCA event IDs and the producer digest refer to this exact tree. Later
+# expression pruning may change the analysis tree even when all tips remain.
+lca_input_rooted_tree="${file_og_rooted_tree_analysis}"
 task="NWKIT reconciliation"
-disable_if_no_input_file "run_reconciliation" "${file_og_rooted_tree_analysis}" "${species_tree_pruned}"
+disable_if_no_input_file "run_reconciliation" "${lca_input_rooted_tree}" "${species_tree_pruned}"
 reconciliation_needs_update=0
 reconciliation_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.reconciliation.json"
@@ -4049,7 +4036,7 @@ reconciliation_provenance_args=(
   --family-id "${og_id}"
   --logical-root "${dir_output_active}"
   --workspace-root "${gg_workspace_dir}"
-  --input "rooted_tree=${file_og_rooted_tree_analysis}"
+  --input "rooted_tree=${lca_input_rooted_tree}"
   --input "species_tree=${species_tree_pruned}"
   --output "reconciliation=${file_og_reconciliation}"
   --parameter "engine=nwkit-lca-losses-v2-species-edges"
@@ -4063,7 +4050,7 @@ fi
 gg_artifact_prepare_stage reconciliation_needs_update run_reconciliation "${reconciliation_provenance_args[@]}" || exit $?
 if [[ ${reconciliation_needs_update} -eq 1 && ${run_reconciliation} -eq 1 ]]; then
   gg_step_start "${task}"
-  reconciliation_args=(--infile "${file_og_rooted_tree_analysis}" --species-tree "${species_tree_pruned}"
+  reconciliation_args=(--infile "${lca_input_rooted_tree}" --species-tree "${species_tree_pruned}"
     --event-source lca --unmatched error --tree-id "${og_id}" --species-parser "${species_label_parser}"
     --outfile "${og_id}.reconciliation.tsv")
   if [[ -n "${species_label_regex}" ]]; then
@@ -4616,6 +4603,7 @@ tree_pruning_needs_update=0
 tree_pruning_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.tree_pruning.json"
   --step "tree_pruning"
+  --parameter "nwkit_identity=${gene_nwkit_identity}"
   --family-id "${og_id}"
   --logical-root "${dir_output_active}"
   --workspace-root "${gg_workspace_dir}"
@@ -4918,6 +4906,8 @@ codeml_two_ratio_provenance_args=(
   --input "rooted_tree=${file_og_rooted_tree_analysis}"
   --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
   --input "foreground_trait=${file_sp_trait}"
+  --input "codeml_names=${gg_support_dir}/shorten_fasta_newick_names.py"
+  --input "codeml_template=${gg_support_dir}/codeml/codeml_two_ratio.ctl.template"
   --output "codeml_two_ratio=${file_og_codeml_two_ratio}"
   --parameter "genetic_code=${genetic_code}"
   --parameter "model=two_ratio"
@@ -4952,7 +4942,7 @@ if [[ ${codeml_two_ratio_needs_update} -eq 1 && ${run_codeml_two_ratio} -eq 1 ]]
           --outfile "codeml_input_${trait}.nwk"
       echo "CodeML input tree: $(< "codeml_input_${trait}.nwk")"
 
-      bash "${gg_support_dir}/shorten_fasta_newick_names.sh" \
+      python "${gg_support_dir}/shorten_fasta_newick_names.py" --paml \
         "${file_og_trimmed_aln_analysis}" "codeml_input2_${trait}.fasta" "codeml_input_${trait}.nwk" "codeml_input2_${trait}.nwk" 90
 
       if grep -q "#1:0;$" "codeml_input_${trait}.nwk"; then
@@ -5075,15 +5065,14 @@ if [[ ${hyphy_dnds_needs_update} -eq 1 && ${run_hyphy_dnds} -eq 1 ]]; then
 
   hyphy_genetic_code=$(get_hyphy_genetic_code "${genetic_code}")
 
-  hyphy "${gg_support_dir}/hyphy/FitMG94.bf" \
+  hyphy CPU="${GG_TASK_CPUS}" "${gg_support_dir}/hyphy/FitMG94.bf" \
     --alignment "hyphy_input.fasta" \
     --tree "hyphy_input.nwk" \
     --code "${hyphy_genetic_code}" \
     --frequencies "CF3x4" \
     --type "local" \
     --lrt "No" \
-    --rooted "Yes" \
-    --CPU "${GG_TASK_CPUS}"
+    --rooted "Yes"
 
   # --lrt "Yes" took too long time for some genes. 20 sec vs 10 min in a small tree.
 
@@ -6614,7 +6603,7 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
   if [[ -s "${species_tree_pruned}" ]]; then
     python "${gg_support_dir}/species_branch_statistics.py" \
       --family-id "${og_id}" --species-tree "${species_tree_pruned}" \
-      --gene-tree "${file_og_rooted_tree_analysis}" --lca "${file_og_reconciliation}" \
+      --gene-tree "${lca_input_rooted_tree}" --lca "${file_og_reconciliation}" \
       --lca-manifest "${dir_output_active}/artifact_provenance/${og_id}.reconciliation.json" \
       --generax-tree "${file_og_generax_nhx}" \
       --generax-xml "${file_og_generax_xml}" --generax-model "${generax_rec_model}" \
@@ -6945,7 +6934,13 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   panel_index=$((panel_index + 1))
   gene_structure_alignment=""
   if [[ "${input_sequence_mode}" == "cds" ]]; then
-    gene_structure_alignment="${panel11_untrimmed_aln}"
+    # MaxAlign can discard columns before trimming. Intron positions refer to
+    # the complete CDS. CDSKIT selects only the plotted tips from MAFFT.
+    if [[ -s "${file_og_mafft}" ]]; then
+      gene_structure_alignment="${file_og_mafft}"
+    else
+      gene_structure_alignment="${panel11_untrimmed_aln}"
+    fi
   fi
   tree_plot_panel_args+=(
     "--panel${panel_index}=gene_structure,compressed,23,${gene_structure_alignment}"

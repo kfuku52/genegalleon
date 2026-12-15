@@ -3019,3 +3019,25 @@ def test_selection_mode_preserves_explicit_translation_permission(tmp_path, tran
              "run_orthofinder": "1", "run_og_selection": "1", "run_plot_species_trees": "1"})
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines() == [translation, "0", "0" if mode == "orthogroup_selection" else "1"]
+
+
+@pytest.mark.parametrize(("outgroup", "found"), [("AB", True), ("A", False)])
+def test_species_rooting_requires_exact_outgroup_tip(tmp_path, outgroup, found):
+    text = CORE_PATH.read_text()
+    start = text.index("root_species_tree() {")
+    end = text.index("\n}\n", start) + 3
+    (tmp_path / "tree.nwk").write_text("((AB:1,CD:1):2,(EF:1,GH:1):2);\n")
+    command = (
+        "set -eu\n"
+        + text[start:end]
+        + 'ensure_parent_dir() { mkdir -p "$(dirname "$1")"; }\n'
+        + 'dir_tmp=. ; species_tree_rooting_method=outgroup ; species_tree_rooting_value="$1"\n'
+        + 'root_species_tree tree.nwk rooted.nwk "test tree"\n'
+    )
+    result = subprocess.run(
+        [BASH_FOR_TESTS, "-c", command, "bash", outgroup], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert (result.returncode == 0) == found, result.stdout + result.stderr
+    assert (tmp_path / "rooted.nwk").is_file() == found
+    if not found:
+        assert "Outgroup label(s) not found in leaf names: A" in result.stdout

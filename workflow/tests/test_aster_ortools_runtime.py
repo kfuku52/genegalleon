@@ -69,15 +69,15 @@ def test_native_wastral_concordant_trees_have_finite_branches(tmp_path: Path):
     )
     assert completed.returncode == 0, completed.stderr
     assert "Weighted ASTRAL" in completed.stderr, "A Java fallback changes the estimator."
+    converted = subprocess.run(
+        [sys.executable, "-m", "nwkit.tool_trees", "astral", "--input", str(output),
+         "--label", "q1", str(tmp_path / "species.q1.nwk"), "--label", "pp1", str(tmp_path / "species.pp1.nwk")],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert converted.returncode == 0, converted.stderr
+    assert "did not contain key" not in converted.stderr
     for label in ("q1", "pp1"):
         labeled = tmp_path / f"species.{label}.nwk"
-        converter = Path(__file__).resolve().parents[1] / "support/extract_astral_support_label.py"
-        converted = subprocess.run(
-            [sys.executable, str(converter), "--infile", str(output), "--outfile", str(labeled),
-             "--label_key", label], capture_output=True, text=True, timeout=30, check=False,
-        )
-        assert converted.returncode == 0, converted.stderr
-        assert "did not contain key" not in converted.stderr
         tree = util.read_tree(str(labeled), "auto", True, quiet=True)
         assert set(tree.leaf_names()) == set("ABCDEF")
         assert all(node.dist is None or math.isfinite(node.dist) for node in tree.traverse())

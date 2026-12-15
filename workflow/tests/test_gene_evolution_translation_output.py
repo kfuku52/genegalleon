@@ -29,7 +29,9 @@ def test_downstream_fasta_prefix_processors_match_literal_species(tmp_path, stag
     else:
         source = (CORE_PATH.parent / "gg_genome_evolution_core.sh").read_text()
         processor = source.split('cdskit translate --seq_file "${cds_path}" --prepare_cds --ambiguous_aa_as_x --codon_table "${species_code}" |', 1)[1]
-        processor = processor.split("sed -e '/^1 1$/d'", 1)[0].rstrip().removesuffix("|")
+        processor, boundary, _ = processor.partition("gzip -1 -c")
+        assert boundary
+        processor = processor.rstrip().removesuffix("|")
         expected = [f"{species}_g1", f"{species}_{near_match}", f"{species}_other_gene3"]
     result = subprocess.run(["bash", "-c", processor], input=payload, text=True, capture_output=True,
                             cwd=tmp_path, env=dict(os.environ, sp_ub=species), check=True)
@@ -235,3 +237,20 @@ def test_generax_mapping_preserves_header_order_and_taxonomic_qualifiers(tmp_pat
     assert (tmp_path / "generax_map.txt").read_text() == "".join(
         f"{gene}\t{species}\n" for gene, species in headers
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "has_original", "expected"),
+    [("cds", True, "mafft.fa"), ("cds", False, "analysis.fa"), ("protein", True, "")],
+)
+def test_gene_structure_coordinates_prefer_full_alignment(tmp_path, mode, has_original, expected):
+    source = CORE_PATH.read_text()
+    start = source.index('  gene_structure_alignment=""')
+    panel = source[start:source.index("  tree_plot_panel_args+=(", start)]
+    if has_original:
+        (tmp_path / "mafft.fa").write_text(">A\nATG---GAA\n>B\nATGTTTGAA\n")
+    (tmp_path / "analysis.fa").write_text(">A\nATGGAA\n>B\nATGGAA\n")
+    command = 'set -eu\n' + panel + '\nprintf "%s" "$gene_structure_alignment"'
+    env = dict(os.environ, input_sequence_mode=mode, file_og_mafft="mafft.fa", panel11_untrimmed_aln="analysis.fa")
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, cwd=tmp_path, env=env, check=True)
+    assert result.stdout == expected

@@ -6,10 +6,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
-from workflow.support import resolve_cdskit_localize_model as model
+from cdskit import latest_model as model
 
 PAYLOAD = b"verified checkpoint"
+
+
+def resolve(cache, allow_download=True):
+    return model.resolve(cache, allow_download, namespace="genegalleon-latest")
 
 
 def release(date="2026-09-11", name="new", **kwargs):
@@ -39,13 +42,13 @@ def test_first_download_selects_latest_then_reuses_offline(tmp_path):
         return io.BytesIO(PAYLOAD)
 
     with patch.object(model, "open_url", fetch):
-        path = model.resolve(tmp_path)
+        path = resolve(tmp_path)
     assert path.name == "cdskit-localize-new.pt"
     assert path.read_bytes() == PAYLOAD
     assert len(calls) == 2
     with patch.object(model, "open_url", side_effect=AssertionError("Must not check for updates")):
-        assert model.resolve(tmp_path) == path
-        assert model.resolve(tmp_path, allow_download=False) == path
+        assert resolve(tmp_path) == path
+        assert resolve(tmp_path, allow_download=False) == path
     spec = json.loads((path.parent / "selection.json").read_text())
     assert spec["release"] == "localize-new"
 
@@ -55,28 +58,28 @@ def test_failed_download_does_not_pin_selection(tmp_path):
         model, "open_url", side_effect=[io.BytesIO(json.dumps([release()]).encode()), io.BytesIO(b"corrupt")]
     ):
         with pytest.raises(ValueError, match="checksum"):
-            model.resolve(tmp_path)
+            resolve(tmp_path)
     assert not (tmp_path / "genegalleon-latest" / "selection.json").exists()
 
 
 def test_offline_first_download_fails_without_network(tmp_path, monkeypatch):
     with patch.object(model, "open_url", side_effect=AssertionError("Must not download")):
         with pytest.raises(FileNotFoundError, match="disabled"):
-            model.resolve(tmp_path, False)
+            resolve(tmp_path, False)
         monkeypatch.setenv("CDSKIT_OFFLINE", "1")
         with pytest.raises(FileNotFoundError, match="disabled"):
-            model.resolve(tmp_path)
+            resolve(tmp_path)
 
 
 def test_corrupt_cache_is_not_automatically_replaced(tmp_path):
     with patch.object(
         model, "open_url", side_effect=[io.BytesIO(json.dumps([release()]).encode()), io.BytesIO(PAYLOAD)]
     ):
-        path = model.resolve(tmp_path)
+        path = resolve(tmp_path)
     path.write_bytes(b"corrupt")
     with patch.object(model, "open_url", side_effect=AssertionError("Must not update")):
         with pytest.raises(ValueError, match="checksum"):
-            model.resolve(tmp_path)
+            resolve(tmp_path)
 
 
 def test_draft_prerelease_and_non_model_releases_are_excluded():
@@ -94,14 +97,17 @@ def test_shell_helper_uses_saved_path_and_preserves_explicit_model(tmp_path):
     with patch.object(
         model, "open_url", side_effect=[io.BytesIO(json.dumps([release()]).encode()), io.BytesIO(PAYLOAD)]
     ):
-        path = model.resolve(cache)
+        path = resolve(cache)
+    from cdskit.localize_models import resolve_localize_model_path
+    with patch.dict("os.environ", CDSKIT_MODEL_DIR=str(cache), CDSKIT_LATEST_MODEL_NAMESPACE="genegalleon-latest"):
+        assert resolve_localize_model_path("latest", False) == str(path)
     script = """
 source "$1/workflow/support/gg_util.sh"
 export CDSKIT_MODEL_DIR="$2"
-cdskit() { printf '%s\\n' "$@"; }
+cdskit() { test "$CDSKIT_LATEST_MODEL_NAMESPACE" = genegalleon-latest || return 1; printf '%s\\n' "$@"; }
 gg_run_cdskit_localize input protein output "$3" unknown 0 1 2 1
 """
-    for request, expected in [("latest", str(path)), ("targeting5", "targeting5")]:
+    for request, expected in [("latest", "latest"), ("targeting5", "targeting5")]:
         result = subprocess.run(
             ["bash", "-c", script, "test", str(repo), str(cache), request], check=True, capture_output=True, text=True
         )
@@ -136,7 +142,7 @@ def test_concurrent_first_requests_download_once(tmp_path):
         return io.BytesIO(PAYLOAD)
 
     with patch.object(model, "open_url", fetch), ThreadPoolExecutor(max_workers=4) as pool:
-        paths = list(pool.map(lambda _: model.resolve(tmp_path), range(4)))
+        paths = list(pool.map(lambda _: resolve(tmp_path), range(4)))
     assert len(set(paths)) == 1
     assert len(calls) == 2
 

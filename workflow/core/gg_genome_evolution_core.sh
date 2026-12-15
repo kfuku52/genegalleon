@@ -1537,7 +1537,6 @@ prepare_species_protein_tmp() {
         }
         { print }
       ' |
-      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' |
       gzip -1 -c > "${dir_sp_protein}/${translated_file}"
   done
   species_protein_source="species_cds"
@@ -1558,10 +1557,8 @@ root_species_tree() {
   local outfile=$2
   local tree_description=$3
   local root_log="${dir_tmp}/tmp.nwkit.root.$$.log"
-  local outgroup_label_list=()
   local root_method="${species_tree_rooting_method}"
   local root_value="${species_tree_rooting_value}"
-  local missing_outgroup=0
   local root_exit_code=0
   local -a nwkit_root_args=()
   ensure_parent_dir "${outfile}"
@@ -1569,17 +1566,6 @@ root_species_tree() {
 
   nwkit_root_args=(--method "${root_method}" --infile "${infile}" --outfile "${outfile}")
   if [[ "${root_method}" == "outgroup" ]]; then
-    mapfile -t outgroup_label_list < <(printf '%s' "${root_value}" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d')
-    for outgroup_label in "${outgroup_label_list[@]}"; do
-      if ! grep -q -F -- "${outgroup_label}" "${infile}"; then
-        missing_outgroup=1
-        break
-      fi
-    done
-    if [[ ${missing_outgroup} -eq 1 ]]; then
-      echo "Error: Outgroup labels (${root_value}) are not present in ${tree_description}."
-      return 1
-    fi
     nwkit_root_args+=(--outgroup "${root_value}")
   elif [[ "${root_method}" == "taxonomy" ]]; then
     ensure_dir "${dir_nwkit_download_dir}"
@@ -1956,9 +1942,9 @@ optimize_astral_tree_branch_lengths() {
   fi
 
   rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
-  if ! python "${gg_support_dir}/write_newick_topology.py" \
-    --infile "${astral_support_tree}" \
-    --outfile "${tmp_topology}" \
+  if ! python -m nwkit.tool_trees topology \
+    --input "${astral_support_tree}" \
+    --output "${tmp_topology}" \
     --parser 0; then
     echo "Warning: Failed to sanitize ASTRAL topology for IQ-TREE branch-length optimization."
     rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
@@ -3974,12 +3960,13 @@ if [[ ${astral_pep_needs_update} -eq 1 && ${run_astral_pep} -eq 1 ]]; then
       2> "tmp.astral.log.txt"
 
     labels=("pp1" "pp2" "pp3" "f1" "f2" "f3" "q1" "q2" "q3") # https://github.com/smirarab/ASTRAL/blob/master/astral-tutorial.md
+    astral_labels=()
+    for label in "${labels[@]}"; do
+      astral_labels+=(--label "${label}" "tmp.astral.pep.${label}.tmp.nwk")
+    done
+    python -m nwkit.tool_trees astral --input tmp.astral.out.tree "${astral_labels[@]}"
     for i in "${!labels[@]}"; do
       tmp_label_tree="tmp.astral.pep.${labels[i]}.tmp.nwk"
-      python "${gg_support_dir}/extract_astral_support_label.py" \
-        --infile "tmp.astral.out.tree" \
-        --outfile "${tmp_label_tree}" \
-        --label_key "${labels[i]}"
       save_astral_label_tree \
         "${tmp_label_tree}" \
         "single_copy.astral.pep.${labels[i]}.nwk" \
@@ -4127,12 +4114,13 @@ if [[ ${astral_dna_needs_update} -eq 1 && ${run_astral_dna} -eq 1 ]]; then
       2> "tmp.astral.log.txt"
 
     labels=("pp1" "pp2" "pp3" "f1" "f2" "f3" "q1" "q2" "q3") # https://github.com/smirarab/ASTRAL/blob/master/astral-tutorial.md
+    astral_labels=()
+    for label in "${labels[@]}"; do
+      astral_labels+=(--label "${label}" "tmp.astral.dna.${label}.tmp.nwk")
+    done
+    python -m nwkit.tool_trees astral --input tmp.astral.out.tree "${astral_labels[@]}"
     for i in "${!labels[@]}"; do
       tmp_label_tree="tmp.astral.dna.${labels[i]}.tmp.nwk"
-      python "${gg_support_dir}/extract_astral_support_label.py" \
-        --infile "tmp.astral.out.tree" \
-        --outfile "${tmp_label_tree}" \
-        --label_key "${labels[i]}"
       save_astral_label_tree \
         "${tmp_label_tree}" \
         "single_copy.astral.dna.${labels[i]}.nwk" \
@@ -4214,9 +4202,9 @@ if [[ ${undated_summary_needs_update} -eq 1 && ${species_tree_requested_for_orth
     echo "to: ${file_undated_species_tree}"
     if [[ ${selected_undated_species_tree_is_astral} -eq 1 ]]; then
       rm -f -- "tmp.undated_species_tree.nwk"
-      if ! nwkit drop --name yes --target intnode --infile "${selected_undated_species_tree_source}" |
-        nwkit label --target intnode --force yes --outfile "tmp.undated_species_tree.nwk"; then
-        echo "Warning: Failed to convert cached ASTRAL tree with nwkit drop|label. Copying cached tree instead."
+      if ! nwkit label --infile "${selected_undated_species_tree_source}" --target intnode \
+        --force yes --outfile "tmp.undated_species_tree.nwk"; then
+        echo "Warning: Failed to convert cached ASTRAL tree with nwkit label. Copying cached tree instead."
       fi
       if [[ -s "tmp.undated_species_tree.nwk" ]]; then
         mv_out "tmp.undated_species_tree.nwk" "${file_undated_species_tree}"

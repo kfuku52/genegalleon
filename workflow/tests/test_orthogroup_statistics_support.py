@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "support" / "orthogroup_statistics.py"
-TARGET_MODULE_PATH = Path(__file__).resolve().parents[1] / "support" / "prepare_generax_ufboot_target.py"
 
 
 def load_module():
@@ -17,10 +16,8 @@ def load_module():
 
 
 def load_target_module():
-    spec = spec_from_file_location("prepare_generax_ufboot_target_test", TARGET_MODULE_PATH)
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from nwkit import tool_trees
+    return tool_trees
 
 
 @pytest.mark.parametrize("marker", ["[&R]", "[&U]", "  [&r]  ", "[&R][&R]"])

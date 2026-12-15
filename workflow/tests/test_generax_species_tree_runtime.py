@@ -25,7 +25,7 @@ def test_plain_tool_input_preserves_root_and_lengths_and_is_read_by_generax(tmp_
 
     source, plain = tmp_path / "source.nwk", tmp_path / "species.nwk"
     source.write_text(source_text)
-    converted = run(sys.executable, SUPPORT / "prepare_generax_species_tree.py",
+    converted = run(sys.executable, "-m", "nwkit.tool_trees", "generax-species",
                     "--input", source, "--output", plain)
     assert converted.returncode == 0, converted.stdout + converted.stderr
     assert source.read_text() == source_text
@@ -62,7 +62,7 @@ def test_invalid_species_input_does_not_replace_previous_plain_tree(tmp_path, te
     source, output = tmp_path / "source.nwk", tmp_path / "plain.nwk"
     source.write_text(text)
     output.write_text("previous output")
-    result = run(sys.executable, SUPPORT / "prepare_generax_species_tree.py", "--input", source, "--output", output)
+    result = run(sys.executable, "-m", "nwkit.tool_trees", "generax-species", "--input", source, "--output", output)
     assert result.returncode != 0
     assert source.read_text() == text
     assert output.read_text() == "previous output"
@@ -71,7 +71,7 @@ def test_invalid_species_input_does_not_replace_previous_plain_tree(tmp_path, te
 def test_species_serializer_refuses_to_overwrite_annotated_source(tmp_path):
     source = tmp_path / "source.nwk"
     source.write_text(ANNOTATED)
-    result = run(sys.executable, SUPPORT / "prepare_generax_species_tree.py", "--input", source, "--output", source)
+    result = run(sys.executable, "-m", "nwkit.tool_trees", "generax-species", "--input", source, "--output", source)
     assert result.returncode != 0
     assert source.read_text() == ANNOTATED
 
