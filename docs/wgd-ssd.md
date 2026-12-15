@@ -247,6 +247,84 @@ branch. Neither screen uses Ks to accept or reject a pair.
   exploratory. Erosion of ancient blocks, fragmentation and superimposed
   duplications can all reduce support. No OG or genome is removed.
 
+#### Optional age weighting
+
+To examine how declining local gene-order conservation affects candidates,
+run the following in a GeneGalleon container. Supply the original OrthoFinder
+tables for **all** species, a matching rooted gene-tree archive and a dated
+binary ultrametric tree. The manifest uses the cross-synteny columns
+`species_a`, `species_b`, `bed_a`, `bed_b`, `anchors`. Only self rows are
+used. Paths are absolute or relative to the working directory. Supply a new
+output directory.
+
+```bash
+python workflow/support/wgd_age_weight.py \
+  --tree "$dated_tree" --archive "$rooted_tree_zip" \
+  --members "$og/Orthogroups.tsv" --counts "$og/Orthogroups.GeneCount.tsv" \
+  --pairs "$manifest" --output "$review_dir/age"
+```
+
+This separate analysis leaves the primary screen, count fit, Ks and haplotig
+review unchanged. Compare by `species_event_id` using the same tree and
+input genes. Match `--min-score` and `--min-blocks` to the primary run
+(defaults 0.01 and 3).
+
+**Calibrating the decline.** For each genome pair, use OGs with exactly
+one gene in each genome and both genes in the supplied BEDs. A marker
+has conserved context if at least two other shared markers are within
+`--radius` gene ranks (default 10) on the same contig in each genome
+and both preserve or both reverse their order relative to the focal
+marker. Ranks include all BED genes. `age_pairs.tsv` gives the counts
+and indicates which pairs meet `--min-shared` (default 100).
+
+Fit the log of `(conserved + 0.5) / (shared + 1)` by least squares with
+a separate additive effect per genome and a common slope `-b` on the
+age of the pair's common ancestor. The genome effects absorb systematic
+differences that can include assembly quality and lineage-specific change.
+Only the relative decline `w(t) = exp(-b t)` sets the weights.
+`age_fit.json` reports these effects, the rate, half-life in input time
+units and number of rooted OGs. The tool requires at least four informative
+genomes, residual degrees of freedom, distinguishable age and genome
+effects and a declining trend. Species pairs share ancestry and are
+statistically dependent. The fit is a proxy for WGD block erosion.
+
+**Branch score.** `age_branches.tsv` retains the primary and strict
+assessments. At event age `t`, divide the following sum by the original
+number of eligible OGs.
+
+- Give every strict OG one vote. The block must carry at least three OGs.
+- Give each remaining clean OG a weight of `1 - w(t)`. Clean OGs satisfy
+  the same ancestral-competition rule and replication requirements with
+  no block-density requirement. The two classes together give
+  `density_only_score` after averaging over age.
+- For internal branches, weight each distinct tree-only OG by
+  `(1 - w(t))²`, representing loss of context in both daughter lineages
+  under a working independence assumption. Both copies of the same rooted
+  split must share at least one positioned species in each daughter.
+  The same sister and observed-taxon projection rules apply. Exclude every
+  OG with any self match at that branch, even a partial or conflicted one.
+  `age_tree_only.tsv` identifies these additional votes and the terminal
+  observations, which have `replicated=0` and contribute zero.
+
+`age_score` integrates over a uniform event age along the branch, with
+the two endpoint scores shown separately. `density_weight` is the mean
+of `w(t)` and `tree_weight` is the mean of the squared loss on internal
+branches. At age zero the strict screen applies. At positive ages
+the minimum OG and component counts must still be met by clean anchors
+in each daughter or focal tip. A passing score with too little anchored
+support is labelled `tree_dominated`. By default the anchored part must
+reach one quarter of the score cutoff (0.0025 with the default cutoff).
+This exploratory floor was chosen from 0, 0.1, 0.25, 0.5 and 1 in a
+simulation with shared spurious duplications. Use `--min-anchor-fraction 0`
+to assess sensitivity to this safeguard.
+
+`mean_assessment` uses the integrated score. `age_assessment` flags
+`age_sensitive` if support changes between endpoints. Check both fields,
+vary the neighbourhood radius and review tree rooting and coverage before
+interpreting candidates. The scores are screening statistics. A high
+score cannot establish ploidy, and the anchor floor can miss events with
+extreme erosion. Missing genomes remain unassessed where required.
+
 #### Optional haplotig review
 
 Use `workflow/support/wgd_haplotig_qc.py` on one species at a time
