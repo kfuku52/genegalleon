@@ -1,8 +1,6 @@
-"""Exercise the real native ClipKIT stage with a selected executable."""
+"""Exercise the CDSKIT stages that publish legacy trimming paths."""
 import gzip
-import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,7 +11,7 @@ CORE = Path(__file__).resolve().parents[1] / "core/gg_gene_evolution_core.sh"
 
 def stage_script():
     source = CORE.read_text()
-    start = source.index('task="ClipKIT"')
+    start = source.index('task="CDSKIT gap trimming"')
     end = source.index('\ntask="cdskit stats for cleaned alignment"', start)
     return """set -euo pipefail
 og_id=OG
@@ -24,10 +22,11 @@ file_og_clipkit="$PWD/result/alignment.fa.gz"
 file_og_clipkit_log="$PWD/result/alignment.log"
 genetic_code=1
 GG_TASK_CPUS=1
+artifact_legacy_policy=adopt
 run_clipkit=${TEST_RUN_CLIPKIT:-1}
 input_sequence_mode="$TEST_MODE"
 mafft_strategy=standard
-clipkit_binary="${TEST_BINARY:-clipkit}"
+clipkit_binary="${TEST_BINARY:-cdskit}"
 clipkit_source_manifest="${TEST_MANIFEST:-}"
 disable_if_no_input_file() { :; }
 gg_artifact_prepare_stage() {
@@ -64,38 +63,21 @@ def run_stage(tmp_path, mode="protein", binary=None, manifest=None, enabled=True
 
 
 @pytest.mark.parametrize("mode", ["protein", "cds"])
-def test_selected_clipkit_executable_and_manifest_are_bound(tmp_path, mode):
-    native = shutil.which("clipkit")
-    assert native, "The GeneGalleon runtime must provide ClipKIT"
-    directory = tmp_path / "runtime with spaces"
-    directory.mkdir()
-    wrapper = directory / "clipkit tool"
-    wrapper.write_text(
-        "#!/usr/bin/env python\nimport json,os,sys\n"
-        "from pathlib import Path\n"
-        "Path('native-argv.json').write_text(json.dumps(sys.argv[1:]))\n"
-        f"os.execv({native!r}, [{native!r}, *sys.argv[1:]])\n"
-    )
-    wrapper.chmod(0o700)
-    manifest = directory / "source manifest.json"
-    manifest.write_text('{"source": "complete-native-fixture"}\n')
-    result = run_stage(tmp_path, mode, wrapper, manifest)
-    assert result.returncode == 0, result.stdout + result.stderr
-    args = json.loads((tmp_path / "native-argv.json").read_text())
-    assert args[args.index("--mode") + 1] == "gappy"
-    assert args[args.index("--gaps") + 1] == "0.90"
-    assert args[args.index("--sequence_type") + 1] == ("nt" if mode == "cds" else "aa")
-    assert ("--codon" in args) == (mode == "cds")
+def test_gap_stage_publishes_compatible_mask(tmp_path, mode):
+    result = run_stage(tmp_path, mode=mode)
+    assert result.returncode == 0, result.stderr
     provenance = (tmp_path / "provenance.args").read_bytes().split(b"\0")
-    assert f"clipkit_executable={wrapper}".encode() in provenance
-    assert f"clipkit_source_manifest={manifest}".encode() in provenance
+    assert b"trimmer=cdskit" in provenance
     assert b"mode=gappy" in provenance
     assert b"gaps=0.90" in provenance
-    assert (tmp_path / "result/alignment.fa.gz").is_file()
-    assert (tmp_path / "result/alignment.log").is_file()
+    with gzip.open(tmp_path / "result/alignment.fa.gz", "rt") as handle:
+        assert handle.read().splitlines()[1::2] == ["ATGACGACG", "ATGACGACT"]
+    mask = (tmp_path / "result/alignment.log").read_text().splitlines()
+    assert len(mask) == 9
+    assert mask[0] == "1 keep constant 0.0"
 
 
-def test_default_clipkit_preserves_existing_provenance_inputs(tmp_path):
+def test_default_gap_stage_has_no_external_runtime_inputs(tmp_path):
     result = run_stage(tmp_path)
     assert result.returncode == 0, result.stderr
     provenance = (tmp_path / "provenance.args").read_bytes()
@@ -147,12 +129,10 @@ def test_missing_selected_runtime_stops_before_existing_outputs_change(tmp_path,
     output.mkdir()
     sentinel = output / "alignment.fa.gz"
     sentinel.write_bytes(b"preserved prior artifact")
-    native = shutil.which("clipkit")
-    assert native
-    result = run_stage(tmp_path, binary=tmp_path / "absent" if missing == "executable" else native,
+    result = run_stage(tmp_path, binary=tmp_path / "absent" if missing == "executable" else "cdskit",
                        manifest=tmp_path / "absent-manifest")
     assert result.returncode != 0
-    assert "Missing" in result.stderr
+    assert "External ClipKIT was retired" in result.stderr
     assert sentinel.read_bytes() == b"preserved prior artifact"
     assert not (tmp_path / "provenance.args").exists()
 
@@ -161,3 +141,39 @@ def test_disabled_clipkit_does_not_require_unused_external_runtime(tmp_path):
     result = run_stage(tmp_path, binary=tmp_path / "absent", enabled=False)
     assert result.returncode == 0, result.stderr
     assert not (tmp_path / "result/alignment.fa.gz").exists()
+
+
+@pytest.mark.parametrize("mode", ["protein", "cds"])
+def test_gene_family_automated1_pipeline(tmp_path, mode):
+    source = CORE.read_text()
+    setup = stage_script().split('task="CDSKIT gap trimming"')[0]
+    stage = source[source.index('task="CDSKIT automated1"'):source.index('task="CDSKIT gap trimming"')]
+    (tmp_path / "result").mkdir()
+    (tmp_path / "input.fa").write_text(">A\nATG---TTTAAAGTT\n>B\nATGGGCTTCAAGGTG\n>C\nATG---TTCAAAGTC\n")
+    args = setup + '\nrun_trimal=1\nfile_og_trimal="$PWD/result/trim.fa.gz"\n' + stage
+    result = subprocess.run(["bash", "-c", args], cwd=tmp_path, text=True, capture_output=True,
+                            env=dict(os.environ, TEST_MODE=mode))
+    assert result.returncode == 0, result.stderr
+    with gzip.open(tmp_path / "result/trim.fa.gz", "rt") as handle:
+        assert handle.read().splitlines()[1::2] == ["ATGTTTAAAGTT", "ATGTTCAAGGTG", "ATGTTCAAAGTC"]
+
+
+@pytest.mark.parametrize("mode", ["protein", "cds"])
+def test_species_tree_automated1_gzip_batches(tmp_path, mode):
+    source = (CORE.parent / "gg_genome_evolution_core.sh").read_text()
+    function = source[source.index("trim_species_alignments() {"):source.index('task="CDSKIT automated1"')]
+    assert source.count('trim_species_alignments "${dir_') == 2
+    for index in range(35):
+        with gzip.open(tmp_path / f"{index}.mafft.fa.gz", "wt") as handle:
+            handle.write(">A\nATG---TTTAAAGTT\n>B\nATGGGCTTCAAGGTG\n>C\nATG---TTCAAAGTC\n")
+    env = dict(os.environ, genetic_code="1", input_sequence_mode=mode, GG_GENOME_PARALLEL_JOBS="1")
+    script = """
+gg_find_file_basenames() { printf '%s\\n' *.mafft.fa.gz; }
+wait_until_jobn_le() { :; }
+gg_background_register() { wait "$1"; }
+wait_for_background_jobs() { :; }
+""" + function + "trim_species_alignments . '*.mafft.fa.gz' . .trim.gz"
+    subprocess.run(["bash", "-euc", script], cwd=tmp_path, env=env, check=True)
+    for index in range(35):
+        with gzip.open(tmp_path / f"{index}.trim.gz", "rt") as handle:
+            assert handle.read().splitlines()[1::2] == ["ATGTTTAAAGTT", "ATGTTCAAGGTG", "ATGTTCAAAGTC"]

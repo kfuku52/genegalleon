@@ -455,7 +455,7 @@ resolve_gene_tree_model() {
     gene_tree_model="${gene_tree_default}"
   elif [[ "${gene_tree_model^^}" =~ ^(GTR(\+F)?|LG)\+[RG][0-9]*$ ]]; then
     gene_tree_model="${gene_tree_model^^}"
-    if [[ "${gene_tree_model}" =~ \+[RG]$ ]]; then gene_tree_model+=4; fi
+    if [[ "${gene_tree_model}" =~ \+[RG]$ ]]; then gene_tree_model="${gene_tree_model}4"; fi
   fi
   tree_fit_model=""
   if [[ "${input_sequence_mode}:${gene_tree_model}" =~ ^(cds:GTR(\+F)?|protein:LG)\+[RG]([2-9]|[1-9][0-9]+)$ ]]; then
@@ -3359,12 +3359,13 @@ if [[ ${run_maxalign} -eq 1 ]]; then
   switch_alignment_analysis_source "${file_og_maxalign}"
 fi
 
-task="TrimAl"
+task="CDSKIT automated1"
 disable_if_no_input_file "run_trimal" "${file_og_untrimmed_aln_analysis}"
 trimal_needs_update=0
 trimal_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.trimal.json"
   --step "trimal"
+  --parameter "trimmer=cdskit-automated1"
   --family-id "${og_id}"
   --logical-root "${dir_output_active}"
   --workspace-root "${gg_workspace_dir}"
@@ -3377,43 +3378,17 @@ gg_artifact_prepare_stage trimal_needs_update run_trimal "${trimal_provenance_ar
 if [[ ${trimal_needs_update} -eq 1 && ${run_trimal} -eq 1 ]]; then
   gg_step_start "${task}"
 
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file untrimmed.pep.fasta
-    trimal \
-      -in untrimmed.pep.fasta \
-      -out "${og_id}.cds.trimal.tmp2.fasta" \
-      -automated1
+  # Preserve the historical order of row filtering and masking.
+  trim_args=(--mode automated1 --seq_file "${file_og_untrimmed_aln_analysis}" --threads "${GG_TASK_CPUS}")
+  if [[ "${input_sequence_mode}" == protein ]]; then
+    cdskit trim "${trim_args[@]}" --seq_type aa --out_file "${og_id}.cds.trimal.out.fa.gz"
   else
-    seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" |
-      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-        > untrimmed.pep.fasta
-
-    seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" \
-      "${file_og_untrimmed_aln_analysis}" \
-      > untrimmed.cds.degap.fasta
-
-    trimal \
-      -in untrimmed.pep.fasta \
-      -backtrans untrimmed.cds.degap.fasta \
-      -out "${og_id}.cds.trimal.tmp1.fasta" \
-      -ignorestopcodon \
-      -automated1
-
-    cdskit rmseq \
-      --seq_file "${og_id}.cds.trimal.tmp1.fasta" \
-      --problematic_percent 100 |
-      cdskit hammer \
-        --seq_file "-" \
-        --codon_table "${genetic_code}" \
-        --nail 4 \
-        --out_file "${og_id}.cds.trimal.tmp2.fasta"
+    cdskit trim "${trim_args[@]}" --seq_type codon --codon_table "${genetic_code}" |
+      cdskit rmseq --seq_file - --problematic_percent 100 |
+      cdskit hammer --seq_file - --codon_table "${genetic_code}" --nail 4 |
+      gzip -c > "${og_id}.cds.trimal.out.fa.gz"
   fi
-
-  if [[ -s "${og_id}.cds.trimal.tmp2.fasta" ]]; then
-    echo "Copying. Output file detected for the task: ${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.cds.trimal.tmp2.fasta" --out-file "${og_id}.cds.trimal.out.fa.gz"
-    mv_out "${og_id}.cds.trimal.out.fa.gz" "${file_og_trimal}"
-  fi
+  mv_out "${og_id}.cds.trimal.out.fa.gz" "${file_og_trimal}"
   gg_artifact_record "${trimal_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3422,26 +3397,26 @@ if [[ ${run_trimal} -eq 1 ]]; then
   set_analysis_file trimmed_aln "${file_og_trimal}"
 fi
 
-task="ClipKIT"
-clipkit_binary="${clipkit_binary:-clipkit}"
+task="CDSKIT gap trimming"
+clipkit_binary="${clipkit_binary:-cdskit}"
 clipkit_source_manifest="${clipkit_source_manifest:-}"
 clipkit_mode="${clipkit_mode:-gappy}"
 clipkit_gaps="${clipkit_gaps:-0.90}"
 disable_if_no_input_file "run_clipkit" "${file_og_untrimmed_aln_analysis}"
 clipkit_needs_update=0
 clipkit_args=(--mode "${clipkit_mode}")
-clipkit_trimmed_alignment="${og_id}.cds.clipkit.hammer.fasta"
 clipkit_excluded_rows=""
 clipkit_legacy_policy="${artifact_legacy_policy:-adopt}"
 clipkit_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.clipkit.json"
   --step "clipkit"
+  --parameter "trimmer=cdskit"
   --family-id "${og_id}"
   --logical-root "${dir_output_active}"
   --workspace-root "${gg_workspace_dir}"
   --input "untrimmed_alignment=${file_og_untrimmed_aln_analysis}"
   --output "clipkit=${file_og_clipkit}"
-  --optional-output "clipkit_log=${file_og_clipkit_log}"
+  --output "clipkit_log=${file_og_clipkit_log}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
   --parameter "mode=${clipkit_mode}"
@@ -3472,75 +3447,32 @@ if [[ ${run_clipkit} -eq 1 ]]; then
       ;;
   esac
 fi
-if [[ ${run_clipkit} -eq 1 && ( "${clipkit_binary}" != "clipkit" || -n "${clipkit_source_manifest}" ) ]]; then
-  clipkit_executable=$(command -v -- "${clipkit_binary}" || true)
-  if [[ ! -f "${clipkit_executable}" || ! -s "${clipkit_executable}" || ! -x "${clipkit_executable}" ]]; then
-    echo "Missing executable ClipKIT runtime: ${clipkit_binary}" >&2
-    exit 1
-  fi
-  clipkit_provenance_args+=(--input "clipkit_executable=${clipkit_executable}")
-  if [[ -n "${clipkit_source_manifest}" ]]; then
-    if [[ ! -f "${clipkit_source_manifest}" || ! -s "${clipkit_source_manifest}" ]]; then
-      echo "Missing ClipKIT source manifest: ${clipkit_source_manifest}" >&2
-      exit 1
-    fi
-    clipkit_provenance_args+=(--input "clipkit_source_manifest=${clipkit_source_manifest}")
-  fi
+if [[ ${run_clipkit} -eq 1 && ( "${clipkit_binary}" != cdskit || -n "${clipkit_source_manifest}" ) ]]; then
+  echo "External ClipKIT was retired. Use clipkit_binary=cdskit and clear clipkit_source_manifest." >&2
+  exit 1
 fi
 artifact_legacy_policy="${clipkit_legacy_policy}" gg_artifact_prepare_stage clipkit_needs_update run_clipkit "${clipkit_provenance_args[@]}" || exit $?
 if [[ ${clipkit_needs_update} -eq 1 && ${run_clipkit} -eq 1 ]]; then
   gg_step_start "${task}"
-  rm -f -- "${file_og_clipkit}" "${file_og_clipkit_log}"
-  rm -f -- "${og_id}.cds.clipkit.tmp.fasta.log" "${og_id}.cds.clipkit.hammer.fasta.log"
-
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file "${og_id}.cds.clipkit.input.fasta"
-
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    "${clipkit_binary}" \
-      "${og_id}.cds.clipkit.input.fasta" \
-      "${clipkit_args[@]}" \
-      --sequence_type aa \
-      --input_file_format "fasta" \
-      --output_file_format "fasta" \
-      --output "${og_id}.cds.clipkit.hammer.fasta" \
-      --log
+  clipkit_args+=(--seq_file "${file_og_untrimmed_aln_analysis}" --threads "${GG_TASK_CPUS}" --log "${og_id}.sites.log")
+  if [[ "${input_sequence_mode}" == protein ]]; then
     if [[ -n "${clipkit_excluded_rows}" ]]; then
-      clipkit_trimmed_alignment="${og_id}.protein.clipkit.filtered.fasta"
+      cdskit trim "${clipkit_args[@]}" --seq_type aa --out_file "${og_id}.protein.trimmed.fasta"
       python "${gg_support_dir}/filter_empty_protein_alignment.py" \
-        "${og_id}.cds.clipkit.hammer.fasta" "${clipkit_trimmed_alignment}" "${og_id}.clipkit_empty_rows.tsv"
+        "${og_id}.protein.trimmed.fasta" "${og_id}.protein.filtered.fasta" "${og_id}.clipkit_empty_rows.tsv"
+      gzip -c "${og_id}.protein.filtered.fasta" > "${og_id}.cds.clipkit.out.fa.gz"
       cp_out "${og_id}.clipkit_empty_rows.tsv" "${clipkit_excluded_rows}"
+    else
+      cdskit trim "${clipkit_args[@]}" --seq_type aa --out_file "${og_id}.cds.clipkit.out.fa.gz"
     fi
   else
-    "${clipkit_binary}" \
-      "${og_id}.cds.clipkit.input.fasta" \
-      "${clipkit_args[@]}" \
-      --sequence_type nt \
-      --codon \
-      --input_file_format "fasta" \
-      --output_file_format "fasta" \
-      --output "${og_id}.cds.clipkit.tmp.fasta" \
-      --log
-
-    cdskit hammer \
-      --codon_table "${genetic_code}" \
-      --nail 4 \
-      --seq_file "${og_id}.cds.clipkit.tmp.fasta" |
-      cdskit rmseq \
-        --problematic_percent 100 \
-        --out_file "${og_id}.cds.clipkit.hammer.fasta"
+    cdskit trim "${clipkit_args[@]}" --seq_type codon --codon_table "${genetic_code}" |
+      cdskit hammer --seq_file - --codon_table "${genetic_code}" --nail 4 |
+      cdskit rmseq --seq_file - --problematic_percent 100 |
+      gzip -c > "${og_id}.cds.clipkit.out.fa.gz"
   fi
-
-  if [[ -s "${clipkit_trimmed_alignment}" ]]; then
-    echo "Copying. Output file detected for the task: ${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${clipkit_trimmed_alignment}" --out-file "${og_id}.cds.clipkit.out.fa.gz"
-    mv_out "${og_id}.cds.clipkit.out.fa.gz" "${file_og_clipkit}"
-    if [[ -s "${og_id}.cds.clipkit.tmp.fasta.log" ]]; then
-      cp_out "${og_id}.cds.clipkit.tmp.fasta.log" "${file_og_clipkit_log}"
-    elif [[ -s "${og_id}.cds.clipkit.hammer.fasta.log" ]]; then
-      cp_out "${og_id}.cds.clipkit.hammer.fasta.log" "${file_og_clipkit_log}"
-    fi
-  fi
-  rm -f -- "${og_id}.cds.clipkit.input.fasta"
+  cp_out "${og_id}.sites.log" "${file_og_clipkit_log}"
+  mv_out "${og_id}.cds.clipkit.out.fa.gz" "${file_og_clipkit}"
   gg_artifact_record "${clipkit_provenance_args[@]}"
 else
   gg_step_skip "${task}"

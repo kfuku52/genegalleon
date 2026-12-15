@@ -202,6 +202,24 @@ if [[ "${nwkit_required}" -eq 1 ]]; then
   fi
 fi
 
+if command_available base cdskit && command_available base nwkit; then
+  if micromamba run -n base python -c '
+from nwkit.nj import neighbor_joining
+import subprocess
+tree = neighbor_joining([[0,1,2,2],[1,0,2,2],[2,2,0,1],[2,2,1,0]], list("ABCD"))
+check = subprocess.run(["cdskit", "trim", "--mode", "automated1", "--seq_type", "aa"],
+    input=">A\nMEQ-\n>B\nMEQK\n", text=True, stdout=subprocess.PIPE, check=True)
+if len(list(tree.leaves())) != 4 or check.stdout.splitlines() != [">A", "MEQ", ">B", "MEQ"]:
+    raise SystemExit("Invalid BioNJ or aligned FASTA filter result")
+'; then
+    printf 'required\tbase\tNWKIT BioNJ and CDSKIT trimming\t1\n' >> "${report_file}"
+  else
+    printf 'required\tbase\tNWKIT BioNJ and CDSKIT trimming\t0\n' >> "${report_file}"
+    echo "[validate_runtime] NWKIT BioNJ and CDSKIT trimming checks failed."
+    required_failed=1
+  fi
+fi
+
 if [[ "${library_required}" -eq 1 ]]; then
   library_log="$(dirname "${report_file}")/iqtree3_library_validation.json"
   if micromamba run -n base python "$(dirname "${BASH_SOURCE[0]}")/check_iqtree_library.py" > "${library_log}"; then

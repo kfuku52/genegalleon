@@ -3509,7 +3509,31 @@ fi
 
 species_tree_archive_directory "${dir_single_copy_fasta}"
 
-task="TrimAl"
+# Amortize Python startup for small families. Each scheduler slot runs one
+# single-threaded batch at a time, with at most 32 staged outputs per batch.
+trim_species_alignments() {
+  local source=$1 pattern=$2 destination=$3 suffix=$4
+  local kind=codon infile batch_size offset
+  local -a files=() pairs=()
+  if [[ "${input_sequence_mode}" == protein ]]; then kind=aa; fi
+  mapfile -t files < <(gg_find_file_basenames "${source}" "${pattern}")
+  echo "Number of input alignments: ${#files[@]}"
+  batch_size=$(( (${#files[@]} + GG_GENOME_PARALLEL_JOBS - 1) / GG_GENOME_PARALLEL_JOBS ))
+  if (( batch_size > 32 )); then batch_size=32; fi
+  for (( offset=0; offset<${#files[@]}; offset+=batch_size )); do
+    pairs=()
+    for infile in "${files[@]:offset:batch_size}"; do
+      pairs+=(--pair "${source}/${infile}" "${destination}/${infile%%.*}${suffix}")
+    done
+    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
+    cdskit trim --mode automated1 --seq_type "${kind}" --threads 1 \
+      --codon_table "${genetic_code}" "${pairs[@]}" &
+    gg_background_register "$!"
+  done
+  wait_for_background_jobs
+}
+
+task="CDSKIT automated1"
 species_tree_check_directory "${dir_single_copy_trimal}" || exit $?
 individual_trimal_needs_update=0
 gg_artifact_contract_init individual_trimal_provenance_args "species_tree_trimal" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.trimal.json"
@@ -3518,7 +3542,7 @@ individual_trimal_provenance_args+=(
   --output-logical-directory "trimmed_directory=${dir_single_copy_trimal}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
-  --parameter "trimal_mode=automated1"
+  --parameter "trimmer=cdskit-automated1"
   --parameter "ignore_stop_codon=1"
 )
 gg_artifact_prepare_stage individual_trimal_needs_update run_individual_trimal "${individual_trimal_provenance_args[@]}" || exit $?
@@ -3529,44 +3553,8 @@ if [[ ${individual_trimal_needs_update} -eq 1 && ${run_individual_trimal} -eq 1 
   ensure_dir "${dir_single_copy_mafft}"
   gg_step_start "${task}"
 
-  run_trimal() {
-    local infile=$1
-    local infile_base=${infile%%.*}
-    local outfile="${dir_single_copy_trimal}/${infile_base}${single_copy_trimal_suffix}"
-    if [[ ! -s "${outfile}" ]]; then
-      if [[ "${input_sequence_mode}" == "protein" ]]; then
-        seqkit seq --threads 1 "${dir_single_copy_mafft}/${infile}" --out-file "tmp.${infile_base}.pep.aln.fasta"
-        trimal \
-          -in "tmp.${infile_base}.pep.aln.fasta" \
-          -out "tmp.${infile_base}.trimal.fasta" \
-          -automated1
-      else
-        seqkit seq --remove-gaps --threads 1 "${dir_single_copy_mafft}/${infile}" > "tmp.${infile_base}.degap.fasta"
-        seqkit translate --transl-table "${genetic_code}" --threads 1 "${dir_single_copy_mafft}/${infile}" > "tmp.${infile_base}.pep.fasta"
-        trimal \
-          -in tmp.${infile_base}.pep.fasta \
-          -backtrans tmp.${infile_base}.degap.fasta \
-          -out tmp.${infile_base}.trimal.fasta \
-          -ignorestopcodon \
-          -automated1
-      fi
-      if [[ -s "tmp.${infile_base}.trimal.fasta" ]]; then
-        seqkit seq --threads 1 "tmp.${infile_base}.trimal.fasta" --out-file "tmp.${infile_base}.trimal.out.fa.gz"
-        mv_out "tmp.${infile_base}.trimal.out.fa.gz" "${outfile}"
-      fi
-      rm -f -- "tmp.${infile_base}."*
-    fi
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_single_copy_mafft}" "${single_copy_aln_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_trimal "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  trim_species_alignments "${dir_single_copy_mafft}" "${single_copy_aln_glob}" \
+    "${dir_single_copy_trimal}" "${single_copy_trimal_suffix}"
   gg_artifact_record "${individual_trimal_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -5977,7 +5965,7 @@ else
   gg_step_skip "${task}"
 fi
 
-task="TrimAl of duplicate-containing BUSCO genes"
+task="CDSKIT automated1 of duplicate-containing BUSCO genes"
 busco_trimal_needs_update=0
 gg_artifact_contract_init busco_trimal_provenance_args "genome_evolution_busco_trimal" "all_buscos" "${genome_evolution_provenance_dir}/busco.trimal.json"
 busco_trimal_provenance_args+=(
@@ -5985,7 +5973,7 @@ busco_trimal_provenance_args+=(
   --output "trimmed_directory=${dir_busco_trimal}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
-  --parameter "trimal_mode=automated1"
+  --parameter "trimmer=cdskit-automated1"
   --parameter "ignore_stop_codon=1"
 )
 gg_artifact_prepare_stage busco_trimal_needs_update run_busco_dupaware_trimal "${busco_trimal_provenance_args[@]}" || exit $?
@@ -5995,44 +5983,8 @@ if [[ ${busco_trimal_needs_update} -eq 1 && ${run_busco_dupaware_trimal} -eq 1 ]
   rm -rf -- "${dir_busco_trimal}"
   ensure_dir "${dir_busco_trimal}"
 
-  run_trimal() {
-    infile=$1
-    infile_base=${infile%%.*}
-    outfile="${dir_busco_trimal}/${infile_base}${genome_busco_trimal_suffix}"
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit seq --threads 1 "${dir_busco_mafft}/${infile}" --out-file "tmp.${infile_base}.pep.aln.fasta"
-      trimal \
-        -in "tmp.${infile_base}.pep.aln.fasta" \
-        -out "tmp.${infile_base}.trimal.fasta" \
-        -automated1
-    else
-      seqkit seq --remove-gaps --threads 1 "${dir_busco_mafft}/${infile}" > "tmp.${infile_base}.degap.fasta"
-      seqkit translate --transl-table "${genetic_code}" --threads 1 "${dir_busco_mafft}/${infile}" > "tmp.${infile_base}.pep.fasta"
-
-      trimal \
-        -in "tmp.${infile_base}.pep.fasta" \
-        -backtrans "tmp.${infile_base}.degap.fasta" \
-        -out "tmp.${infile_base}.trimal.fasta" \
-        -ignorestopcodon \
-        -automated1
-    fi
-
-    if [[ -s "tmp.${infile_base}.trimal.fasta" ]]; then
-      seqkit seq --threads 1 "tmp.${infile_base}.trimal.fasta" --out-file "tmp.${infile_base}.trimal.out.fa.gz"
-      mv_out "tmp.${infile_base}.trimal.out.fa.gz" "${outfile}"
-    fi
-    rm -f -- "tmp.${infile_base}."*
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_busco_mafft}" "${genome_busco_aln_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_trimal "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  trim_species_alignments "${dir_busco_mafft}" "${genome_busco_aln_glob}" \
+    "${dir_busco_trimal}" "${genome_busco_trimal_suffix}"
   gg_artifact_record "${busco_trimal_provenance_args[@]}"
 else
   gg_step_skip "${task}"

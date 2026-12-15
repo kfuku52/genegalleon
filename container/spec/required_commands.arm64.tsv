@@ -7,7 +7,6 @@ base	bsdtar
 base	unzip
 base	cafe5
 base	cdskit
-base	clipkit
 base	codeml
 base	csubst
 base	diamond
@@ -40,7 +39,6 @@ base	rpsblast
 base	samtools
 base	seqkit
 base	tblastn
-base	trimal
 base	corset
 base	augustus
 base	busco
@@ -59,7 +57,6 @@ base	Logex
 base	Symmex
 base	Fastrm
 base	smudgeplot
-base	rapidnj
 base	gg-kmer-distance
 base	kmc
 base	kmc_tools

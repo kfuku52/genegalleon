@@ -443,21 +443,28 @@ The default `mafft_strategy=standard` uses a single MAFFT alignment.
 
 MAFFT adds every remaining candidate to the backbone. Insertion columns
 retain original protein residues and allow the existing CDS back-alignment
-and domain-coordinate projection to consume the result. ClipKIT and any
+and domain-coordinate projection to consume the result. CDSKIT trimming and any
 other configured filters run afterwards. The selection and column mapping
 are saved under `mafft_backbone/`. Use `artifact_stale_policy=rebuild` to
 change the strategy for an existing tracked alignment or regenerate a
 tracked backbone produced before the switch to CDSKIT.
 
-Gene-family protein and codon alignments use ClipKIT `gappy` with
+Gene-family protein and codon alignments use CDSKIT `gappy` with
 `clipkit_gaps=0.90` by default. Sites with at least 90% missing data are
 removed. Set `GG_GENE_EVOLUTION_CLIPKIT_GAPS` to change the fixed cutoff or
 `GG_GENE_EVOLUTION_CLIPKIT_MODE=smart-gap` to estimate the cutoff from the
-alignment. The fixed cutoff applies only in `gappy` mode. The ClipKIT
+alignment. The fixed cutoff applies only in `gappy` mode. The `clipkit` stage
 manifest records the mode and any fixed cutoff used. To replace a tracked
 alignment produced with different settings, use `artifact_stale_policy=rebuild`.
 For an alignment without provenance, use `artifact_legacy_policy=rebuild`
 to apply the fixed cutoff.
+
+The existing `run_clipkit`, `run_trimal`, `run_individual_trimal` and
+`run_busco_dupaware_trimal` switches now select CDSKIT operations. The
+latter three use `automated1`. The historical directories, site logs and
+archive names remain valid. Remove external ClipKIT overrides. An enabled
+stage rejects an external binary or source manifest. For migration and
+parallel execution see [alignment trimming](workflow-efficiency.md#alignment-trimming).
 
 Gene-tree inference and concatenated protein/DNA species-tree inference use
 IQ-TREE's maximum-likelihood `.treefile`, including its UFBoot branch supports

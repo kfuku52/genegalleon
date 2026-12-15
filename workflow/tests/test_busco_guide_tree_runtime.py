@@ -1,4 +1,4 @@
-"""Real compiled k-mer and RapidNJ tests on bounded synthetic inputs."""
+"""Real compiled k-mer and NWKIT BioNJ tests on bounded synthetic inputs."""
 import csv
 import gzip
 import json
@@ -119,8 +119,8 @@ def build_args(tmp_path, output="guide"):
                                       "--nearest", "1", "--cpus", "2"])
 
 
-def test_real_rapidnj_guide_neighbors_cache_and_freezing(tmp_path):
-    assert shutil.which("rapidnj") and shutil.which("gg-kmer-distance")
+def test_real_bionj_guide_neighbors_cache_and_freezing(tmp_path):
+    assert shutil.which("nwkit") and shutil.which("gg-kmer-distance")
     names = fixture(tmp_path)
     args = build_args(tmp_path)
     first = guide.build(args)

@@ -1,14 +1,24 @@
 # Workflow helper efficiency
 
-## Complete native ClipKIT runtimes
+## Alignment trimming
 
-`gg_gene_evolution` accepts `clipkit_binary` and an optional
-`clipkit_source_manifest` for a complete external native runtime. Its executable
-and source inventory become hashed ClipKIT-stage inputs, so changing either
-invalidates that stage's cached result. Missing selected files stop before prior
-outputs are removed. Defaults keep using the installed `clipkit` command and
-the existing provenance inputs. Trimming mode, codon handling and cutoffs stay
-unchanged; qualify an external runtime in the actual execution container.
+`cdskit trim` reads the compressed alignment directly. The `clipkit` stage
+uses `gappy` or `smart-gap` and writes the original one-based keep/trim
+log for downstream plots. The `trimal` stages use `automated1` with protein
+scoring and project retained sites onto the input triplets in CDS mode.
+Gene-family codon cleanup preserves the previous order of `hammer` and
+`rmseq` for each mode. The protein backbone still reports empty rows.
+
+Each species-tree worker processes up to 32 files per CDSKIT process with
+one scoring thread. This amortizes Python startup for short alignments.
+Each batch stages all output files before publication. The enclosing
+workflow records the stage only after every worker succeeds.
+
+Existing paths and switches remain usable. The producer is part of the
+stage parameters. Use `artifact_stale_policy=rebuild` to replace tracked
+outputs from previous producers. Leave `clipkit_binary=cdskit` and
+`clipkit_source_manifest` empty. Custom external trimmers are retired.
+Rebuild the runtime with the NWKIT BioNJ and CDSKIT trim APIs before use.
 
 ## OrthoFinder ZIP publication
 

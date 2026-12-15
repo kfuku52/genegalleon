@@ -1004,7 +1004,7 @@ Practical interpretation:
   predictions on the same row order as the tree tips,
 - the alignment panel uses amino-acid columns in protein mode and nucleotide
   columns in CDS mode. Domain hits are projected through the retained columns
-  in the ClipKIT log. If an exact column map is unavailable for a changed
+  in the CDSKIT keep/trim log. If an exact column map is unavailable for a changed
   alignment, for example after `cdskit hammer` removes additional CDS columns,
   the affected rows show alignment coverage without domain colors,
 - if an upstream analysis was disabled, or the corresponding inputs were not

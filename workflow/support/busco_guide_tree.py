@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preserve pre-rescue BUSCO proteins and infer a cached protein k-mer/NJ guide.
+"""Preserve pre-rescue BUSCO proteins and infer a cached protein k-mer/BioNJ guide.
 
 Distances compare the same single-copy BUSCO marker, with equal marker weights.
 They are guide distances, not calibrated substitutions per site or divergence times.
@@ -21,7 +21,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
-from Bio import Phylo
+from ete4.parser.newick import make_parser
+from nwkit import _sequence
+from nwkit import nj as nwkit_nj
 
 try:
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances, safe_token
@@ -212,29 +214,14 @@ def execute(command, root, label):
     return time.perf_counter() - start
 
 
-def nj(matrix, names, root, label, rapidnj):
-    aliases = {f"GG{i:07d}": n for i, n in enumerate(names)}
-    phylip = root / (label + ".phylip")
-    with phylip.open("w") as handle:
-        handle.write(str(len(names)) + "\n")
-        for i, alias in enumerate(aliases):
-            handle.write(alias + " " + " ".join(format(x, ".17g") for x in matrix[i]) + "\n")
-    output = root / (label + ".raw.nwk")
-    seconds = execute([rapidnj, phylip, "-i", "pd", "-o", "t", "-n", "-c", "1", "-x", output], root, label)
-    tree = Phylo.read(output, "newick")
-    leaves = tree.get_terminals()
-    if len(leaves) != len(names) or {c.name for c in leaves} != set(aliases):
-        raise ValueError("RapidNJ output has missing/duplicated/unknown species")
-    for clade in tree.find_clades():
-        if clade is not tree.root and (clade.branch_length is None or not math.isfinite(clade.branch_length)
-                                      or clade.branch_length < 0):
-            raise ValueError("RapidNJ output has invalid branch lengths")
-    for leaf in leaves:
-        leaf.name = aliases[leaf.name]
-    if not any((c.branch_length or 0) > 0 for c in tree.find_clades() if c is not tree.root):
+def nj(matrix, names, root, label):
+    start = time.perf_counter()
+    tree = nwkit_nj.neighbor_joining(matrix, names, method="bionj", negative_lengths="clip")
+    if not any(node.dist > 0 for node in tree.descendants()):
         raise ValueError("No informative guide-tree branch lengths; provide an external tree")
-    Phylo.write(tree, root / (label + ".nwk"), "newick", format_branch_length="%1.17g")
-    return tree, seconds
+    newick = tree.write(parser=make_parser(1, dist="%.17g"))
+    (root / (label + ".nwk")).write_text(newick + "\n")
+    return tree, time.perf_counter() - start
 
 
 def neighbors(tree, names, count, qualities):
@@ -310,9 +297,9 @@ def build(args):
             or args.sketch_size > 65536 or args.cpus < 1 or args.minimum_shared < 2
             or not 0 < args.occupancy <= 1 or args.nearest < 0):
         raise ValueError("Invalid guide-tree parameters")
-    kernel, rapidnj = shutil.which("gg-kmer-distance"), shutil.which("rapidnj")
-    if not kernel or not rapidnj:
-        raise ValueError("BUSCO guide tree requires gg-kmer-distance and rapidnj in the GeneGalleon runtime")
+    kernel = shutil.which("gg-kmer-distance")
+    if not kernel:
+        raise ValueError("BUSCO guide tree requires gg-kmer-distance in the GeneGalleon runtime")
     sources = {}
     excluded = assembly_only_species(getattr(args, 'transcriptome_assembly_dir', None),
                                      getattr(args, 'gff_dir', None), getattr(args, 'genome_dir', None))
@@ -341,13 +328,14 @@ def build(args):
     support = {name: function.__globals__["__file__"] for name, function in
                (("reader", fasta_records), ("state", digest), ("selection", patristic_distances),
                 ("publication", copy_atomic), ("species_labels", extract_species_label))}
+    support.update(nwkit_nj=nwkit_nj.__file__, nwkit_sequence=_sequence.__file__)
     tools_boundary = FreshDigestBatch()
-    tool_hashes = tools_boundary.read([kernel, rapidnj, __file__, *support.values()])
+    tool_hashes = tools_boundary.read([kernel, __file__, *support.values()])
     protected = {str(Path(p).resolve()) for p in [*hashes, *tool_hashes]}
     request = {"schema": SCHEMA, "sources": sources, "files": hashes,
                "parameters": {k: getattr(args, k) for k in
                               ("markers", "k", "sketch_size", "occupancy", "minimum_shared", "nearest")},
-               "tools": {"kernel": tool_hashes[kernel], "rapidnj": tool_hashes[rapidnj],
+               "tools": {"kernel": tool_hashes[kernel], "method": "nwkit-bionj",
                          "implementation": tool_hashes[__file__],
                          "support": {name: tool_hashes[path] for name, path in support.items()}}}
     args.output.mkdir(parents=True, exist_ok=True)
@@ -447,7 +435,7 @@ def build(args):
             )
             trees, nj_seconds = [], 0.0
             for matrix, label in zip(matrices, ("guide_tree", "panel_0", "panel_1"), strict=True):
-                tree, seconds = nj(matrix, names, root, label, rapidnj)
+                tree, seconds = nj(matrix, names, root, label)
                 trees.append(tree)
                 nj_seconds += seconds
             selected = [neighbors(tree, names, args.nearest, qualities) for tree in trees]
@@ -461,7 +449,7 @@ def build(args):
                            "distances_reused": compare_reused,
                            "minimum_shared": minimum_shared, "saturated_marker_pairs": saturated,
                            "stable_species": sum(v["stable"] for v in stability.values()),
-                           "cpus": args.cpus, "rooting": "unrooted", "negative_lengths": "RapidNJ -n adjustment"}
+                           "cpus": args.cpus, "rooting": "unrooted", "negative_lengths": "clip after BioNJ inference"}
             atomic_json(root / "performance.json", performance)
             boundary.check()
             tools_boundary.check()

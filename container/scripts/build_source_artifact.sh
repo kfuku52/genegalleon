@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ $# -lt 5 || $# -gt 6 ]]; then
-  echo "Usage: $0 python|r|paml|aster|fastk|kmc|genomescope|smudgeplot|rapidnj|source SOURCE REPO_URL REVISION OUTPUT_DIR [MIRROR_URL]" >&2
+  echo "Usage: $0 python|r|paml|aster|fastk|kmc|genomescope|smudgeplot SOURCE REPO_URL REVISION OUTPUT_DIR [MIRROR_URL]" >&2
   exit 2
 fi
 kind="$1"
@@ -18,7 +18,7 @@ if [[ ! "${jobs}" =~ ^[1-9][0-9]*$ || ! "${source_name}" =~ ^[A-Za-z][A-Za-z0-9]
   exit 2
 fi
 case "${kind}" in
-  python|r|paml|aster|fastk|kmc|genomescope|smudgeplot|rapidnj|source) ;;
+  python|r|paml|aster|fastk|kmc|genomescope|smudgeplot) ;;
   *) echo "Unknown source artifact kind: ${kind}" >&2; exit 2 ;;
 esac
 if [[ ! "${revision}" =~ ^[0-9a-f]{40}$ ]]; then
@@ -70,7 +70,7 @@ case "${kind}" in
     ;;
   smudgeplot)
     # Smudgeplot uses NumPy's weighted percentile API (introduced in 2.0).
-    # Isolate it from the NumPy 1.x stack required by PyMOL and ClipKIT.
+    # Isolate it from the NumPy 1.x stack required by PyMOL.
     micromamba run -n base python -m pip wheel --no-deps --no-build-isolation \
       --wheel-dir "${work_dir}/wheels" "${work_dir}/source"
     micromamba run -n base python -m venv /opt/smudgeplot
@@ -90,16 +90,6 @@ case "${kind}" in
     install -D -m 0755 "${binary}" "${output_dir}/rootfs/usr/local/bin/mcmctree"
     mkdir -p "${output_dir}/rootfs/opt/conda/bin"
     ln -s /usr/local/bin/mcmctree "${output_dir}/rootfs/opt/conda/bin/mcmctree"
-    ;;
-  rapidnj|source)
-    if [[ "${kind}" == rapidnj ]]; then
-      make -C "${work_dir}/source" -j"${jobs}"
-      install -D -m 0755 "${work_dir}/source/bin/rapidnj" "${output_dir}/rootfs/usr/local/bin/rapidnj"
-    fi
-    share="${output_dir}/rootfs/usr/local/share/${source_name}"
-    mkdir -p "${share}"
-    cp "${work_dir}/source/"LICENSE* "${share}/"
-    tar -czf "${share}/source.tar.gz" --exclude=.git -C "${work_dir}" source
     ;;
   aster)
     g++ -std=gnu++17 -O2 -pthread "${work_dir}/source/src/astral-hybrid.cpp" \

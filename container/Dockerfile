@@ -60,7 +60,7 @@ COPY container/scripts/fetch_git_repo.sh /opt/pg/scripts/fetch_git_repo.sh
 
 # Install Python-only compatibility/security updates once, after the conda
 # solver has finished, so wheels cannot pull the scientific stack away from
-# the NumPy range required by both PyMOL and ClipKIT.
+# the NumPy range required by PyMOL.
 COPY container/pip-compatibility.requirements.txt /opt/pg/pip-compatibility.requirements.txt
 
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -280,34 +280,6 @@ RUN --mount=type=cache,target=/root/.cache/pip source /opt/pg/source_branches.en
       "${GENOMESCOPE_REPO_SHA:-${GENOMESCOPE_REPO_REF:-${GG_SOURCE_GENOMESCOPE_REPO_REF}}}" \
       /opt/pg/artifact
 
-FROM source-builder AS rapidnj-build
-ARG RAPIDNJ_REPO_URL="https://github.com/somme89/rapidNJ.git"
-ARG RAPIDNJ_REPO_REF=""
-ARG RAPIDNJ_REPO_SHA=""
-ARG TARGETARCH
-RUN source /opt/pg/source_branches.env \
- && kind=rapidnj \
- && if [[ "${TARGETARCH}" == arm64 ]]; then kind=source; fi \
- && bash /opt/pg/scripts/build_source_artifact.sh "${kind}" rapidnj \
-      "${RAPIDNJ_REPO_URL}" \
-      "${RAPIDNJ_REPO_SHA:-${RAPIDNJ_REPO_REF:-${GG_SOURCE_RAPIDNJ_REPO_REF}}}" \
-      /opt/pg/artifact
-
-# The maintained ARM fork replaces x86 SSE2 with sse2neon. Resolve and record
-# both sources once across platforms; retain the corresponding source bundles.
-FROM source-builder AS rapidnj-arm-build
-ARG RAPIDNJ_ARM_REPO_URL="https://github.com/johnlees/rapidNJ-M1.git"
-ARG RAPIDNJ_ARM_REPO_REF=""
-ARG RAPIDNJ_ARM_REPO_SHA=""
-ARG TARGETARCH
-RUN source /opt/pg/source_branches.env \
- && kind=source \
- && if [[ "${TARGETARCH}" == arm64 ]]; then kind=rapidnj; fi \
- && bash /opt/pg/scripts/build_source_artifact.sh "${kind}" rapidnjArm \
-      "${RAPIDNJ_ARM_REPO_URL}" \
-      "${RAPIDNJ_ARM_REPO_SHA:-${RAPIDNJ_ARM_REPO_REF:-${GG_SOURCE_RAPIDNJ_ARM_REPO_REF}}}" \
-      /opt/pg/artifact
-
 FROM system AS guide-kernel-build
 COPY workflow/support/busco_kmer_distance.cpp /tmp/busco_kmer_distance.cpp
 RUN g++ -std=c++17 -O3 -pthread /tmp/busco_kmer_distance.cpp -o /usr/local/bin/gg-kmer-distance
@@ -349,8 +321,6 @@ RUN --mount=from=amalgkit-build,source=/opt/pg/artifact,target=/tmp/artifacts/am
  --mount=from=kftools-build,source=/opt/pg/artifact,target=/tmp/artifacts/kftools \
  --mount=from=rkftools-build,source=/opt/pg/artifact,target=/tmp/artifacts/rkftools \
  --mount=from=fastk-build,source=/opt/pg/artifact,target=/tmp/artifacts/fastk \
- --mount=from=rapidnj-build,source=/opt/pg/artifact,target=/tmp/artifacts/rapidnj \
- --mount=from=rapidnj-arm-build,source=/opt/pg/artifact,target=/tmp/artifacts/rapidnjArm \
  --mount=from=smudgeplot-build,source=/opt/pg/artifact,target=/tmp/artifacts/smudgeplot \
  --mount=from=kmc-build,source=/opt/pg/artifact,target=/tmp/artifacts/kmc \
  --mount=from=genomescope-build,source=/opt/pg/artifact,target=/tmp/artifacts/genomescope \
