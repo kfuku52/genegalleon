@@ -64,7 +64,7 @@ def read_pairs(path, resolve, species, hash_input):
     return result
 
 
-def coordinates(path, species):
+def coordinates(path, species, *, intervals=None):
     entries = {}
     with Path(path).open(encoding="utf-8", newline="") as stream:
         for row in csv.reader(stream, delimiter="\t", strict=True):
@@ -82,7 +82,9 @@ def coordinates(path, species):
     ranks = defaultdict(int)
     result = {}
     for gene in sorted(entries, key=lambda name: (*entries[name], name)):
-        chrom = entries[gene][0]
+        chrom, start, end = entries[gene]
+        if intervals is not None:
+            intervals[gene] = start, end
         result[gene] = chrom, ranks[chrom]
         ranks[chrom] += 1
     return result
@@ -224,7 +226,7 @@ def correspondence(positions, left, right, cross, provenance=None, offset=0):
     return paired, partial
 
 
-def cross_synteny_inputs(pairs):
+def cross_synteny_inputs(pairs, *, intervals=None):
     """Parse shared coordinates and self links once, without retaining cross links."""
     beds, self_blocks = {}, {}
     seen_genes = set()
@@ -232,7 +234,7 @@ def cross_synteny_inputs(pairs):
         for side in ("a", "b"):
             sp = row[f"species_{side}"]
             if sp not in beds:
-                beds[sp] = coordinates(row[f"bed_{side}"], sp)
+                beds[sp] = coordinates(row[f"bed_{side}"], sp, intervals=intervals)
                 if not seen_genes.isdisjoint(beds[sp]):
                     raise ValueError(f"Cross-synteny BED gene IDs are shared between species: {sp}")
                 seen_genes.update(beds[sp])

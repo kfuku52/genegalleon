@@ -23,6 +23,7 @@ from pathlib import Path
 try:
     import wgd_busco_detection
     import wgd_joint_evidence
+    import wgd_self_tree
     from content_digest_cache import cached_sha256_file
     from pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -97,7 +98,7 @@ try:
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
 except ImportError:
-    from . import wgd_busco_detection, wgd_joint_evidence
+    from . import wgd_busco_detection, wgd_joint_evidence, wgd_self_tree
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from .pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -228,6 +229,7 @@ def owned_identity():
               Path(__file__).with_name("wgd_alignment_reuse.py").resolve(),
               Path(__file__).with_name("wgd_count_overlay.py").resolve(),
               Path(__file__).with_name("wgd_joint_evidence.py").resolve(),
+              Path(__file__).with_name("wgd_self_tree.py").resolve(),
               Path(__file__).with_name("wgd_count_plot.py").resolve(),
               Path(__file__).with_name("wgd_mul_diagnostics.py").resolve(),
               Path(__file__).with_name("wgd_tree_scan.py").resolve(),
@@ -1384,16 +1386,17 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
 
 
 def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), count_scan=(), copy_number_cap=0,
-                      copy_number_cap_mode="clip", **options):
+                      copy_number_cap_mode="clip", self_tree_rows=(), **options):
     from matplotlib import style
 
     # Match the original and redrawn PNGs even in a process that rendered other plots.
     with style.context("default"):
         plot_candidates(rows, output, tree=tree, focal_rows=focal_rows, **options)
+        self_plots = wgd_self_tree.plot(tree, self_tree_rows, output) if self_tree_rows else ()
         cross_plots = plot_cross_ks(focal_rows, output)
         count_plots = plot_count_scan(count_scan, output, tree, copy_number_cap=copy_number_cap,
                                       copy_number_cap_mode=copy_number_cap_mode) if count_scan else ()
-    return ["wgd_candidates.pdf", "wgd_species_tree.pdf", "wgd_species_tree.png", *cross_plots, *count_plots]
+    return ["wgd_candidates.pdf", "wgd_species_tree.pdf", "wgd_species_tree.png", *cross_plots, *count_plots, *self_plots]
 
 
 def replot(args):
@@ -1460,6 +1463,7 @@ def replot(args):
                 inputs[path] = expected
             overlay, overlay_alpha = load_count_overlay(tree, *original)
     render = {
+        "self_tree_rows": rows("self_tree_branches.tsv"),
         "region_rows": rows("cross_synteny_region_summary.tsv"),
         "matched_trios": rows("cross_ks_matched_trios.tsv"),
         "phase_diagnostics": rows("cross_synteny_copy_phase.tsv", integers=("concordant_only_windows",)),
@@ -1470,7 +1474,8 @@ def replot(args):
         "copy_holdout": rows("cross_ks_component_holdout.tsv", numeric=("drop_component_min", "drop_component_max")),
     }
     modules = (Path(__file__), *(Path(__file__).with_name(name) for name in
-                                ("wgd_count_overlay.py", "wgd_count_plot.py", "wgd_cross_ks.py", "wgd_cross_phase.py")))
+                                ("wgd_count_overlay.py", "wgd_count_plot.py", "wgd_cross_ks.py", "wgd_cross_phase.py",
+                                 "wgd_self_tree.py")))
     implementation = {path: digest(path) for path in modules}
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".wgd-replot-", dir=output.parent) as scratch:
@@ -1607,14 +1612,18 @@ def run_analysis(plan, output, cpus):
     phase_diagnostics = ()
     traced_ks_hits = ()
     orientation = ()
+    self_scan = None
+    self_rows = ()
     if tree_mode:
+        positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
+        inputs, intervals = None, {}
         age_sources = plan.get("cross_ks_sources", {})
         cross = reverse = None
         pairs = plan.get("cross_pairs")
         if pairs is not None:
             audit_orientation = p.get("cross_orientation_audit")
             terminal_limit = p.get("max_terminal_ks_families", 0)
-            inputs = cross_synteny_inputs(pairs) if audit_orientation or terminal_limit else None
+            inputs = cross_synteny_inputs(pairs, intervals=intervals)
             cross = CrossSynteny(tree, pairs, p["min_cross_windows"], age_sources,
                                  trace_branches=None, audit_coverage=True, audit_phase=True, inputs=inputs,
                                  reverse_phase=bool(p.get("cross_require_unique_phase")) if audit_orientation else None,
@@ -1623,8 +1632,17 @@ def run_analysis(plan, output, cpus):
                 reverse, cross.reverse = cross.reverse, None
             if terminal_limit:
                 terminal = TerminalKs(tree, members, family_key, age_sources, inputs, terminal_limit, p["seed"])
-            del inputs
-        by_family = {row[family_key]: row for row in members} if cross is not None else {}
+        if positions or (inputs and inputs[1]):
+            self_scan = wgd_self_tree.SelfTreeScan(tree, positions, anchors, inputs=inputs, intervals=intervals)
+        del inputs, intervals
+        check_members = cross is not None or self_scan is not None
+        by_family = {row[family_key]: row for row in members} if check_members else {}
+
+        def observe_topology(family, gene_tree, membership):
+            if terminal is not None:
+                terminal.observe(family, gene_tree, membership)
+            if self_scan is not None:
+                self_scan.observe(family, gene_tree, membership)
 
         def family_members(family):
             row = by_family.get(family)
@@ -1668,11 +1686,11 @@ def run_analysis(plan, output, cpus):
             raw_candidates, num_trees = scan_duplications(
                 tree, plan["gene_trees"], p["min_duplication_score"],
                 observe=observe_cross if cross is not None else None,
-                family_members=family_members if cross is not None else None,
+                family_members=family_members if check_members else None,
                 observe_family=observe_family if cross is not None else None,
                 observe_duplications=observe_support if support or rooted_copy is not None else None, holdout_output=holdout_rows,
                 coverage_output=duplication_coverage, root_output=root_audit,
-                observe_topology=terminal.observe if terminal is not None else None,
+                observe_topology=observe_topology if terminal is not None or self_scan is not None else None,
                 panels=panels, panel_output=panel_output, copy_split_output=copy_splits, stratum_output=stratum_output)
         if holdout_rows is not None:
             write_table(output / "duplication_taxon_holdout.tsv", holdout_rows, HOLDOUT_FIELDS)
@@ -1785,7 +1803,7 @@ def run_analysis(plan, output, cpus):
             rates = relaxed_terminal_rates(tree, json.loads((output / "count_model.json").read_text()))
             write_table(output / "count_terminal_rates.tsv", rates, tuple(rates[0]))
         num_trees = None
-    positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
+        positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
     reports, contrasts = estimate_ks(plan, output, sequences, anchors, cpus, family_tables)
     del family_tables, members, count_rows
     bounds = {}
@@ -1837,6 +1855,10 @@ def run_analysis(plan, output, cpus):
         for row in candidates:
             status = row["cross_ks_status"]
             age_summary[status] = age_summary.get(status, 0) + 1
+    if self_scan is not None:
+        self_rows = self_scan.rows(anchors, p["min_duplication_score"], p["min_blocks"])
+        write_table(output / "self_tree_branches.tsv", self_rows, list(self_rows[0]))
+        write_table(output / "self_tree_pairs.tsv", self_scan.pairs(anchors), wgd_self_tree.PAIR_FIELDS)
     if count_overlay or p.get("count_max_joint_events", 1) > 1:
         model_path = Path(plan["count_overlay_model"]) if count_overlay else output / "count_model.json"
         count_model = json.loads(model_path.read_text())
@@ -1852,7 +1874,7 @@ def run_analysis(plan, output, cpus):
     plot_names = plot_wgd_evidence(
         candidates, output, tree, alpha=p["alpha"],
         duplication_threshold=p["min_duplication_score"] if tree_mode else None,
-        focal_rows=focal_rows, region_rows=region_summary,
+        self_tree_rows=self_rows, focal_rows=focal_rows, region_rows=region_summary,
         matched_trios=read_table(output / "cross_ks_matched_trios.tsv") if cross_ks else (),
         phase_diagnostics=phase_diagnostics, common_outgroups=cross_ks.outgroup_rows if cross_ks else (),
         terminal_rows=cross_ks.terminal_rows if cross_ks else (), orientation_rows=orientation,
@@ -1874,6 +1896,9 @@ def run_analysis(plan, output, cpus):
         "num_duplication_and_synteny_candidates": sum(
             row["event_support"] == "duplication-and-synteny-candidate" for row in candidates),
         "num_input_gene_trees": num_trees,
+        **({"primary_branch_evidence": "self_tree_branches.tsv",
+            "num_self_tree_supported": sum(row["assessment"] == "supported" for row in self_rows)}
+           if self_rows else {}),
         **({"cross_ks_branch_status_counts": age_summary} if cross_ks else {}),
         "synteny_method": "cross_block_correspondence" if cross_evidence is not None else "self_synteny_ks",
         "candidate_model": "rooted_gene_tree_duplication_score" if tree_mode else "native_gene_count",

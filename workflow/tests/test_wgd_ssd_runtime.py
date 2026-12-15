@@ -249,6 +249,47 @@ def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("use_manifest", [False, True])
+def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
+    from zipfile import ZipFile
+
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=not use_manifest)
+    options = {}
+    if use_manifest:
+        (workspace / "self.tsv").write_text("species_a\tspecies_b\tbed_a\tbed_b\tanchors\n"
+                                           "Alpha_one\tAlpha_one\ta.bed\ta.bed\ta.anchors\n")
+        (workspace / "a.bed").write_text("".join(
+            f"{chrom}\t{i*10}\t{i*10+5}\tAlpha_one_{chrom}_g{i}\n"
+            for chrom in ("ChrA", "ChrB") for i in range(8 if chrom == "ChrA" else 4)))
+        (workspace / "a.anchors").write_text("".join(
+            f"###\nAlpha_one_ChrA_g{i}\tAlpha_one_ChrB_g{i}\t1\n" for i in range(4)))
+        options["wgd_cross_synteny_file"] = "self.tsv"
+    with ZipFile(workspace / "rooted_tree.zip", "w") as archive:
+        for i in range(8):
+            a = f"Alpha_one_ChrA_g{i}"
+            if i < 4:
+                a = f"({a},Alpha_one_ChrB_g{i})"
+            archive.writestr(f"OG{i:03d}_root.nwk", f"(({a},Beta_two_ChrA_g{i}),Gamma_three_ChrA_g{i});")
+    result = run_core(workspace, wgd_gene_trees_file="rooted_tree.zip", **options)
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    summary = json.loads((root / "summary.json").read_text())
+    assert summary["primary_branch_evidence"] == "self_tree_branches.tsv"
+    assert {"self_tree_branches.tsv", "self_tree_pairs.tsv"} <= summary["output_hashes"].keys()
+    assert {"wgd_self_tree.pdf", "wgd_self_tree.png"} <= summary["plot_hashes"].keys()
+    records = {r["descendant_taxa"]: r for r in read_table(root / "self_tree_branches.tsv")}
+    assert len(records) == 4
+    row = records["Alpha_one"]
+    assert row["self_tree_score"] == "0.5" and row["ks_unavailable_pairs"] == "4"
+    assert row["assessment"] == ("supported" if use_manifest else "localized")
+    assert records["Beta_two"]["assessment"] == ("missing_genome" if use_manifest else "below_threshold")
+    redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw",
+                             count_overlay_table=None, count_overlay_model=None)
+    replot_with_custom_style(redraw)
+    assert (redraw.output / "wgd_self_tree.png").read_bytes() == (root / "wgd_self_tree.png").read_bytes()
+
+
 def test_wgd_count_right_censoring(tmp_path):
     workspace = tmp_path / "workspace"
     fixture(workspace, genomes=False)
@@ -634,6 +675,9 @@ def test_wgd_stage_uses_cross_anchors_in_candidate_plot(tmp_path, ds_method):
     assert result.returncode == 0, result.stdout + result.stderr
     root = workspace / "output/genome_evolution/wgd_ssd"
     summary = json.loads((root / "summary.json").read_text())
+    self_rows = {r["descendant_taxa"]: r for r in read_table(root / "self_tree_branches.tsv")}
+    assert self_rows[f"{a},{b}"]["supporting_families"] == "5"
+    assert self_rows[f"{a},{b}"]["assessment"] == "localized"
     assert summary["plan"]["parameters"].get("cross_ks_method", "yn00") == ds_method
     assert summary["plan"]["parameters"]["ks_rooted_copies"] == 1
     rooted_rows = read_table(root / "cross_ks_rooted_copies.tsv")

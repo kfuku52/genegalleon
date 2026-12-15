@@ -81,8 +81,10 @@ exact clade, with every daughter lineage represented in both copy groups.
 Each family votes at most once per branch. `wgd_min_duplication_score`
 (default `0.01`) is the minimum supporting / eligible fraction. This is
 an exploratory score, not a P-value, and the result depends on family
-selection, taxon coverage, and gene-tree rooting. It does not classify
-terminal events. At least one descendant species in every daughter
+selection, taxon coverage, and gene-tree rooting. The duplication score
+alone does not classify terminal events. See the
+[self-synteny screen](#primary-screen-combining-self-synteny-and-rooted-trees)
+for all branches. At least one descendant species in every daughter
 lineage must have observable synteny for a combined assessment.
 With insufficient synteny opportunity, passing branches
 are labeled `duplication-only-candidate`; with matching synteny, they are
@@ -149,6 +151,53 @@ tips per observed species (cut points 1, 1.25, 1.75, and 2.5). Each metric
 partitions the same families and preserves the branch-specific eligibility
 rule. Large or copy-rich families have more opportunities to generate a
 vote; the strata describe sensitivity, not independent trees or P-values.
+
+### Primary screen combining self-synteny and rooted trees
+
+Set `wgd_gene_trees_file` and provide genome inputs or existing self
+comparisons in `wgd_cross_synteny_file` (the format below accepts self
+rows alone). The primary output is `self_tree_branches.tsv`, with one row
+per non-root branch including tips. `wgd_self_tree.pdf` and
+`wgd_self_tree.png` map those rows onto the species tree. Replotting
+uses the hashed table. `summary.json` identifies the primary table and
+counts passing branches. Existing internal-branch, count-model and
+gene-origin outputs retain their original definitions.
+
+Use exact OrthoFinder membership and tree gene IDs. For a species provided
+twice the native genome takes precedence, with annotation ranks and optional
+Ks. Precomputed self rows use BED order and intervals. Within a genome,
+discard self, same-locus, overlapping and immediately adjacent pairs.
+Each eligible OG has a representative in a sister lineage and at least
+one positioned gene in each daughter lineage, or in the focal tip.
+`complete_families` counts the subset containing every descendant taxon.
+Branches lacking genome coverage on a required side or any complete
+family have an unavailable score.
+
+For each self pair in the same rooted tree, map its common ancestor to
+the exact set of descendant species. Require two copy groups, each
+covering every daughter lineage. `matched_families` counts OGs with such
+pairs. A supporting OG also needs pairs from **every** daughter lineage
+at the **same** duplication node. One pair can suffice at a tip.
+`self_tree_pairs.tsv` records matched pairs and this replication flag.
+An OG contributes at most one vote per branch.
+
+`self_tree_score` is supporting OGs divided by eligible OGs. The exploratory
+screen requires a score of at least `wgd_min_duplication_score` (default
+0.01). The `wgd_min_blocks` setting (default 3) sets the minimum number
+of supporting OGs and the minimum number of block components in each
+daughter lineage or focal tip. Blocks sharing matched loci are joined
+within a genome. `localized` denotes insufficient spread despite meeting
+the OG criteria. `worst_one_component_score` removes the component losing
+the most votes on one side, keeping the denominator fixed. These components
+can still be linked. A passing score is a WGD candidate. Root errors,
+segmental duplications and loss of older copies can mimic terminal events.
+Deep branches with missing taxa or eroded synteny can have low sensitivity.
+
+Ks is supplementary. For replicated pairs the last columns count same-branch,
+other-branch and unavailable placements. Only positive, interval-supported
+native Ks measurements contribute to the first two counts. BED-only pairs
+have no native Ks. Neither the Ks results nor a count overlay changes the
+primary screen.
 
 ### Sparse Cross-Species Synteny
 
