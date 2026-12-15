@@ -204,7 +204,8 @@ def read_rows(summary: Path, mode: str, strict: bool, selection=None) -> tuple[d
 
 
 class OutputPool:
-    def __init__(self, output_dir: Path, suffix: str, max_open: int):
+    def __init__(self, output_dir: Path, suffix: str, max_open: int, *, id_only=False):
+        self.id_only = id_only
         self.output_dir = output_dir
         self.suffix = suffix
         self.max_open = max(1, max_open)
@@ -223,7 +224,11 @@ class OutputPool:
             # O_NOFOLLOW in open_output_append still checks every reopen.
             handle = open_output_append(path)
         self.handles[busco_id] = handle
-        handle.writelines(record)
+        if self.id_only:
+            handle.write(record[0].split(None, 1)[0] + "\n")
+            handle.writelines(record[1:])
+        else:
+            handle.writelines(record)
 
     def close(self) -> None:
         for handle in self.handles.values():
@@ -316,7 +321,7 @@ def run(args: argparse.Namespace) -> int:
             raise ExtractionError(f"Unexpected non-file BUSCO output path: {path}")
         path.unlink()
     found = defaultdict(int)
-    pool = OutputPool(args.output_dir, args.suffix, args.max_open_files)
+    pool = OutputPool(args.output_dir, args.suffix, args.max_open_files, id_only=args.id_only)
     try:
         if selection is not None:
             found = selection.extract(fasta_paths, fasta_records, pool)
@@ -377,6 +382,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--sequence-mode", choices=("cds", "protein"), default="protein")
     result.add_argument("--genetic-code", type=int, default=1)
     result.add_argument("--species-genetic-codes", type=Path)
+    result.add_argument("--id-only", action="store_true", help="Drop descriptions after any header relabeling")
     result.add_argument("--species-headers", action="store_true", help="Use explicitly mapped species as output FASTA IDs")
     return result
 

@@ -127,15 +127,12 @@ run_cdskit_localize=1 # Predict targeting-peptide and peroxisome localization si
 run_mafft=1 # In-frame nucleotide alignment using MAFFT.
 mafft_strategy="standard" # standard|query_backbone; select and align representatives before adding query2family candidates.
 mafft_backbone_size=100 # Maximum representatives including matching query sequences in query_backbone mode.
-run_alignment_stats_original=1 # Alignment statistics before MaxAlign and TrimAl using cdskit stats.
+run_alignment_stats_original=1 # Alignment statistics before MaxAlign and CDSKIT trimming using cdskit stats.
 run_maxalign=0 # Remove anomalous sequences by cdskit maxalign.
-run_trimal=0 # Remove less-alignable codon sites.
-run_clipkit=1 # Remove less-alignable codon sites.
-clipkit_mode="gappy" # gappy uses a fixed gap threshold; smart-gap estimates it from the alignment.
-clipkit_gaps="0.90" # Missing-data fraction at which gappy mode removes a site.
-clipkit_binary="clipkit" # Command or executable path for the native ClipKIT runtime.
-clipkit_source_manifest="" # Optional immutable source inventory for an external native ClipKIT runtime.
-run_alignment_stats_cleaned=1 # Alignment statistics after MaxAlign and TrimAl using cdskit stats.
+run_cdskit_trim=1 # Trim protein or codon alignments with cdskit trim.
+cdskit_trim_mode="gappy" # gappy uses a fixed gap threshold. smart-gap estimates it from the alignment.
+cdskit_trim_gaps="0.90" # Missing-data fraction at which gappy removes a site.
+run_alignment_stats_cleaned=1 # Alignment statistics after MaxAlign and CDSKIT trimming using cdskit stats.
 run_iqtree=1 # Maximum-likelihood phylogenetic reconstruction.
 run_tree_root=1 # Root gene tree using tree_rooting_method.
 
@@ -382,6 +379,15 @@ delete_tmp_dir=1 # After this run, delete tmp directory created for each job. Se
 delete_preexisting_tmp_dir=1 # Before starting this job, delete tmp directory created by previous run.
 
 source "${gg_support_dir}/gg_util.sh" # loading utility functions
+# Ignoring an old selector could silently enable trimming or change the cutoff.
+for retired_trim_option in run_trimal run_clipkit clipkit_mode clipkit_gaps clipkit_binary clipkit_source_manifest; do
+  retired_trim_env=$(gg_config_var_env_override_name GG_GENE_EVOLUTION_ "${retired_trim_option}")
+  if [[ -n "${!retired_trim_option+x}" || -n "${!retired_trim_env+x}" ]]; then
+    echo "Remove ${retired_trim_option} or ${retired_trim_env}. Use run_cdskit_trim, cdskit_trim_mode and cdskit_trim_gaps for gene-family trimming." >&2
+    exit 1
+  fi
+done
+unset retired_trim_option retired_trim_env
 # An ignored count-backend request would silently change the units of the output.
 if [[ "${mapdnds_backend:-nwkit}" != nwkit || "${GG_GENE_EVOLUTION_MAPDNDS_BACKEND:-nwkit}" != nwkit ]]; then
   echo "The mapdnds backend selector is retired. Remove the override to compute normalized dN/dS with NWKIT." >&2

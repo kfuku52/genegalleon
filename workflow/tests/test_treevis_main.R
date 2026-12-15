@@ -801,6 +801,12 @@ reader_env$read.table <- function(...) {
   domain_reads <<- domain_reads + 1L
   utils::read.table(...)
 }
+final_map <- file.path(reader_dir, 'OG.columns.tsv')
+writeLines(c("original_position\tfinal_position", "1\t1", "2\t", "3\t2"), final_map)
+stopifnot(identical(reader_env$read_plot_input(final_map, 'clipkit_mask'), c(TRUE, FALSE, TRUE)))
+bad_map <- file.path(reader_dir, 'invalid.columns.tsv')
+writeLines(c("original_position\tfinal_position", "1\t1", "2\t3"), bad_map)
+stopifnot(inherits(try(reader_env$read_plot_input(bad_map, 'clipkit_mask'), silent=TRUE), 'try-error'))
 domain_first <- reader_env$read_plot_input(domain_file, 'domain')
 domain_second <- reader_env$read_plot_input(domain_file, 'domain')
 stopifnot(identical(domain_first, domain_second), domain_reads == 1L)

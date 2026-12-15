@@ -120,7 +120,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     result = dict(scope="synthetic proteins; excludes BUSCO; does not validate biological topology",
                   platform=platform.platform(), python=sys.version, cpus=args.cpus,
-                  tools={t: dict(path=shutil.which(t), sha256=digest(shutil.which(t))) for t in ("rapidnj", "gg-kmer-distance")},
+                  tools={t: dict(path=shutil.which(t), sha256=digest(shutil.which(t))) for t in ("nwkit", "gg-kmer-distance")},
                   baseline=baseline(args.output/"equivalence", args.repeats, args.cpus), scaling={})
     for count in args.species:
         root = args.output/str(count)

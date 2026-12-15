@@ -1527,9 +1527,7 @@ prepare_species_protein_tmp() {
     species_code=$(lookup_species_genetic_code "${sp_ub}" "${file_species_genetic_code_resolved}")
     echo "Translation started: ${cds} (genetic_code=${species_code}) -> ${translated_file}"
 
-    seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" "${cds_path}" |
-      gg_prepare_cds_fasta_stream "${GG_TASK_CPUS}" "${species_code}" preserve-frame |
-      seqkit translate --transl-table "${species_code}" --threads "${GG_TASK_CPUS}" |
+    cdskit translate --seq_file "${cds_path}" --prepare_cds --ambiguous_aa_as_x --codon_table "${species_code}" |
       GG_FASTA_SPECIES="${sp_ub}" awk '
         BEGIN { species = ENVIRON["GG_FASTA_SPECIES"]; prefix = ">" species }
         /^>/ {
@@ -1540,7 +1538,7 @@ prepare_species_protein_tmp() {
         { print }
       ' |
       sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' |
-      seqkit seq --threads "${GG_TASK_CPUS}" --out-file "${dir_sp_protein}/${translated_file}"
+      gzip -1 -c > "${dir_sp_protein}/${translated_file}"
   done
   species_protein_source="species_cds"
   species_protein_ready=1
@@ -3284,11 +3282,25 @@ run_shared_species_busco_stage
 task="Collecting IDs of common BUSCO genes"
 run_shared_busco_summary_stage
 
+write_busco_marker() {
+  local raw=$1 output=$2 relabel=$3
+  local -a writer=(seqkit seq --threads 1 --out-file "${output}")
+  if [[ "${input_sequence_mode}" == cds ]]; then
+    writer=(cdskit pad --normalize_unknown --codon_table "${genetic_code}" --out_file "${output}")
+  fi
+  if [[ "${relabel}" == species ]]; then
+    gg_fasta_relabel_headers_to_species < "${raw}" | "${writer[@]}"
+  else
+    "${writer[@]}" < "${raw}"
+  fi
+}
+
 task="Generating FASTA files for species-tree BUSCO genes"
 species_tree_check_directory "${dir_single_copy_fasta}" || exit $?
 extract_species_tree_fasta_needs_update=0
 gg_artifact_contract_init extract_species_tree_fasta_provenance_args "species_tree_extract_fasta" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.extract_fasta.json"
 extract_species_tree_fasta_provenance_args+=(
+  --parameter "marker_preparation=cdskit-pad-v1"
   --input "busco_summary=${file_species_busco_summary_table}"
   --output-logical-directory "fasta_directory=${dir_single_copy_fasta}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
@@ -3344,7 +3356,7 @@ if [[ ${extract_species_tree_fasta_needs_update} -eq 1 && ${run_extract_species_
     --fasta-list "species_tree_input_fasta_list.txt"
     --output-dir "${busco_batch_raw_dir}"
     --suffix ".raw.fa"
-    --mode single-copy
+    --mode single-copy --id-only
     --duplicate-policy "${species_tree_busco_duplicate_policy}"
   )
   if [[ -n "${busco_selection_output_path}" ]]; then
@@ -3379,22 +3391,10 @@ if [[ ${extract_species_tree_fasta_needs_update} -eq 1 && ${run_extract_species_
   finalize_species_tree_busco_fasta() {
     local raw_fasta=$1
     local busco_id
-    local outfile1
+    local relabel=species
     busco_id=$(basename "${raw_fasta}" .raw.fa)
-    local -a header_command=(gg_fasta_relabel_headers_to_species)
-    if [[ "${species_tree_busco_duplicate_policy}" == "best_score" ]]; then header_command=(cat); fi
-    outfile1="${busco_batch_final_dir}/${busco_id}${single_copy_fasta_suffix}"
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit replace --pattern " .*" --replacement "" --ignore-case --threads 1 "${raw_fasta}" |
-        "${header_command[@]}" |
-        seqkit seq --threads 1 --out-file "${outfile1}"
-    else
-      seqkit replace --pattern X --replacement N --by-seq --ignore-case --threads 1 "${raw_fasta}" |
-        seqkit replace --pattern " .*" --replacement "" --ignore-case --threads 1 |
-        cdskit pad |
-        "${header_command[@]}" |
-        seqkit seq --threads 1 --out-file "${outfile1}"
-    fi
+    if [[ "${species_tree_busco_duplicate_policy}" == "best_score" ]]; then relabel=none; fi
+    write_busco_marker "${raw_fasta}" "${busco_batch_final_dir}/${busco_id}${single_copy_fasta_suffix}" "${relabel}"
   }
   mapfile -t busco_batch_raw_files < <(find "${busco_batch_raw_dir}" -maxdepth 1 -type f -name '*.raw.fa' | sort)
   for busco_batch_raw_file in "${busco_batch_raw_files[@]}"; do
@@ -3425,11 +3425,21 @@ else
   gg_step_skip "${task}"
 fi
 
+align_species_family() {
+  local source=$1 destination=$2 temporary="tmp.$3.aligned.fa.gz"
+  local -a options=(--seq_type aa)
+  if [[ "${input_sequence_mode}" == cds ]]; then options=(--seq_type codon --mask_codons); fi
+  cdskit align --strategy standard "${options[@]}" --codon_table "${genetic_code}" --threads 1 \
+    --seq_file "${source}" --out_file "${temporary}" || return $?
+  mv_out "${temporary}" "${destination}"
+}
+
 task="MAFFT alignment"
 species_tree_check_directory "${dir_single_copy_mafft}" || exit $?
 individual_mafft_needs_update=0
 gg_artifact_contract_init individual_mafft_provenance_args "species_tree_mafft" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.mafft.json"
 individual_mafft_provenance_args+=(
+  --parameter "alignment_engine=cdskit-align-mask-v1"
   --input-logical-directory "fasta_directory=${dir_single_copy_fasta}"
   --output-logical-directory "alignment_directory=${dir_single_copy_mafft}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
@@ -3457,45 +3467,7 @@ if [[ ${individual_mafft_needs_update} -eq 1 && ${run_individual_mafft} -eq 1 ]]
       return 0
     fi
     echo "$(date): start mafft: ${infile_base}"
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit seq --threads 1 "${infile_path}" --out-file "tmp.${infile_base}.input.pep.fasta"
-      mafft \
-        --auto \
-        --amino \
-        --thread 1 \
-        "tmp.${infile_base}.input.pep.fasta" \
-        > "tmp.${infile_base}.pep.aln.fasta"
-      if [[ -s "tmp.${infile_base}.pep.aln.fasta" ]]; then
-        seqkit seq --threads 1 "tmp.${infile_base}.pep.aln.fasta" --out-file "tmp.${infile_base}.pep.aln.out.fa.gz"
-        mv_out "tmp.${infile_base}.pep.aln.out.fa.gz" "${outfile}"
-      fi
-    else
-      seqkit seq --threads 1 "${infile_path}" --out-file "tmp.${infile_base}.input.cds.fasta"
-      cdskit mask \
-        --seq_file "tmp.${infile_base}.input.cds.fasta" \
-        --out_file "tmp.${infile_base}.cds.fasta"
-      seqkit translate \
-        --allow-unknown-codon \
-        --transl-table "${genetic_code}" \
-        --threads 1 \
-        "tmp.${infile_base}.cds.fasta" \
-        > "tmp.${infile_base}.pep.fasta"
-      mafft \
-        --auto \
-        --thread 1 \
-        "tmp.${infile_base}.pep.fasta" \
-        > "tmp.${infile_base}.pep.aln.fasta"
-      cdskit backalign \
-        --seq_file "tmp.${infile_base}.cds.fasta" \
-        --aa_aln "tmp.${infile_base}.pep.aln.fasta" \
-        --codon_table "${genetic_code}" \
-        --out_file "tmp.${infile_base}.cds.aln.fasta"
-      if [[ -s "tmp.${infile_base}.cds.aln.fasta" ]]; then
-        seqkit seq --threads 1 "tmp.${infile_base}.cds.aln.fasta" --out-file "tmp.${infile_base}.cds.aln.out.fa.gz"
-        mv_out "tmp.${infile_base}.cds.aln.out.fa.gz" "${outfile}"
-      fi
-    fi
-    rm -f -- "tmp.${infile_base}"*
+    align_species_family "${infile_path}" "${outfile}" "${infile_base}"
   }
 
   input_alignment_files=()
@@ -3514,7 +3486,31 @@ fi
 
 species_tree_archive_directory "${dir_single_copy_fasta}"
 
-task="TrimAl"
+# Amortize Python startup for small families. Each scheduler slot runs one
+# single-threaded batch at a time, with at most 32 staged outputs per batch.
+trim_species_alignments() {
+  local source=$1 pattern=$2 destination=$3 suffix=$4
+  local kind=codon infile batch_size offset
+  local -a files=() pairs=()
+  if [[ "${input_sequence_mode}" == protein ]]; then kind=aa; fi
+  mapfile -t files < <(gg_find_file_basenames "${source}" "${pattern}")
+  echo "Number of input alignments: ${#files[@]}"
+  batch_size=$(( (${#files[@]} + GG_GENOME_PARALLEL_JOBS - 1) / GG_GENOME_PARALLEL_JOBS ))
+  if (( batch_size > 32 )); then batch_size=32; fi
+  for (( offset=0; offset<${#files[@]}; offset+=batch_size )); do
+    pairs=()
+    for infile in "${files[@]:offset:batch_size}"; do
+      pairs+=(--pair "${source}/${infile}" "${destination}/${infile%%.*}${suffix}")
+    done
+    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
+    cdskit trim --mode automated1 --seq_type "${kind}" --threads 1 \
+      --codon_table "${genetic_code}" "${pairs[@]}" &
+    gg_background_register "$!"
+  done
+  wait_for_background_jobs
+}
+
+task="CDSKIT automated1"
 species_tree_check_directory "${dir_single_copy_trimal}" || exit $?
 individual_trimal_needs_update=0
 gg_artifact_contract_init individual_trimal_provenance_args "species_tree_trimal" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.trimal.json"
@@ -3523,7 +3519,7 @@ individual_trimal_provenance_args+=(
   --output-logical-directory "trimmed_directory=${dir_single_copy_trimal}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
-  --parameter "trimal_mode=automated1"
+  --parameter "trimmer=cdskit-automated1"
   --parameter "ignore_stop_codon=1"
 )
 gg_artifact_prepare_stage individual_trimal_needs_update run_individual_trimal "${individual_trimal_provenance_args[@]}" || exit $?
@@ -3534,44 +3530,8 @@ if [[ ${individual_trimal_needs_update} -eq 1 && ${run_individual_trimal} -eq 1 
   ensure_dir "${dir_single_copy_mafft}"
   gg_step_start "${task}"
 
-  run_trimal() {
-    local infile=$1
-    local infile_base=${infile%%.*}
-    local outfile="${dir_single_copy_trimal}/${infile_base}${single_copy_trimal_suffix}"
-    if [[ ! -s "${outfile}" ]]; then
-      if [[ "${input_sequence_mode}" == "protein" ]]; then
-        seqkit seq --threads 1 "${dir_single_copy_mafft}/${infile}" --out-file "tmp.${infile_base}.pep.aln.fasta"
-        trimal \
-          -in "tmp.${infile_base}.pep.aln.fasta" \
-          -out "tmp.${infile_base}.trimal.fasta" \
-          -automated1
-      else
-        seqkit seq --remove-gaps --threads 1 "${dir_single_copy_mafft}/${infile}" > "tmp.${infile_base}.degap.fasta"
-        seqkit translate --transl-table "${genetic_code}" --threads 1 "${dir_single_copy_mafft}/${infile}" > "tmp.${infile_base}.pep.fasta"
-        trimal \
-          -in tmp.${infile_base}.pep.fasta \
-          -backtrans tmp.${infile_base}.degap.fasta \
-          -out tmp.${infile_base}.trimal.fasta \
-          -ignorestopcodon \
-          -automated1
-      fi
-      if [[ -s "tmp.${infile_base}.trimal.fasta" ]]; then
-        seqkit seq --threads 1 "tmp.${infile_base}.trimal.fasta" --out-file "tmp.${infile_base}.trimal.out.fa.gz"
-        mv_out "tmp.${infile_base}.trimal.out.fa.gz" "${outfile}"
-      fi
-      rm -f -- "tmp.${infile_base}."*
-    fi
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_single_copy_mafft}" "${single_copy_aln_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_trimal "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  trim_species_alignments "${dir_single_copy_mafft}" "${single_copy_aln_glob}" \
+    "${dir_single_copy_trimal}" "${single_copy_trimal_suffix}"
   gg_artifact_record "${individual_trimal_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -5829,6 +5789,7 @@ disable_if_no_input_file "run_busco_dupaware_extract_fasta" "${file_genome_busco
 busco_extract_needs_update=0
 gg_artifact_contract_init busco_extract_provenance_args "genome_evolution_busco_extract_fasta" "all_buscos" "${genome_evolution_provenance_dir}/busco.extract_fasta.json"
 busco_extract_provenance_args+=(
+  --parameter "marker_preparation=cdskit-pad-v1"
   --input "busco_summary=${file_genome_busco_summary_table}"
   --output "fasta_directory=${dir_busco_fasta}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
@@ -5851,21 +5812,13 @@ if [[ ${busco_extract_needs_update} -eq 1 && ${run_busco_dupaware_extract_fasta}
     --fasta-list "species_tree_input_fasta_list.txt" \
     --output-dir "${genome_busco_batch_raw_dir}" \
     --suffix ".raw.fa" \
-    --mode duplicate-aware
+    --mode duplicate-aware --id-only
 
   finalize_genome_busco_fasta() {
     local raw_fasta=$1
     local busco_id
-    local outfile2
     busco_id=$(basename "${raw_fasta}" .raw.fa)
-    outfile2="${dir_busco_fasta}/${busco_id}${genome_busco_fasta_suffix}"
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit replace --pattern " .*" --replacement "" --ignore-case --threads 1 "${raw_fasta}" |
-        seqkit seq --threads 1 --out-file "${outfile2}"
-    else
-      gg_prepare_cds_fasta_stream 1 < "${raw_fasta}" |
-        seqkit seq --threads 1 --out-file "${outfile2}"
-    fi
+    write_busco_marker "${raw_fasta}" "${dir_busco_fasta}/${busco_id}${genome_busco_fasta_suffix}" none
   }
   mapfile -t genome_busco_batch_raw_files < <(find "${genome_busco_batch_raw_dir}" -maxdepth 1 -type f -name '*.raw.fa' | sort)
   for genome_busco_batch_raw_file in "${genome_busco_batch_raw_files[@]}"; do
@@ -5885,6 +5838,7 @@ task="In-frame mafft alignment of duplicate-containing BUSCO genes"
 busco_mafft_needs_update=0
 gg_artifact_contract_init busco_mafft_provenance_args "genome_evolution_busco_mafft" "all_buscos" "${genome_evolution_provenance_dir}/busco.mafft.json"
 busco_mafft_provenance_args+=(
+  --parameter "alignment_engine=cdskit-align-mask-v1"
   --input "fasta_directory=${dir_busco_fasta}"
   --output "alignment_directory=${dir_busco_mafft}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
@@ -5904,68 +5858,7 @@ if [[ ${busco_mafft_needs_update} -eq 1 && ${run_busco_dupaware_mafft} -eq 1 ]];
     infile_base=${infile%%.*}
     outfile=${dir_busco_mafft}/${infile_base}${genome_busco_aln_suffix}
     echo "$(date): start mafft: ${infile_base}"
-
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit seq --threads 1 "${dir_busco_fasta}/${infile}" --out-file "tmp.${infile_base}.input.pep.fasta"
-      num_seq=$(gg_count_fasta_records "tmp.${infile_base}.input.pep.fasta")
-      if [[ ${num_seq} -lt 2 ]]; then
-        echo "Skipped MAFFT because fewer than 2 sequences were found: ${infile}"
-        seqkit seq --threads 1 "tmp.${infile_base}.input.pep.fasta" --out-file "tmp.${infile_base}.pep.out.fa.gz"
-        mv_out "tmp.${infile_base}.pep.out.fa.gz" "${outfile}"
-        rm -f -- "tmp.${infile_base}"*
-        return 0
-      fi
-      mafft \
-        --auto \
-        --amino \
-        --thread 1 \
-        "tmp.${infile_base}.input.pep.fasta" \
-        > "tmp.${infile_base}.pep.aln.fasta"
-      if [[ -s "tmp.${infile_base}.pep.aln.fasta" ]]; then
-        seqkit seq --threads 1 "tmp.${infile_base}.pep.aln.fasta" --out-file "tmp.${infile_base}.pep.aln.out.fa.gz"
-        mv_out "tmp.${infile_base}.pep.aln.out.fa.gz" "${outfile}"
-      fi
-    else
-      seqkit seq --threads 1 "${dir_busco_fasta}/${infile}" --out-file "tmp.${infile_base}.input.cds.fasta"
-      cdskit mask \
-        --seq_file "tmp.${infile_base}.input.cds.fasta" \
-        --out_file "tmp.${infile_base}.cds.fasta"
-
-      num_seq=$(gg_count_fasta_records "tmp.${infile_base}.cds.fasta")
-      if [[ ${num_seq} -lt 2 ]]; then
-        echo "Skipped MAFFT/backalign because fewer than 2 sequences were found: ${infile}"
-        seqkit seq --threads 1 "tmp.${infile_base}.cds.fasta" --out-file "tmp.${infile_base}.cds.out.fa.gz"
-        mv_out "tmp.${infile_base}.cds.out.fa.gz" "${outfile}"
-        rm -f -- "tmp.${infile_base}"*
-        return 0
-      fi
-
-      seqkit translate \
-        --allow-unknown-codon \
-        --transl-table "${genetic_code}" \
-        --threads 1 \
-        "tmp.${infile_base}.cds.fasta" \
-        > "tmp.${infile_base}.pep.fasta"
-
-      mafft \
-        --auto \
-        --amino \
-        --thread 1 \
-        "tmp.${infile_base}.pep.fasta" \
-        > "tmp.${infile_base}.pep.aln.fasta"
-
-      cdskit backalign \
-        --seq_file "tmp.${infile_base}.cds.fasta" \
-        --aa_aln "tmp.${infile_base}.pep.aln.fasta" \
-        --codon_table "${genetic_code}" \
-        --out_file "tmp.${infile_base}.cds.aln.fasta"
-
-      if [[ -s "tmp.${infile_base}.cds.aln.fasta" ]]; then
-        seqkit seq --threads 1 "tmp.${infile_base}.cds.aln.fasta" --out-file "tmp.${infile_base}.cds.aln.out.fa.gz"
-        mv_out "tmp.${infile_base}.cds.aln.out.fa.gz" "${outfile}"
-      fi
-    fi
-    rm -f -- "tmp.${infile_base}"*
+    align_species_family "${dir_busco_fasta}/${infile}" "${outfile}" "${infile_base}"
   }
 
   input_alignment_files=()
@@ -5982,7 +5875,7 @@ else
   gg_step_skip "${task}"
 fi
 
-task="TrimAl of duplicate-containing BUSCO genes"
+task="CDSKIT automated1 of duplicate-containing BUSCO genes"
 busco_trimal_needs_update=0
 gg_artifact_contract_init busco_trimal_provenance_args "genome_evolution_busco_trimal" "all_buscos" "${genome_evolution_provenance_dir}/busco.trimal.json"
 busco_trimal_provenance_args+=(
@@ -5990,7 +5883,7 @@ busco_trimal_provenance_args+=(
   --output "trimmed_directory=${dir_busco_trimal}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
-  --parameter "trimal_mode=automated1"
+  --parameter "trimmer=cdskit-automated1"
   --parameter "ignore_stop_codon=1"
 )
 gg_artifact_prepare_stage busco_trimal_needs_update run_busco_dupaware_trimal "${busco_trimal_provenance_args[@]}" || exit $?
@@ -6000,44 +5893,8 @@ if [[ ${busco_trimal_needs_update} -eq 1 && ${run_busco_dupaware_trimal} -eq 1 ]
   rm -rf -- "${dir_busco_trimal}"
   ensure_dir "${dir_busco_trimal}"
 
-  run_trimal() {
-    infile=$1
-    infile_base=${infile%%.*}
-    outfile="${dir_busco_trimal}/${infile_base}${genome_busco_trimal_suffix}"
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit seq --threads 1 "${dir_busco_mafft}/${infile}" --out-file "tmp.${infile_base}.pep.aln.fasta"
-      trimal \
-        -in "tmp.${infile_base}.pep.aln.fasta" \
-        -out "tmp.${infile_base}.trimal.fasta" \
-        -automated1
-    else
-      seqkit seq --remove-gaps --threads 1 "${dir_busco_mafft}/${infile}" > "tmp.${infile_base}.degap.fasta"
-      seqkit translate --transl-table "${genetic_code}" --threads 1 "${dir_busco_mafft}/${infile}" > "tmp.${infile_base}.pep.fasta"
-
-      trimal \
-        -in "tmp.${infile_base}.pep.fasta" \
-        -backtrans "tmp.${infile_base}.degap.fasta" \
-        -out "tmp.${infile_base}.trimal.fasta" \
-        -ignorestopcodon \
-        -automated1
-    fi
-
-    if [[ -s "tmp.${infile_base}.trimal.fasta" ]]; then
-      seqkit seq --threads 1 "tmp.${infile_base}.trimal.fasta" --out-file "tmp.${infile_base}.trimal.out.fa.gz"
-      mv_out "tmp.${infile_base}.trimal.out.fa.gz" "${outfile}"
-    fi
-    rm -f -- "tmp.${infile_base}."*
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_busco_mafft}" "${genome_busco_aln_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_trimal "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  trim_species_alignments "${dir_busco_mafft}" "${genome_busco_aln_glob}" \
+    "${dir_busco_trimal}" "${genome_busco_trimal_suffix}"
   gg_artifact_record "${busco_trimal_provenance_args[@]}"
 else
   gg_step_skip "${task}"

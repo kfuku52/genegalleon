@@ -18,6 +18,7 @@ from cdskit.alignment_metrics import alignment_length_stats
 from ete4.parser.newick import NewickError
 from nwkit.branch_features import ensure_branch_ids as _ensure_branch_ids
 from nwkit.branch_features import get_node_label as _get_node_label
+from nwkit.branch_features import iter_leaves
 from nwkit.rooting_state import extract_rooting_token
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -189,10 +190,6 @@ def iter_ancestors(node):
 
 def iter_descendants(node):
     return node.descendants()
-
-
-def iter_leaves(node):
-    return (n for n in node.traverse() if n.is_leaf)
 
 
 def node_is_leaf(node):
@@ -753,15 +750,6 @@ def main():
 
     def add_dict_key_prefix(d, prefix):
         return {f"{prefix}_{k}": v for k, v in d.items()}
-
-    def get_leaf_names_compat(node):
-        if hasattr(node, "get_leaf_names"):
-            return list(node.get_leaf_names())
-        if hasattr(node, "leaf_names"):
-            leaf_names_attr = getattr(node, "leaf_names")
-            return list(leaf_names_attr() if callable(leaf_names_attr) else leaf_names_attr)
-        return [leaf.name for leaf in iter_leaves(node)]
-
 
     def transfer_root(tree_to, tree_from, verbose=False):
         from nwkit.root import transfer_root_with_taxon_mode

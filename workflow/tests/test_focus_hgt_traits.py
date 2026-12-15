@@ -1086,7 +1086,8 @@ def test_renderer_argument_record_roundtrip_and_exact_alignment_tip_validation(t
 
 
 @pytest.mark.parametrize("valid_log", [True, False])
-def test_legacy_alignment_replay_uses_verified_clipkit_coordinates(tmp_path, valid_log):
+@pytest.mark.parametrize("use_map", [True, False])
+def test_legacy_alignment_replay_uses_verified_clipkit_coordinates(tmp_path, valid_log, use_map):
     import gzip
     import hashlib
     import json
@@ -1115,13 +1116,20 @@ def test_legacy_alignment_replay_uses_verified_clipkit_coordinates(tmp_path, val
         "parameters": {"sequence_similarity_mode": "protein"},
     }))
     log_entry = dict(entry("clipkit_log", log), state="present")
+    required = [entry("clipkit", trimmed)]
+    optional = [log_entry]
+    if use_map:
+        log = "clipkit_log/OG1_cds.columns.tsv"
+        (root / log).write_text("original_position\tfinal_position\n1\t\n2\t\n3\t1\n4\t2\n")
+        log_entry = entry("trim_columns", log)
+        required.extend([optional.pop(), log_entry])
     if not valid_log:
         log_entry["sha256"] = "0" * 64
     (evidence / "OG1.clipkit.json").write_text(json.dumps({
         "family_id": "OG1", "step": "clipkit",
         "inputs": [entry("untrimmed_alignment", untrimmed)],
-        "outputs": [entry("clipkit", trimmed)],
-        "optional_outputs": [log_entry],
+        "outputs": required,
+        "optional_outputs": optional,
     }))
     dest = tmp_path / "render"
     store = GeneFamilyOutputStore(root)

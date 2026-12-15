@@ -202,6 +202,40 @@ if [[ "${nwkit_required}" -eq 1 ]]; then
   fi
 fi
 
+if command_available base cdskit && command_available base nwkit; then
+  if micromamba run -n base python -c '
+import gzip
+import subprocess
+import tempfile
+from pathlib import Path
+from nwkit.nj import neighbor_joining
+from nwkit.tree_features import nearest_tips
+tree = neighbor_joining([[0,1,2,2],[1,0,2,2],[2,2,0,1],[2,2,1,0]], list("ABCD"))
+check = subprocess.run(["cdskit", "trim", "--mode", "automated1", "--seq_type", "aa"],
+    input=">A\nMEQ-\n>B\nMEQK\n", text=True, stdout=subprocess.PIPE, check=True)
+if nearest_tips(tree, 1)["A"] != ["B"] or check.stdout.splitlines() != [">A", "MEQ", ">B", "MEQ"]:
+    raise SystemExit("Invalid BioNJ or aligned FASTA filter result")
+with tempfile.TemporaryDirectory() as d:
+    path = Path(d)
+    source, dest, columns = path / "in.fa.gz", path / "out.fa.gz", path / "columns.tsv"
+    source.write_bytes(gzip.compress(b">A\nATGGGCAAA\n>B\nATG---AAA\n>C\nATG---ACC\n>D\nATG---CTG\n"))
+    subprocess.run(["cdskit", "trim", "--seq_type", "codon", "--min_codon_count", "4",
+                    "--drop_empty_rows", "--column_map", columns, "-s", source, "-o", dest], check=True)
+    if gzip.decompress(dest.read_bytes()).splitlines()[1] != b"ATGAAA" or columns.read_text().splitlines()[-1] != "9\t6":
+        raise SystemExit("Invalid final alignment coordinates")
+    ids = path / "ids"
+    ids.write_text("A\nB\nC\n")
+    subprocess.run(["nwkit", "prune", "-i", tree.write(), "--keep-file", ids, "--clean-root", "yes",
+                    "-o", path / "pruned.nwk"], check=True)
+'; then
+    printf 'required\tbase\tNWKIT BioNJ and CDSKIT trimming\t1\n' >> "${report_file}"
+  else
+    printf 'required\tbase\tNWKIT BioNJ and CDSKIT trimming\t0\n' >> "${report_file}"
+    echo "[validate_runtime] NWKIT BioNJ and CDSKIT trimming checks failed."
+    required_failed=1
+  fi
+fi
+
 if [[ "${library_required}" -eq 1 ]]; then
   library_log="$(dirname "${report_file}")/iqtree3_library_validation.json"
   if micromamba run -n base python "$(dirname "${BASH_SOURCE[0]}")/check_iqtree_library.py" > "${library_log}"; then

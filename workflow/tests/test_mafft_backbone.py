@@ -13,8 +13,6 @@ from Bio.Data.CodonTable import unambiguous_dna_by_id
 from Bio.Seq import Seq
 from cdskit.alignment_io import write_fasta
 
-from workflow.support.filter_empty_protein_alignment import filter_alignment
-
 SUPPORT = Path(__file__).resolve().parents[1] / "support"
 QUERY, DUPLICATE, PARTIAL, REPRESENTATIVE, CONFLICT = (
     "Homo_sapiens_query", "Homo_sapiens_copy", "Danio_rerio_partial",
@@ -31,10 +29,12 @@ def test_protein_trimming_filter_preserves_coordinates_and_partial_ambiguities(t
     source = tmp_path / "clipkit.fa"
     output = tmp_path / "trimmed.fa"
     excluded = tmp_path / "excluded.tsv"
-    source.write_text(">missing description\n-XU?O*\n>partial description\n-bZ.J-\n>one-residue\n-----A\n")
+    source.write_text(">missing description\n-XU?O*\n>partial description\n-bZ.J-\n>one-residue\n-----A\n>anchor\nAC----\n")
 
-    assert filter_alignment(source, output, excluded) == (2, 1)
-    assert output.read_text() == ">partial description\n-bZ.J-\n>one-residue\n-----A\n"
+    subprocess.run(["cdskit", "trim", "--seq_type", "aa", "--gaps", "1",
+                    "--mode", "gappy", "--seq_file", str(source), "--out_file", str(output),
+                    "--drop_empty_rows", "--excluded_rows", str(excluded)], check=True)
+    assert output.read_text() == ">partial description\n-bZ.J-\n>one-residue\n-----A\n>anchor\nAC----\n"
     assert read_tsv(excluded) == [{"gene_id": "missing", "reason": "no_usable_residues_after_trimming"}]
 
 
@@ -57,6 +57,9 @@ def test_native_backbone_stage_recovers_all_residues_and_reuses_verified_alignme
     inverse = {aa: codon for codon, aa in sorted(unambiguous_dna_by_id[1].forward_table.items())}
     cds = tmp_path / "cds.fa"
     write_fasta(cds, {g: "".join(inverse[a] for a in s) for g, s in sequences.items()}, sequences)
+    compressed = tmp_path / "cds.fa.gz"
+    compressed.write_bytes(gzip.compress(cds.read_bytes()))
+    cds = compressed
     rps = tmp_path / "rps.tsv"
     with rps.open("w") as h:
         w = csv.writer(h, delimiter="\t", lineterminator="\n")

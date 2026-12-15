@@ -572,10 +572,22 @@ def decode_sequence(value: object) -> str:
         raise SequenceStoreError("Indexed FASTA sequence is corrupt") from exc
 
 
+def open_output(path: Path) -> TextIO:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".gz":
+        return gzip.open(path, "wt", encoding="utf-8", compresslevel=1)
+    return path.open("w", encoding="utf-8")
+
+
 def extract(args: argparse.Namespace) -> int:
     patterns = read_patterns(args.pattern_file)
+    expected_count = getattr(args, "expected_count", None)
+    family_ids = getattr(args, "family_ids", False)
+    if expected_count is not None and len(patterns) != expected_count:
+        raise SequenceStoreError(f"Expected {expected_count} distinct gene IDs, got {len(patterns)}")
     if not patterns:
-        args.output.write_text("", encoding="utf-8")
+        with open_output(args.output):
+            pass
         return 0
     normalize = (lambda value: value.lower()) if args.ignore_case else (lambda value: value)
     missing = {normalize(pattern) for pattern in patterns} if args.require_all else None
@@ -605,8 +617,8 @@ def extract(args: argparse.Namespace) -> int:
             ORDER BY s.source_order, s.record_order
             """
         )
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        with args.output.open("w", encoding="utf-8") as handle:
+        emitted: set[str] = set()
+        with open_output(args.output) as handle:
             for identifier, header, sequence, species in rows:
                 if missing is not None:
                     missing.discard(normalize(str(identifier)))
@@ -619,11 +631,16 @@ def extract(args: argparse.Namespace) -> int:
                             identifier = identifier[len(prefix) :]
                             break
                     header = f"{species}_{identifier}" if species else identifier
+                if family_ids:
+                    header = str(header).split()[0].replace("+", "_").removesuffix("_frame=1")
+                    if not header or header in emitted:
+                        raise SequenceStoreError(f"Invalid or duplicate normalized FASTA ID: {header!r}")
+                    emitted.add(header)
                 write_record(handle, str(header), decode_sequence(sequence))
                 record_count += 1
     finally:
         connection.close()
-    if missing is not None and record_count != len(patterns):
+    if missing is not None and (missing or record_count != len(patterns)):
         missing_patterns = [pattern for pattern in patterns if normalize(pattern) in missing]
         print(
             f"Expected {len(patterns)} indexed FASTA records but extracted {record_count}; missing: "
@@ -666,6 +683,8 @@ def parser() -> argparse.ArgumentParser:
     extract_parser.add_argument("--ignore-case", action="store_true")
     extract_parser.add_argument("--query-variants", action="store_true")
     extract_parser.add_argument("--prefix-species", action="store_true")
+    extract_parser.add_argument("--family-ids", action="store_true")
+    extract_parser.add_argument("--expected-count", type=int)
     extract_parser.add_argument("--require-all", action="store_true")
     total_parser = subparsers.add_parser("total-bytes", help="Read the verified decompressed UTF-8 byte total")
     total_parser.add_argument("--database", required=True, type=Path)

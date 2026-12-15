@@ -39,12 +39,6 @@ gg_initialize_build_source_defaults() {
   FASTK_REPO_URL=${FASTK_REPO_URL:-https://github.com/thegenemyers/FASTK.git}
   FASTK_REPO_REF=${FASTK_REPO_REF:-${GG_SOURCE_FASTK_REPO_REF}}
   FASTK_REPO_SHA=${FASTK_REPO_SHA:-}
-  RAPIDNJ_REPO_URL=${RAPIDNJ_REPO_URL:-https://github.com/somme89/rapidNJ.git}
-  RAPIDNJ_REPO_REF=${RAPIDNJ_REPO_REF:-${GG_SOURCE_RAPIDNJ_REPO_REF}}
-  RAPIDNJ_REPO_SHA=${RAPIDNJ_REPO_SHA:-}
-  RAPIDNJ_ARM_REPO_URL=${RAPIDNJ_ARM_REPO_URL:-https://github.com/johnlees/rapidNJ-M1.git}
-  RAPIDNJ_ARM_REPO_REF=${RAPIDNJ_ARM_REPO_REF:-${GG_SOURCE_RAPIDNJ_ARM_REPO_REF}}
-  RAPIDNJ_ARM_REPO_SHA=${RAPIDNJ_ARM_REPO_SHA:-}
   SMUDGEPLOT_REPO_URL=${SMUDGEPLOT_REPO_URL:-https://github.com/KamilSJaron/smudgeplot.git}
   KMC_REPO_URL=${KMC_REPO_URL:-https://github.com/refresh-bio/KMC.git}
   GENOMESCOPE_REPO_URL=${GENOMESCOPE_REPO_URL:-https://github.com/tbenavi1/genomescope2.0.git}

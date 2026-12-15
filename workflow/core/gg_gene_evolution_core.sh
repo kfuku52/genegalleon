@@ -39,6 +39,9 @@ cdskit_localize_model="${cdskit_localize_model:-latest}"
 cdskit_localize_organism_group="${cdskit_localize_organism_group:-auto}"
 cdskit_localize_include_features="${cdskit_localize_include_features:-0}"
 cdskit_localize_no_model_download="${cdskit_localize_no_model_download:-0}"
+run_cdskit_trim="${run_cdskit_trim:-1}"
+cdskit_trim_mode="${cdskit_trim_mode:-gappy}"
+cdskit_trim_gaps="${cdskit_trim_gaps:-0.90}"
 run_extract_query_fasta="${run_extract_query_fasta:-1}"
 run_extract_primary_fasta="${run_extract_primary_fasta:-1}"
 run_generate_expression_matrix="${run_generate_expression_matrix:-0}"
@@ -455,7 +458,7 @@ resolve_gene_tree_model() {
     gene_tree_model="${gene_tree_default}"
   elif [[ "${gene_tree_model^^}" =~ ^(GTR(\+F)?|LG)\+[RG][0-9]*$ ]]; then
     gene_tree_model="${gene_tree_model^^}"
-    if [[ "${gene_tree_model}" =~ \+[RG]$ ]]; then gene_tree_model+=4; fi
+    if [[ "${gene_tree_model}" =~ \+[RG]$ ]]; then gene_tree_model="${gene_tree_model}4"; fi
   fi
   tree_fit_model=""
   if [[ "${input_sequence_mode}:${gene_tree_model}" =~ ^(cds:GTR(\+F)?|protein:LG)\+[RG]([2-9]|[1-9][0-9]+)$ ]]; then
@@ -486,6 +489,27 @@ apply_gene_evolution_input_sequence_mode() {
   disable_flag_with_reason "run_iqtree_anc" "input_sequence_mode=protein: ancestral reconstruction for CSUBST runs in codon mode."
   disable_flag_with_reason "run_csubst" "input_sequence_mode=protein: CSUBST currently depends on codon-mode ancestral reconstruction."
   disable_flag_with_reason "run_csubst_scan" "input_sequence_mode=protein: CSUBST scan currently depends on codon-mode ancestral reconstruction."
+}
+
+# One scratch file per active alignment. Extraction can change the input between
+# the initial search and reconciliation. Only reuse within this family invocation.
+gene_tree_alignment_source=""
+prepare_gene_tree_alignment() {
+  local source="${file_og_trimmed_aln_analysis}"
+  local key="${source}|${input_sequence_mode}|${gene_tree_model}|${genetic_code}"
+  if [[ "${gene_tree_alignment_source}" == "${key}" && -s generax_input_alignment.fas ]]; then
+    return 0
+  fi
+  if [[ "${input_sequence_mode}" == protein ]]; then
+    assert_gene_evolution_aa_model_for_protein_mode "${task}" || return $?
+  fi
+  if [[ "${input_sequence_mode}" == cds ]] && gene_evolution_model_is_aa "${gene_tree_model}"; then
+    seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" "${source}" |
+      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' > generax_input_alignment.fas || return $?
+  else
+    seqkit seq --threads "${GG_TASK_CPUS}" "${source}" --out-file generax_input_alignment.fas || return $?
+  fi
+  gene_tree_alignment_source="${key}"
 }
 
 write_species_trait_foreground_regex_table() {
@@ -609,10 +633,10 @@ adopt_historical_gene_family_outputs() {
   adopt_existing_output_path file_og_mafft \
     "${dir_output_active}/mafft/${og_id}_cds.aln.fasta" \
     "${dir_output_active}/mafft/${og_id}.cds.aln.fasta"
-  adopt_existing_output_path file_og_clipkit \
+  adopt_existing_output_path file_og_cdskit_trim \
     "${dir_output_active}/clipkit/${og_id}_cds.clipkit.fasta" \
     "${dir_output_active}/clipkit/${og_id}.cds.clipkit.fasta"
-  adopt_existing_output_path file_og_clipkit_log \
+  adopt_existing_output_path file_og_cdskit_trim_log \
     "${dir_output_active}/clipkit_log/${og_id}_cds.clipkit.log" \
     "${dir_output_active}/clipkit.log/${og_id}.cds.clipkit.log"
   adopt_existing_output_path file_og_iqtree_tree \
@@ -672,77 +696,29 @@ translate_orthogroup_cds_to_protein_fasta() {
   local declared_species=${4:-}
   local protein_part="${protein_out}.partial.$$"
   if [[ "${protein_out}" == *.gz ]]; then
-    # seqkit selects output compression from the final filename suffix.  Keep
-    # the staging file on the destination filesystem while retaining .gz as
-    # its last suffix so a compressed public artifact cannot contain plain
-    # FASTA bytes after the atomic rename.
     protein_part="${protein_out}.partial.$$.gz"
   fi
-  local translated_tmp="${og_id}.translated.pep.tmp.fasta"
-  local species_code=""
-  local sp_ub=""
-  local species_pattern=""
-  local num_cds=0
-  local num_protein=0
-  local -a species_names=()
-
-  rm -f -- "${translated_tmp}"
-  touch "${translated_tmp}"
+  local -a translation=(cdskit translate --seq_file "${cds_fasta}" --out_file "${protein_part}"
+    --codon_table "${genetic_code}" --codon_table_tsv "${table_path}" --prepare_cds --ambiguous_aa_as_x)
   if [[ -n "${declared_species}" ]]; then
-    # Per-species files already declare their species. The record-count check
-    # below still rejects records that do not carry that species prefix.
-    species_names=("${declared_species}")
-  else
-    mapfile -t species_names < <(
-      seqkit seq --threads "${GG_TASK_CPUS}" --name "${cds_fasta}" |
-        while IFS= read -r header; do
-          gg_species_name_from_path_or_dot "${header}"
-        done | sed -e '/^$/d' | sort -u
-    )
-  fi
-  if [[ ${#species_names[@]} -eq 0 ]]; then
-    echo "No species prefixes were detected in the focal CDS FASTA: ${cds_fasta}"
-    rm -f -- "${translated_tmp}"
-    exit 1
-  fi
-
-  for sp_ub in "${species_names[@]}"; do
-    species_code=$(gg_lookup_species_genetic_code "${sp_ub}" "${table_path}" "${genetic_code}")
-    echo "Translation started: ${sp_ub} (genetic_code=${species_code}) -> $(basename "${protein_out}")"
-    species_pattern=$(printf '%s' "${sp_ub}" | sed -e 's/[][\\.^$*+?{}()|]/\\&/g')
-    seqkit grep --threads "${GG_TASK_CPUS}" --use-regexp --pattern "^${species_pattern}([_.-])" "${cds_fasta}" |
-      seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" |
-      gg_prepare_cds_fasta_stream "${GG_TASK_CPUS}" "${species_code}" preserve-frame |
-      seqkit translate --allow-unknown-codon --transl-table "${species_code}" --threads "${GG_TASK_CPUS}" |
-      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-        >> "${translated_tmp}"
-  done
-  num_cds=$(gg_count_fasta_records "${cds_fasta}")
-  num_protein=$(gg_count_fasta_records "${translated_tmp}")
-  if [[ ${num_cds} -ne ${num_protein} ]]; then
-    echo "Protein translation produced a different number of sequences (${num_protein}) than the source CDS FASTA (${num_cds})."
-    echo "Exiting."
-    rm -f -- "${translated_tmp}"
-    exit 1
+    translation+=(--species "${declared_species}")
   fi
   ensure_parent_dir "${protein_out}"
-  rm -f -- "${protein_part}"
-  if ! seqkit seq --threads "${GG_TASK_CPUS}" "${translated_tmp}" --out-file "${protein_part}"; then
-    rm -f -- "${protein_part}" "${translated_tmp}"
+  if ! "${translation[@]}"; then
+    rm -f -- "${protein_part}"
     echo "Failed to write translated protein FASTA: ${protein_out}" >&2
     return 1
   fi
   if [[ ! -s "${protein_part}" ]]; then
-    rm -f -- "${protein_part}" "${translated_tmp}"
+    rm -f -- "${protein_part}"
     echo "Translated protein FASTA is empty: ${protein_out}" >&2
     return 1
   fi
   if ! mv_out "${protein_part}" "${protein_out}"; then
-    rm -f -- "${protein_part}" "${translated_tmp}"
+    rm -f -- "${protein_part}"
     echo "Failed to publish translated protein FASTA: ${protein_out}" >&2
     return 1
   fi
-  rm -f -- "${translated_tmp}"
 }
 
 prepare_species_tree_pruned() (
@@ -984,10 +960,9 @@ run_hyphy_relax_for_all_traits() {
 
     fg_regex=$(paste -sd'|' "foreground_${trait}${reversed_mark}.txt")
     echo "Foreground node search pattern: ${fg_regex}"
-    nwkit drop --target intnode --support yes --name yes --infile "${file_og_rooted_tree_analysis}" |
-      nwkit mark --pattern "${fg_regex}" --target "clade" --target-only-clade "yes" --insert-text "{Foreground}" --outformat 1 |
-      nwkit sanitize --remove-singleton yes --resolve-polytomy no \
-        > "${hyphy_tree_file}"
+    nwkit mark --infile "${file_og_rooted_tree_analysis}" --clear-internal yes --remove-singleton yes \
+      --pattern "${fg_regex}" --target clade --target-only-clade yes --insert-text "{Foreground}" \
+      --outformat 1 > "${hyphy_tree_file}"
 
     if grep -q "{Foreground}" "${hyphy_tree_file}"; then
       seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "hyphy_input_${trait}${reversed_mark}.fasta"
@@ -1833,9 +1808,10 @@ file_og_uniprot_annotation="${dir_output_active}/uniprot_annotation/${og_id}_uni
 file_og_cdskit_localize="${dir_output_active}/cdskit_localize/${og_id}_cdskit_localize.tsv"
 file_og_mafft="${dir_output_active}/mafft/${og_id}_cds.aln.fa.gz"
 file_og_maxalign="${dir_output_active}/maxalign/${og_id}_cds.maxalign.fa.gz"
-file_og_trimal="${dir_output_active}/trimal/${og_id}_cds.trimal.fa.gz"
-file_og_clipkit="${dir_output_active}/clipkit/${og_id}_cds.clipkit.fa.gz"
-file_og_clipkit_log="${dir_output_active}/clipkit_log/${og_id}_cds.clipkit.log"
+# Keep the archived alignment, site log and manifest keys used by HGT and tree plots.
+file_og_cdskit_trim="${dir_output_active}/clipkit/${og_id}_cds.clipkit.fa.gz"
+file_og_cdskit_trim_log="${dir_output_active}/clipkit_log/${og_id}_cds.clipkit.log"
+file_og_cdskit_trim_map="${dir_output_active}/clipkit_log/${og_id}_cds.columns.tsv"
 file_og_iqtree_tree="${dir_output_active}/iqtree_tree/${og_id}_iqtree.nwk"
 file_og_iqtree_generax_ufboot="${dir_output_active}/generax_ufboot_tree/${og_id}_generax.ufboot.nwk"
 file_og_orthogroup_extraction_nwk="${dir_output_active}/orthogroup_extraction_nwk/${og_id}_orthogroup_extraction.nwk"
@@ -1964,11 +1940,6 @@ set_default_analysis_files
 
 
 echo "Checking parameter conflicts..."
-if [[ ${run_trimal} -eq 1 && ${run_clipkit} -eq 1 ]]; then
-  echo 'Both of ${run_trimal} and ${run_clipkit} are set to 1.'
-  echo '${run_trimal} is deactivated. ${run_clipkit} is still active.'
-  run_trimal=0
-fi
 if [[ ! -d "${dir_sp_gff}" ]] || [[ -z "$(find "${dir_sp_gff}" -mindepth 1 -maxdepth 1 -print -quit 2> /dev/null)" ]]; then
   if [[ ${run_collect_gff_info} -eq 1 ]]; then
     echo "\${run_collect_gff_info} is deactivated. Empty input: ${dir_sp_gff}"
@@ -2121,10 +2092,8 @@ if [[ ${query_fasta_needs_update} -eq 1 && ${run_extract_query_fasta} -eq 1 ]]; 
     seqtype=$(seqkit stats --tabular "${file_query_gene}" | awk 'NR>1 {print $3}')
     if [[ ${seqtype} == "DNA" ]]; then
       echo "DNA sequences were detected. The file will be treated as in-frame CDS sequences, translated into amino acids, and used as a ${query_blast_method} query: ${file_query_gene}"
-      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${file_query_gene}" > "${og_id}.query.aa.tmp.fasta"
-      seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.query.aa.tmp.fasta" --out-file "${og_id}.query.aa.out.fa.gz"
+      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${file_query_gene}" --out-file "${og_id}.query.aa.out.fa.gz"
       mv_out "${og_id}.query.aa.out.fa.gz" "${file_og_query_aa_fasta}"
-      rm -f -- "${og_id}.query.aa.tmp.fasta"
     elif [[ ${seqtype} == "Protein" ]]; then
       echo "Amino acid sequences were detected. The file will be used as a ${query_blast_method} query: ${file_query_gene}"
       seqkit seq --threads "${GG_TASK_CPUS}" "${file_query_gene}" --out-file "${og_id}.query.aa.out.fa.gz"
@@ -2162,11 +2131,11 @@ if [[ ${query_fasta_needs_update} -eq 1 && ${run_extract_query_fasta} -eq 1 ]]; 
       --query-variants \
       --prefix-species
     if [[ "${query_fasta_sequence_kind}" == "protein" ]]; then
-      cp -- "${og_id}.query.cds.fasta" "${og_id}.query.cds.2.fasta"
+      mv -- "${og_id}.query.cds.fasta" "${og_id}.query.cds.2.fasta"
     else
-      gg_prepare_cds_fasta_stream "${GG_TASK_CPUS}" "${genetic_code}" < "${og_id}.query.cds.fasta" |
-        sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-          > "${og_id}.query.cds.2.fasta"
+      cdskit pad --normalize_unknown --codon_table "${genetic_code}" --seq_file "${og_id}.query.cds.fasta" |
+        sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' > "${og_id}.query.cds.2.fasta"
+      rm -f -- "${og_id}.query.cds.fasta"
     fi
     num_query=${#genes[@]}
     num_result=$(grep -c -e "^>" "${og_id}.query.cds.2.fasta" || true)
@@ -2195,14 +2164,12 @@ if [[ ${query_fasta_needs_update} -eq 1 && ${run_extract_query_fasta} -eq 1 ]]; 
     fi
     if [[ -s "${og_id}.query.cds.2.fasta" ]]; then
       if [[ "${query_fasta_sequence_kind}" == "protein" ]]; then
-        cp -- "${og_id}.query.cds.2.fasta" "${og_id}.query.aa.tmp.fasta"
+        seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.query.cds.2.fasta" --out-file "${og_id}.query.aa.out.fa.gz"
       else
         echo "Translating in-frame CDS sequences to amino acid sequences: ${og_id}.query.cds.2.fasta"
-        seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${og_id}.query.cds.2.fasta" > "${og_id}.query.aa.tmp.fasta"
+        seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${og_id}.query.cds.2.fasta" --out-file "${og_id}.query.aa.out.fa.gz"
       fi
-      seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.query.aa.tmp.fasta" --out-file "${og_id}.query.aa.out.fa.gz"
       mv_out "${og_id}.query.aa.out.fa.gz" "${file_og_query_aa_fasta}"
-      rm -f -- "${og_id}.query.aa.tmp.fasta"
       rm -f -- "${og_id}.query.cds.2.fasta"
     fi
   fi
@@ -2777,14 +2744,7 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
     fi
     mapfile -t genes < gene_id_list.txt
   fi
-  if [[ -e pattern.txt ]]; then
-    rm -f -- pattern.txt
-  fi
-  touch pattern.txt
-  for gene in "${genes[@]}"; do
-    echo "${gene}" >> pattern.txt
-  done
-
+  printf '%s\n' "${genes[@]}" > pattern.txt
   num_gene=${#genes[@]}
   if [[ "${input_sequence_mode}" == "protein" ]] && species_protein_input_has_files; then
     check_species_protein_dir "${dir_sp_protein_input}"
@@ -2792,76 +2752,18 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
     if [[ -s "${file_species_genetic_code}" ]]; then
       echo "species_genetic_code.tsv is ignored because species_protein inputs are provided: ${file_species_genetic_code}"
     fi
-    rm -f -- "${og_id}.pep.fasta"
     python "${gg_support_dir}/fasta_sequence_store.py" extract \
-      --database "${file_species_protein_store_db}" \
-      --pattern-file pattern.txt \
-      --output "${og_id}.pep.fasta" \
-      --require-all
-    seqkit replace --pattern " .*" --replacement "" --ignore-case --threads "${GG_TASK_CPUS}" "${og_id}.pep.fasta" |
-      seqkit replace --pattern "\+" --replacement "_" --ignore-case --threads "${GG_TASK_CPUS}" |
-      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-        > "${og_id}.pep.2.fasta"
-    fasta_genes=()
-    mapfile -t fasta_genes < <(awk '/^>/ {sub(/^>/, "", $0); print}' "${og_id}.pep.2.fasta")
-    num_seq=${#fasta_genes[@]}
-    echo "Number of genes in the orthogroup or BLAST hit: ${num_gene}"
-    echo "Number of sequences in the protein fasta: ${num_seq}"
-    if [[ ${num_gene} -eq ${num_seq} ]]; then
-      echo "Number of genes and sequences matched. Protein fasta generation completed!"
-      seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.pep.2.fasta" --out-file "${og_id}.pep.out.fa.gz"
-      mv_out "${og_id}.pep.out.fa.gz" "${file_og_pep_fasta}"
-    else
-      echo "Number of genes and sequences did not match."
-      echo "Genes in the orthogroup or BLAST hit:"
-      printf '%s\n' "${genes[@]}"
-      echo ""
-      echo "Genes in the generated protein FASTA:"
-      printf '%s\n' "${fasta_genes[@]}" | sort | tr '\n' ' '
-      echo ""
-      echo "There may be duplicated or missing sequences."
-      echo "Exiting."
-      exit 1
-    fi
+      --database "${file_species_protein_store_db}" --pattern-file pattern.txt \
+      --family-ids --require-all --expected-count "${num_gene}" --output "${og_id}.pep.out.fa.gz" || exit $?
+    mv_out "${og_id}.pep.out.fa.gz" "${file_og_pep_fasta}"
   else
-    if [[ -e "${og_id}.cds.fasta" ]]; then
-      rm -f -- "${og_id}.cds.fasta"
-    fi
     python "${gg_support_dir}/fasta_sequence_store.py" extract \
-      --database "${file_species_cds_store_db}" \
-      --pattern-file pattern.txt \
-      --output "${og_id}.cds.fasta" \
-      --require-all
-
-    seqkit replace --pattern "X" --replacement "N" --by-seq --ignore-case --threads "${GG_TASK_CPUS}" "${og_id}.cds.fasta" |
-      seqkit replace --pattern " .*" --replacement "" --ignore-case --threads "${GG_TASK_CPUS}" |
-      seqkit replace --pattern "\+" --replacement "_" --ignore-case --threads "${GG_TASK_CPUS}" |
-      cdskit pad --codon_table "${genetic_code}" |
-      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-        > "${og_id}.cds.2.fasta"
-
-    fasta_genes=()
-    mapfile -t fasta_genes < <(awk '/^>/ {sub(/^>/, "", $0); print}' "${og_id}.cds.2.fasta")
-    num_seq=${#fasta_genes[@]}
-    echo "Number of genes in the orthogroup or BLAST hit: ${num_gene}"
-    echo "Number of sequences in the fasta: ${num_seq}"
-    if [[ ${num_gene} -eq ${num_seq} ]]; then
-      echo "Number of genes and sequences matched. Fasta generation completed!"
-      seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.cds.2.fasta" --out-file "${og_id}.cds.out.fa.gz"
-      mv_out "${og_id}.cds.out.fa.gz" "${file_og_cds_fasta}"
-    else
-      echo "Number of genes and sequences did not match."
-      echo "Genes in the orthogroup or BLAST hit:"
-      printf '%s\n' "${genes[@]}"
-      echo ""
-      echo "Genes in the generated FASTA:"
-      printf '%s\n' "${fasta_genes[@]}" | sort | tr '\n' ' '
-      echo ""
-      echo "There may be duplicated or missing sequences."
-      echo "If you have recently replaced species_cds files, please make sure to remove species_cds_blastdb before rerunning."
-      echo "Exiting."
-      exit 1
-    fi
+      --database "${file_species_cds_store_db}" --pattern-file pattern.txt \
+      --family-ids --require-all --expected-count "${num_gene}" --output "${og_id}.cds.fasta" || exit $?
+    cdskit pad --seq_file "${og_id}.cds.fasta" --normalize_unknown \
+      --codon_table "${genetic_code}" --out_file "${og_id}.cds.out.fa.gz" || exit $?
+    rm -f -- "${og_id}.cds.fasta"
+    mv_out "${og_id}.cds.out.fa.gz" "${file_og_cds_fasta}"
     if [[ "${input_sequence_mode}" == "protein" ]]; then
       gg_prepare_species_genetic_code_table "${dir_sp_cds}" "${genetic_code}" "${file_species_genetic_code_resolved}" "${file_species_genetic_code}"
       translate_orthogroup_cds_to_protein_fasta "${file_og_cds_fasta}" "${file_og_pep_fasta}" "${file_species_genetic_code_resolved}"
@@ -2906,21 +2808,14 @@ gg_artifact_prepare_stage rpsblast_needs_update run_rps_blast "${rpsblast_proven
 if [[ ${rpsblast_needs_update} -eq 1 && ${run_rps_blast} -eq 1 ]]; then
   gg_step_start "${task}"
   prepare_gene_family_rpsblast_options || exit $?
-  rpsblast_input="${file_og_primary_fasta}"
-  if [[ "${input_sequence_mode}" == cds ]]; then
-    # Retain the historical interpretation of preexisting CDS inputs for search.
-    seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" "${rpsblast_input}" |
-      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" \
-        --threads "${GG_TASK_CPUS}" > "${og_id}.rpsblast.pep.fa"
-    rpsblast_input="${og_id}.rpsblast.pep.fa"
-  fi
-  cdskit rpsblast --seq_file "${rpsblast_input}" --seq_type aa \
+  rpsblast_type=(--seq_type aa)
+  if [[ "${input_sequence_mode}" == cds ]]; then rpsblast_type=(--seq_type codon --ambiguous_aa_as_x); fi
+  cdskit rpsblast --seq_file "${file_og_primary_fasta}" "${rpsblast_type[@]}" \
     --codon_table "${genetic_code}" --threads "${GG_TASK_CPUS}" --evalue 0.01 \
     "${rpsblast_database_args[@]}" --out_file "${og_id}.rpsblast.tsv" \
     --manifest "${og_id}.rpsblast.search.json"
   mv_out "${og_id}.rpsblast.tsv" "${file_og_rpsblast}"
   mv_out "${og_id}.rpsblast.search.json" "${dir_output_active}/rpsblast/${og_id}_rpsblast.search.json"
-  rm -f -- "${og_id}.rpsblast.pep.fa"
   gg_artifact_record "${rpsblast_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -2959,7 +2854,6 @@ if [[ ${gff_info_needs_update} -eq 1 && ${run_collect_gff_info} -eq 1 ]]; then
   if [[ -e gff2genestat.tsv ]]; then
     rm -f -- gff2genestat.tsv
   fi
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_primary_fasta}" --out-file "${og_id}.gff2genestat_input.fasta"
 
   gff_cds_validation_args=()
   if [[ "${input_sequence_mode}" == "cds" ]]; then
@@ -2974,11 +2868,10 @@ if [[ ${gff_info_needs_update} -eq 1 && ${run_collect_gff_info} -eq 1 ]]; then
     --dir_gff "${dir_sp_gff}" \
     --feature "CDS" \
     --multiple_hits "longest" \
-    --seqfile "${og_id}.gff2genestat_input.fasta" \
+    --seqfile "${file_og_primary_fasta}" \
     --sequence-store "${gff_info_sequence_store}" \
     --ncpu "${GG_TASK_CPUS}" \
     --outfile gff2genestat.tsv
-  rm -f -- "${og_id}.gff2genestat_input.fasta"
 
   if [[ -s gff2genestat.tsv ]]; then
     mv_out gff2genestat.tsv "${file_og_gff_info}"
@@ -3064,22 +2957,10 @@ if [[ ${cdskit_localize_needs_update} -eq 1 && ${run_cdskit_localize} -eq 1 ]]; 
       "${cdskit_localize_species_names[@]}"
   )
 
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --remove-gaps --only-id --threads "${GG_TASK_CPUS}" "${file_og_pep_fasta}" > "cdskit_localize.input.pep.fasta"
-    cdskit_localize_input="cdskit_localize.input.pep.fasta"
-    cdskit_localize_seqtype="protein"
-  else
-    gg_prepare_cdskit_localize_cds_input \
-      "${file_og_cds_fasta}" \
-      "cdskit_localize.input.cds.fasta" \
-      "${GG_TASK_CPUS}" \
-      "${genetic_code}"
-    cdskit_localize_input="cdskit_localize.input.cds.fasta"
-    cdskit_localize_seqtype="dna"
-  fi
-
+  cdskit_localize_seqtype=dna
+  if [[ "${input_sequence_mode}" == protein ]]; then cdskit_localize_seqtype=protein; fi
   gg_run_cdskit_localize \
-    "${cdskit_localize_input}" \
+    "${file_og_primary_fasta}" \
     "${cdskit_localize_seqtype}" \
     "cdskit_localize.tsv" \
     "${cdskit_localize_model}" \
@@ -3091,7 +2972,6 @@ if [[ ${cdskit_localize_needs_update} -eq 1 && ${run_cdskit_localize} -eq 1 ]]; 
   if [[ -s "cdskit_localize.tsv" ]]; then
     mv_out "cdskit_localize.tsv" "${file_og_cdskit_localize}"
   fi
-  rm -f -- "cdskit_localize.input.cds.fasta" "cdskit_localize.input.pep.fasta"
   gg_artifact_record "${cdskit_localize_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3107,6 +2987,7 @@ mafft_strategy="${mafft_strategy:-standard}"
 mafft_backbone_size="${mafft_backbone_size:-100}"
 mafft_legacy_policy="${artifact_legacy_policy:-adopt}"
 mafft_provenance_args=(
+  --parameter "alignment_engine=cdskit-align-mask-v1"
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.mafft.json"
   --step "mafft"
   --family-id "${og_id}"
@@ -3184,51 +3065,32 @@ if [[ ${mafft_needs_update} -eq 1 && ${run_mafft} -eq 1 ]]; then
   gg_step_start "${task}"
 
   mafft_output_gzip="${og_id}.cds.aln.out.fa.gz"
+  align_cmd=(cdskit align --strategy "${mafft_strategy}" --seq_file "${file_og_primary_fasta}"
+    --codon_table "${genetic_code}" --threads "${GG_TASK_CPUS}" --out_file "${mafft_output_gzip}")
+  if [[ "${input_sequence_mode}" == cds ]]; then
+    align_cmd+=(--seq_type codon --mask_codons)
+  else
+    align_cmd+=(--seq_type aa)
+  fi
   if [[ "${mafft_strategy}" == query_backbone ]]; then
     prepare_gene_family_rpsblast_options || exit $?
-    backbone_input="${file_og_pep_fasta}"
-    backbone_type=aa
-    if [[ "${input_sequence_mode}" == cds ]]; then
-      cdskit mask --seq_file "${file_og_cds_fasta}" --codon_table "${genetic_code}" --out_file tmp.cds.fasta
-      backbone_input=tmp.cds.fasta
-      backbone_type=codon
-    fi
     python "${gg_support_dir}/gene_backbone_metadata.py" prepare \
-      --fasta "${backbone_input}" --output tmp.backbone_metadata.tsv "${backbone_metadata_args[@]}"
-    cdskit align --strategy query_backbone --seq_type "${backbone_type}" \
-      --codon_table "${genetic_code}" --seq_file "${backbone_input}" --query_type aa \
-      --query_file "${file_og_query_aa_fasta}" --rpsblast_tsv "${file_og_rpsblast}" --search_missing_domains \
-      "${backbone_manifest_args[@]}" "${rpsblast_database_args[@]}" \
-      --threads "${GG_TASK_CPUS}" --backbone_size "${mafft_backbone_size}" \
-      --priority_tsv tmp.backbone_metadata.tsv --species_tsv tmp.backbone_metadata.tsv \
-      --backbone_report tmp.cdskit_backbone.tsv --column_map tmp.mafft_backbone_columns.tsv \
-      --out_file "${mafft_output_gzip}"
+      --fasta "${file_og_primary_fasta}" --output tmp.backbone_metadata.tsv "${backbone_metadata_args[@]}"
+    align_cmd+=(--query_type aa --query_file "${file_og_query_aa_fasta}"
+      --rpsblast_tsv "${file_og_rpsblast}" --search_missing_domains
+      "${backbone_manifest_args[@]}" "${rpsblast_database_args[@]}" --backbone_size "${mafft_backbone_size}"
+      --priority_tsv tmp.backbone_metadata.tsv --species_tsv tmp.backbone_metadata.tsv
+      --backbone_report tmp.cdskit_backbone.tsv --column_map tmp.mafft_backbone_columns.tsv)
+  fi
+  "${align_cmd[@]}" || exit $?
+  if [[ "${mafft_strategy}" == query_backbone ]]; then
     python "${gg_support_dir}/gene_backbone_metadata.py" report \
       --metadata tmp.backbone_metadata.tsv --report tmp.cdskit_backbone.tsv --output tmp.mafft_backbone.tsv
     mv_out tmp.mafft_backbone.tsv "${backbone_report}"
     mv_out tmp.mafft_backbone_columns.tsv "${backbone_columns}"
     rm -f -- tmp.backbone_metadata.tsv tmp.cdskit_backbone.tsv
-  else
-    if [[ "${input_sequence_mode}" == protein ]]; then
-      seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_pep_fasta}" --out-file tmp.pep.fasta
-    else
-      seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_cds_fasta}" --out-file tmp.cds.input.fasta
-      cdskit mask --seq_file tmp.cds.input.fasta --codon_table "${genetic_code}" --out_file tmp.cds.fasta
-      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" \
-        --threads "${GG_TASK_CPUS}" tmp.cds.fasta > tmp.pep.fasta
-    fi
-    mafft --auto --amino --thread "${GG_TASK_CPUS}" --threadit "${mafft_threadit}" \
-      --quiet tmp.pep.fasta > tmp.pep.aln.fasta
-    if [[ "${input_sequence_mode}" == cds ]]; then
-      cdskit backalign --seq_file tmp.cds.fasta --aa_aln tmp.pep.aln.fasta \
-        --codon_table "${genetic_code}" --out_file "${og_id}.cds.aln.fasta"
-      seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.cds.aln.fasta" --out-file "${mafft_output_gzip}"
-    else
-      seqkit seq --threads "${GG_TASK_CPUS}" tmp.pep.aln.fasta --out-file "${mafft_output_gzip}"
-    fi
   fi
   mv_out "${mafft_output_gzip}" "${file_og_mafft}"
-  rm -f -- tmp.cds.input.fasta tmp.cds.fasta tmp.pep.fasta tmp.pep.aln.fasta
   gg_artifact_record "${mafft_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3251,16 +3113,15 @@ alignment_stats_original_provenance_args=(
 gg_artifact_prepare_stage alignment_stats_original_needs_update run_alignment_stats_original "${alignment_stats_original_provenance_args[@]}" || exit $?
 if [[ ${alignment_stats_original_needs_update} -eq 1 && ${run_alignment_stats_original} -eq 1 ]]; then
   gg_step_start "${task}"
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file "${og_id}.alignment_stats.original.input.fasta"
 
   cdskit stats \
     --mode alignment \
     --seq_type "${alignment_stats_data_type}" \
-    --seq_file "${og_id}.alignment_stats.original.input.fasta" \
+    --seq_file "${file_og_untrimmed_aln_analysis}" \
+    --alignment_name "${og_id}.alignment_stats.original.input.fasta" \
     --out_file "${og_id}.alignment_stats.original.output.tsv"
 
   mv_out "${og_id}.alignment_stats.original.output.tsv" "${file_og_alignment_stats_original}"
-  rm -f -- "${og_id}.alignment_stats.original.input.fasta"
   gg_artifact_record "${alignment_stats_original_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3287,7 +3148,6 @@ gg_artifact_prepare_stage maxalign_needs_update run_maxalign "${maxalign_provena
 if [[ ${maxalign_needs_update} -eq 1 && ${run_maxalign} -eq 1 ]]; then
   gg_step_start "${task}"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file "${og_id}.cds.aln.fasta"
   maxalign_keep_regex=""
   if [[ "${mode_gene_evolution}" == "query2family" && ${retain_query_in_maxalign} -eq 0 ]]; then
     echo "Query sequence(s) is NOT necessarily retained in MaxAlign."
@@ -3337,20 +3197,18 @@ PY
 
   maxalign_cmd=(
     cdskit maxalign
-    --seq_file "${og_id}.cds.aln.fasta"
-    --out_file "${og_id}.maxalign.output.fasta"
+    --seq_file "${file_og_untrimmed_aln_analysis}"
+    --out_file "${og_id}.maxalign.out.fa.gz"
   )
   if [[ -n "${maxalign_keep_regex}" ]]; then
     maxalign_cmd+=(--keep_seq_name_regex "${maxalign_keep_regex}")
   fi
   "${maxalign_cmd[@]}"
 
-  echo "Number of sequences before MaxAlign: $(gg_count_fasta_records "${og_id}.cds.aln.fasta")"
-  echo "Number of sequences after MaxAlign: $(gg_count_fasta_records "${og_id}.maxalign.output.fasta")"
+  echo "Number of sequences before MaxAlign: $(gg_count_fasta_records "${file_og_untrimmed_aln_analysis}")"
+  echo "Number of sequences after MaxAlign: $(gg_count_fasta_records "${og_id}.maxalign.out.fa.gz")"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.maxalign.output.fasta" --out-file "${og_id}.maxalign.out.fa.gz"
   mv_out "${og_id}.maxalign.out.fa.gz" "${file_og_maxalign}"
-  rm -f -- "${og_id}.maxalign.output.fasta"
   gg_artifact_record "${maxalign_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3359,194 +3217,74 @@ if [[ ${run_maxalign} -eq 1 ]]; then
   switch_alignment_analysis_source "${file_og_maxalign}"
 fi
 
-task="TrimAl"
-disable_if_no_input_file "run_trimal" "${file_og_untrimmed_aln_analysis}"
-trimal_needs_update=0
-trimal_provenance_args=(
-  --manifest "${dir_output_active}/artifact_provenance/${og_id}.trimal.json"
-  --step "trimal"
-  --family-id "${og_id}"
-  --logical-root "${dir_output_active}"
-  --workspace-root "${gg_workspace_dir}"
-  --input "untrimmed_alignment=${file_og_untrimmed_aln_analysis}"
-  --output "trimal=${file_og_trimal}"
-  --parameter "input_sequence_mode=${input_sequence_mode}"
-  --parameter "genetic_code=${genetic_code}"
-)
-gg_artifact_prepare_stage trimal_needs_update run_trimal "${trimal_provenance_args[@]}" || exit $?
-if [[ ${trimal_needs_update} -eq 1 && ${run_trimal} -eq 1 ]]; then
-  gg_step_start "${task}"
-
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file untrimmed.pep.fasta
-    trimal \
-      -in untrimmed.pep.fasta \
-      -out "${og_id}.cds.trimal.tmp2.fasta" \
-      -automated1
-  else
-    seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" |
-      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-        > untrimmed.pep.fasta
-
-    seqkit seq --remove-gaps --threads "${GG_TASK_CPUS}" \
-      "${file_og_untrimmed_aln_analysis}" \
-      > untrimmed.cds.degap.fasta
-
-    trimal \
-      -in untrimmed.pep.fasta \
-      -backtrans untrimmed.cds.degap.fasta \
-      -out "${og_id}.cds.trimal.tmp1.fasta" \
-      -ignorestopcodon \
-      -automated1
-
-    cdskit rmseq \
-      --seq_file "${og_id}.cds.trimal.tmp1.fasta" \
-      --problematic_percent 100 |
-      cdskit hammer \
-        --seq_file "-" \
-        --codon_table "${genetic_code}" \
-        --nail 4 \
-        --out_file "${og_id}.cds.trimal.tmp2.fasta"
-  fi
-
-  if [[ -s "${og_id}.cds.trimal.tmp2.fasta" ]]; then
-    echo "Copying. Output file detected for the task: ${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.cds.trimal.tmp2.fasta" --out-file "${og_id}.cds.trimal.out.fa.gz"
-    mv_out "${og_id}.cds.trimal.out.fa.gz" "${file_og_trimal}"
-  fi
-  gg_artifact_record "${trimal_provenance_args[@]}"
-else
-  gg_step_skip "${task}"
-fi
-if [[ ${run_trimal} -eq 1 ]]; then
-  set_analysis_file trimmed_aln "${file_og_trimal}"
-fi
-
-task="ClipKIT"
-clipkit_binary="${clipkit_binary:-clipkit}"
-clipkit_source_manifest="${clipkit_source_manifest:-}"
-clipkit_mode="${clipkit_mode:-gappy}"
-clipkit_gaps="${clipkit_gaps:-0.90}"
-disable_if_no_input_file "run_clipkit" "${file_og_untrimmed_aln_analysis}"
-clipkit_needs_update=0
-clipkit_args=(--mode "${clipkit_mode}")
-clipkit_trimmed_alignment="${og_id}.cds.clipkit.hammer.fasta"
-clipkit_excluded_rows=""
-clipkit_legacy_policy="${artifact_legacy_policy:-adopt}"
-clipkit_provenance_args=(
+task="CDSKIT alignment trimming"
+disable_if_no_input_file "run_cdskit_trim" "${file_og_untrimmed_aln_analysis}"
+trim_needs_update=0
+trim_legacy_policy="${artifact_legacy_policy:-adopt}"
+trim_excluded_rows=""
+trim_cmd=(cdskit trim --mode "${cdskit_trim_mode}" --seq_file "${file_og_untrimmed_aln_analysis}"
+  --threads "${GG_TASK_CPUS}" --log "${og_id}.sites.log"
+  --column_map "${og_id}.columns.tsv" --out_file "${og_id}.trimmed.fa.gz")
+trim_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.clipkit.json"
   --step "clipkit"
+  --parameter "trimmer=cdskit"
   --family-id "${og_id}"
   --logical-root "${dir_output_active}"
   --workspace-root "${gg_workspace_dir}"
   --input "untrimmed_alignment=${file_og_untrimmed_aln_analysis}"
-  --output "clipkit=${file_og_clipkit}"
-  --optional-output "clipkit_log=${file_og_clipkit_log}"
+  --output "clipkit=${file_og_cdskit_trim}"
+  --output "clipkit_log=${file_og_cdskit_trim_log}"
+  --output "trim_columns=${file_og_cdskit_trim_map}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
-  --parameter "mode=${clipkit_mode}"
+  --parameter "mode=${cdskit_trim_mode}"
 )
 if [[ "${input_sequence_mode}" == protein && "${mafft_strategy}" == query_backbone ]]; then
-  clipkit_excluded_rows="${dir_output_active}/clipkit_log/${og_id}_clipkit_empty_rows.tsv"
-  clipkit_provenance_args+=(
-    --input "empty_row_filter=${gg_support_dir}/filter_empty_protein_alignment.py"
-    --output "clipkit_empty_rows=${clipkit_excluded_rows}"
+  trim_excluded_rows="${dir_output_active}/clipkit_log/${og_id}_clipkit_empty_rows.tsv"
+  trim_provenance_args+=(
+    --output "clipkit_empty_rows=${trim_excluded_rows}"
   )
 fi
-if [[ ${run_clipkit} -eq 1 ]]; then
-  case "${clipkit_mode}" in
-    gappy)
-      if [[ ! "${clipkit_gaps}" =~ ^(0|0?\.[0-9]+|1(\.0+)?)$ ]]; then
-        echo "clipkit_gaps must be a decimal fraction between 0 and 1: ${clipkit_gaps}" >&2
-        exit 1
-      fi
-      clipkit_args+=(--gaps "${clipkit_gaps}")
-      clipkit_provenance_args+=(--parameter "gaps=${clipkit_gaps}")
-      # An untracked alignment cannot establish which fixed cutoff generated it.
-      if [[ "${clipkit_legacy_policy}" == adopt ]]; then clipkit_legacy_policy=stop; fi
-      ;;
-    smart-gap) ;;
-    *)
-      echo "clipkit_mode must be gappy or smart-gap: ${clipkit_mode}" >&2
-      exit 1
-      ;;
-  esac
-fi
-if [[ ${run_clipkit} -eq 1 && ( "${clipkit_binary}" != "clipkit" || -n "${clipkit_source_manifest}" ) ]]; then
-  clipkit_executable=$(command -v -- "${clipkit_binary}" || true)
-  if [[ ! -f "${clipkit_executable}" || ! -s "${clipkit_executable}" || ! -x "${clipkit_executable}" ]]; then
-    echo "Missing executable ClipKIT runtime: ${clipkit_binary}" >&2
+# Include the cutoff in the contract even if a stale artifact re-enables this stage.
+if [[ "${cdskit_trim_mode}" == gappy ]]; then
+  if [[ ! "${cdskit_trim_gaps}" =~ ^(0|0?\.[0-9]+|1(\.0+)?)$ ]]; then
+    echo "cdskit_trim_gaps must be a decimal fraction between 0 and 1: ${cdskit_trim_gaps}" >&2
     exit 1
   fi
-  clipkit_provenance_args+=(--input "clipkit_executable=${clipkit_executable}")
-  if [[ -n "${clipkit_source_manifest}" ]]; then
-    if [[ ! -f "${clipkit_source_manifest}" || ! -s "${clipkit_source_manifest}" ]]; then
-      echo "Missing ClipKIT source manifest: ${clipkit_source_manifest}" >&2
-      exit 1
-    fi
-    clipkit_provenance_args+=(--input "clipkit_source_manifest=${clipkit_source_manifest}")
-  fi
+  trim_cmd+=(--gaps "${cdskit_trim_gaps}")
+  trim_provenance_args+=(--parameter "gaps=${cdskit_trim_gaps}")
+  # An untracked alignment cannot establish which fixed cutoff generated it.
+  if [[ "${trim_legacy_policy}" == adopt ]]; then trim_legacy_policy=stop; fi
+elif [[ "${cdskit_trim_mode}" != smart-gap ]]; then
+  echo "cdskit_trim_mode must be gappy or smart-gap: ${cdskit_trim_mode}" >&2
+  exit 1
 fi
-artifact_legacy_policy="${clipkit_legacy_policy}" gg_artifact_prepare_stage clipkit_needs_update run_clipkit "${clipkit_provenance_args[@]}" || exit $?
-if [[ ${clipkit_needs_update} -eq 1 && ${run_clipkit} -eq 1 ]]; then
+artifact_legacy_policy="${trim_legacy_policy}" gg_artifact_prepare_stage trim_needs_update run_cdskit_trim "${trim_provenance_args[@]}" || exit $?
+if [[ ${trim_needs_update} -eq 1 && ${run_cdskit_trim} -eq 1 ]]; then
   gg_step_start "${task}"
-  rm -f -- "${file_og_clipkit}" "${file_og_clipkit_log}"
-  rm -f -- "${og_id}.cds.clipkit.tmp.fasta.log" "${og_id}.cds.clipkit.hammer.fasta.log"
-
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file "${og_id}.cds.clipkit.input.fasta"
-
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    "${clipkit_binary}" \
-      "${og_id}.cds.clipkit.input.fasta" \
-      "${clipkit_args[@]}" \
-      --sequence_type aa \
-      --input_file_format "fasta" \
-      --output_file_format "fasta" \
-      --output "${og_id}.cds.clipkit.hammer.fasta" \
-      --log
-    if [[ -n "${clipkit_excluded_rows}" ]]; then
-      clipkit_trimmed_alignment="${og_id}.protein.clipkit.filtered.fasta"
-      python "${gg_support_dir}/filter_empty_protein_alignment.py" \
-        "${og_id}.cds.clipkit.hammer.fasta" "${clipkit_trimmed_alignment}" "${og_id}.clipkit_empty_rows.tsv"
-      cp_out "${og_id}.clipkit_empty_rows.tsv" "${clipkit_excluded_rows}"
-    fi
+  if [[ "${input_sequence_mode}" == cds ]]; then
+    trim_cmd+=(--seq_type codon --codon_table "${genetic_code}" --min_codon_count 4 --drop_empty_rows)
   else
-    "${clipkit_binary}" \
-      "${og_id}.cds.clipkit.input.fasta" \
-      "${clipkit_args[@]}" \
-      --sequence_type nt \
-      --codon \
-      --input_file_format "fasta" \
-      --output_file_format "fasta" \
-      --output "${og_id}.cds.clipkit.tmp.fasta" \
-      --log
-
-    cdskit hammer \
-      --codon_table "${genetic_code}" \
-      --nail 4 \
-      --seq_file "${og_id}.cds.clipkit.tmp.fasta" |
-      cdskit rmseq \
-        --problematic_percent 100 \
-        --out_file "${og_id}.cds.clipkit.hammer.fasta"
-  fi
-
-  if [[ -s "${clipkit_trimmed_alignment}" ]]; then
-    echo "Copying. Output file detected for the task: ${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${clipkit_trimmed_alignment}" --out-file "${og_id}.cds.clipkit.out.fa.gz"
-    mv_out "${og_id}.cds.clipkit.out.fa.gz" "${file_og_clipkit}"
-    if [[ -s "${og_id}.cds.clipkit.tmp.fasta.log" ]]; then
-      cp_out "${og_id}.cds.clipkit.tmp.fasta.log" "${file_og_clipkit_log}"
-    elif [[ -s "${og_id}.cds.clipkit.hammer.fasta.log" ]]; then
-      cp_out "${og_id}.cds.clipkit.hammer.fasta.log" "${file_og_clipkit_log}"
+    trim_cmd+=(--seq_type aa)
+    if [[ -n "${trim_excluded_rows}" ]]; then
+      trim_cmd+=(--drop_empty_rows --excluded_rows "${og_id}.empty_rows.tsv")
     fi
   fi
-  rm -f -- "${og_id}.cds.clipkit.input.fasta"
-  gg_artifact_record "${clipkit_provenance_args[@]}"
+  "${trim_cmd[@]}" || exit $?
+  trim_outputs=("${og_id}.trimmed.fa.gz" "${file_og_cdskit_trim}"
+    "${og_id}.sites.log" "${file_og_cdskit_trim_log}"
+    "${og_id}.columns.tsv" "${file_og_cdskit_trim_map}")
+  if [[ -n "${trim_excluded_rows}" ]]; then
+    trim_outputs+=("${og_id}.empty_rows.tsv" "${trim_excluded_rows}")
+  fi
+  mv_out_bundle "${trim_outputs[@]}" || exit $?
+  gg_artifact_record "${trim_provenance_args[@]}"
 else
   gg_step_skip "${task}"
 fi
-if [[ ${run_clipkit} -eq 1 ]]; then
-  set_analysis_file trimmed_aln "${file_og_clipkit}"
+if [[ ${run_cdskit_trim} -eq 1 ]]; then
+  set_analysis_file trimmed_aln "${file_og_cdskit_trim}"
 fi
 
 task="cdskit stats for cleaned alignment"
@@ -3566,16 +3304,15 @@ alignment_stats_cleaned_provenance_args=(
 gg_artifact_prepare_stage alignment_stats_cleaned_needs_update run_alignment_stats_cleaned "${alignment_stats_cleaned_provenance_args[@]}" || exit $?
 if [[ ${alignment_stats_cleaned_needs_update} -eq 1 && ${run_alignment_stats_cleaned} -eq 1 ]]; then
   gg_step_start "${task}"
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${og_id}.alignment_stats.cleaned.input.fasta"
 
   cdskit stats \
     --mode alignment \
     --seq_type "${alignment_stats_data_type}" \
-    --seq_file "${og_id}.alignment_stats.cleaned.input.fasta" \
+    --seq_file "${file_og_trimmed_aln_analysis}" \
+    --alignment_name "${og_id}.alignment_stats.cleaned.input.fasta" \
     --out_file "${og_id}.alignment_stats.cleaned.output.tsv"
 
   mv_out "${og_id}.alignment_stats.cleaned.output.tsv" "${file_og_alignment_stats_cleaned}"
-  rm -f -- "${og_id}.alignment_stats.cleaned.input.fasta"
   gg_artifact_record "${alignment_stats_cleaned_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3666,21 +3403,12 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
     other_iqtree_params+=(--fast)
   fi
 
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
+  iqtree_alignment="${file_og_trimmed_aln_analysis}"
+  if [[ "${input_sequence_mode}" == protein ]]; then
     assert_gene_evolution_aa_model_for_protein_mode "${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file iqtree_input.fa
-  elif [[ ${run_generax} -eq 1 ]]; then
-    if gene_evolution_model_is_aa "${gene_tree_model}"; then
-      echo "Specified substitution model was interpreted as an amino acid model (base model = ${gene_tree_model%%+*})."
-      seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" "${file_og_trimmed_aln_analysis}" |
-        sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-          > iqtree_input.fa
-    else
-      echo "Specified substitution model was interpreted as a nucleotide model (base model = ${gene_tree_model%%+*})."
-      seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file iqtree_input.fa
-    fi
-  else
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file iqtree_input.fa
+  elif [[ ${run_generax} -eq 1 ]] && gene_evolution_model_is_aa "${gene_tree_model}"; then
+    prepare_gene_tree_alignment || exit $?
+    iqtree_alignment=generax_input_alignment.fas
   fi
   echo "IQ-TREE starting..."
 
@@ -3700,11 +3428,11 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
       iqtree_checkpoint_args+=(--require-report)
     fi
     python "${gg_support_dir}/resume_iqtree_search.py" "${iqtree_checkpoint_args[@]}" \
-      --state "${iqtree_checkpoint_dir}" --alignment iqtree_input.fa \
+      --state "${iqtree_checkpoint_dir}" --alignment "${iqtree_alignment}" \
       -- "${iqtree_search_args[@]}" || exit $?
     file_tree="${iqtree_checkpoint_dir}/search.treefile"
   else
-    iqtree -s iqtree_input.fa --prefix "${og_id}" --redo "${iqtree_search_args[@]}" || exit $?
+    iqtree -s "${iqtree_alignment}" --prefix "${og_id}" --redo "${iqtree_search_args[@]}" || exit $?
   fi
 
   if [[ -n "${iqtree_model_file}" ]]; then
@@ -3785,8 +3513,7 @@ if [[ ${tree_root_needs_update} -eq 1 && ${run_tree_root} -eq 1 ]]; then
       nwkit_root_args+=(--species-map-tsv "${species_label_map_tsv}")
     fi
   fi
-  nwkit "${nwkit_root_args[@]}" |
-    nwkit label --target intnode --force yes --outfile "${og_id}.root.tmp.nwk"
+  nwkit "${nwkit_root_args[@]}" --label-internal yes --outfile "${og_id}.root.tmp.nwk" || exit $?
   if [[ "${tree_rooting_method}" == "reconciliation" ]]; then
     mv_out_bundle "${og_id}.root.tmp.nwk" "${file_og_rooted_tree}" \
       "${og_id}.root_candidates.nwk" "${file_og_root_candidates}" || exit $?
@@ -3849,47 +3576,19 @@ if [[ "${mode_gene_evolution}" == "query2family" && ${orthogroup_extraction_need
     cp_out "${file_query_gene}" "${dir_output_active}/query_gene/$(basename "${file_query_gene}")"
   fi
 
-  run_nwkit_subtree() {
-    local infile=$1
-    local result_file=$2
-    echo "Running nwkit subtree for ${infile}"
-    local info_txt
-    info_txt=$(nwkit subtree --infile "${infile}" --leaves "${comma_separated_genes}" --orthogroup "yes" --dup-conf-score-threshold 0 2> /dev/null | nwkit info 2> /dev/null)
-    local num_leaf
-    num_leaf=$(awk -F': *' '/Number of leaves/ {print $2; exit}' <<< "${info_txt}")
-    printf '%s\t%s\n' "${num_leaf}" "${infile}" > "${result_file}"
-  }
-
-  subtree_infiles=()
+  subtree_input="${orthogroup_extraction_input_rooted_tree}"
   if [[ "${tree_rooting_method}" == "reconciliation" ]]; then
-    if [[ ! -s "${file_og_root_candidates}" ]]; then
-      echo "Reconciliation root candidates are required for query2family extraction: ${file_og_root_candidates}" >&2
+    subtree_input="${file_og_root_candidates}"
+    if [[ ! -s "${subtree_input}" ]]; then
+      echo "Reconciliation root candidates are required for query2family extraction: ${subtree_input}" >&2
       exit 1
     fi
-    rm -rf -- "${og_id}.root_candidates"
-    mkdir -p "${og_id}.root_candidates"
-    python - "${file_og_root_candidates}" "${og_id}.root_candidates" <<'PYROOTS'
-import sys
-from pathlib import Path
-from nwkit.util import read_tree_strings
-trees = read_tree_strings(sys.argv[1])
-if not trees:
-    raise ValueError("Reconciliation root candidate collection is empty.")
-for index, tree in enumerate(trees):
-    (Path(sys.argv[2]) / f"root.{index:08d}.nwk").write_text(tree + "\n")
-PYROOTS
-    mapfile -t subtree_infiles < <(find "${og_id}.root_candidates" -maxdepth 1 -name 'root.*.nwk' -type f | sort)
-  fi
-  if [[ ${#subtree_infiles[@]} -eq 0 ]]; then
-    if [[ -s "${orthogroup_extraction_input_rooted_tree}" ]]; then
-      subtree_infiles=("${orthogroup_extraction_input_rooted_tree}")
-    else
-      echo "No rooted tree is available for orthogroup extraction."
-      exit 1
-    fi
+  elif [[ ! -s "${subtree_input}" ]]; then
+    echo "No rooted tree is available for orthogroup extraction." >&2
+    exit 1
   fi
   comma_separated_genes=$(
-    python - "${file_query_gene}" "${file_og_query_blast:-}" "${subtree_infiles[0]}" << 'PY'
+    python - "${file_query_gene}" "${file_og_query_blast:-}" "${subtree_input}" << 'PY'
 import csv
 import math
 import os
@@ -3925,42 +3624,12 @@ def parse_query_ids(path):
 
 
 def parse_newick_leaves(path):
-    text = open(path, "r", encoding="utf-8", errors="replace").read()
-    leaves = set()
-    index = 0
-    while index < len(text):
-        if text[index] not in "(,":
-            index += 1
-            continue
-        index += 1
-        while index < len(text) and text[index].isspace():
-            index += 1
-        if index >= len(text) or text[index] == ")":
-            continue
-        if text[index] == "'":
-            index += 1
-            token = []
-            while index < len(text):
-                char = text[index]
-                if char == "'":
-                    if index + 1 < len(text) and text[index + 1] == "'":
-                        token.append("'")
-                        index += 2
-                        continue
-                    index += 1
-                    break
-                token.append(char)
-                index += 1
-            label = "".join(token)
-        else:
-            start = index
-            while index < len(text) and text[index] not in ":,();":
-                index += 1
-            label = text[start:index]
-        label = normalize_id(label)
-        if label:
-            leaves.add(label)
-    return leaves
+    from nwkit.util import read_tree, read_tree_strings
+    trees = read_tree_strings(path)
+    if not trees:
+        raise ValueError("Root candidate collection is empty.")
+    tree = read_tree(trees[0], "auto", True, quiet=True)
+    return {normalize_id(leaf.name) for leaf in tree.leaves()}
 
 
 def to_float(value, default):
@@ -4042,73 +3711,37 @@ PY
   )
   echo "Seed genes for orthogroup extraction: ${comma_separated_genes}"
 
-  printf 'num_leaf\tfile\n' > tmp_num_leaf.tsv
-  rm -rf -- tmp_num_leaf.parts
-  mkdir -p tmp_num_leaf.parts
-  subtree_index=0
-  for subtree_infile in "${subtree_infiles[@]}"; do
-    wait_until_jobn_le "${GG_TASK_CPUS}"
-    run_nwkit_subtree "${subtree_infile}" "tmp_num_leaf.parts/${subtree_index}.tsv" &
-    gg_background_register "$!"
-    subtree_index=$((subtree_index + 1))
-  done
-  wait_for_background_jobs
-  for ((subtree_index = 0; subtree_index < ${#subtree_infiles[@]}; subtree_index++)); do
-    cat "tmp_num_leaf.parts/${subtree_index}.tsv" >> tmp_num_leaf.tsv
-  done
-  rm -rf -- tmp_num_leaf.parts
+  nwkit subtree --infile "${subtree_input}" --smallest yes --leaves "${comma_separated_genes}" \
+    --orthogroup yes --dup-conf-score-threshold 0 --outfile "${og_id}.orthogroup_seed.tmp.nwk" || exit $?
 
-  if ! IFS=$'\t' read -r min_leaf_num min_leaf_file max_leaf_num max_leaf_file < <(
-    awk -F'\t' '
-      NR==1 {next}
-      NR==2 {min=$1; max=$1; min_file=$2; max_file=$2; next}
-      {
-        if ($1 < min) {min=$1; min_file=$2}
-        if ($1 > max) {max=$1; max_file=$2}
-      }
-      END {
-        if (NR < 2) exit 1
-        printf "%s\t%s\t%s\t%s\n", min, min_file, max, max_file
-      }
-    ' tmp_num_leaf.tsv
-  ); then
-    echo "Failed to parse tmp_num_leaf.tsv."
-    exit 1
-  fi
-  echo "Minimum number of orthogroup subtree leaves after checking all rooting positions: ${min_leaf_num} in ${min_leaf_file} (will be used for orthogroup extraction)"
-  echo "Maximum number of orthogroup subtree leaves after checking all rooting positions: ${max_leaf_num} in ${max_leaf_file} (shown just as a reference)"
-
-  nwkit subtree --infile "${min_leaf_file}" --leaves "${comma_separated_genes}" --orthogroup "yes" --dup-conf-score-threshold 0 \
-    --outfile "${og_id}.orthogroup_seed.tmp.nwk"
-
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file tmp.trimmed.input.fasta
   nwkit intersection \
     --infile "${og_id}.orthogroup_seed.tmp.nwk" \
     --outfile "${og_id}.orthogroup_extraction.rooted.tmp.nwk" \
-    --seqin tmp.trimmed.input.fasta \
+    --seqin "${file_og_trimmed_aln_analysis}" \
     --seqout "${og_id}.orthogroup_extraction.seed.tmp.fasta" \
     --match "complete"
-  rm -f -- tmp.trimmed.input.fasta
 
+  intersection_output="${og_id}.orthogroup_extraction.out.fa.gz"
+  if [[ "${input_sequence_mode}" == cds ]]; then
+    intersection_output="${og_id}.orthogroup_extraction.intersected.tmp.fasta"
+  fi
   # Preserve IQ-TREE support values in the extracted unrooted tree.
   nwkit intersection \
     --infile "${file_og_iqtree_tree}" \
     --outfile "${og_id}.orthogroup_extraction.tmp.nwk" \
     --seqin "${og_id}.orthogroup_extraction.seed.tmp.fasta" \
-    --seqout "${og_id}.orthogroup_extraction.intersected.tmp.fasta" \
+    --seqout "${intersection_output}" \
     --match "complete"
-  mv_out "${og_id}.orthogroup_extraction.tmp.nwk" "${file_og_orthogroup_extraction_nwk}"
-  mv_out "${og_id}.orthogroup_extraction.rooted.tmp.nwk" "${file_og_orthogroup_extraction_rooted_nwk}"
   rm -f -- "${og_id}.orthogroup_seed.tmp.nwk" "${og_id}.orthogroup_extraction.seed.tmp.fasta"
 
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.orthogroup_extraction.intersected.tmp.fasta" --out-file "${og_id}.orthogroup_extraction.tmp.fasta"
-  else
-    cdskit hammer --nail 4 -s "${og_id}.orthogroup_extraction.intersected.tmp.fasta" -o "${og_id}.orthogroup_extraction.tmp.fasta"
+  if [[ "${input_sequence_mode}" == cds ]]; then
+    cdskit hammer --nail 4 --codon_table "${genetic_code}" --seq_file "${intersection_output}" \
+      --out_file "${og_id}.orthogroup_extraction.out.fa.gz" || exit $?
+    rm -f -- "${intersection_output}"
   fi
-  seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.orthogroup_extraction.tmp.fasta" --out-file "${og_id}.orthogroup_extraction.out.fa.gz"
-  mv_out "${og_id}.orthogroup_extraction.out.fa.gz" "${file_og_orthogroup_extraction_fasta}"
-  rm -f -- "${og_id}.orthogroup_extraction.intersected.tmp.fasta" "${og_id}.orthogroup_extraction.tmp.fasta"
+  mv_out_bundle "${og_id}.orthogroup_extraction.out.fa.gz" "${file_og_orthogroup_extraction_fasta}" \
+    "${og_id}.orthogroup_extraction.tmp.nwk" "${file_og_orthogroup_extraction_nwk}" \
+    "${og_id}.orthogroup_extraction.rooted.tmp.nwk" "${file_og_orthogroup_extraction_rooted_nwk}" || exit $?
   gg_artifact_record "${orthogroup_extraction_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -4179,18 +3812,7 @@ if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
     --input "${species_tree_pruned}" \
     --output generax_input_species_tree.nwk
 
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    assert_gene_evolution_aa_model_for_protein_mode "${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file generax_input_alignment.fas
-  elif gene_evolution_model_is_aa "${gene_tree_model}"; then
-    echo "Specified substitution model was interpreted as an amino acid model (base model = ${gene_tree_model%%+*})."
-    seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" "${file_og_trimmed_aln_analysis}" |
-      sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-        > generax_input_alignment.fas
-  else
-    echo "Specified substitution model was interpreted as a nucleotide model (base model = ${gene_tree_model%%+*})."
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file generax_input_alignment.fas
-  fi
+  prepare_gene_tree_alignment || exit $?
 
   nwkit drop --target intnode --support yes --name yes \
     --infile "${generax_starting_tree}" \
@@ -4350,18 +3972,7 @@ if [[ ${run_generax} -eq 1 ]]; then
         --outfile "${og_id}.generax_ufboot.target.nwk"
       mv_out "${og_id}.generax_ufboot.target.nwk" "${file_og_iqtree_generax_ufboot}"
     else
-      if [[ "${input_sequence_mode}" == "protein" ]]; then
-        assert_gene_evolution_aa_model_for_protein_mode "${task}"
-        seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${og_id}.generax_ufboot.input.fa"
-      elif gene_evolution_model_is_aa "${gene_tree_model}"; then
-        echo "Specified substitution model was interpreted as an amino acid model (base model = ${gene_tree_model%%+*})."
-        seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" "${file_og_trimmed_aln_analysis}" |
-          sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
-            > "${og_id}.generax_ufboot.input.fa"
-      else
-        echo "Specified substitution model was interpreted as a nucleotide model (base model = ${gene_tree_model%%+*})."
-        seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${og_id}.generax_ufboot.input.fa"
-      fi
+      prepare_gene_tree_alignment || exit $?
 
       python "${gg_support_dir}/prepare_generax_ufboot_target.py" \
         --input "${file_og_generax_nwk}" \
@@ -4376,7 +3987,7 @@ if [[ ${run_generax} -eq 1 ]]; then
 
       build_iqtree_mem_args
       iqtree \
-        -s "${og_id}.generax_ufboot.input.fa" \
+        -s generax_input_alignment.fas \
         "${ufboot_model_args[@]}" \
         -T AUTO \
         --threads-max "${GG_TASK_CPUS}" \
@@ -4406,7 +4017,7 @@ if [[ ${run_generax} -eq 1 ]]; then
         echo "IQ-TREE failed to map UFBoot split frequencies onto the GeneRax topology."
         exit 1
       fi
-      rm -f -- "${og_id}.generax_ufboot.input.fa" "${og_id}.generax_ufboot.target.nwk"
+      rm -f -- "${og_id}.generax_ufboot.target.nwk"
     fi
     gg_artifact_record "${generax_ufboot_provenance_args[@]}"
   else
@@ -4849,11 +4460,10 @@ PY
       radte_args+=("--gamma-categories=${radte_gamma_categories:-4}")
     fi
   fi
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file radte.alignment.fasta
   gg_run_with_bootstrap_threads "$((radte_workers * radte_threads))" nwkit radte \
     "${radte_args[@]}" \
     --backend native \
-    --alignment radte.alignment.fasta \
+    --alignment "${file_og_trimmed_aln_analysis}" \
     --max-age "${radte_max_age}" \
     --inference "${radte_inference}" \
     --likelihood "${radte_likelihood}" \
@@ -4899,15 +4509,13 @@ gg_artifact_prepare_stage expression_needs_update run_generate_expression_matrix
 if [[ ${expression_needs_update} -eq 1 && ${run_generate_expression_matrix} -eq 1 ]]; then
   gg_step_start "${task}"
   rm -f -- "${file_og_expression}" expression_matrix.tsv
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${og_id}.trait_matrix_input.fasta"
 
   python "${gg_support_dir}/get_trait_matrix.py" \
     --dir_trait "${dir_sp_expression}" \
     --table-cache "${gg_workspace_dir}/.gg_cache/trait_tables" \
-    --seqfile "${og_id}.trait_matrix_input.fasta" \
+    --seqfile "${file_og_trimmed_aln_analysis}" \
     --ncpu "${GG_TASK_CPUS}" \
     --outfile expression_matrix.tsv
-  rm -f -- "${og_id}.trait_matrix_input.fasta"
   if [[ -s expression_matrix.tsv ]]; then
     mv_out expression_matrix.tsv "${file_og_expression}"
   fi
@@ -5029,120 +4637,33 @@ fi
 gg_artifact_prepare_stage tree_pruning_needs_update run_tree_pruning "${tree_pruning_provenance_args[@]}" || exit $?
 if [[ ${tree_pruning_needs_update} -eq 1 && ${run_tree_pruning} -eq 1 ]]; then
   gg_step_start "${task}"
-  rm -f -- \
-    "${file_og_untrimmed_aln_pruned}" \
-    "${file_og_trimmed_aln_pruned}" \
-    "${file_og_unrooted_tree_pruned}" \
-    "${file_og_rooted_tree_pruned}" \
-    "${file_og_dated_tree_pruned}"
-
-  cut -f 1 "${file_og_expression}" | tail -n +2 > target_genes.txt
-
-  if [[ -s "${file_og_untrimmed_aln_analysis}" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file "${og_id}.untrimmed.input.fasta"
-    awk '
-    NR==FNR {
-      sub(/\r$/, "", $1)
-      if ($1 != "") {
-        keep[$1] = 1
-      }
-      next
-    }
-    /^>/ {
-      id = substr($0, 2)
-      sub(/[[:space:]].*$/, "", id)
-      keep_seq = (id in keep)
-    }
-    keep_seq {
-      print
-    }
-    ' target_genes.txt "${og_id}.untrimmed.input.fasta" > "${og_id}.untrimmed.pruned.tmp.fasta"
-    rm -f -- "${og_id}.untrimmed.input.fasta"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.untrimmed.pruned.tmp.fasta" --out-file "${og_id}.untrimmed.pruned.out.fa.gz"
-    mv_out "${og_id}.untrimmed.pruned.out.fa.gz" "${file_og_untrimmed_aln_pruned}"
-    rm -f -- "${og_id}.untrimmed.pruned.tmp.fasta"
-  fi
-
-  if [[ -s "${file_og_trimmed_aln_analysis}" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${og_id}.trimmed.input.fasta"
-    awk '
-    NR==FNR {
-      sub(/\r$/, "", $1)
-      if ($1 != "") {
-        keep[$1] = 1
-      }
-      next
-    }
-    /^>/ {
-      id = substr($0, 2)
-      sub(/[[:space:]].*$/, "", id)
-      keep_seq = (id in keep)
-    }
-    keep_seq {
-      print
-    }
-    ' target_genes.txt "${og_id}.trimmed.input.fasta" > "${og_id}.trimmed.pruned.tmp.fasta"
-    rm -f -- "${og_id}.trimmed.input.fasta"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.trimmed.pruned.tmp.fasta" --out-file "${og_id}.trimmed.pruned.out.fa.gz"
-    mv_out "${og_id}.trimmed.pruned.out.fa.gz" "${file_og_trimmed_aln_pruned}"
-    rm -f -- "${og_id}.trimmed.pruned.tmp.fasta"
-  fi
-
-  mapfile -t prune_genes < <(sed -e '/^[[:space:]]*$/d' target_genes.txt)
-  prune_pattern=""
-  if [[ ${#prune_genes[@]} -gt 0 ]]; then
-    prune_pattern=$(
-      printf '%s\n' "${prune_genes[@]}" |
-        sed -e 's/[][(){}.^$+*?|\\-]/\\&/g' |
-        paste -sd'|' -
-    )
-  fi
-
-  if [[ -s "${file_og_unrooted_tree_analysis}" ]]; then
-    if [[ ${#prune_genes[@]} -eq 0 ]]; then
-      cat "${file_og_unrooted_tree_analysis}"
-    else
-      nwkit prune \
-        --infile "${file_og_unrooted_tree_analysis}" \
-        --pattern "^(${prune_pattern})$" \
-        --invert-match yes
-    fi |
-      nwkit drop --target root --length yes |
-      nwkit sanitize --remove-singleton yes --resolve-polytomy no \
-        > "${og_id}.unrooted.pruned.tmp.nwk"
-    mv_out "${og_id}.unrooted.pruned.tmp.nwk" "${file_og_unrooted_tree_pruned}"
-  fi
-
-  if [[ -s "${file_og_rooted_tree_analysis}" ]]; then
-    if [[ ${#prune_genes[@]} -eq 0 ]]; then
-      cat "${file_og_rooted_tree_analysis}"
-    else
-      nwkit prune \
-        --infile "${file_og_rooted_tree_analysis}" \
-        --pattern "^(${prune_pattern})$" \
-        --invert-match yes \
-        --preserve-properties yes
-    fi |
-      nwkit drop --target root --length yes --preserve-properties yes |
-      nwkit sanitize --remove-singleton yes --resolve-polytomy no --preserve-properties yes \
-        > "${og_id}.rooted.pruned.tmp.nwk"
-    mv_out "${og_id}.rooted.pruned.tmp.nwk" "${file_og_rooted_tree_pruned}"
-  fi
-
-  if [[ -s "${file_og_dated_tree_analysis}" ]]; then
-    if [[ ${#prune_genes[@]} -eq 0 ]]; then
-      cat "${file_og_dated_tree_analysis}"
-    else
-      nwkit prune \
-        --infile "${file_og_dated_tree_analysis}" \
-        --pattern "^(${prune_pattern})$" \
-        --invert-match yes
-    fi |
-      nwkit drop --target root --length yes |
-      nwkit sanitize --remove-singleton yes --resolve-polytomy no \
-        > "${og_id}.dated.pruned.tmp.nwk"
-    mv_out "${og_id}.dated.pruned.tmp.nwk" "${file_og_dated_tree_pruned}"
-  fi
+  pruning_outputs=()
+  awk 'NR>1 && NF { print $1 }' "${file_og_expression}" > target_genes.txt
+  for stage in untrimmed trimmed; do
+    input_name="file_og_${stage}_aln_analysis"
+    output_name="file_og_${stage}_aln_pruned"
+    if [[ -s "${!input_name}" ]]; then
+      seqkit grep --threads "${GG_TASK_CPUS}" --pattern-file target_genes.txt "${!input_name}" \
+        --out-file "${og_id}.${stage}.pruned.out.fa.gz" || exit $?
+      pruning_outputs+=("${og_id}.${stage}.pruned.out.fa.gz" "${!output_name}")
+    fi
+  done
+  prune_selection=(--keep-file target_genes.txt)
+  # With no expression IDs the historical tree stage only cleaned the tree.
+  if [[ ! -s target_genes.txt ]]; then prune_selection=(--pattern '(?!)'); fi
+  for stage in unrooted rooted dated; do
+    input_name="file_og_${stage}_tree_analysis"
+    output_name="file_og_${stage}_tree_pruned"
+    if [[ -s "${!input_name}" ]]; then
+      preserve=no
+      if [[ "${stage}" == rooted ]]; then preserve=yes; fi
+      nwkit prune --infile "${!input_name}" "${prune_selection[@]}" --clean-root yes \
+        --preserve-properties "${preserve}" --outfile "${og_id}.${stage}.pruned.tmp.nwk" || exit $?
+      pruning_outputs+=("${og_id}.${stage}.pruned.tmp.nwk" "${!output_name}")
+    fi
+  done
+  mv_out_bundle "${pruning_outputs[@]}" || exit $?
+  if [[ ! -s "${file_og_dated_tree_analysis}" ]]; then rm -f -- "${file_og_dated_tree_pruned}"; fi
   gg_artifact_record "${tree_pruning_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -5422,12 +4943,7 @@ if [[ ${codeml_two_ratio_needs_update} -eq 1 && ${run_codeml_two_ratio} -eq 1 ]]
       target_spnode=$(paste -sd'|' "foreground_${trait}.txt") # Bar-separated list of target species nodes
       echo "Regular expression for CodeML foreground node search: ${target_spnode}"
 
-      nwkit drop \
-        --infile "${file_og_rooted_tree_analysis}" \
-        --target "intnode" \
-        --support "yes" \
-        --name "yes" |
-        nwkit mark \
+      nwkit mark --clear-internal yes --infile "${file_og_rooted_tree_analysis}" \
           --pattern "${target_spnode}" \
           --insert-text "#1" \
           --insert-separator "" \
@@ -5552,10 +5068,8 @@ gg_artifact_prepare_stage hyphy_dnds_needs_update run_hyphy_dnds "${hyphy_dnds_p
 if [[ ${hyphy_dnds_needs_update} -eq 1 && ${run_hyphy_dnds} -eq 1 ]]; then
   gg_step_start "${task}"
 
-  nwkit drop --target intnode --support yes --name yes \
-    --infile "${file_og_rooted_tree_analysis}" |
-    nwkit sanitize --remove-singleton yes --resolve-polytomy no \
-      > "hyphy_input.nwk"
+  nwkit sanitize --clear-internal yes --remove-singleton yes --resolve-polytomy no \
+    --infile "${file_og_rooted_tree_analysis}" > "hyphy_input.nwk"
 
   seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "hyphy_input.fasta"
 
@@ -6430,14 +5944,8 @@ if [[ ${iqtree_anc_needs_update} -eq 1 && ${run_iqtree_anc} -eq 1 ]]; then
   if [[ ${#csubst_cleanup_paths[@]} -gt 0 ]]; then
     rm -rf -- "${csubst_cleanup_paths[@]}"
   fi
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "tmp.csubst.fasta"
-
-  nwkit drop --target intnode --support yes --name no --infile "${file_og_rooted_tree_analysis}" |
-    nwkit intersection --seqin tmp.csubst.fasta --seqout csubst.fasta |
-    nwkit sanitize --remove-singleton yes --resolve-polytomy no \
-      > csubst.nwk
-
-  rm -f -- tmp.csubst.fasta
+  nwkit intersection --infile "${file_og_rooted_tree_analysis}" --drop-internal-support yes \
+    --seqin "${file_og_trimmed_aln_analysis}" --seqout csubst.fasta > csubst.nwk || exit $?
 
   build_iqtree_mem_args
   iqtree \
@@ -7092,21 +6600,14 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
   summary_untrimmed_fasta="PLACEHOLDER"
   summary_trimmed_fasta="PLACEHOLDER"
   summary_promoter_fasta="PLACEHOLDER"
-  summary_tmp_files=()
   if [[ -s "${file_og_untrimmed_aln_analysis}" ]]; then
-    summary_untrimmed_fasta="${og_id}.summary.untrimmed.fasta"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" --out-file "${summary_untrimmed_fasta}"
-    summary_tmp_files+=("${summary_untrimmed_fasta}")
+    summary_untrimmed_fasta="${file_og_untrimmed_aln_analysis}"
   fi
   if [[ -s "${file_og_trimmed_aln_analysis}" ]]; then
-    summary_trimmed_fasta="${og_id}.summary.trimmed.fasta"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${summary_trimmed_fasta}"
-    summary_tmp_files+=("${summary_trimmed_fasta}")
+    summary_trimmed_fasta="${file_og_trimmed_aln_analysis}"
   fi
   if [[ -s "${file_og_promoter_fasta}" ]]; then
-    summary_promoter_fasta="${og_id}.summary.promoter.fasta"
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_promoter_fasta}" --out-file "${summary_promoter_fasta}"
-    summary_tmp_files+=("${summary_promoter_fasta}")
+    summary_promoter_fasta="${file_og_promoter_fasta}"
   fi
 
   species_branch_for_summary="PLACEHOLDER"
@@ -7158,9 +6659,6 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     --synteny "${file_og_synteny}" \
     --ncpu "${GG_TASK_CPUS}" \
     --clade_ortholog_prefix "${treevis_clade_ortholog_prefix}"
-  if [[ ${#summary_tmp_files[@]} -gt 0 ]]; then
-    rm -f -- "${summary_tmp_files[@]}"
-  fi
 
   #--csubst_cb_stats ${file_og_csubst_cb_stats} \ # Does not support --arity 3 or larger
 
@@ -7334,7 +6832,7 @@ tree_plot_input_files=(
   "${file_og_synteny}"
   "${file_og_trimmed_aln_analysis}"
   "${file_og_untrimmed_aln_analysis}"
-  "${file_og_clipkit}"
+  "${file_og_cdskit_trim}"
   "${file_og_orthogroup_extraction_fasta}"
   "${file_og_maxalign}"
   "${file_og_mafft}"
@@ -7345,7 +6843,8 @@ tree_plot_input_files=(
   "${file_og_fimo}"
   "${file_og_promoter_fasta}"
 )
-gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_clipkit_log" "${file_og_clipkit_log}"
+gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_trim_columns" "${file_og_cdskit_trim_map}"
+gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_clipkit_log" "${file_og_cdskit_trim_log}"
 for ((i = 2; i <= csubst_max_arity; i++)); do
   csubst_cb_varname="file_og_csubst_cb_${i}"
   if [[ -n "${!csubst_cb_varname:-}" ]]; then
@@ -7382,7 +6881,7 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   panel11_trimmed_n=$(gg_count_fasta_records "${panel11_trimmed_aln}")
   if [[ ${panel11_trimmed_n} -lt ${num_tip_treeplot} ]]; then
     for candidate in \
-      "${file_og_clipkit}" \
+      "${file_og_cdskit_trim}" \
       "${file_og_orthogroup_extraction_fasta}" \
       "${file_og_maxalign}" \
       "${file_og_mafft}" \
@@ -7457,10 +6956,11 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   )
   panel_index=$((panel_index + 1))
   alignment_clipkit_log=""
-  if [[ "${panel11_trimmed_aln}" == "${file_og_clipkit}" &&
+  if [[ "${panel11_trimmed_aln}" == "${file_og_cdskit_trim}" &&
         "${panel11_untrimmed_aln}" == "${file_og_untrimmed_aln_analysis}" &&
-        -s "${file_og_clipkit_log}" ]]; then
-    alignment_clipkit_log="${file_og_clipkit_log}"
+        -s "${file_og_cdskit_trim_log}" ]]; then
+    alignment_clipkit_log="${file_og_cdskit_trim_log}"
+    if [[ -s "${file_og_cdskit_trim_map}" ]]; then alignment_clipkit_log="${file_og_cdskit_trim_map}"; fi
   fi
   tree_plot_panel_args+=(
     "--panel${panel_index}=alignment,${panel11_trimmed_aln},${panel11_untrimmed_aln},${input_sequence_mode},${alignment_clipkit_log}"

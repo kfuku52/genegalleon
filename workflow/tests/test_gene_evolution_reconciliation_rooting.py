@@ -82,10 +82,6 @@ nwkit() {
   if [[ "$1" == "root" ]]; then
     printf '%s\n' "$@" > "${nwkit_call_capture}"
     printf '(A_g,B_g);\n' > "OG0001.root_candidates.nwk"
-    printf '(A_g,B_g);\n'
-    return
-  fi
-  if [[ "$1" == "label" ]]; then
     local output_path=""
     local previous=""
     local argument
@@ -96,7 +92,7 @@ nwkit() {
       fi
       previous=${argument}
     done
-    cat > "${output_path}"
+    printf '(A_g,B_g);\n' > "${output_path}"
     return
   fi
   return 1
@@ -150,6 +146,7 @@ def test_reconciliation_rooting_passes_species_inputs_to_nwkit(tmp_path: Path):
         "^([^_]+)",
         "--species-map-tsv",
         str(tmp_path / "species-map.tsv"),
+        "--label-internal", "yes", "--outfile", "OG0001.root.tmp.nwk",
     ]
     assert (tmp_path / "rooted.nwk").read_text(encoding="utf-8") == "(A_g,B_g);\n"
     assert "tree_rooting_method=reconciliation" in (

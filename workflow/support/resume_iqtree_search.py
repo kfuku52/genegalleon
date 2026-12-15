@@ -2,6 +2,7 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import shutil
 import subprocess
@@ -36,14 +37,37 @@ def checkpoint_is_running(path):
         return False
 
 
+def alignment_digest(path, prior):
+    """Read compressed input directly and accept prior SeqKit wrapping only on exact match."""
+    if path.suffix.lower() == ".gz":
+        with gzip.open(path, "rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    else:
+        digest = file_sha(path)
+    previous = prior.get("alignment") if isinstance(prior, dict) else None
+    if previous and previous != digest and prior.get("schema") == 1:
+        # The previous pipeline always ran seqkit seq before checkpointing.
+        # Do not invalidate a running search just because line wrapping changed.
+        with subprocess.Popen(["seqkit", "seq", "--threads", "1", str(path)], stdout=subprocess.PIPE) as proc:
+            wrapped = hashlib.file_digest(proc.stdout, "sha256").hexdigest()
+            if proc.wait() != 0:
+                raise ValueError(f"Failed to check legacy alignment for {path}")
+        if wrapped == previous:
+            return previous
+    return digest
+
+
 def run_search(state, alignment, executable, options, *, require_report=False):
     state = state.absolute()
     alignment = alignment.resolve(strict=True)
     binary = Path(shutil.which(executable) or executable).resolve(strict=True)
     command = [str(binary), "-s", "alignment.fa", "--prefix", "search", *options]
-    request = {"schema": 1, "alignment": file_sha(alignment),
-               "iqtree": file_sha(binary), "argv": command}
+    if state.is_symlink():
+        raise ValueError(f"IQ-TREE checkpoint directory must not be a symlink: {state}")
     request_path = state / "request.json"
+    prior = read_receipt(request_path)
+    request = {"schema": 1, "alignment": alignment_digest(alignment, prior),
+               "iqtree": file_sha(binary), "argv": command}
     complete_path = state / "complete.json"
     tree = state / "search.treefile"
     report = state / "search.iqtree"
@@ -57,9 +81,7 @@ def run_search(state, alignment, executable, options, *, require_report=False):
             return None
         return {"tree": file_sha(tree), "report": file_sha(report)}
 
-    if state.is_symlink():
-        raise ValueError(f"IQ-TREE checkpoint directory must not be a symlink: {state}")
-    if read_receipt(request_path) == request:
+    if prior == request:
         completed = read_receipt(complete_path)
         if completed is not None and completed == receipt():
             print("IQ-TREE: reusing the completed matching search after interrupted publication.", flush=True)

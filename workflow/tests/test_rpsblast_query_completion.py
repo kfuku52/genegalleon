@@ -1,4 +1,5 @@
 """Check the family RPS-BLAST output contract through the CDSKIT-backed stage."""
+import gzip
 import os
 import subprocess
 from pathlib import Path
@@ -15,6 +16,8 @@ from pathlib import Path
 
 fasta = Path(sys.argv[sys.argv.index("-query") + 1])
 result = Path(sys.argv[sys.argv.index("-out") + 1])
+if "EXPECT_PEPTIDE" in os.environ:
+    assert "".join(line.strip() for line in fasta.read_text().splitlines() if not line.startswith(">")) == os.environ["EXPECT_PEPTIDE"]
 ids = [line[1:].split()[0] for line in fasta.read_text().splitlines() if line.startswith(">")]
 hits = Path(os.environ["FAKE_RPS_HITS"]).read_text().splitlines(keepends=True)
 with result.open("w") as handle:
@@ -39,12 +42,15 @@ gg_step_skip() { printf 'skipped=%s\n' "$1"; }
 """ + source[start:end]
 
 
-def run_stage(tmp_path, hits, wrapped):
+def run_stage(tmp_path, hits, wrapped, cds=False):
     primary = tmp_path / "input.fa"
     primary.write_text("".join(
         f">{name} description\n" + ("\n".join(seq) if wrapped else seq) + "\n"
         for name, seq in QUERIES
     ))
+    if cds:
+        primary = tmp_path / "input.fa.gz"
+        primary.write_bytes(gzip.compress(b">Species_g1 desc\nATG---RAYSARWTAATHGCN\n"))
     binary = tmp_path / "bin"
     binary.mkdir()
     rpsblast = binary / "rpsblast"
@@ -79,6 +85,8 @@ def run_stage(tmp_path, hits, wrapped):
                file_og_primary_fasta=str(primary), file_og_rpsblast=str(table),
                og_id="OG", input_sequence_mode="protein", genetic_code="1",
                GG_TASK_CPUS="2", run_rps_blast="1", artifact_stale_policy="stop")
+    if cds:
+        env.update(input_sequence_mode="cds", EXPECT_PEPTIDE="MXXXIA")
     command = ["bash", "-c", stage_script()]
     result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -108,4 +116,11 @@ def test_rpsblast_stage_reuses_verified_results_without_blast(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "skipped=Protein RPS-BLAST" in result.stdout
     assert table.read_bytes() == before
+    assert calls.read_text() == "search\n"
+
+
+def test_compressed_cds_translates_ambiguities_before_search(tmp_path):
+    table, _, calls, _, _ = run_stage(tmp_path, [], False, cds=True)
+    row = table.read_text().splitlines()[1].split("\t")
+    assert (row[0], row[12]) == ("Species_g1", "6")
     assert calls.read_text() == "search\n"

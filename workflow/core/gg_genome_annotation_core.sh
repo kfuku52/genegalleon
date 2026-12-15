@@ -834,13 +834,8 @@ gg_artifact_prepare_stage cdskit_localize_needs_update run_cdskit_localize "${cd
 if [[ ${cdskit_localize_needs_update} -eq 1 && ${run_cdskit_localize} -eq 1 ]]; then
   gg_step_start "${task}"
 
-  gg_prepare_cdskit_localize_cds_input \
-    "${file_sp_cds}" \
-    "cdskit_localize.input.cds.fasta" \
-    "${GG_TASK_CPUS}" \
-    "${genetic_code}"
   gg_run_cdskit_localize \
-    "cdskit_localize.input.cds.fasta" \
+    "${file_sp_cds}" \
     "dna" \
     "cdskit_localize.tsv" \
     "${cdskit_localize_model}" \
@@ -852,7 +847,6 @@ if [[ ${cdskit_localize_needs_update} -eq 1 && ${run_cdskit_localize} -eq 1 ]]; 
   if [[ -s "cdskit_localize.tsv" ]]; then
     mv_out "cdskit_localize.tsv" "${file_sp_cdskit_localize}"
   fi
-  rm -f -- "cdskit_localize.input.cds.fasta"
   gg_artifact_record "${cdskit_localize_provenance_args[@]}"
 else
   gg_step_skip "${task}"

@@ -181,7 +181,7 @@ def all_entrypoints(manifest):
     results.append(run_case(manifest, "gene_evolution", workspace, {"mode_gene_evolution": "query2family",
         "gene_family_output_storage": "files",
         "run_extract_query_fasta": "1", "run_query_blast": "1", "run_extract_primary_fasta": "1", "run_mafft": "1",
-        "run_alignment_stats_original": "1", "run_clipkit": "1", "run_alignment_stats_cleaned": "1",
+        "run_alignment_stats_original": "1", "run_cdskit_trim": "1", "run_alignment_stats_cleaned": "1",
         "run_iqtree": "1", "run_tree_root": "1", "run_summary": "1", "run_tree_plot": "1", "delete_tmp_dir": "0"},
         ["output/query2family/iqtree_tree/YABBY_iqtree.nwk"]))
     results.append(run_case(manifest, "gene_summary", workspace, {"gene_family_source": "query2family",

@@ -211,8 +211,9 @@ def replay(store, family, rows, destination, sources):
         fields += [""] * (3 - len(fields))
         mode = parameters.get("sequence_similarity_mode", "cds")
         log_path = ""
-        # An older argument snapshot did not record the column map. Reuse a
-        # ClipKIT log only if its producer receipt describes these exact bytes.
+        # Prefer the final coordinates over the earlier gap decisions.
+        # Verify both alignments and the selected map against the producer receipt.
+        # Only optional artifacts carry a state field.
         if fields[1].startswith(str(destination / "clipkit") + "/"):
             saved = read("artifact_provenance", family + ".clipkit.json")
             if saved:
@@ -220,13 +221,13 @@ def replay(store, family, rows, destination, sources):
                 entries = {item["label"]: item for key in ("inputs", "outputs", "optional_outputs")
                            for item in clipkit.get(key, []) if item.get("scope") == "logical"}
                 pair = [entries.get(label, {}) for label in ("clipkit", "untrimmed_alignment")]
-                log = entries.get("clipkit_log", {})
+                log = entries.get("trim_columns") or entries.get("clipkit_log", {})
                 if (clipkit.get("step") == "clipkit" and clipkit.get("family_id") == family
                         and all(str(destination / item.get("path", "")) == path
                                 and sources.get(item.get("path")) == item.get("sha256")
                                 and bool(item.get("sha256"))
                                 for item, path in zip(pair, fields[1:3], strict=True))
-                        and log.get("state") == "present"):
+                        and log.get("sha256") and log.get("state", "present") == "present"):
                     candidate = materialize(log["path"])
                     if sources.get(log["path"]) == log.get("sha256"):
                         log_path = candidate
