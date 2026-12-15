@@ -1,8 +1,9 @@
 # Native dating validation (2026-09-10)
 
-The default native GY94/F3x4 + G4 dating path remains exploratory. Its nominal
-95% profile intervals do not consistently attain 95% coverage in independent
-sequence simulations. Species ages are fixed throughout this study.
+This study tested the former native CDS default `GY+F3X4+G4`. Its coverage
+results apply to that model only. Its nominal 95% profile intervals do not
+consistently attain 95% coverage in independent sequence simulations. Species
+ages are fixed throughout this study.
 
 ## Changes
 

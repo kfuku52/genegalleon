@@ -3,6 +3,8 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+import pytest
+
 CORE_PATH = Path(__file__).resolve().parents[1] / "core" / "gg_gene_evolution_core.sh"
 
 
@@ -124,17 +126,18 @@ def test_protein_query_ids_bind_the_protein_inventory(tmp_path):
     assert "species_cds_index=" not in text
 
 
-def test_protein_query2family_accepts_diamond_and_rejects_tblastn():
+@pytest.mark.parametrize("model,expected", [("GTR+R4", "LG+G4"), ("GTR+G4", "LG+G4"), ("WAG+G4", "WAG+G4")])
+def test_protein_query2family_accepts_diamond_and_rejects_tblastn(model, expected):
     source = CORE_PATH.read_text()
     function = re.search(r"^apply_gene_evolution_input_sequence_mode\(\) \{\n.*?^\}", source, re.M | re.S)
     assert function is not None
     script = "\n".join([
         "set -eu", function.group(),
-        "input_sequence_mode=protein; mode_gene_evolution=query2family; generax_model=GTR+G4",
+        f"input_sequence_mode=protein; mode_gene_evolution=query2family; generax_model={model}",
         'query_blast_method=$1',
         'disable_flag_with_reason() { printf -v "$1" 0; }',
         'apply_gene_evolution_input_sequence_mode',
-        '[[ "$generax_model" == LG+G4 && "$run_csubst" == 0 ]]',
+        f'[[ "$generax_model" == {expected} && "$run_csubst" == 0 ]]',
     ])
     for method in ("diamond", "tblastn"):
         completed = subprocess.run(["bash", "-s", "--", method], input=script, text=True, capture_output=True)

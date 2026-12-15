@@ -163,6 +163,48 @@ def test_native_stages_publish_ml_tree_and_invalidate_consensus_contract(
     assert published.read_bytes() == previous
 
 
+def test_cds_default_shared_by_iqtree_generax_and_support_mapping(tmp_path):
+    entrypoint = (ROOT / "workflow/gg_gene_evolution_entrypoint.sh").read_text()
+    model_setting = next(line for line in entrypoint.splitlines() if line.startswith("generax_model="))
+    core = (ROOT / "workflow/core/gg_gene_evolution_core.sh").read_text()
+    model_check = core[core.index("gene_evolution_model_is_aa() {"):
+                       core.index("assert_gene_evolution_aa_model_for_protein_mode() {")]
+    reconciliation = core[core.index('task="GeneRax"'):core.index('task="NWKIT reconciliation"')]
+    # The eight synthetic CDS records use one-letter species names as gene IDs.
+    fixture = ROOT / "workflow/tests/data/csubst_scan_inference"
+    env = dict(os.environ, gg_support_dir=str(SUPPORT), gg_workspace_dir=str(tmp_path),
+               dir_output_active=str(tmp_path), dir_tmp=str(tmp_path), species_tree_pruned=str(fixture / "tree.nwk"),
+               file_og_trimmed_aln_analysis=str(fixture / "input.fa"), artifact_legacy_policy="rebuild")
+    script = '\n'.join([
+        'source "$gg_support_dir/gg_util.sh"', PRELUDE, model_setting, model_check,
+        """
+input_sequence_mode=cds
+run_generax=1
+generax_rec_model=UndatedDL
+tree_rooting_method=mad
+iqtree_fast_mode_gt=2000
+statistics_reuse_generax=0
+file_og_iqtree_tree=initial.nwk
+file_og_unrooted_tree_analysis=$file_og_iqtree_tree
+species_tree_generax=species.nwk
+file_og_generax_nwk=gene.nwk
+file_og_generax_xml=gene.xml
+file_og_generax_nhx=gene.nhx
+file_og_iqtree_generax_ufboot=support.nwk
+gg_species_name_from_path() { printf -v "$2" '%s' "$1"; }
+gg_artifact_set_needs_update() { printf -v "$1" 1; }
+set_analysis_file() { :; }
+""", stage_body("gene"), reconciliation,
+    ])
+    result = subprocess.run(["bash", "-s"], input=script, env=env, cwd=tmp_path,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "subst_model = GTR+R4" in (tmp_path / "generax_families.txt").read_text().splitlines()
+    for prefix in ("OG0001", "OG0001.generax_ufboot.unconstrained"):
+        assert "-m GTR+R4" in (tmp_path / f"{prefix}.log").read_text()
+    assert (tmp_path / "support.nwk").stat().st_size > 0
+
+
 @pytest.mark.parametrize("retry", ["matching", "input_changed", "options_changed", "binary_changed",
                                    "truncated", "finished"])
 def test_large_search_only_resumes_an_intact_matching_native_checkpoint(tmp_path, retry):

@@ -81,7 +81,7 @@ query_blast_auto_evalue_maxlen_cutoffs="${query_blast_auto_evalue_maxlen_cutoffs
 
 
 # Native sequence dating; species ages remain fixed.
-radte_model="${radte_model:-auto}" # Complete NWKIT -m model. auto selects GY+F3X4+G4 for CDS or LG+G4 for protein.
+radte_model="${radte_model:-auto}" # Complete NWKIT -m model. auto selects GTR+R4 for CDS or LG+G4 for protein.
 radte_sequence_threads="${radte_sequence_threads:-auto}" # Threads per fit, auto or a positive integer capped by the task and bootstrap allocation.
 radte_sequence_engine="${radte_sequence_engine:-native}" # native|iqtree; NWKIT handles dates for both.
 radte_iqtree_interface="${radte_iqtree_interface:-auto}" # auto|cli|library; library worker is an optional external installation.
@@ -493,7 +493,8 @@ apply_gene_evolution_input_sequence_mode() {
     exit 1
   fi
 
-  if [[ "${generax_model}" == "GTR+G4" ]]; then
+  # Accept both the current and previous CDS defaults in protein mode.
+  if [[ "${generax_model}" == "GTR+R4" || "${generax_model}" == "GTR+G4" ]]; then
     generax_model="LG+G4"
     echo "input_sequence_mode=protein: generax_model=${generax_model}"
   fi
@@ -4544,7 +4545,7 @@ if [[ -n "${radte_iqtree_model}" || -n "${radte_codon_frequencies}" ||
       echo "Do not combine radte_model with deprecated radte_substitution_model, radte_iqtree_model, radte_codon_frequencies or radte_gamma_categories." >&2
       exit 1
     fi
-    echo "Deprecation warning: use radte_model (e.g. GY+F3X4+G4) instead of separate RADTE model settings." >&2
+    echo "Deprecation warning: use radte_model with a complete model string instead of separate RADTE model settings." >&2
   fi
   radte_model_interface=legacy
 elif [[ "${radte_model_resolved}" == auto && "${radte_sequence_engine}" == iqtree &&
@@ -4558,9 +4559,13 @@ if [[ "${radte_model_interface}" == legacy ]]; then
     radte_model_resolved="${radte_default_base}"
   fi
 elif [[ "${radte_model_resolved}" == auto ]]; then
-  radte_model_resolved="GY+F3X4+G4"
   if [[ "${radte_default_base}" == lg ]]; then
     radte_model_resolved="LG+G4"
+  elif [[ -n "${radte_kappa}${radte_omega}${radte_gamma_shape}" ]]; then
+    # Existing native runs can fix GY or gamma parameters without naming a model.
+    radte_model_resolved="GY+F3X4+G4"
+  else
+    radte_model_resolved="GTR+R4"
   fi
 fi
 radte_nwkit_identity="unavailable"

@@ -13,10 +13,11 @@ coverage, numerical fixes and validation limits.
 The species tree must be a dated, rooted, ultrametric chronogram with positive
 branch lengths. An undated substitution tree is not a time calibration.
 
-The default uses the trimmed CDS alignment with **GY94 + F3x4**, estimates one
-shared κ and ω on an unclocked tree, and holds substitution parameters fixed for
-subsequent dating. Protein mode defaults to LG. Both modes use four gamma rate
-categories, native `inference=auto`, `likelihood=auto`, and **95% profile intervals**.
+By default, RADTE treats the trimmed CDS alignment as nucleotide sites and
+fits **`GTR+R4`** with four FreeRate categories. Protein mode retains `LG+G4`
+with four gamma categories. Each fit estimates substitution parameters on an
+unclocked tree and holds them fixed during dating. Both modes use native
+`inference=auto`, `likelihood=auto`, and **95% profile intervals**.
 Auto may use validated quadratic marginal inference or exact conditional joint
 MAP; the actual estimator and diagnostics are recorded. Profile intervals are
 conditional on the species ages, reconciliation, and fitted substitution model;
@@ -39,7 +40,7 @@ Edit `workflow/gg_gene_evolution_entrypoint.sh`, or use the corresponding
 ```sh
 export GG_GENE_EVOLUTION_RUN_TREE_DATING=1
 export GG_GENE_EVOLUTION_RUN_RECONCILIATION=1  # for the LCA route
-export GG_GENE_EVOLUTION_RADTE_MODEL='GY+F3X4+R4'
+export GG_GENE_EVOLUTION_RADTE_MODEL=auto
 export GG_GENE_EVOLUTION_RADTE_SEQUENCE_THREADS=auto
 ```
 
@@ -60,13 +61,13 @@ limit uses exact likelihood with conditional joint MAP.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `radte_model` | `auto` | `GY+F3X4+G4` for CDS, `LG+G4` for proteins, or set a complete model |
+| `radte_model` | `auto` | `GTR+R4` for CDS, `LG+G4` for proteins, or set a complete model |
 | `radte_sequence_threads` | `auto` | Per-fit thread cap for the selected engine. A positive integer requests a smaller cap. |
 | `radte_sequence_engine` | `native` | `native` or `iqtree`; both use NWKIT dating constraints and conditional intervals |
 | `radte_iqtree_interface` | `auto` | Use an installed external library worker when available; `cli` selects standard exports, `library` requires the worker |
 | `radte_iqtree_worker` | empty | Optional path to an externally built `nwkit-iqtree-worker` |
 | `radte_kappa`, `radte_omega` | empty | Estimate supported parameters; numbers fix them. ω is only for GY94, κ for HKY/GY94 |
-| `radte_gamma_shape` | empty | Estimate gamma shape |
+| `radte_gamma_shape` | empty | Estimate gamma shape for `+G` models only |
 | `radte_inference` | `auto` | `auto`, `marginal`, `joint-map` |
 | `radte_likelihood` | `auto` | `auto`, `exact`, `quadratic` |
 | `radte_uncertainty` | `profile` | `profile`, `laplace`, `bootstrap`, `none` |
@@ -85,7 +86,17 @@ parallel execution.
 
 ### Migrating existing runs
 
-Keep `radte_model=auto` to run a legacy configuration. The old settings
+To reproduce the previous CDS defaults, set `generax_model="GTR+G4"` for
+IQ-TREE and GeneRax and `radte_model="GY+F3X4+G4"` for dating. These settings
+are independent. Changing the tree model does not override the dating model.
+The workflow records each resolved model in its stage manifest. If a tracked
+result uses a different model, the default [stale-artifact policy](troubleshooting.md)
+stops the run. To regenerate affected results after preserving prior outputs,
+set `GG_GENE_EVOLUTION_ARTIFACT_STALE_POLICY=rebuild`.
+
+With `radte_model=auto`, existing CDS runs that fix `radte_kappa`, `radte_omega`
+or `radte_gamma_shape` retain the prior GY94 gamma model. Leave all three empty
+for the new FreeRate default. Deprecated split settings also require `auto`,
 emit a deprecation warning and preserve the previous gamma defaults.
 Clear the deprecated fields when switching to a complete model. Conflicting
 configurations fail before estimation.

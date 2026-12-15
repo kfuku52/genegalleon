@@ -950,6 +950,22 @@ they do not pin the first `latest` selection. Model-specific backbone weights
 A newly published checkpoint must be supported by the installed CDSKIT runtime;
 GeneGalleon does not silently substitute an older model on load failure.
 
+## Gene-family substitution models
+
+For `gg_gene_evolution`, the following defaults apply when the corresponding
+stages are enabled. Each program fits its own parameters.
+
+| Stage | CDS | Protein |
+| --- | --- | --- |
+| IQ-TREE gene tree, GeneRax and IQ-TREE support on the GeneRax tree (`generax_model`) | `GTR+R4` | `LG+G4` |
+| [NWKIT RADTE](gene-tree-dating.md) (`radte_model=auto`) | `GTR+R4` | `LG+G4` |
+| IQ-TREE ancestral reconstruction for CSUBST, CSUBST search and scan | `ECMK07_GY0K+F+R4` for genetic code 1, `GY+F+R4` otherwise | Disabled |
+| IQ-TREE parameter estimation for mapdNdS | `GY+F3X4+G4` | Disabled |
+
+Set `GG_GENE_EVOLUTION_GENERAX_MODEL` and `GG_GENE_EVOLUTION_RADTE_MODEL`
+independently. CSUBST uses empirical codon frequencies (`+F`) for its own
+codon fit. Tree-model overrides do not change that fit.
+
 ## Candidate limits in CSUBST sites
 
 In the gene-summary entrypoint, set `csubst_site_max_candidates_per_orthogroup=N`

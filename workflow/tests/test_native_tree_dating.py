@@ -220,6 +220,24 @@ def test_default_cds_model_estimates_nuisance_parameters(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     manifest = json.loads((tmp_path / "out/dated_tree_native/OG0000001_radte.manifest.json").read_text())
     assert "deprecat" not in result.stderr.lower()
+    assert manifest["options"]["model"] == "GTR+R4"
+    assert manifest["options"]["genetic_code"] is None
+    model = manifest["sequence_model"]
+    assert model["model"] == "gtr"
+    assert model["prefit"]["status"] == "estimated-unclocked-conditional-model"
+    assert model["free_rate_estimated"] and model["rate_categories"] == 4
+    assert len(model["exchangeabilities"]) == 6
+    assert "substitution_model=GTR+R4" in (tmp_path / "recorded-provenance.txt").read_text()
+    assert manifest["options"]["uncertainty"] == "profile"
+    assert manifest["options"]["interval_level"] == 0.95
+    _assert_profile_output_contract(tmp_path / "out/dated_tree_native/OG0000001_radte", manifest)
+
+
+def test_explicit_previous_cds_model_estimates_codon_parameters(tmp_path):
+    result = _fixture(tmp_path, "gy94", "generax", use_defaults=True, overrides=dict(radte_model="GY+F3X4+G4"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((tmp_path / "out/dated_tree_native/OG0000001_radte.manifest.json").read_text())
+    assert "deprecat" not in result.stderr.lower()
     assert manifest["options"]["model"] == "GY+F3X4+G4"
     model = manifest["sequence_model"]
     assert model["model"] == "gy94"
@@ -242,7 +260,9 @@ def test_iqtree_stage_retains_profile_and_species_age_contract(tmp_path, iqtree_
     manifest = json.loads(Path(str(prefix) + ".manifest.json").read_text())
     assert manifest["sequence_model"]["engine"] == "iqtree"
     assert manifest["sequence_model"]["iqtree_interface"] == "standard-cli-iq2mc"
-    assert manifest["sequence_model"]["frozen_model"].startswith("GY{")
+    frozen = manifest["sequence_model"]["frozen_model"]
+    assert frozen.startswith("GY{" if iqtree_model else "GTR{")
+    assert "+R4{" in frozen
     _assert_profile_output_contract(tmp_path / "out/dated_tree_native/OG0000001_radte", manifest)
     assert manifest["options"]["backend"] == "native"
     assert manifest["options"]["sequence_engine"] == "iqtree"
@@ -266,6 +286,7 @@ def test_external_iqtree_library_stage_preserves_outputs_and_provenance(tmp_path
     prefix = tmp_path / "out/dated_tree_native/OG0000001_radte"
     manifest = json.loads(Path(str(prefix) + ".manifest.json").read_text())
     assert manifest["sequence_model"]["iqtree_interface"] == "library-worker-v1"
+    assert manifest["sequence_model"]["model"] == (iqtree_model or "GTR+R4")
     library = manifest["sequence_model"]["iqtree_library"]
     assert len(library["library_sha256"]) == len(library["worker_sha256"]) == 64
     _assert_profile_output_contract(tmp_path / "out/dated_tree_native/OG0000001_radte", manifest)
@@ -278,6 +299,16 @@ def test_external_iqtree_library_stage_preserves_outputs_and_provenance(tmp_path
     species = pd.read_csv(str(prefix) + ".species.tsv", sep="\t")
     root = species[species.node == "Root"].iloc[0]
     assert root.age == root.age_min == root.age_max == 10
+
+
+@pytest.mark.parametrize("setting", ["radte_kappa", "radte_omega", "radte_gamma_shape"])
+def test_auto_with_fixed_native_codon_or_gamma_parameter_keeps_previous_model(tmp_path, setting):
+    result = _fixture(
+        tmp_path, "gy94", "generax", use_defaults=True, bootstrap_probe=True, overrides={setting: "0.5"},
+    )
+    assert result.returncode == 27, result.stdout + result.stderr
+    flag = setting.removeprefix("radte_").replace("_", "-")
+    assert {"--model=GY+F3X4+G4", "--genetic-code=1", f"--{flag}=0.5"}.issubset(result.stdout.splitlines())
 
 
 def test_deprecated_auto_selects_original_cds_defaults(tmp_path):
