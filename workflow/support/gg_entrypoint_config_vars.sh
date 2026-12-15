@@ -453,6 +453,8 @@ wgd_count_fit_checkpoint
 wgd_count_scan_workers
 wgd_count_memory_gb
 wgd_count_family_batch_size
+wgd_count_joint_refine
+wgd_count_joint_null_draws
 wgd_count_joint_search
 wgd_count_joint_screen_branches
 wgd_count_max_joint_events

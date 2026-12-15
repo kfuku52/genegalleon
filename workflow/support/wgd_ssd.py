@@ -22,6 +22,7 @@ from pathlib import Path
 
 try:
     import wgd_busco_detection
+    import wgd_joint_evidence
     from content_digest_cache import cached_sha256_file
     from pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -96,7 +97,7 @@ try:
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
 except ImportError:
-    from . import wgd_busco_detection
+    from . import wgd_busco_detection, wgd_joint_evidence
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from .pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -226,6 +227,7 @@ def owned_identity():
     files += [Path(__file__).resolve(), Path(__file__).with_name("wgd_evidence.py").resolve(),
               Path(__file__).with_name("wgd_alignment_reuse.py").resolve(),
               Path(__file__).with_name("wgd_count_overlay.py").resolve(),
+              Path(__file__).with_name("wgd_joint_evidence.py").resolve(),
               Path(__file__).with_name("wgd_count_plot.py").resolve(),
               Path(__file__).with_name("wgd_mul_diagnostics.py").resolve(),
               Path(__file__).with_name("wgd_tree_scan.py").resolve(),
@@ -424,6 +426,14 @@ def make_plan(args):
     max_joint_events = getattr(args, "count_max_joint_events", 1)
     if max_joint_events < 1 or (max_joint_events > 1 and count_rate_model != "relaxed"):
         raise ValueError("The joint WGD limit must be positive and values above 1 require relaxed count rates")
+    refine = getattr(args, "count_joint_refine", 0)
+    null_draws = getattr(args, "count_joint_null_draws", 0)
+    if refine not in (0, 1) or null_draws < 0 or ((refine or null_draws) and max_joint_events <= 1):
+        raise ValueError("Joint refinement and nonnegative null draws require joint count selection")
+    if refine:
+        parameters["count_joint_refine"] = 1
+    if null_draws:
+        parameters["count_joint_null_draws"] = null_draws
     if max_joint_events > 1:
         parameters["count_max_joint_events"] = max_joint_events
     memory = getattr(args, "count_memory_gb", 0)
@@ -1511,7 +1521,9 @@ def run_analysis(plan, output, cpus):
     p = plan["parameters"]
     tree_mode = bool(plan.get("gene_trees"))
     count_input_args = []
-    for setting in ("memory_gb", "family_batch_size", "joint_search", "joint_screen_branches"):
+    if p.get("count_joint_refine"):
+        count_input_args.append("--joint-refine")
+    for setting in ("memory_gb", "family_batch_size", "joint_search", "joint_screen_branches", "joint_null_draws"):
         if f"count_{setting}" in p:
             count_input_args.extend(("--" + setting.replace("_", "-"), str(p[f"count_{setting}"])))
     if p.get("count_rate_model"):
@@ -1825,6 +1837,17 @@ def run_analysis(plan, output, cpus):
         for row in candidates:
             status = row["cross_ks_status"]
             age_summary[status] = age_summary.get(status, 0) + 1
+    if count_overlay or p.get("count_max_joint_events", 1) > 1:
+        model_path = Path(plan["count_overlay_model"]) if count_overlay else output / "count_model.json"
+        count_model = json.loads(model_path.read_text())
+        if "joint_selection" in count_model:
+            joint_rows = wgd_joint_evidence.joint_evidence(
+                tree, count_model, read_table(plan["count_overlay_table"]) if count_overlay else raw_candidates,
+                anchors, summaries, {r["gene_id"]: r for r in positions},
+                observable_synteny(ks_placer, summaries, anchors), tree_rows=raw_candidates if tree_mode else (),
+                cross=cross_evidence, strict_cross=bool(p.get("cross_require_unique_phase")),
+                min_coverage=p["min_coverage"], min_blocks=p["min_blocks"])
+            write_table(output / "joint_evidence.tsv", joint_rows, wgd_joint_evidence.FIELDS)
     write_table(output / "wgd_events.tsv", candidates, list(candidates[0]))
     plot_names = plot_wgd_evidence(
         candidates, output, tree, alpha=p["alpha"],
@@ -2151,6 +2174,8 @@ def main():
     plan.add_argument("--count-copy-number-cap-mode", choices=("clip", "censored"), default="clip")
     plan.add_argument("--count-memory-gb", type=float, default=0)
     plan.add_argument("--count-family-batch-size", type=int, default=0)
+    plan.add_argument("--count-joint-refine", type=int, choices=(0, 1), default=0)
+    plan.add_argument("--count-joint-null-draws", type=int, default=0)
     plan.add_argument("--count-joint-search", choices=("exhaustive", "screened"), default="exhaustive")
     plan.add_argument("--count-joint-screen-branches", type=int, default=24)
     for field, default in (("genetic-code", 1), ("count-bootstrap", 199), ("count-bootstrap-workers", 1), ("count-scan-workers", 1),

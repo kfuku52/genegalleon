@@ -706,6 +706,54 @@ persistent fit checkpoint to resume completed joint fits. With a memory
 target or a large species tree, keep the checkpoint's `.joint.sqlite3`
 companion file alongside the JSON.
 
+Two optional joint settings default to zero. Set `wgd_count_joint_refine=1` to
+revisit positions, neighbouring branches and local two-to-one replacements
+after joint fits. This can be expensive and can miss a global optimum.
+Set `wgd_count_joint_null_draws` to a prespecified positive number to repeat
+the entire search on simulated data under the fitted background. NWKIT
+retains fixed pulses and refits each simulated dataset independently. The
+`joint_selection.null_search` entry in `count_model.json` gives the maximum
+removal cost for each replicate. The tail in `joint_evidence.tsv` uses
+one plus the number of maxima at least as large as the observed removal cost,
+divided by one plus the draw count. This complete-null diagnostic cannot
+control false additions conditional on other inferred pulses. Draws do not
+resume from the observed checkpoint.
+
+**Checking the selected branches against synteny and rooted trees**
+
+Joint count runs write `joint_evidence.tsv` for every selected pulse, including
+terminal branches. Supply `wgd_genomes_file` to evaluate self blocks with Ks.
+For an additional comparison, keep the completed count bundle separately and
+run duplication-score mode with `wgd_gene_trees_file`, `wgd_count_overlay_table`
+and `wgd_count_overlay_model` from the same fitted count scan. Use the same
+species tree, matching gene identifiers and compatible genome coordinates.
+Leave count fitting options at their defaults for this second run.
+Include `wgd_cross_synteny_file` and set `wgd_cross_require_unique_phase=1`
+to require unambiguous four-copy paths for cross-block support. Use
+`wgd_cross_orientation_audit=1` to check the reverse direction. Set
+`wgd_cross_require_both_orientations=1` to require shared paths in both.
+
+The additional table checks tree identity, clades, fitted pulse parameters
+and any simulated maxima. It assesses self blocks separately even when the
+main evidence table uses cross blocks. Internal self support requires
+coverage across daughter groups. The thresholds for coverage and block
+count use `wgd_min_coverage` and `wgd_min_blocks`. Unsampled Ks pairs can
+limit sensitivity, so a shortfall with subsampling is labelled
+`sampling_limited`.
+
+| Assessment | Interpretation |
+| --- | --- |
+| `supported` | Rooted duplication votes agree with unique cross paths or distributed branch-dated self blocks. Terminal branches can qualify through self blocks alone. |
+| `conflicting` | Structural and tree evidence disagree, or a supported parent layer lacks separate branch-dated support for the child despite observable self data. |
+| `candidate` | Further evidence is needed. Missing genomes and unscored tips can fall here. |
+| `unresolved` | Fit diagnostics, nonpositive improvement or evidence below threshold prevent a firm interpretation. |
+
+Read the specific `reason` and availability columns alongside the label.
+These experimental concordance checks share genes and can lose sensitivity
+after fractionation or assembly fragmentation. Conflicting evidence cannot
+establish absence. The table leaves count selection, bootstrap support,
+`wgd_events.tsv` and gene origin assignments unchanged.
+
 For larger relaxed fits, set `wgd_count_memory_gb` to a job memory target in
 GiB and use `wgd_count_scan_workers` as an upper bound on concurrent fits.
 Set `wgd_count_family_batch_size` to cap families per likelihood block, or

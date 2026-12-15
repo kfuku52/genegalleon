@@ -180,15 +180,20 @@ def test_relaxed_wgd_stage_writes_two_model_scan(tmp_path):
 
 
 def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
+    from zipfile import ZipFile
+
     workspace = tmp_path / "workspace"
     fixture(workspace, genomes=False)
+    invalid = run_core(workspace, wgd_count_joint_refine="1")
+    assert invalid.returncode and "require joint count selection" in invalid.stderr
     invalid = run_core(workspace, wgd_count_max_joint_events="2")
     assert invalid.returncode and "require relaxed count rates" in invalid.stderr
     result = run_core(workspace, wgd_count_rate_model="relaxed", wgd_count_event_fractions="0.5",
                       wgd_count_family_gamma_shape="none", wgd_count_relaxed_hyper_iterations="80",
                       wgd_count_max_joint_events="2", wgd_count_memory_gb="2",
                       wgd_count_family_batch_size="4", wgd_count_joint_search="screened",
-                      wgd_count_joint_screen_branches="1", wgd_max_count_families="0")
+                      wgd_count_joint_screen_branches="1", wgd_max_count_families="0",
+                      wgd_count_joint_refine="1", wgd_count_joint_null_draws="1")
     assert result.returncode == 0, result.stdout + result.stderr
     root = workspace / "output/genome_evolution/wgd_ssd"
     summary = json.loads((root / "summary.json").read_text())
@@ -208,6 +213,11 @@ def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
         assert [float(row["duplication_rate"]), float(row["loss_rate"])] == fit["rates"][index]
         assert float(row["detection_probability"]) == 1
     assert selection["max_events"] == 2
+    assert selection["local_refinement"] and selection["null_search"]["draws"] == 1
+    assert "joint_evidence.tsv" in summary["output_hashes"]
+    audit = read_table(root / "joint_evidence.tsv")
+    assert {r["species_event_id"] for r in audit} == {e["species_event_id"] for e in selection["events"]}
+    assert all(r["assessment"] == "candidate" and r["null_max_tail"] != "NA" for r in audit)
     assert selection["search"] == "screened" and selection["screen_branches"] == 1
     rows = read_table(root / "count_candidates.tsv")
     assert {int(row["branch_id"]) for row in rows if row["joint_selected"] == "True"} == {
@@ -216,6 +226,27 @@ def test_joint_wgd_stage_forwards_limit_and_replots(tmp_path):
     redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw", count_overlay_table=None, count_overlay_model=None)
     replot(redraw)
     assert (redraw.output / "wgd_count_scan.png").read_bytes() == (root / "wgd_count_scan.png").read_bytes()
+
+    # Replay the archived count fit as an overlay in a separate tree-mode run.
+    trees = tmp_path / "trees"
+    fixture(trees, genomes=False)
+    with ZipFile(trees / "rooted_tree.zip", "w") as archive:
+        for i in range(8):
+            a = f"Alpha_one_ChrA_g{i}"
+            if i < 4:
+                a = f"({a},Alpha_one_ChrB_g{i})"
+            archive.writestr(f"rooted_tree/OG{i:03d}_root.nwk",
+                             f"(({a},Beta_two_ChrA_g{i}),Gamma_three_ChrA_g{i});")
+    result = run_core(trees, wgd_gene_trees_file="rooted_tree.zip",
+                      wgd_count_overlay_table=str(root / "count_candidates.tsv"),
+                      wgd_count_overlay_model=str(root / "count_model.json"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    replay = trees / "output/genome_evolution/wgd_ssd"
+    assert "joint_evidence.tsv" in json.loads((replay / "summary.json").read_text())["output_hashes"]
+    columns = ("species_event_id", "branch_id", "retention", "event_fraction", "null_max_tail")
+    assert [[r[k] for k in columns] for r in read_table(replay / "joint_evidence.tsv")] == [
+        [r[k] for k in columns] for r in audit
+    ]
 
 
 def test_wgd_count_right_censoring(tmp_path):

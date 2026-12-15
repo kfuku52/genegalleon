@@ -34,6 +34,8 @@ wgd_count_fit_checkpoint="${wgd_count_fit_checkpoint:-}"
 wgd_count_scan_workers="${wgd_count_scan_workers:-1}"
 wgd_count_memory_gb="${wgd_count_memory_gb:-0}"
 wgd_count_family_batch_size="${wgd_count_family_batch_size:-0}"
+wgd_count_joint_refine="${wgd_count_joint_refine:-0}"
+wgd_count_joint_null_draws="${wgd_count_joint_null_draws:-0}"
 wgd_count_joint_search="${wgd_count_joint_search:-exhaustive}"
 wgd_count_joint_screen_branches="${wgd_count_joint_screen_branches:-24}"
 wgd_count_max_joint_events="${wgd_count_max_joint_events:-1}"
@@ -467,6 +469,8 @@ run_wgd_ssd_stage() (
     --count-scan-workers "${wgd_count_scan_workers}" \
     --count-memory-gb "${wgd_count_memory_gb}" \
     --count-family-batch-size "${wgd_count_family_batch_size}" \
+    --count-joint-refine "${wgd_count_joint_refine}" \
+    --count-joint-null-draws "${wgd_count_joint_null_draws}" \
     --count-joint-search "${wgd_count_joint_search}" \
     --count-joint-screen-branches "${wgd_count_joint_screen_branches}" \
     --count-max-joint-events "${wgd_count_max_joint_events}" \
