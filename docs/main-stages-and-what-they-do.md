@@ -767,15 +767,22 @@ Enable both stages for a new analysis. They are off by default.
 ```bash
 GG_GENE_EVOLUTION_RUN_MAPDNDS_PARAMETER_ESTIMATION=1 \
 GG_GENE_EVOLUTION_RUN_MAPDNDS=1 \
-GG_GENE_EVOLUTION_MAPDNDS_BACKEND=nwkit \
 bash workflow/gg_gene_evolution_entrypoint.sh
 ```
 
-The default `nwkit` backend requires an image with `nwkit mapdnds`. The first
-stage estimates GY+F3X4+G4 on the rooted topology and saves `model.json` under
-the existing family prefix in `mapdnds_parameter/<family>_parameter.zip`.
-For an unchanged fit, enable just `run_mapdnds` to resume. Each family must
-use one supported genetic code. Complete gaps and ambiguous observations
+GeneGalleon uses `nwkit mapdnds` for both stages. A fresh run with both
+flags set fits GY+F3X4+G4 and maps the branches in one invocation. It reads
+the rooted tree and trimmed CDS FASTA (including `.fa.gz`) directly.
+NWKIT collapses single-child nodes and requires a bifurcating result. When
+a species genetic-code table is present, NWKIT resolves it against family
+tips with the configured species parser and uses the default code for
+unlisted species. Each family must use one supported genetic code.
+
+Set only `run_mapdnds_parameter_estimation=1` to fit without mapping. Both
+fit modes save `model.json` under the existing family prefix in
+`mapdnds_parameter/<family>_parameter.zip`. To resume from an unchanged
+fit, enable only `run_mapdnds=1`. Only a separate mapping run needs to
+extract the saved model. Complete gaps and ambiguous observations
 are integrated over the possible sense codons. Fix partial gaps and stop
 codons in the input before fitting.
 
@@ -791,9 +798,8 @@ Their ratios have different units. Keep old results separate. Use a fresh
 output workspace or set both `artifact_legacy_policy=rebuild` and
 `artifact_stale_policy=rebuild` to recompute the fit, maps and dependent
 summaries. These stages reject silent adoption or reuse of mismatched
-artifacts. To reproduce historical counts, select `mapdnds_backend=mapnh`
-in a runtime that also provides the legacy MapNH executable. The standard
-image no longer installs it.
+artifacts. The former backend selector and count-tree converter have been
+removed. Historical counts require the corresponding historical software.
 
 ### Inlined Stage: Genome Evolution
 

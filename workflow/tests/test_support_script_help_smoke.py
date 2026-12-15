@@ -15,7 +15,7 @@ SUPPORT_DIR = REPO_ROOT / "workflow" / "support"
 # These commands require kftools or LOCUSKIT, absent from the fast lane.
 # Their dedicated runtime tests cover behavior and CLI construction; do not
 # fake the imports just to make --help succeed.
-RUNTIME_HELP_SCRIPTS = {"iqtree2mapnh.py", "orthogroup_statistics.py", "pairwise_synteny.py",
+RUNTIME_HELP_SCRIPTS = {"orthogroup_statistics.py", "pairwise_synteny.py",
                         "rescue_gene_models.py", "rescue_model_evidence.py", "gene_model_refinement.py", "wgd_ssd.py",
                         "wgd_synteny_plan.py"}
 # test_busco_support_imports.py already runs this exact CLI help command in a

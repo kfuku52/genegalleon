@@ -172,9 +172,8 @@ gene_evolution_plot_producer_support="" # Optional host support directory of tha
 gene_evolution_statistics_only=0 # Reuse existing gene trees; regenerate LCA reconciliation and summary statistics only.
 
 # dN/dS workflow flags
-mapdnds_backend="nwkit" # nwkit: normalized dN/dS. mapnh: legacy raw counts, needs an external MapNH.
-run_mapdnds_parameter_estimation=0 # Parameter estimation for mapdNdS.
-run_mapdnds=0 # Stochastic substitution mapping to estimate dN/dS by mapdNdS.
+run_mapdnds_parameter_estimation=0 # Fit the NWKIT codon model and save a reusable checkpoint.
+run_mapdnds=0 # Map branch dN/dS with NWKIT. Enable both flags for a joint fit and map.
 run_codeml_two_ratio=0 # Run codeml two-ratio model for dN/dS.
 run_hyphy_dnds=0 # ML dN/dS estimation by HyPhy FitMG94.bf.
 run_hyphy_relax="${run_hyphy_relax:-0}" # Run HyPhy RELAX.

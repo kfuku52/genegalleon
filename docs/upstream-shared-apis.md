@@ -31,7 +31,7 @@ commands and import names; they require the corresponding upstream APIs.
 | C06 model resolution | CDSKIT `latest_model`, `localize_models` | `resolve_cdskit_localize_model.py` |
 | C07 coordinate mapping | CDSKIT `coordinates`, R coordinate resources | treevis alignment/intron data |
 | C08 protein/junction similarity | CDSKIT `protein_similarity`, `coordinates.pairwise_identity` | gene-model pair scoring and treevis identity data |
-| C09 alignment metrics | CDSKIT `alignment_metrics` | orthogroup lengths and IQ-TREE/mapnh F3X4 frequencies |
+| C09 alignment metrics | CDSKIT `alignment_metrics` | orthogroup alignment lengths |
 
 Extended species parsing is opt-in in NWKIT; its `legacy` and `taxonomic`
 presets retain their behavior. GeneGalleon's unset parser default is

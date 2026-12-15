@@ -960,13 +960,14 @@ stages are enabled. Each program fits its own parameters.
 | IQ-TREE gene tree, GeneRax and IQ-TREE support on the GeneRax tree (`gene_tree_model`) | `GTR+R4` | `LG+R4` |
 | [NWKIT RADTE](gene-tree-dating.md) (`radte_model=auto`) | `GTR+R4` | `LG+R4` |
 | IQ-TREE ancestral reconstruction for CSUBST, CSUBST search and scan | `ECMK07_GY0K+F+R4` for genetic code 1, `GY+F+R4` otherwise | Disabled |
-| IQ-TREE parameter estimation for mapdNdS | `GY+F3X4+G4` | Disabled |
+| [NWKIT branch dN/dS](main-stages-and-what-they-do.md#branch-dnds) | `GY+F3X4+G4` | Disabled |
 
 Use `gene_tree_model` once for all three programs. Leave it at `auto` for the
 defaults above. For example, set `GG_GENE_EVOLUTION_GENE_TREE_MODEL=GTR+R5` for CDS
 or `GG_GENE_EVOLUTION_GENE_TREE_MODEL=LG+G4` for proteins. Leave `radte_model=auto`
 to follow this choice. An explicit `radte_model` still allows codon dating on
-a CDS family with a nucleotide tree. CSUBST keeps its own codon model.
+a CDS family with a nucleotide tree. CSUBST and NWKIT branch dN/dS each
+use their own codon model.
 
 The old `generax_model` and `GG_GENE_EVOLUTION_GENERAX_MODEL` are deprecated
 aliases for the shared setting. They emit a warning. Conflicting explicit

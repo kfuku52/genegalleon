@@ -65,12 +65,6 @@ gg_print_labelled_path_listing "UNIPROT database for DIAMOND annotation" "${dir_
 
 gg_print_labelled_path_listing "JASPAR database for cis element annotation" "${dir_jaspardb}"
 
-if command -v mapnh >/dev/null 2>&1; then
-  echo 'Optional legacy mapdNdS backend'
-  mapnh
-  gg_print_spacer
-fi
-
 echo 'CDSKIT'
 if command -v cdskit >/dev/null 2>&1; then
   if cdskit --version >/dev/null 2>&1; then

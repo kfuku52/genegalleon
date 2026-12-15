@@ -303,7 +303,6 @@ run_mafft
 mafft_strategy
 mafft_backbone_size
 run_native_ou
-mapdnds_backend
 run_mapdnds
 run_mapdnds_parameter_estimation
 run_maxalign

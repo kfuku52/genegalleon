@@ -821,7 +821,9 @@ def test_root_selection_rejects_different_topology_after_compatible_candidate(tm
     assert all(path.read_bytes() == b'previous output' for path in outputs)
 
 
-def test_native_mapdnds_two_stage_replay_and_summary(tmp_path):
+@pytest.mark.parametrize("joint", [False, True])
+def test_native_mapdnds_fit_replay_and_summary(tmp_path, joint):
+    import gzip
     from zipfile import ZipFile
 
     import numpy as np
@@ -832,9 +834,10 @@ def test_native_mapdnds_two_stage_replay_and_summary(tmp_path):
     stages = core[core.index('task="Parameter estimation for mapdNdS"'):core.index('task="CodeML two-ratio model"')]
     tree = tmp_path / "tree.nwk"
     tree.write_text("((Genus_a_one:0.12,Genus_b_two:0.2)AB:0.04,(Genus_c_three:0.08,Genus_d_four:0.1)CD:0.05)Root;")
-    aln = tmp_path / "cds.fa"
-    aln.write_text(">Genus_a_one\nAAAGCTGATCCAGGTTTT\n>Genus_b_two\nAAGGCTGATCCGGGTTTC\n"
-                   ">Genus_c_three\nAAAGTTGAGCCTGGTTTT\n>Genus_d_four\nAAAGTGGAGCCTGGCTTT\n")
+    aln = tmp_path / "cds.fa.gz"
+    with gzip.open(aln, "wt") as handle:
+        handle.write(">Genus_a_one\nAAAGCTGATCCAGGTTTT\n>Genus_b_two\nAAGGCTGATCCGGGTTTC\n"
+                     ">Genus_c_three\nAAAGTTGAGCCTGGTTTT\n>Genus_d_four\nAAAGTGGAGCCTGGCTTT\n")
     out = tmp_path / "out"
     out.mkdir()
     script = tmp_path / "run.sh"
@@ -845,7 +848,7 @@ gg_workspace_dir="$PWD"
 dir_output_active="$PWD/out"
 dir_tmp="$(mktemp -d "$PWD/tmp.XXXXXXXX")"
 file_og_rooted_tree_analysis="$PWD/tree.nwk"
-file_og_trimmed_aln_analysis="$PWD/cds.fa"
+file_og_trimmed_aln_analysis="$PWD/cds.fa.gz"
 file_species_genetic_code="$PWD/codes.tsv"
 species_label_parser=extended-taxonomic
 species_label_regex=""
@@ -856,16 +859,21 @@ file_og_mapdnds_ds="$PWD/out/mapdnds_ds_tree/OG_mapdNdS.dS.nwk"
 file_og_mapdnds_table="$PWD/out/mapdnds_branch/OG_mapdNdS.tsv"
 run_mapdnds_parameter_estimation=$1
 run_mapdnds=$2
-mapdnds_backend=${{3:-nwkit}}
-gene_nwkit_identity=${{4:-candidate}}
-artifact_stale_policy=${{5:-stop}}
+gene_nwkit_identity=${{3:-candidate}}
+artifact_stale_policy=${{4:-stop}}
+artifact_legacy_policy=${{5:-adopt}}
 genetic_code=1
 GG_TASK_CPUS=2
 og_id=OG
 cd "${{dir_tmp}}"
 gg_step_start() {{ echo "run $1"; }}
 gg_step_skip() {{ echo "skip $1"; }}
-mapnh() {{ echo "unexpected legacy mapping" >&2; exit 99; }}
+seqkit() {{ echo "unexpected FASTA preprocessing" >&2; exit 99; }}
+nwkit() {{
+  [[ $1 == mapdnds ]] || exit 99
+  echo "$*" >> "$gg_workspace_dir/calls"
+  command nwkit "$@"
+}}
 iqtree() {{ echo "unexpected external fit" >&2; exit 99; }}
 {extract}
 {stages}
@@ -874,20 +882,33 @@ iqtree() {{ echo "unexpected external fit" >&2; exit 99; }}
     def execute(*args):
         return subprocess.run(["bash", str(script), *args], cwd=tmp_path, capture_output=True, text=True)
 
-    fit = execute("1", "0")
+    calls = tmp_path / "calls"
+    fit = execute("1", "1" if joint else "0")
     assert fit.returncode == 0, fit.stdout + fit.stderr
     with ZipFile(out / "mapdnds_parameter/OG_parameter.zip") as archive:
+        assert archive.namelist() == ["OG.mapdnds_parameter/model.json"]
         model = json.loads(archive.read("OG.mapdnds_parameter/model.json"))
     assert model["model"] == "GY+F3X4+G4" and model["genetic_code"] == 1
-    assert not (out / "mapdnds_branch/OG_mapdNdS.tsv").exists()
-    mapped = execute("0", "1")
-    assert mapped.returncode == 0, mapped.stdout + mapped.stderr
-    assert "skip Parameter estimation" in mapped.stdout and "run mapdNdS main" in mapped.stdout
+    assert len(calls.read_text().splitlines()) == 1
+    assert str(tree) in calls.read_text() and str(aln) in calls.read_text()
+    assert "--threads 2" in calls.read_text()
+    if joint:
+        assert "--fit-only" not in calls.read_text() and "--model-in" not in calls.read_text()
+        assert not list(tmp_path.glob("tmp.*/mapdnds.*/*.fasta"))
+    else:
+        assert "--fit-only yes" in calls.read_text()
+        assert not (out / "mapdnds_branch/OG_mapdNdS.tsv").exists()
+        mapped = execute("0", "1")
+        assert mapped.returncode == 0, mapped.stdout + mapped.stderr
+        assert "skip Parameter estimation" in mapped.stdout and "run mapdNdS main" in mapped.stdout
+        assert len(calls.read_text().splitlines()) == 2 and "--model-in" in calls.read_text().splitlines()[1]
+    before = calls.read_text()
     manifest = out / "artifact_provenance/OG.mapdnds.json"
     assert "neutral-omega-1-per-nucleotide" in manifest.read_text()
     saved = {f: f.read_bytes() for f in out.glob("mapdnds*/OG*")}
     again = execute("1", "1")
     assert again.returncode == 0 and "skip mapdNdS main" in again.stdout, again.stdout + again.stderr
+    assert calls.read_text() == before
     result = subprocess.run([sys.executable, str(SUPPORT / "orthogroup_statistics.py"),
                              "--rooted_tree", str(tree), "--mapdnds_tree_dn", str(out / "mapdnds_dn_tree/OG_mapdNdS.dN.nwk"),
                              "--mapdnds_tree_ds", str(out / "mapdnds_ds_tree/OG_mapdNdS.dS.nwk")], cwd=tmp_path, capture_output=True, text=True)
@@ -897,10 +918,22 @@ iqtree() {{ echo "unexpected external fit" >&2; exit 99; }}
     assert len(table) == 6
     for field in ("dn", "ds", "omega"):
         np.testing.assert_allclose(stats.loc[table.index, "mapdnds_" + field], table[field], rtol=1e-9)
-    assert execute("1", "1", "mapnh", "candidate", "reuse").returncode != 0
-    assert execute("1", "1", "nwkit", "different", "reuse").returncode != 0
-    assert execute("1", "1", "unknown").returncode != 0
+    assert execute("1", "1", "different", "reuse").returncode != 0
+    assert calls.read_text() == before
     (tmp_path / "codes.tsv").write_text("species\tgenetic_code\nGenus_a\t2\n")
-    failed = execute("1", "1", "nwkit", "candidate", "rebuild")
+    failed = execute("1", "1", "candidate", "rebuild")
     assert failed.returncode != 0 and "one genetic code" in failed.stderr, failed.stdout + failed.stderr
+    assert {f: f.read_bytes() for f in saved} == saved
+    (tmp_path / "codes.tsv").unlink()
+
+    # Historical count trees use the same paths. Never adopt a pair without
+    # a matching branch table and provenance, even with global reuse enabled.
+    manifest.unlink()
+    (out / "mapdnds_branch/OG_mapdNdS.tsv").unlink()
+    assert execute("0", "1", "candidate", "reuse").returncode != 0
+    assert {f: f.read_bytes() for f in saved if f.exists()} == {
+        f: v for f, v in saved.items() if f.suffix != ".tsv"}
+    rebuilt = execute("0", "1", "candidate", "rebuild", "rebuild")
+    assert rebuilt.returncode == 0, rebuilt.stdout + rebuilt.stderr
+    assert "--model-in" in calls.read_text().splitlines()[-1]
     assert {f: f.read_bytes() for f in saved} == saved
