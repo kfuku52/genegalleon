@@ -378,12 +378,15 @@ class SelfTreeScan:
         return result
 
 
-def plot(tree, rows, output):
+def plot(tree, rows, output, *, age_rows=()):
     """Draw one labelled row per non-root branch, even for zero-length edges."""
     from matplotlib import pyplot as plt
     from nwkit.clade_index import CladeIndex
 
     by_clade = {r["species_event_id"]: r for r in rows}
+    weighted = {r["species_event_id"]: r for r in age_rows}
+    if age_rows and (weighted.keys() != by_clade.keys() or len(weighted) != len(age_rows)):
+        raise ValueError("Age and self-synteny branches must match")
     index = CladeIndex(tree)
     nodes = list(tree.traverse("preorder"))
     order, depth = [], {tree: 0}
@@ -404,11 +407,20 @@ def plot(tree, rows, output):
     fig, ax = plt.subplots(figsize=(19, 1.8 + .28 * len(nodes)))
     ax.set(xlim=(-.04, 5.04), ylim=(-.8, len(nodes) + 1.9))
     ax.axis("off")
-    ax.text(0, len(nodes) + 1.1, "Self-synteny and rooted duplication screen   /   branching order only",
-            fontsize=13, weight="bold")
+    title = "Self-synteny and rooted duplication screen"
+    if weighted:
+        title += "   /   age-weighted score, endpoint assessment"
+    ax.text(0, len(nodes) + 1.1, title + "   /   branching order only", fontsize=13, weight="bold")
     headers = ((1.08, "Branch"), (1.27, "Tip or clade"), (2.1, "OGs / eligible"), (2.5, "Score"),
                (2.72, "Assessment"), (3.26, "Ks agree / placed"), (3.73, "Complete"),
                (4.02, "3 groups / triangles"), (4.55, "Block score"))
+    if weighted:
+        headers = (*headers[:2], (2.1, "Basic / eligible"), (2.5, "Age score"), *headers[4:6],
+                   (3.73, "Anchored"), (4.02, "Young to old"), (4.55, "Block score"))
+
+    def percent(value):
+        return "NA" if value == "NA" else f"{float(value):.2%}"
+
     for col, label in headers:
         ax.text(col, len(nodes), label, weight="bold", fontsize=9)
     for node in nodes:
@@ -417,11 +429,13 @@ def plot(tree, rows, output):
         if node is tree:
             continue
         row = by_clade[index.clade_id_for_node(node)]
-        status = row["assessment"]
-        color = {"supported": "#00735a", "localized": "#a04a00", "below_threshold": "#43576a"}.get(status, "#81858c")
+        age = weighted.get(row["species_event_id"])
+        status = age["age_assessment"] if age else row["assessment"]
+        color = {"supported": "#00735a", "localized": "#a04a00", "below_threshold": "#43576a",
+                 "age_sensitive": "#ac541f", "tree_dominated": "#ac541f"}.get(status, "#81858c")
         bold = status == "supported"
         sensitive = str(row.get("block_sensitive", 0)) == "1"
-        if sensitive:
+        if not age and sensitive:
             color = "#ac541f"
             status = row["block_review"]
         block_score = row.get("block_score", "NA")
@@ -429,15 +443,22 @@ def plot(tree, rows, output):
         ax.plot(x[node], y[node], "o", ms=4, color=color)
         ax.plot([x[node], 1.05], [y[node]] * 2, lw=.5, color="#c9cdd0", ls=":")
         name = node.name.replace("_", " ") if node.is_leaf else f"{len(list(node.leaf_names()))} taxa"
-        score = row["self_tree_score"]
+        detail = "NA"
+        if age:
+            score = age["age_score"]
+            if score != "NA":
+                detail = f"{percent(age['young_score'])} - {percent(age['old_score'])}"
+        else:
+            score = row["self_tree_score"]
+            if "triangle_families" in row:
+                detail = f"{row['three_group_families']} / {row['triangle_families']}"
         same = int(row["ks_same_pairs"])
         placed = same + int(row["ks_other_pairs"])
         values = (row["branch_id"], name, f"{row['supporting_families']} / {row['eligible_families']}",
-                  "NA" if score == "NA" else f"{float(score):.2%}", status.replace("_", " "),
+                  percent(score), status.replace("_", " "),
                   f"{same} / {placed}" if placed else "NA",
-                  "NA" if row.get("complete_case_score", "NA") == "NA" else f"{float(row['complete_case_score']):.2%}",
-                  f"{row['three_group_families']} / {row['triangle_families']}" if "triangle_families" in row else "NA",
-                  "NA" if block_score == "NA" else f"{float(block_score):.2%}")
+                  percent(age["density_only_score"] if age else row.get("complete_case_score", "NA")),
+                  detail, percent(block_score))
         for (col, _), value in zip(headers, values, strict=True):
             ax.text(col, y[node], value, va="center", fontsize=9, color=color, weight="bold" if bold else "normal")
     fig.subplots_adjust(left=.02, right=.96, bottom=.02, top=.98)

@@ -276,6 +276,9 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
     root = workspace / "output/genome_evolution/wgd_ssd"
     summary = json.loads((root / "summary.json").read_text())
     assert summary["primary_branch_evidence"] == "self_tree_branches.tsv"
+    assert summary["age_weighting"] == {"status": "unavailable", "reason": "Undated species tree"}
+    assert summary["primary_branch_assessment"] == "assessment"
+    assert not (root / "age_branches.tsv").exists()
     assert summary["self_tree_matching"] == "observed_descendants"
     assert {"self_tree_branches.tsv", "self_tree_pairs.tsv", "self_tree_copy_groups.tsv"} <= summary["output_hashes"].keys()
     assert summary["self_tree_blocks"] == "self_tree_blocks.tsv" and "self_tree_blocks.tsv" in summary["output_hashes"]
@@ -299,6 +302,57 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
                              count_overlay_table=None, count_overlay_model=None)
     replot_with_custom_style(redraw)
     assert (redraw.output / "wgd_self_tree.png").read_bytes() == (root / "wgd_self_tree.png").read_bytes()
+
+
+def test_default_age_weighting_with_self_manifest(tmp_path):
+    from zipfile import ZipFile
+
+    workspace = tmp_path / "workspace"
+    trees = workspace / "output/species_tree/species_tree_summary"
+    trees.mkdir(parents=True)
+    taxa = [*NAMES, "Delta_four"]
+    (trees / "dated_species_tree.nwk").write_text("((Alpha_one:1,Beta_two:1):3,(Gamma_three:1,Delta_four:1):3);")
+    og = workspace / "output/orthofinder/Orthogroups"
+    og.mkdir(parents=True)
+    genes = ["Orthogroup\t" + "\t".join(taxa)]
+    counts = genes.copy()
+    for i in range(120):
+        genes.append(f"og{i}\t" + "\t".join(f"{s}_{i}" for s in taxa))
+        counts.append(f"og{i}\t1\t1\t1\t1")
+    manifest = ["species_a\tspecies_b\tbed_a\tbed_b\tanchors"]
+    for sp in taxa:
+        manifest.append(f"{sp}\t{sp}\t{sp}.bed\t{sp}.bed\t{sp}.anchors")
+        bed = "".join(f"{i//10 if sp in taxa[:2] else i%10}\t{i}\t{i+1}\t{sp}_{i}\n" for i in range(120))
+        (workspace / f"{sp}.bed").write_text(bed + f"x\t0\t1\t{sp}_x\ny\t0\t1\t{sp}_y\n")
+        (workspace / f"{sp}.anchors").write_text(f"###\n{sp}_x\t{sp}_y\n")
+    (workspace / "self.tsv").write_text("\n".join(manifest))
+    genes.append("event\tAlpha_one_x, Alpha_one_y\tBeta_two_x, Beta_two_y\tGamma_three_x\tDelta_four_y")
+    counts.append("event\t2\t2\t1\t1")
+    (og / "Orthogroups.tsv").write_text("\n".join(genes))
+    (og / "Orthogroups.GeneCount.tsv").write_text("\n".join(counts))
+    with ZipFile(workspace / "trees.zip", "w") as f:
+        f.writestr("event_root.nwk", "(((Alpha_one_x,Beta_two_x),(Alpha_one_y,Beta_two_y)),(Gamma_three_x,Delta_four_y));")
+    result = run_core(workspace, wgd_gene_trees_file="trees.zip", wgd_cross_synteny_file="self.tsv")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    summary = json.loads((root / "summary.json").read_text())
+    assert summary["plan"]["parameters"]["age_weighting"] == "auto"
+    assert summary["age_weighting"]["status"] == "applied"
+    assert summary["primary_branch_evidence"] == "age_branches.tsv"
+    assert summary["primary_branch_assessment"] == "age_assessment"
+    assert {"age_fit.json", "age_branches.tsv", "age_pairs.tsv", "age_tree_only.tsv",
+            "self_tree_branches.tsv"} <= summary["output_hashes"].keys()
+    data = read_table(root / "age_branches.tsv")
+    assert len(data) == 6 and len(read_table(root / "age_pairs.tsv")) == 6
+    assert summary["num_primary_supported"] == sum(r["age_assessment"] == "supported" for r in data)
+    redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw",
+                             count_overlay_table=None, count_overlay_model=None)
+    replot_with_custom_style(redraw)
+    assert (redraw.output / "wgd_self_tree.png").read_bytes() == (root / "wgd_self_tree.png").read_bytes()
+    (root / "age_branches.tsv").write_text("changed")
+    redraw.output = tmp_path / "tampered"
+    with pytest.raises(ValueError, match="age_branches.tsv"):
+        replot(redraw)
 
 
 def test_wgd_count_right_censoring(tmp_path):

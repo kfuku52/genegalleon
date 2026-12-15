@@ -1,27 +1,37 @@
-"""Optional age sensitivity analysis of block-supported rooted duplications."""
+"""Age weighting of block-supported rooted duplications."""
 
 import argparse
 import math
 from collections import defaultdict
+from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
 
 import numpy as np
 
 try:
-    import wgd_ssd as wgd
     from wgd_self_tree import SelfTreeScan, _assessment
     from wgd_tree_scan import scan_duplications
 except ImportError:
-    from . import wgd_ssd as wgd
     from .wgd_self_tree import SelfTreeScan, _assessment
     from .wgd_tree_scan import scan_duplications
+
+
+class CalibrationUnavailable(ValueError):
+    """Valid inputs lack the time or marker information required for calibration."""
+
+
+@dataclass
+class Calibration:
+    ages: dict
+    pairs: list
+    metadata: dict
 
 
 def node_ages(tree):
     """Use dated branch lengths in the input time unit. Allow Newick rounding."""
     if any(len(n.children) != 2 for n in tree.traverse() if not n.is_leaf):
-        raise ValueError("Expected a binary species tree")
+        raise CalibrationUnavailable("Expected a binary species tree")
     depths = {tree: 0.}
     for node in tree.descendants("preorder"):
         if node.dist is None or not math.isfinite(node.dist) or node.dist < 0:
@@ -30,7 +40,7 @@ def node_ages(tree):
     tips = [depths[node] for node in tree.leaves()]
     height = max(tips)
     if height <= 0 or height - min(tips) > 1e-5 * height:
-        raise ValueError("Expected a dated ultrametric species tree")
+        raise CalibrationUnavailable("Expected a dated ultrametric species tree")
     return {node: 0. if node.is_leaf else height - d for node, d in depths.items()}
 
 
@@ -76,9 +86,9 @@ def fit_decay(pairs, min_shared):
     sample = [p for p in pairs if p["shared"] >= min_shared]
     names = sorted({p[k] for p in sample for k in ("species_a", "species_b")})
     if len(names) < 4:
-        raise ValueError("Need informative singleton pairs across at least four genomes")
+        raise CalibrationUnavailable("Need informative singleton pairs across at least four genomes")
     if len({p["conserved"] / p["shared"] for p in sample}) < 2:
-        raise ValueError("No variation in observed neighbourhood conservation")
+        raise CalibrationUnavailable("No variation in observed neighbourhood conservation")
     idx = {sp: i for i, sp in enumerate(names)}
     design = np.zeros((len(sample), len(names) + 1))
     observed = []
@@ -88,13 +98,13 @@ def fit_decay(pairs, min_shared):
         observed.append(math.log((p["conserved"] + .5) / (p["shared"] + 1)))
     scale = design[:, -1].max()
     if scale <= 0:
-        raise ValueError("Need positive divergence times")
+        raise CalibrationUnavailable("Need positive divergence times")
     design[:, -1] /= scale
     coeffs, _, rank, _ = np.linalg.lstsq(design, observed, rcond=None)
     if rank != design.shape[1] or len(sample) <= rank:
-        raise ValueError("Age decay is not identifiable separately from species effects")
+        raise CalibrationUnavailable("Age decay is not identifiable separately from species effects")
     if coeffs[-1] >= -1e-12:
-        raise ValueError("No decline of neighbourhood conservation with age")
+        raise CalibrationUnavailable("No decline of neighbourhood conservation with age")
     return -float(coeffs[-1]) / scale, dict(zip(names, coeffs[:-1], strict=True))
 
 
@@ -103,11 +113,35 @@ def mean_weight(rate, young, old):
     width = rate * (old - young)
     return math.exp(-rate * young) * (-math.expm1(-width) / width if width else 1.)
 
+
+def calibrate(tree, members, positions, inputs, *, radius=10, min_shared=100):
+    """Match the primary scan's genome precedence and exclude cross-only BEDs."""
+    ages = node_ages(tree)
+    native = defaultdict(dict)
+    for row in positions:
+        native[row["species"]][row["gene_id"]] = row["seqid"], int(row["rank"])
+    beds = dict(native)
+    if inputs is not None:
+        coordinates, self_blocks = inputs
+        for species in self_blocks:
+            beds.setdefault(species, coordinates[species])
+    if len(beds) < 4:
+        raise CalibrationUnavailable("Need self-synteny inputs for at least four genomes")
+    pairs = list(pair_rates(tree, ages, beds, members, radius))
+    rate, effects = fit_decay(pairs, min_shared)
+    for pair in pairs:
+        pair["used"] = int(pair["shared"] >= min_shared)
+    return Calibration(ages, pairs, dict(
+        radius=radius, min_shared=min_shared, decay_rate=rate, half_life=math.log(2) / rate,
+        log_species_effects={sp: float(v) for sp, v in effects.items()},
+    ))
+
+
 class AgeScan(SelfTreeScan):
     """Collect unanchored splits on exactly the same family and branch projection."""
 
-    def __init__(self, tree, inputs, intervals):
-        super().__init__(tree, [], [], inputs=inputs, intervals=intervals)
+    def __init__(self, tree, inputs, intervals, *, positions=(), anchors=()):
+        super().__init__(tree, positions, anchors, inputs=inputs, intervals=intervals)
         self.duplicates = defaultdict(set)
 
     def observe(self, family, gene_tree, membership):
@@ -140,8 +174,9 @@ class AgeScan(SelfTreeScan):
                 yield dict(species_event_id=self.index.clade_id_for_node(node), branch_id=self.ids[node],
                            family_id=family, replicated=int(not node.is_leaf))
 
-    def evidence(self, ages, min_score, min_blocks):
-        strict = self.rows([], min_score, min_blocks)
+    def evidence(self, ages, min_score, min_blocks, *, strict=None):
+        if strict is None:
+            strict = self.rows([], min_score, min_blocks)
         clean = self.rows([], min_score, min_blocks, min_block_families=1)
         for node, row, relaxed in zip(sorted(self.groups, key=self.ids.get), strict, clean, strict=True):
             unanchored = self.unanchored(node)
@@ -199,8 +234,12 @@ def score_branch(row, rate, min_anchor_fraction=.25):
 
 
 def run(args):
+    if __package__:
+        from . import wgd_ssd as wgd
+    else:
+        import wgd_ssd as wgd
+
     tree = wgd.species_tree(args.tree)
-    ages = node_ages(tree)
     species = sorted(tree.leaf_names())
     pairs = wgd.read_pairs(args.pairs, Path, set(species), lambda p: None)
     self_pairs = [p for p in pairs if p["species_a"] == p["species_b"]]
@@ -208,10 +247,7 @@ def run(args):
     members = {row[key]: row for row in rows}
     intervals = {}
     inputs = wgd.cross_synteny_inputs(self_pairs, intervals=intervals)
-    calibration = list(pair_rates(tree, ages, inputs[0], members, args.radius))
-    rate, effects = fit_decay(calibration, args.min_shared)
-    for pair in calibration:
-        pair["used"] = int(pair["shared"] >= args.min_shared)
+    calibration = calibrate(tree, members, (), inputs, radius=args.radius, min_shared=args.min_shared)
     scan = AgeScan(tree, inputs, intervals)
     del inputs, intervals
 
@@ -223,17 +259,9 @@ def run(args):
 
     _, count = scan_duplications(tree, args.archive, args.min_score, family_members=family_members,
                                  observe_topology=scan.observe)
-    branches = [score_branch(row, rate, args.min_anchor_fraction)
-                for row in scan.evidence(ages, args.min_score, args.min_blocks)]
     args.output.mkdir(parents=True, exist_ok=False)
-    for name, records in (("age_pairs", calibration), ("age_branches", branches)):
-        wgd.write_table(args.output / (name + ".tsv"), records, list(records[0]))
-    wgd.write_table(args.output / "age_tree_only.tsv", scan.tree_only_rows(),
-                    ("species_event_id", "branch_id", "family_id", "replicated"))
-    wgd.write_json(args.output / "age_fit.json", dict(
-        radius=args.radius, min_shared=args.min_shared, decay_rate=rate, half_life=math.log(2) / rate,
-        log_species_effects={sp: float(v) for sp, v in effects.items()}, rooted_families=count,
-    ))
+    wgd.write_age_results(args.output, scan, calibration, count, args.min_score, args.min_blocks,
+                          min_anchor_fraction=args.min_anchor_fraction)
 
 
 def main(argv=None):

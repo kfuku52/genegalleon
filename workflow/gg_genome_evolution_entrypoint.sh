@@ -163,6 +163,7 @@ wgd_count_event_fractions="" # Optional comma-separated fractions from the branc
 wgd_count_family_gamma_shape="" # Gamma shape (initial value in relaxed mode), or none for equal rates.
 wgd_alpha=0.05 # Search-wide conditional bootstrap P-value cutoff.
 wgd_gene_trees_file="" # Optional rooted *_root.nwk ZIP; selects duplication-score mode.
+wgd_age_weighting="auto" # Prefer calibrated ages for self-synteny with rooted trees. Use off for legacy or required to insist.
 wgd_duplication_taxon_holdout=0 # Audit branch scores after excluding each species; requires rooted gene trees.
 wgd_duplication_coverage_audit=0 # Audit duplication scores after projecting away taxa missing from each family.
 wgd_duplication_root_audit=0 # Audit votes possible with a different root on the same topology.

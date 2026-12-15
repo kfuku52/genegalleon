@@ -156,11 +156,18 @@ vote; the strata describe sensitivity, not independent trees or P-values.
 
 Set `wgd_gene_trees_file` and provide genome inputs or existing self
 comparisons in `wgd_cross_synteny_file` (the format below accepts self
-rows alone). The primary output is `self_tree_branches.tsv`, with one row
-per non-root branch including tips. `wgd_self_tree.pdf` and
-`wgd_self_tree.png` map those rows onto the species tree. Replotting
-uses the hashed table. `summary.json` identifies the primary table and
-counts passing branches. Existing internal-branch, count-model and
+rows alone). The default `wgd_age_weighting="auto"` selects the
+[age-weighted screen](#age-weighting) when a dated tree and sufficient
+single-copy markers are available. The input archive still selects
+rooted-tree mode. Omitting it keeps gene-count mode.
+
+Use `primary_branch_evidence` and `primary_branch_assessment` in
+`summary.json` to locate the table and decision column. Each non-root
+branch has one row, including tips. `num_primary_supported` counts
+the corresponding candidates. `wgd_self_tree.pdf` and `wgd_self_tree.png`
+show the primary result. Replotting verifies the saved table hashes.
+The basic `self_tree_branches.tsv` and `num_self_tree_supported` remain
+available for comparison. Existing internal-branch, count-model and
 gene-origin outputs retain their original definitions.
 
 Use exact OrthoFinder membership and tree gene IDs. For a species provided
@@ -191,7 +198,7 @@ The default matching rule is recorded as `observed_descendants` in
 For sensitivity analysis, divide the complete votes by the complete OG
 count (`complete_case_score`) or by all eligible OGs (`strict_score`,
 the prior score). Both are unavailable if there are no complete OGs.
-The primary score remains estimable when only partial OGs are eligible.
+The basic score remains estimable when only partial OGs are eligible.
 Complete OGs may be enriched in conserved or copy-rich families.
 
 `self_tree_score` is supporting OGs divided by eligible OGs. The exploratory
@@ -214,7 +221,7 @@ primary screen.
 
 #### Block concordance and ancestor competition
 
-The primary assessment stays available. The accompanying block screen
+The basic assessment stays available. The accompanying block screen
 asks how much evidence remains if neighbouring OGs must agree on a
 branch. Neither screen uses Ks to accept or reject a pair.
 
@@ -235,8 +242,8 @@ branch. Neither screen uses Ks to accept or reject a pair.
   The main denominator stays fixed. The surviving links determine
   `block_fewest_components`. `block_score` and `block_assessment` use
   the same score and spread cutoffs as the primary screen.
-- A primary candidate failing this sensitivity check has
-  `block_sensitive=1` and appears in orange in the tree. `block_review`
+- A basic candidate failing this sensitivity check has
+  `block_sensitive=1` and appears in orange in the basic plot. `block_review`
   distinguishes failure of the OG count or score under the density rule
   (`sparse_blocks`), subsequent loss under the ancestor rule
   (`ancestor_conflict`), and insufficient spread despite a passing count
@@ -247,9 +254,30 @@ branch. Neither screen uses Ks to accept or reject a pair.
   exploratory. Erosion of ancient blocks, fragmentation and superimposed
   duplications can all reduce support. No OG or genome is removed.
 
-#### Optional age weighting
+#### Age weighting
 
-To examine how declining local gene-order conservation affects candidates,
+The genome-evolution entrypoint forwards `wgd_age_weighting` as
+`--age-weighting` to the WGD planner.
+
+- `auto` uses `age_assessment` in `age_branches.tsv` when calibration
+  succeeds. Only `supported` passes. A branch crossing the threshold
+  within its age interval is `age_sensitive` even when the mean passes.
+  Both this and `tree_dominated` appear in orange. The plot reports the
+  weighted score, its anchored portion, and the two endpoint scores.
+- If the tree is undated or calibration is unavailable, `auto` reports
+  the reason on stderr and in `summary.json` under `age_weighting`.
+  It uses `assessment` in `self_tree_branches.tsv` when self evidence
+  exists. Invalid inputs still fail validation. A custom ultrametric tree
+  is assumed to have time-scaled branches. The workflow's
+  `undated_species_tree.nwk` is excluded even if ultrametric.
+- `required` fails if age weighting cannot run. Use `off` for the
+  original screen. Archived plans without this setting retain that
+  behavior. The default fits once per dataset. Repeated species
+  exclusion, block masking and simulation are separate validation steps.
+
+Native genomes use full annotation ranks and take precedence over self
+BEDs. Cross-only comparisons do not supply self evidence. For a separate
+BED-based sensitivity run with custom thresholds or neighbourhood width,
 run the following in a GeneGalleon container. Supply the original OrthoFinder
 tables for **all** species, a matching rooted gene-tree archive and a dated
 binary ultrametric tree. The manifest uses the cross-synteny columns
@@ -288,7 +316,7 @@ genomes, residual degrees of freedom, distinguishable age and genome
 effects and a declining trend. Species pairs share ancestry and are
 statistically dependent. The fit is a proxy for WGD block erosion.
 
-**Branch score.** `age_branches.tsv` retains the primary and strict
+**Branch score.** `age_branches.tsv` retains the basic and strict
 assessments. At event age `t`, divide the following sum by the original
 number of eligible OGs.
 

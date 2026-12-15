@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 
 from workflow.support import wgd_age_weight as age
+from workflow.support import wgd_ssd
+from workflow.support.wgd_evidence import read_table
 
 
 def test_orientation_contigs_and_gaps():
@@ -109,6 +111,39 @@ def test_trees_only_disjoint_projected_and_replicated():
     with pytest.raises(ValueError, match="ultrametric"):
         age.node_ages(tree("((A:1,B:1):1,C:4);"))
 
+
+def test_stage_calibration_native_precedence_and_modes(monkeypatch):
+    from nwkit.util import read_tree
+
+    tree = read_tree("(((A:1,B:1):3,(C:1,D:1):3):1,E:5);", "auto", True)
+    members = {i: {s: f"{s}_{i}" for s in "ABCDE"} for i in range(120)}
+    beds = {s: {f"{s}_{i}": (str(i//10 if s == "B" else i%10), i) for i in members} for s in "ABCDE"}
+    # Native A matches B. The self BED for A would resemble C/D instead. E is cross-only.
+    positions = [dict(species="A", gene_id=f"A_{i}", seqid=str(i//10), rank=i+1) for i in members]
+    inputs = beds, dict.fromkeys("ABCD")
+    plan = dict(species_tree="dated.nwk", parameters={"age_weighting": "auto"})
+    fit, status = wgd_ssd.branch_calibration(plan, tree, members, positions, inputs)
+    assert status["status"] == "applied"
+    assert len(fit.pairs) == 6 and set(fit.metadata["log_species_effects"]) == set("ABCD")
+    assert fit.pairs[0]["conserved"] == 120
+    no_fit, status = wgd_ssd.branch_calibration(plan, tree, members, positions, None)
+    assert no_fit is None and status["status"] == "unavailable" and "four genomes" in status["reason"]
+    plan["parameters"]["age_weighting"] = "required"
+    with pytest.raises(age.CalibrationUnavailable):
+        wgd_ssd.branch_calibration(plan, tree, members, positions, None)
+    for parameters in ({"age_weighting": "off"}, {}):
+        plan["parameters"] = parameters
+        assert wgd_ssd.branch_calibration(plan, tree, members, positions, inputs) == (None, {"status": "off"})
+    plan["parameters"] = {"age_weighting": "auto"}
+
+    def invalid(*args, **kwargs):
+        raise ValueError("bad input")
+
+    monkeypatch.setattr(wgd_ssd.wgd_age_weight, "calibrate", invalid)
+    with pytest.raises(ValueError, match="bad input"):
+        wgd_ssd.branch_calibration(plan, tree, members, positions, inputs)
+
+
 def test_cli_with_orthofinder_self_beds_and_rooted_trees(tmp_path):
     tree = tmp_path / "dated.nwk"
     tree.write_text("((A:1,B:1):3,(C:1,D:1):3);")
@@ -141,11 +176,11 @@ def test_cli_with_orthofinder_self_beds_and_rooted_trees(tmp_path):
             "--pairs", str(pairs), "--output", str(output), "--min-shared", "6"]
     age.main(args)
     assert json.loads((output / "age_fit.json").read_text())["rooted_families"] == 1
-    branches = age.wgd.read_table(output / "age_branches.tsv")
+    branches = read_table(output / "age_branches.tsv")
     assert len(branches) == 6
     r, = [b for b in branches if b["descendant_taxa"] == "A,B"]
     assert r["clean_families"] == "1" and r["replicated_tree_only"] == "0"
-    pairs_out = age.wgd.read_table(output / "age_pairs.tsv")
+    pairs_out = read_table(output / "age_pairs.tsv")
     assert sorted(int(p["conserved"]) for p in pairs_out) == [0, 0, 0, 0, 6, 6]
     with pytest.raises(SystemExit):
         age.main(args)

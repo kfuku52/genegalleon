@@ -21,6 +21,7 @@ from math import isfinite
 from pathlib import Path
 
 try:
+    import wgd_age_weight
     import wgd_busco_detection
     import wgd_joint_evidence
     import wgd_self_tree
@@ -98,7 +99,7 @@ try:
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
 except ImportError:
-    from . import wgd_busco_detection, wgd_joint_evidence, wgd_self_tree
+    from . import wgd_age_weight, wgd_busco_detection, wgd_joint_evidence, wgd_self_tree
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from .pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -230,6 +231,7 @@ def owned_identity():
               Path(__file__).with_name("wgd_count_overlay.py").resolve(),
               Path(__file__).with_name("wgd_joint_evidence.py").resolve(),
               Path(__file__).with_name("wgd_self_tree.py").resolve(),
+              Path(__file__).with_name("wgd_age_weight.py").resolve(),
               Path(__file__).with_name("wgd_count_plot.py").resolve(),
               Path(__file__).with_name("wgd_mul_diagnostics.py").resolve(),
               Path(__file__).with_name("wgd_tree_scan.py").resolve(),
@@ -353,6 +355,11 @@ def make_plan(args):
         "count_bootstrap", "ks_bootstrap", "seed", "max_pairs", "max_ks_families", "max_count_families",
         "diagonal_bound", "cscore", "self_hit_percent", "minimum_mapping_fraction", "alpha",
         "min_coverage", "min_blocks", "max_states", "max_iterations", "multiplicity")}
+    age_mode = getattr(args, "age_weighting", "auto")
+    if age_mode == "required" and tree_archive is None:
+        raise ValueError("Required age weighting needs --gene-trees")
+    if tree_archive is not None:
+        parameters["age_weighting"] = age_mode
     parameters["min_duplication_score"] = getattr(args, "min_duplication_score", 0.01)
     parameters["duplication_taxon_holdout"] = getattr(args, "duplication_taxon_holdout", 0)
     if parameters["duplication_taxon_holdout"] not in (0, 1):
@@ -1386,13 +1393,13 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
 
 
 def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), count_scan=(), copy_number_cap=0,
-                      copy_number_cap_mode="clip", self_tree_rows=(), **options):
+                      copy_number_cap_mode="clip", self_tree_rows=(), age_rows=(), **options):
     from matplotlib import style
 
     # Match the original and redrawn PNGs even in a process that rendered other plots.
     with style.context("default"):
         plot_candidates(rows, output, tree=tree, focal_rows=focal_rows, **options)
-        self_plots = wgd_self_tree.plot(tree, self_tree_rows, output) if self_tree_rows else ()
+        self_plots = wgd_self_tree.plot(tree, self_tree_rows, output, age_rows=age_rows) if self_tree_rows else ()
         cross_plots = plot_cross_ks(focal_rows, output)
         count_plots = plot_count_scan(count_scan, output, tree, copy_number_cap=copy_number_cap,
                                       copy_number_cap_mode=copy_number_cap_mode) if count_scan else ()
@@ -1464,6 +1471,7 @@ def replot(args):
             overlay, overlay_alpha = load_count_overlay(tree, *original)
     render = {
         "self_tree_rows": rows("self_tree_branches.tsv"),
+        "age_rows": rows("age_branches.tsv", required=summary.get("primary_branch_evidence") == "age_branches.tsv"),
         "region_rows": rows("cross_synteny_region_summary.tsv"),
         "matched_trios": rows("cross_ks_matched_trios.tsv"),
         "phase_diagnostics": rows("cross_synteny_copy_phase.tsv", integers=("concordant_only_windows",)),
@@ -1518,6 +1526,35 @@ def observable_synteny(placer, summaries, anchors):
         for branch in branches:
             opportunity[branch].add(name)
     return opportunity
+
+
+def branch_calibration(plan, tree, by_family, positions, inputs):
+    # Pre-age plans retain the analysis programmed in the saved plan.
+    mode = plan["parameters"].get("age_weighting", "off")
+    if mode == "off":
+        return None, {"status": "off"}
+    try:
+        if Path(plan["species_tree"]).name == "undated_species_tree.nwk":
+            raise wgd_age_weight.CalibrationUnavailable("Undated species tree")
+        calibration = wgd_age_weight.calibrate(tree, by_family, positions, inputs)
+    except wgd_age_weight.CalibrationUnavailable as exc:
+        if mode == "required":
+            raise
+        print(f"WGD age weighting unavailable: {exc}", file=sys.stderr)
+        return None, {"status": "unavailable", "reason": str(exc)}
+    return calibration, {"status": "applied", "fit": "age_fit.json"}
+
+
+def write_age_results(output, scan, calibration, count, min_score, min_blocks, *, strict=None, min_anchor_fraction=.25):
+    evidence = scan.evidence(calibration.ages, min_score, min_blocks, strict=strict)
+    branches = [wgd_age_weight.score_branch(row, calibration.metadata["decay_rate"], min_anchor_fraction)
+                for row in evidence]
+    for name, records in (("age_pairs", calibration.pairs), ("age_branches", branches)):
+        write_table(output / (name + ".tsv"), records, list(records[0]))
+    write_table(output / "age_tree_only.tsv", scan.tree_only_rows(),
+                ("species_event_id", "branch_id", "family_id", "replicated"))
+    write_json(output / "age_fit.json", dict(calibration.metadata, rooted_families=count))
+    return branches
 
 
 def run_analysis(plan, output, cpus):
@@ -1613,7 +1650,8 @@ def run_analysis(plan, output, cpus):
     traced_ks_hits = ()
     orientation = ()
     self_scan = None
-    self_rows = ()
+    self_rows = age_rows = ()
+    calibration = None
     if tree_mode:
         positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
         inputs, intervals = None, {}
@@ -1632,11 +1670,15 @@ def run_analysis(plan, output, cpus):
                 reverse, cross.reverse = cross.reverse, None
             if terminal_limit:
                 terminal = TerminalKs(tree, members, family_key, age_sources, inputs, terminal_limit, p["seed"])
-        if positions or (inputs and inputs[1]):
+        has_self = bool(positions or (inputs and inputs[1]))
+        check_members = cross is not None or has_self
+        by_family = {row[family_key]: row for row in members} if check_members else {}
+        calibration, age_status = branch_calibration(plan, tree, by_family, positions, inputs)
+        if calibration is not None:
+            self_scan = wgd_age_weight.AgeScan(tree, inputs, intervals, positions=positions, anchors=anchors)
+        elif has_self:
             self_scan = wgd_self_tree.SelfTreeScan(tree, positions, anchors, inputs=inputs, intervals=intervals)
         del inputs, intervals
-        check_members = cross is not None or self_scan is not None
-        by_family = {row[family_key]: row for row in members} if check_members else {}
 
         def observe_topology(family, gene_tree, membership):
             if terminal is not None:
@@ -1858,6 +1900,9 @@ def run_analysis(plan, output, cpus):
     if self_scan is not None:
         block_rows = []
         self_rows = self_scan.rows(anchors, p["min_duplication_score"], p["min_blocks"], block_output=block_rows)
+        if calibration is not None:
+            age_rows = write_age_results(output, self_scan, calibration, num_trees, p["min_duplication_score"],
+                                         p["min_blocks"], strict=self_rows)
         write_table(output / "self_tree_blocks.tsv", block_rows, wgd_self_tree.BLOCK_FIELDS)
         write_table(output / "self_tree_branches.tsv", self_rows, list(self_rows[0]))
         write_table(output / "self_tree_pairs.tsv", self_scan.pairs(anchors), wgd_self_tree.PAIR_FIELDS)
@@ -1877,7 +1922,7 @@ def run_analysis(plan, output, cpus):
     plot_names = plot_wgd_evidence(
         candidates, output, tree, alpha=p["alpha"],
         duplication_threshold=p["min_duplication_score"] if tree_mode else None,
-        self_tree_rows=self_rows, focal_rows=focal_rows, region_rows=region_summary,
+        self_tree_rows=self_rows, age_rows=age_rows, focal_rows=focal_rows, region_rows=region_summary,
         matched_trios=read_table(output / "cross_ks_matched_trios.tsv") if cross_ks else (),
         phase_diagnostics=phase_diagnostics, common_outgroups=cross_ks.outgroup_rows if cross_ks else (),
         terminal_rows=cross_ks.terminal_rows if cross_ks else (), orientation_rows=orientation,
@@ -1899,7 +1944,11 @@ def run_analysis(plan, output, cpus):
         "num_duplication_and_synteny_candidates": sum(
             row["event_support"] == "duplication-and-synteny-candidate" for row in candidates),
         "num_input_gene_trees": num_trees,
-        **({"primary_branch_evidence": "self_tree_branches.tsv",
+        **({"age_weighting": age_status} if tree_mode else {}),
+        **({"primary_branch_evidence": "age_branches.tsv" if age_rows else "self_tree_branches.tsv",
+            "primary_branch_assessment": "age_assessment" if age_rows else "assessment",
+            "num_primary_supported": (sum(row["age_assessment"] == "supported" for row in age_rows) if age_rows
+                                      else sum(row["assessment"] == "supported" for row in self_rows)),
             "self_tree_matching": "observed_descendants",
             "self_tree_copy_groups": "self_tree_copy_groups.tsv",
             "self_tree_blocks": "self_tree_blocks.tsv",
@@ -2185,6 +2234,7 @@ def main():
         plan.add_argument("--" + field, default="")
     plan.add_argument("--cross-ks-reuse-summary", action="append", default=[], metavar="SUMMARY_JSON")
     plan.add_argument("--sequence-mode", choices=("cds", "protein"), default="cds")
+    plan.add_argument("--age-weighting", choices=("auto", "off", "required"), default="auto")
     plan.add_argument("--duplication-taxon-holdout", type=int, choices=(0, 1), default=0)
     plan.add_argument("--duplication-coverage-audit", type=int, choices=(0, 1), default=0)
     plan.add_argument("--duplication-root-audit", type=int, choices=(0, 1), default=0)

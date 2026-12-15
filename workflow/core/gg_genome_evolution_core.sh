@@ -57,6 +57,7 @@ wgd_count_event_fractions="${wgd_count_event_fractions:-}"
 wgd_count_family_gamma_shape="${wgd_count_family_gamma_shape:-}"
 wgd_alpha="${wgd_alpha:-0.05}"
 wgd_gene_trees_file="${wgd_gene_trees_file:-}"
+wgd_age_weighting="${wgd_age_weighting:-auto}"
 wgd_duplication_taxon_holdout="${wgd_duplication_taxon_holdout:-0}"
 wgd_duplication_coverage_audit="${wgd_duplication_coverage_audit:-0}"
 wgd_duplication_root_audit="${wgd_duplication_root_audit:-0}"
@@ -440,6 +441,7 @@ run_wgd_ssd_stage() (
     --genomes "${wgd_genomes_file}" --species-tree "${wgd_species_tree}" \
     --counts "${wgd_counts_file}" --members "${wgd_members_file}" \
     --gene-trees "${wgd_gene_trees_file}" --min-duplication-score "${wgd_min_duplication_score}" \
+    --age-weighting "${wgd_age_weighting}" \
     --duplication-taxon-holdout "${wgd_duplication_taxon_holdout}" \
     --duplication-coverage-audit "${wgd_duplication_coverage_audit}" \
     --duplication-root-audit "${wgd_duplication_root_audit}" \

@@ -478,6 +478,7 @@ wgd_count_event_fractions
 wgd_count_family_gamma_shape
 wgd_alpha
 wgd_gene_trees_file
+wgd_age_weighting
 wgd_duplication_taxon_holdout
 wgd_duplication_coverage_audit
 wgd_duplication_root_audit
