@@ -54,7 +54,10 @@ typically written under `workspace/output/query2family/` as:
 - `query_gene/2_WOX`
 - `query_aa_fasta/2_WOX_query.aa.fa.gz`
 - `cds_fasta/2_WOX_cds.fa.gz`
-- `mafft/`, `clipkit/`, and/or `trimal/` alignment products depending on the enabled cleaning steps
+- `mafft/` and optionally `maxalign/` hold the alignments before trimming.
+- `run_cdskit_trim=1` writes one trimmed alignment to `clipkit/` and its
+  site log to `clipkit_log/`. These names preserve compatibility with saved
+  families. New gene-family runs do not produce a separate `trimal/` output.
 - `mafft_backbone/` contains the per-candidate representative decisions and
   the one-based final-to-backbone amino-acid column map when
   `mafft_strategy=query_backbone` is enabled. An empty backbone column marks

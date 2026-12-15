@@ -134,10 +134,8 @@ cdskit_localize_include_features
 cdskit_localize_model
 cdskit_localize_no_model_download
 cdskit_localize_organism_group
-clipkit_binary
-clipkit_gaps
-clipkit_mode
-clipkit_source_manifest
+cdskit_trim_gaps
+cdskit_trim_mode
 csubst_cutoff_stat
 csubst_exhaustive_until
 csubst_fg_exclude_wg
@@ -283,7 +281,7 @@ rsc_within_variance
 run_alignment_stats_cleaned
 run_alignment_stats_original
 run_cdskit_localize
-run_clipkit
+run_cdskit_trim
 run_codeml_two_ratio
 run_csubst
 run_csubst_scan
@@ -329,7 +327,6 @@ run_tree_dating
 run_tree_plot
 run_tree_pruning
 run_tree_root
-run_trimal
 run_uniprot_annotation
 species_expression_aggregation
 species_label_parser

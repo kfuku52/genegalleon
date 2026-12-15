@@ -1,4 +1,4 @@
-"""Exercise the CDSKIT stages that publish legacy trimming paths."""
+"""Run the single family trimming stage and species-tree batches with CDSKIT."""
 import gzip
 import os
 import subprocess
@@ -7,57 +7,59 @@ from pathlib import Path
 import pytest
 
 CORE = Path(__file__).resolve().parents[1] / "core/gg_gene_evolution_core.sh"
+ENTRY = CORE.parent.parent / "gg_gene_evolution_entrypoint.sh"
 
 
 def stage_script():
     source = CORE.read_text()
-    start = source.index('task="CDSKIT gap trimming"')
+    start = source.index('task="CDSKIT alignment trimming"')
     end = source.index('\ntask="cdskit stats for cleaned alignment"', start)
-    return """set -euo pipefail
+    defaults = "\n".join(line for line in ENTRY.read_text().splitlines()
+                         if line.startswith(("run_cdskit_trim=", "cdskit_trim_mode=", "cdskit_trim_gaps=")))
+    return "set -euo pipefail\n" + defaults + """
+source "$gg_support_dir/gg_util.sh"
+gg_apply_registered_env_overrides gg_gene_evolution_entrypoint.sh
 og_id=OG
 dir_output_active="$PWD/result"
 gg_workspace_dir="$PWD"
 file_og_untrimmed_aln_analysis="$PWD/input.fa"
-file_og_clipkit="$PWD/result/alignment.fa.gz"
-file_og_clipkit_log="$PWD/result/alignment.log"
+file_og_cdskit_trim="$PWD/result/alignment.fa.gz"
+file_og_cdskit_trim_log="$PWD/result/alignment.log"
 genetic_code=1
 GG_TASK_CPUS=1
 artifact_legacy_policy=adopt
-run_clipkit=${TEST_RUN_CLIPKIT:-1}
 input_sequence_mode="$TEST_MODE"
-mafft_strategy=standard
-clipkit_binary="${TEST_BINARY:-cdskit}"
-clipkit_source_manifest="${TEST_MANIFEST:-}"
+mafft_strategy="$TEST_STRATEGY"
 disable_if_no_input_file() { :; }
 gg_artifact_prepare_stage() {
+  [[ $2 == run_cdskit_trim ]] || exit 1
   local variable=$1
   shift 2
   printf '%s\\0' "$@" > "$PWD/provenance.args"
   printf '%s' "$artifact_legacy_policy" > "$PWD/legacy-policy.txt"
-  printf -v "$variable" '%s' 1
+  printf -v "$variable" '%s' "$TEST_UPDATE"
 }
 gg_artifact_record() { :; }
 gg_step_start() { :; }
 gg_step_skip() { :; }
 mv_out() { mv -- "$1" "$2"; }
 cp_out() { cp -- "$1" "$2"; }
-set_analysis_file() { :; }
+set_analysis_file() { echo "$1=$2" >> "$PWD/selected"; }
 """ + source[start:end]
 
 
-def run_stage(tmp_path, mode="protein", binary=None, manifest=None, enabled=True,
-              clipkit_mode=None, gaps=None, alignment=None):
-    (tmp_path / "result").mkdir(exist_ok=True)
+def run_stage(tmp_path, mode="protein", enabled=None, trim_mode=None, gaps=None, alignment=None,
+              strategy="standard", update=True):
+    (tmp_path / "result/clipkit_log").mkdir(parents=True, exist_ok=True)
     (tmp_path / "input.fa").write_text(alignment or ">first full description\nATGACGACG\n>second\nATGACGACT\n")
-    env = dict(os.environ, TEST_MODE=mode, TEST_RUN_CLIPKIT=str(int(enabled)))
-    if binary is not None:
-        env["TEST_BINARY"] = str(binary)
-    if manifest is not None:
-        env["TEST_MANIFEST"] = str(manifest)
-    if clipkit_mode is not None:
-        env["clipkit_mode"] = clipkit_mode
+    env = dict(os.environ, TEST_MODE=mode, TEST_STRATEGY=strategy, TEST_UPDATE=str(int(update)),
+               gg_support_dir=str(CORE.parent.parent / "support"))
+    if enabled is not None:
+        env["GG_GENE_EVOLUTION_RUN_CDSKIT_TRIM"] = str(int(enabled))
+    if trim_mode is not None:
+        env["GG_GENE_EVOLUTION_CDSKIT_TRIM_MODE"] = trim_mode
     if gaps is not None:
-        env["clipkit_gaps"] = gaps
+        env["GG_GENE_EVOLUTION_CDSKIT_TRIM_GAPS"] = gaps
     return subprocess.run(["bash", "-c", stage_script()], cwd=tmp_path, env=env,
                           text=True, capture_output=True)
 
@@ -67,6 +69,8 @@ def test_gap_stage_publishes_compatible_mask(tmp_path, mode):
     result = run_stage(tmp_path, mode=mode)
     assert result.returncode == 0, result.stderr
     provenance = (tmp_path / "provenance.args").read_bytes().split(b"\0")
+    assert (tmp_path / "selected").read_text().splitlines() == [f"trimmed_aln={tmp_path}/result/alignment.fa.gz"]
+    assert b"clipkit" in provenance
     assert b"trimmer=cdskit" in provenance
     assert b"mode=gappy" in provenance
     assert b"gaps=0.90" in provenance
@@ -99,7 +103,7 @@ def test_fixed_cutoff_trims_sites_at_or_above_threshold(tmp_path, gaps, expected
 
 
 def test_smart_gap_retains_previous_provenance_contract(tmp_path):
-    result = run_stage(tmp_path, clipkit_mode="smart-gap", gaps="0.80")
+    result = run_stage(tmp_path, trim_mode="smart-gap", gaps="0.80")
     assert result.returncode == 0, result.stdout + result.stderr
     provenance = (tmp_path / "provenance.args").read_bytes().split(b"\0")
     assert b"mode=smart-gap" in provenance
@@ -107,55 +111,72 @@ def test_smart_gap_retains_previous_provenance_contract(tmp_path):
     assert (tmp_path / "legacy-policy.txt").read_text() == "adopt"
 
 
-@pytest.mark.parametrize(("clipkit_mode", "gaps", "parameter"), [
-    ("gappy", "1.01", "clipkit_gaps"),
-    ("unknown", "0.90", "clipkit_mode"),
+@pytest.mark.parametrize(("trim_mode", "gaps", "parameter"), [
+    ("gappy", "1.01", "cdskit_trim_gaps"),
+    ("automated1", "0.90", "cdskit_trim_mode"),
 ])
-def test_invalid_clipkit_settings_stop_before_outputs_change(tmp_path, clipkit_mode, gaps, parameter):
+def test_invalid_trim_settings_stop_before_outputs_change(tmp_path, trim_mode, gaps, parameter):
     output = tmp_path / "result"
     output.mkdir()
     sentinel = output / "alignment.fa.gz"
     sentinel.write_bytes(b"preserved prior artifact")
-    result = run_stage(tmp_path, clipkit_mode=clipkit_mode, gaps=gaps)
+    result = run_stage(tmp_path, trim_mode=trim_mode, gaps=gaps)
     assert result.returncode != 0
     assert parameter in result.stderr
     assert sentinel.read_bytes() == b"preserved prior artifact"
     assert not (tmp_path / "provenance.args").exists()
 
 
-@pytest.mark.parametrize("missing", ["executable", "manifest"])
-def test_missing_selected_runtime_stops_before_existing_outputs_change(tmp_path, missing):
-    output = tmp_path / "result"
-    output.mkdir()
-    sentinel = output / "alignment.fa.gz"
-    sentinel.write_bytes(b"preserved prior artifact")
-    result = run_stage(tmp_path, binary=tmp_path / "absent" if missing == "executable" else "cdskit",
-                       manifest=tmp_path / "absent-manifest")
+@pytest.mark.parametrize("name", [
+    "run_trimal", "GG_GENE_EVOLUTION_RUN_CLIPKIT", "GG_GENE_EVOLUTION_RUN_TRIMAL",
+    "GG_GENE_EVOLUTION_CLIPKIT_BINARY", "GG_GENE_EVOLUTION_CLIPKIT_SOURCE_MANIFEST",
+    "GG_GENE_EVOLUTION_CLIPKIT_GAPS", "GG_GENE_EVOLUTION_CLIPKIT_MODE",
+])
+def test_retired_overrides_fail_before_starting_workflow(tmp_path, name):
+    result = subprocess.run(["bash", str(ENTRY)], cwd=ENTRY.parent.parent, text=True, capture_output=True,
+                            env=dict(os.environ, GG_COMMON_TMP_ROOT=str(tmp_path), **{name: "0"}))
     assert result.returncode != 0
-    assert "External ClipKIT was retired" in result.stderr
-    assert sentinel.read_bytes() == b"preserved prior artifact"
-    assert not (tmp_path / "provenance.args").exists()
+    assert name in result.stderr and "run_cdskit_trim" in result.stderr
 
 
-def test_disabled_clipkit_does_not_require_unused_external_runtime(tmp_path):
-    result = run_stage(tmp_path, binary=tmp_path / "absent", enabled=False)
-    assert result.returncode == 0, result.stderr
-    assert not (tmp_path / "result/alignment.fa.gz").exists()
+def test_only_one_family_trimming_stage_is_configurable():
+    flags = subprocess.check_output(
+        ["bash", "-c", 'source "$1"; gg_print_entrypoint_config_vars "$2"', "_",
+         str(ENTRY.parent / "support/gg_entrypoint_config_vars.sh"), ENTRY.name], text=True).splitlines()
+    assert {flag for flag in flags if "trim" in flag or "clipkit" in flag} == {
+        "run_cdskit_trim", "cdskit_trim_mode", "cdskit_trim_gaps"}
+    source = CORE.read_text()
+    assert "run_trimal" not in source and "run_clipkit" not in source
+    assert source.count("cdskit trim ") == 1
 
 
 @pytest.mark.parametrize("mode", ["protein", "cds"])
-def test_gene_family_automated1_pipeline(tmp_path, mode):
-    source = CORE.read_text()
-    setup = stage_script().split('task="CDSKIT gap trimming"')[0]
-    stage = source[source.index('task="CDSKIT automated1"'):source.index('task="CDSKIT gap trimming"')]
-    (tmp_path / "result").mkdir()
-    (tmp_path / "input.fa").write_text(">A\nATG---TTTAAAGTT\n>B\nATGGGCTTCAAGGTG\n>C\nATG---TTCAAAGTC\n")
-    args = setup + '\nrun_trimal=1\nfile_og_trimal="$PWD/result/trim.fa.gz"\n' + stage
-    result = subprocess.run(["bash", "-c", args], cwd=tmp_path, text=True, capture_output=True,
-                            env=dict(os.environ, TEST_MODE=mode))
+def test_disabled_trim_keeps_upstream_alignment(tmp_path, mode):
+    result = run_stage(tmp_path, mode=mode, enabled=False)
     assert result.returncode == 0, result.stderr
-    with gzip.open(tmp_path / "result/trim.fa.gz", "rt") as handle:
-        assert handle.read().splitlines()[1::2] == ["ATGTTTAAAGTT", "ATGTTCAAGGTG", "ATGTTCAAAGTC"]
+    assert not (tmp_path / "result/alignment.fa.gz").exists()
+    assert not (tmp_path / "result/alignment.log").exists()
+    assert not (tmp_path / "selected").exists()
+
+
+@pytest.mark.parametrize("mode", ["protein", "cds"])
+def test_cached_trim_is_selected_without_rewriting(tmp_path, mode):
+    output = tmp_path / "result/alignment.fa.gz"
+    output.parent.mkdir()
+    output.write_bytes(b"previous output")
+    result = run_stage(tmp_path, mode=mode, update=False)
+    assert result.returncode == 0, result.stderr
+    assert output.read_bytes() == b"previous output"
+    assert (tmp_path / "selected").read_text().splitlines() == [f"trimmed_aln={output}"]
+
+
+def test_protein_backbone_reports_empty_rows_after_trimming(tmp_path):
+    result = run_stage(tmp_path, strategy="query_backbone", alignment=">A\nACD\n>B\n-X-\n>C\nCDA\n")
+    assert result.returncode == 0, result.stderr
+    with gzip.open(tmp_path / "result/alignment.fa.gz", "rt") as stream:
+        assert stream.read().splitlines() == [">A", "ACD", ">C", "CDA"]
+    excluded = tmp_path / "result/clipkit_log/OG_clipkit_empty_rows.tsv"
+    assert excluded.read_text().splitlines()[-1] == "B\tno_usable_residues_after_trimming"
 
 
 @pytest.mark.parametrize("mode", ["protein", "cds"])

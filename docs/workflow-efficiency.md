@@ -2,23 +2,22 @@
 
 ## Alignment trimming
 
-`cdskit trim` reads the compressed alignment directly. The `clipkit` stage
-uses `gappy` or `smart-gap` and writes the original one-based keep/trim
-log for downstream plots. The `trimal` stages use `automated1` with protein
-scoring and project retained sites onto the input triplets in CDS mode.
-Gene-family codon cleanup preserves the previous order of `hammer` and
-`rmseq` for each mode. The protein backbone still reports empty rows.
+`run_cdskit_trim` controls one gene-family trimming stage. `cdskit trim`
+reads the compressed alignment directly and writes the one-based keep/trim
+log used by downstream plots. Codon alignments pass through `hammer` and
+then `rmseq`. The protein backbone strategy reports empty rows.
+The `clipkit/` and `clipkit_log/` storage names remain stable for archived
+families, tree plots and HGT analysis.
 
-Each species-tree worker processes up to 32 files per CDSKIT process with
-one scoring thread. This amortizes Python startup for short alignments.
-Each batch stages all output files before publication. The enclosing
-workflow records the stage only after every worker succeeds.
+Species-tree alignments use CDSKIT `automated1` with protein scoring and
+projection onto the original triplets in CDS mode. Each worker processes
+up to 32 files per CDSKIT process with one scoring thread. This amortizes
+Python startup for short alignments. Each batch stages all output files
+before publication. The workflow records the stage after every worker succeeds.
 
-Existing paths and switches remain usable. The producer is part of the
-stage parameters. Use `artifact_stale_policy=rebuild` to replace tracked
-outputs from previous producers. Leave `clipkit_binary=cdskit` and
-`clipkit_source_manifest` empty. Custom external trimmers are retired.
 Rebuild the runtime with the NWKIT BioNJ and CDSKIT trim APIs before use.
+See [configuration](configuration-and-common-parameters.md) for how to
+migrate previous trimming settings and rebuild tracked outputs.
 
 ## OrthoFinder ZIP publication
 

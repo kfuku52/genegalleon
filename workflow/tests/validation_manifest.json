@@ -10,7 +10,7 @@
     "test_orthogroup_statistics_relations.py",
     "test_iqtree_ml_outputs.py",
     "test_individual_tree_runtime.py",
-    "test_clipkit_runtime_selection.py",
+    "test_cdskit_trim.py",
     "test_gene_evolution_primary_fasta.py",
     "test_transcript_utr_reassessment.py",
     "test_cloned_cds_models.py",

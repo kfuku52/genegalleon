@@ -39,6 +39,9 @@ cdskit_localize_model="${cdskit_localize_model:-latest}"
 cdskit_localize_organism_group="${cdskit_localize_organism_group:-auto}"
 cdskit_localize_include_features="${cdskit_localize_include_features:-0}"
 cdskit_localize_no_model_download="${cdskit_localize_no_model_download:-0}"
+run_cdskit_trim="${run_cdskit_trim:-1}"
+cdskit_trim_mode="${cdskit_trim_mode:-gappy}"
+cdskit_trim_gaps="${cdskit_trim_gaps:-0.90}"
 run_extract_query_fasta="${run_extract_query_fasta:-1}"
 run_extract_primary_fasta="${run_extract_primary_fasta:-1}"
 run_generate_expression_matrix="${run_generate_expression_matrix:-0}"
@@ -609,10 +612,10 @@ adopt_historical_gene_family_outputs() {
   adopt_existing_output_path file_og_mafft \
     "${dir_output_active}/mafft/${og_id}_cds.aln.fasta" \
     "${dir_output_active}/mafft/${og_id}.cds.aln.fasta"
-  adopt_existing_output_path file_og_clipkit \
+  adopt_existing_output_path file_og_cdskit_trim \
     "${dir_output_active}/clipkit/${og_id}_cds.clipkit.fasta" \
     "${dir_output_active}/clipkit/${og_id}.cds.clipkit.fasta"
-  adopt_existing_output_path file_og_clipkit_log \
+  adopt_existing_output_path file_og_cdskit_trim_log \
     "${dir_output_active}/clipkit_log/${og_id}_cds.clipkit.log" \
     "${dir_output_active}/clipkit.log/${og_id}.cds.clipkit.log"
   adopt_existing_output_path file_og_iqtree_tree \
@@ -1833,9 +1836,9 @@ file_og_uniprot_annotation="${dir_output_active}/uniprot_annotation/${og_id}_uni
 file_og_cdskit_localize="${dir_output_active}/cdskit_localize/${og_id}_cdskit_localize.tsv"
 file_og_mafft="${dir_output_active}/mafft/${og_id}_cds.aln.fa.gz"
 file_og_maxalign="${dir_output_active}/maxalign/${og_id}_cds.maxalign.fa.gz"
-file_og_trimal="${dir_output_active}/trimal/${og_id}_cds.trimal.fa.gz"
-file_og_clipkit="${dir_output_active}/clipkit/${og_id}_cds.clipkit.fa.gz"
-file_og_clipkit_log="${dir_output_active}/clipkit_log/${og_id}_cds.clipkit.log"
+# Keep the archived alignment, site log and manifest keys used by HGT and tree plots.
+file_og_cdskit_trim="${dir_output_active}/clipkit/${og_id}_cds.clipkit.fa.gz"
+file_og_cdskit_trim_log="${dir_output_active}/clipkit_log/${og_id}_cds.clipkit.log"
 file_og_iqtree_tree="${dir_output_active}/iqtree_tree/${og_id}_iqtree.nwk"
 file_og_iqtree_generax_ufboot="${dir_output_active}/generax_ufboot_tree/${og_id}_generax.ufboot.nwk"
 file_og_orthogroup_extraction_nwk="${dir_output_active}/orthogroup_extraction_nwk/${og_id}_orthogroup_extraction.nwk"
@@ -1964,11 +1967,6 @@ set_default_analysis_files
 
 
 echo "Checking parameter conflicts..."
-if [[ ${run_trimal} -eq 1 && ${run_clipkit} -eq 1 ]]; then
-  echo 'Both of ${run_trimal} and ${run_clipkit} are set to 1.'
-  echo '${run_trimal} is deactivated. ${run_clipkit} is still active.'
-  run_trimal=0
-fi
 if [[ ! -d "${dir_sp_gff}" ]] || [[ -z "$(find "${dir_sp_gff}" -mindepth 1 -maxdepth 1 -print -quit 2> /dev/null)" ]]; then
   if [[ ${run_collect_gff_info} -eq 1 ]]; then
     echo "\${run_collect_gff_info} is deactivated. Empty input: ${dir_sp_gff}"
@@ -3359,55 +3357,14 @@ if [[ ${run_maxalign} -eq 1 ]]; then
   switch_alignment_analysis_source "${file_og_maxalign}"
 fi
 
-task="CDSKIT automated1"
-disable_if_no_input_file "run_trimal" "${file_og_untrimmed_aln_analysis}"
-trimal_needs_update=0
-trimal_provenance_args=(
-  --manifest "${dir_output_active}/artifact_provenance/${og_id}.trimal.json"
-  --step "trimal"
-  --parameter "trimmer=cdskit-automated1"
-  --family-id "${og_id}"
-  --logical-root "${dir_output_active}"
-  --workspace-root "${gg_workspace_dir}"
-  --input "untrimmed_alignment=${file_og_untrimmed_aln_analysis}"
-  --output "trimal=${file_og_trimal}"
-  --parameter "input_sequence_mode=${input_sequence_mode}"
-  --parameter "genetic_code=${genetic_code}"
-)
-gg_artifact_prepare_stage trimal_needs_update run_trimal "${trimal_provenance_args[@]}" || exit $?
-if [[ ${trimal_needs_update} -eq 1 && ${run_trimal} -eq 1 ]]; then
-  gg_step_start "${task}"
-
-  # Preserve the historical order of row filtering and masking.
-  trim_args=(--mode automated1 --seq_file "${file_og_untrimmed_aln_analysis}" --threads "${GG_TASK_CPUS}")
-  if [[ "${input_sequence_mode}" == protein ]]; then
-    cdskit trim "${trim_args[@]}" --seq_type aa --out_file "${og_id}.cds.trimal.out.fa.gz"
-  else
-    cdskit trim "${trim_args[@]}" --seq_type codon --codon_table "${genetic_code}" |
-      cdskit rmseq --seq_file - --problematic_percent 100 |
-      cdskit hammer --seq_file - --codon_table "${genetic_code}" --nail 4 |
-      gzip -c > "${og_id}.cds.trimal.out.fa.gz"
-  fi
-  mv_out "${og_id}.cds.trimal.out.fa.gz" "${file_og_trimal}"
-  gg_artifact_record "${trimal_provenance_args[@]}"
-else
-  gg_step_skip "${task}"
-fi
-if [[ ${run_trimal} -eq 1 ]]; then
-  set_analysis_file trimmed_aln "${file_og_trimal}"
-fi
-
-task="CDSKIT gap trimming"
-clipkit_binary="${clipkit_binary:-cdskit}"
-clipkit_source_manifest="${clipkit_source_manifest:-}"
-clipkit_mode="${clipkit_mode:-gappy}"
-clipkit_gaps="${clipkit_gaps:-0.90}"
-disable_if_no_input_file "run_clipkit" "${file_og_untrimmed_aln_analysis}"
-clipkit_needs_update=0
-clipkit_args=(--mode "${clipkit_mode}")
-clipkit_excluded_rows=""
-clipkit_legacy_policy="${artifact_legacy_policy:-adopt}"
-clipkit_provenance_args=(
+task="CDSKIT alignment trimming"
+disable_if_no_input_file "run_cdskit_trim" "${file_og_untrimmed_aln_analysis}"
+trim_needs_update=0
+trim_legacy_policy="${artifact_legacy_policy:-adopt}"
+trim_excluded_rows=""
+trim_cmd=(cdskit trim --mode "${cdskit_trim_mode}" --seq_file "${file_og_untrimmed_aln_analysis}"
+  --threads "${GG_TASK_CPUS}" --log "${og_id}.sites.log")
+trim_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.clipkit.json"
   --step "clipkit"
   --parameter "trimmer=cdskit"
@@ -3415,70 +3372,58 @@ clipkit_provenance_args=(
   --logical-root "${dir_output_active}"
   --workspace-root "${gg_workspace_dir}"
   --input "untrimmed_alignment=${file_og_untrimmed_aln_analysis}"
-  --output "clipkit=${file_og_clipkit}"
-  --output "clipkit_log=${file_og_clipkit_log}"
+  --output "clipkit=${file_og_cdskit_trim}"
+  --output "clipkit_log=${file_og_cdskit_trim_log}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
-  --parameter "mode=${clipkit_mode}"
+  --parameter "mode=${cdskit_trim_mode}"
 )
 if [[ "${input_sequence_mode}" == protein && "${mafft_strategy}" == query_backbone ]]; then
-  clipkit_excluded_rows="${dir_output_active}/clipkit_log/${og_id}_clipkit_empty_rows.tsv"
-  clipkit_provenance_args+=(
+  trim_excluded_rows="${dir_output_active}/clipkit_log/${og_id}_clipkit_empty_rows.tsv"
+  trim_provenance_args+=(
     --input "empty_row_filter=${gg_support_dir}/filter_empty_protein_alignment.py"
-    --output "clipkit_empty_rows=${clipkit_excluded_rows}"
+    --output "clipkit_empty_rows=${trim_excluded_rows}"
   )
 fi
-if [[ ${run_clipkit} -eq 1 ]]; then
-  case "${clipkit_mode}" in
-    gappy)
-      if [[ ! "${clipkit_gaps}" =~ ^(0|0?\.[0-9]+|1(\.0+)?)$ ]]; then
-        echo "clipkit_gaps must be a decimal fraction between 0 and 1: ${clipkit_gaps}" >&2
-        exit 1
-      fi
-      clipkit_args+=(--gaps "${clipkit_gaps}")
-      clipkit_provenance_args+=(--parameter "gaps=${clipkit_gaps}")
-      # An untracked alignment cannot establish which fixed cutoff generated it.
-      if [[ "${clipkit_legacy_policy}" == adopt ]]; then clipkit_legacy_policy=stop; fi
-      ;;
-    smart-gap) ;;
-    *)
-      echo "clipkit_mode must be gappy or smart-gap: ${clipkit_mode}" >&2
-      exit 1
-      ;;
-  esac
-fi
-if [[ ${run_clipkit} -eq 1 && ( "${clipkit_binary}" != cdskit || -n "${clipkit_source_manifest}" ) ]]; then
-  echo "External ClipKIT was retired. Use clipkit_binary=cdskit and clear clipkit_source_manifest." >&2
+# Include the cutoff in the contract even if a stale artifact re-enables this stage.
+if [[ "${cdskit_trim_mode}" == gappy ]]; then
+  if [[ ! "${cdskit_trim_gaps}" =~ ^(0|0?\.[0-9]+|1(\.0+)?)$ ]]; then
+    echo "cdskit_trim_gaps must be a decimal fraction between 0 and 1: ${cdskit_trim_gaps}" >&2
+    exit 1
+  fi
+  trim_cmd+=(--gaps "${cdskit_trim_gaps}")
+  trim_provenance_args+=(--parameter "gaps=${cdskit_trim_gaps}")
+  # An untracked alignment cannot establish which fixed cutoff generated it.
+  if [[ "${trim_legacy_policy}" == adopt ]]; then trim_legacy_policy=stop; fi
+elif [[ "${cdskit_trim_mode}" != smart-gap ]]; then
+  echo "cdskit_trim_mode must be gappy or smart-gap: ${cdskit_trim_mode}" >&2
   exit 1
 fi
-artifact_legacy_policy="${clipkit_legacy_policy}" gg_artifact_prepare_stage clipkit_needs_update run_clipkit "${clipkit_provenance_args[@]}" || exit $?
-if [[ ${clipkit_needs_update} -eq 1 && ${run_clipkit} -eq 1 ]]; then
+artifact_legacy_policy="${trim_legacy_policy}" gg_artifact_prepare_stage trim_needs_update run_cdskit_trim "${trim_provenance_args[@]}" || exit $?
+if [[ ${trim_needs_update} -eq 1 && ${run_cdskit_trim} -eq 1 ]]; then
   gg_step_start "${task}"
-  clipkit_args+=(--seq_file "${file_og_untrimmed_aln_analysis}" --threads "${GG_TASK_CPUS}" --log "${og_id}.sites.log")
-  if [[ "${input_sequence_mode}" == protein ]]; then
-    if [[ -n "${clipkit_excluded_rows}" ]]; then
-      cdskit trim "${clipkit_args[@]}" --seq_type aa --out_file "${og_id}.protein.trimmed.fasta"
-      python "${gg_support_dir}/filter_empty_protein_alignment.py" \
-        "${og_id}.protein.trimmed.fasta" "${og_id}.protein.filtered.fasta" "${og_id}.clipkit_empty_rows.tsv"
-      gzip -c "${og_id}.protein.filtered.fasta" > "${og_id}.cds.clipkit.out.fa.gz"
-      cp_out "${og_id}.clipkit_empty_rows.tsv" "${clipkit_excluded_rows}"
-    else
-      cdskit trim "${clipkit_args[@]}" --seq_type aa --out_file "${og_id}.cds.clipkit.out.fa.gz"
-    fi
-  else
-    cdskit trim "${clipkit_args[@]}" --seq_type codon --codon_table "${genetic_code}" |
+  if [[ "${input_sequence_mode}" == cds ]]; then
+    "${trim_cmd[@]}" --seq_type codon --codon_table "${genetic_code}" |
       cdskit hammer --seq_file - --codon_table "${genetic_code}" --nail 4 |
       cdskit rmseq --seq_file - --problematic_percent 100 |
-      gzip -c > "${og_id}.cds.clipkit.out.fa.gz"
+      gzip -c > "${og_id}.trimmed.fa.gz"
+  elif [[ -n "${trim_excluded_rows}" ]]; then
+    "${trim_cmd[@]}" --seq_type aa --out_file "${og_id}.protein.trimmed.fasta"
+    python "${gg_support_dir}/filter_empty_protein_alignment.py" \
+      "${og_id}.protein.trimmed.fasta" "${og_id}.protein.filtered.fasta" "${og_id}.empty_rows.tsv"
+    gzip -c "${og_id}.protein.filtered.fasta" > "${og_id}.trimmed.fa.gz"
+    cp_out "${og_id}.empty_rows.tsv" "${trim_excluded_rows}"
+  else
+    "${trim_cmd[@]}" --seq_type aa --out_file "${og_id}.trimmed.fa.gz"
   fi
-  cp_out "${og_id}.sites.log" "${file_og_clipkit_log}"
-  mv_out "${og_id}.cds.clipkit.out.fa.gz" "${file_og_clipkit}"
-  gg_artifact_record "${clipkit_provenance_args[@]}"
+  cp_out "${og_id}.sites.log" "${file_og_cdskit_trim_log}"
+  mv_out "${og_id}.trimmed.fa.gz" "${file_og_cdskit_trim}"
+  gg_artifact_record "${trim_provenance_args[@]}"
 else
   gg_step_skip "${task}"
 fi
-if [[ ${run_clipkit} -eq 1 ]]; then
-  set_analysis_file trimmed_aln "${file_og_clipkit}"
+if [[ ${run_cdskit_trim} -eq 1 ]]; then
+  set_analysis_file trimmed_aln "${file_og_cdskit_trim}"
 fi
 
 task="cdskit stats for cleaned alignment"
@@ -7266,7 +7211,7 @@ tree_plot_input_files=(
   "${file_og_synteny}"
   "${file_og_trimmed_aln_analysis}"
   "${file_og_untrimmed_aln_analysis}"
-  "${file_og_clipkit}"
+  "${file_og_cdskit_trim}"
   "${file_og_orthogroup_extraction_fasta}"
   "${file_og_maxalign}"
   "${file_og_mafft}"
@@ -7277,7 +7222,7 @@ tree_plot_input_files=(
   "${file_og_fimo}"
   "${file_og_promoter_fasta}"
 )
-gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_clipkit_log" "${file_og_clipkit_log}"
+gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_clipkit_log" "${file_og_cdskit_trim_log}"
 for ((i = 2; i <= csubst_max_arity; i++)); do
   csubst_cb_varname="file_og_csubst_cb_${i}"
   if [[ -n "${!csubst_cb_varname:-}" ]]; then
@@ -7314,7 +7259,7 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   panel11_trimmed_n=$(gg_count_fasta_records "${panel11_trimmed_aln}")
   if [[ ${panel11_trimmed_n} -lt ${num_tip_treeplot} ]]; then
     for candidate in \
-      "${file_og_clipkit}" \
+      "${file_og_cdskit_trim}" \
       "${file_og_orthogroup_extraction_fasta}" \
       "${file_og_maxalign}" \
       "${file_og_mafft}" \
@@ -7389,10 +7334,10 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   )
   panel_index=$((panel_index + 1))
   alignment_clipkit_log=""
-  if [[ "${panel11_trimmed_aln}" == "${file_og_clipkit}" &&
+  if [[ "${panel11_trimmed_aln}" == "${file_og_cdskit_trim}" &&
         "${panel11_untrimmed_aln}" == "${file_og_untrimmed_aln_analysis}" &&
-        -s "${file_og_clipkit_log}" ]]; then
-    alignment_clipkit_log="${file_og_clipkit_log}"
+        -s "${file_og_cdskit_trim_log}" ]]; then
+    alignment_clipkit_log="${file_og_cdskit_trim_log}"
   fi
   tree_plot_panel_args+=(
     "--panel${panel_index}=alignment,${panel11_trimmed_aln},${panel11_untrimmed_aln},${input_sequence_mode},${alignment_clipkit_log}"
