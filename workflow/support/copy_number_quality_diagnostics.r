@@ -180,34 +180,50 @@ quality_family_flags <- function(copy_matrix, busco, tree, min_species = 4L, alp
   out
 }
 
-quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, high_threshold, response_families = "") {
+quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, high_threshold, response_families = "",
+    binomial_inference = "wald", binomial_replicates = 999L, binomial_seed = 1L) {
   family_map <- .quality_pgls$resolve_response_families(response_families, setdiff(names(traits), c("species", "busco_complete_pct")))
   rows <- list()
   membership <- list()
   for (trait in setdiff(names(traits), c("species", "busco_complete_pct"))) {
-    for (family in colnames(copy_matrix)) {
-      species <- rownames(copy_matrix)
-      data <- data.frame(species = species, copy_number = copy_matrix[, family],
-                         trait_value = traits[[trait]][match(species, traits$species)],
-                         busco_quality = busco$busco_complete_pct[match(species, busco$species)])
-      complete <- is.finite(data$trait_value) & is.finite(data$copy_number)
-      masks <- list(baseline_all = complete,
-                    baseline_busco_observed = complete & is.finite(data$busco_quality),
-                    busco_adjusted = complete & is.finite(data$busco_quality),
-                    high_completeness = complete & is.finite(data$busco_quality) & data$busco_quality >= high_threshold)
-      for (variant in names(masks)) {
-        row <- quality_fit(data[masks[[variant]], , drop = FALSE], tree, family, trait, min_species,
-                           adjusted = variant == "busco_adjusted", response_family = family_map[[trait]])
-        row$variant <- variant
-        rows[[length(rows) + 1L]] <- row
+    if (!ncol(copy_matrix)) next
+    species <- rownames(copy_matrix)
+    data <- data.frame(species = species,
+                       trait_value = traits[[trait]][match(species, traits$species)],
+                       busco_quality = busco$busco_complete_pct[match(species, busco$species)])
+    complete <- is.finite(data$trait_value)
+    observed <- complete & is.finite(data$busco_quality)
+    masks <- list(baseline_all = complete, baseline_busco_observed = observed,
+                  busco_adjusted = observed, high_completeness = observed & data$busco_quality >= high_threshold)
+    membership[[length(membership) + 1L]] <- data.frame(species = species, trait = trait,
+      baseline_all = complete, busco_observed = observed, high_completeness = masks$high_completeness)
+    variants <- list()
+    for (variant in names(masks)) {
+      keep <- masks[[variant]]
+      adjusted <- variant == "busco_adjusted"
+      if (variant == "baseline_busco_observed" && identical(keep, complete)) {
+        result <- variants$baseline_all
+      } else if (family_map[[trait]] == "binomial" && sum(keep) <= 500L) {
+        result <- .quality_pgls$fit_binary_cohort(copy_matrix, data[keep, , drop = FALSE],
+          tree, trait, min_species, binomial_inference, binomial_replicates, binomial_seed,
+          covariates = if (adjusted) "busco_quality" else character())
+      } else {
+        if (family_map[[trait]] == "binomial" && binomial_inference != "wald") {
+          stop("Binary scans above 500 tips require the sparse Wald path.")
+        }
+        result <- do.call(rbind, lapply(colnames(copy_matrix), function(family) {
+          model <- data[keep, , drop = FALSE]
+          model$copy_number <- copy_matrix[keep, family]
+          quality_fit(model, tree, family, trait, min_species, adjusted, family_map[[trait]])
+        }))
       }
-      # Counts are required to be complete for all families; cohort membership is trait-specific.
-      if (identical(family, colnames(copy_matrix)[[1]])) {
-        membership[[length(membership) + 1L]] <- data.frame(species = species, trait = trait,
-          baseline_all = masks$baseline_all, busco_observed = masks$baseline_busco_observed,
-          high_completeness = masks$high_completeness)
-      }
+      result$variant <- variant
+      variants[[variant]] <- result
     }
+    # Keep the original family-major order for downstream tables.
+    combined <- do.call(rbind, variants)
+    order <- as.vector(t(matrix(seq_len(nrow(combined)), nrow = ncol(copy_matrix))))
+    rows[[length(rows) + 1L]] <- combined[order, , drop = FALSE]
   }
   out <- if (length(rows)) do.call(rbind, rows) else .quality_pgls$empty_orthogroup_copy_number_trait_result()
   if (!"variant" %in% names(out)) out$variant <- character()
@@ -248,7 +264,9 @@ quality_annotate_pgls <- function(path, flags) {
 run_copy_number_quality_diagnostics <- function(file_sptree, outdir, file_trait = "", file_busco = "",
     busco_short_dir = "", file_copy_number = "", file_cafe_results = "", trait_arg = "all",
     family_ids = "", family_file = "", max_families = "all", min_species = 4L, alpha = 0.05,
-    high_threshold = 95, correlation_method = "spearman", sensitivity = TRUE, file_pgls_results = "", response_families = "") {
+    high_threshold = 95, correlation_method = "spearman", sensitivity = TRUE, file_pgls_results = "", response_families = "",
+    binomial_inference = "wald", binomial_replicates = 999L, binomial_seed = 1L) {
+  .quality_pgls$validate_binomial_options(binomial_inference, binomial_replicates, binomial_seed)
   if (nzchar(file_copy_number) && !nzchar(Sys.which("nwkit"))) stop("nwkit regress is required for copy-number quality diagnostics.")
   if (!is.finite(alpha) || alpha <= 0 || alpha >= 1) stop("alpha must be between 0 and 1.")
   if (!is.finite(high_threshold) || high_threshold < 0 || high_threshold > 100) stop("high_threshold must be between 0 and 100.")
@@ -297,7 +315,8 @@ run_copy_number_quality_diagnostics <- function(file_sptree, outdir, file_trait 
     flags <- quality_family_flags(copies, busco, tree, min_species, alpha)
     write(flags, file.path(work, "family_busco_associations.tsv"))
     if (sensitivity) {
-      sensitivities <- quality_sensitivity(copies, numeric_traits$values, busco, tree, min_species, high_threshold, response_families)
+      sensitivities <- quality_sensitivity(copies, numeric_traits$values, busco, tree, min_species, high_threshold, response_families,
+        binomial_inference, binomial_replicates, binomial_seed)
       match_flags <- match(sensitivities$results$Orthogroup, flags$Orthogroup)
       sensitivities$results$busco_quality_flag <- flags$quality_flag[match_flags]
       sensitivities$results$busco_quality_qvalue <- flags$quality_qvalue[match_flags]
@@ -309,8 +328,8 @@ run_copy_number_quality_diagnostics <- function(file_sptree, outdir, file_trait 
   } else if (nzchar(file_cafe_results) || nzchar(file_pgls_results)) stop("Result annotation requires copy-number data.")
   # Only manifest-listed members belong to this run; unrelated/previous files are preserved.
   unlink(file.path(work, "busco_input.tsv"))
-  write(data.frame(parameter = c("alpha", "min_species", "high_threshold", "correlation_method", "predictor_transform", "sensitivity", "response_families", "classification"),
-                   value = c(alpha, min_species, high_threshold, correlation_method, "log1p", sensitivity, response_families, "diagnostic_only")),
+  write(data.frame(parameter = c("alpha", "min_species", "high_threshold", "correlation_method", "predictor_transform", "sensitivity", "response_families", "binomial_inference", "binomial_replicates", "binomial_seed", "classification"),
+                   value = c(alpha, min_species, high_threshold, correlation_method, "log1p", sensitivity, response_families, binomial_inference, binomial_replicates, binomial_seed, "diagnostic_only")),
         file.path(work, "parameters.tsv"))
   write(data.frame(file = sort(list.files(work))), file.path(work, "manifest.tsv"))
   inputs <- c(file_sptree, file_trait, file_busco, busco_short_dir, file_copy_number, file_cafe_results, file_pgls_results, family_file)
@@ -331,7 +350,8 @@ quality_main <- function() {
     str("file_busco"), str("busco_short_dir"), str("file_copy_number"), str("file_cafe_results"),
     str("trait", "all"), str("family_ids"), str("family_file"), str("max_families", "all"),
     num("min_species", 4L), num("alpha", 0.05), num("high_threshold", 95),
-    str("correlation_method", "spearman"), .quality_pgls$parse_bool(args, "sensitivity", TRUE), str("file_pgls_results"), str("response_families"))
+    str("correlation_method", "spearman"), .quality_pgls$parse_bool(args, "sensitivity", TRUE), str("file_pgls_results"), str("response_families"),
+    str("binomial_inference", "wald"), num("binomial_replicates", 999), num("binomial_seed", 1))
 }
 
 if (!identical(Sys.getenv("GG_COPY_NUMBER_QUALITY_NO_MAIN"), "1")) quality_main()

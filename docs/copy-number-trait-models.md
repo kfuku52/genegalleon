@@ -52,12 +52,44 @@ counts fail before fitting. Predictor counts must be finite non-negative
 integers; an invalid count is not treated as a missing species. After editing a
 generated table, regenerate its schema with the declared types, rather than
 reusing a fingerprint from another version of the table.
-Coefficient regularization is explicitly disabled for these ordinary Wald
-coefficient tests. Sparse binary data may have unavailable inference; inspect
-`status`, `inference_status` and optimizer diagnostics rather than interpreting
-missing P-values as non-significance. Successful finite tests receive the
-existing global and per-trait BH adjustments; the significant table uses the
-global adjusted P-value cutoff. This is not a variable-selection stage.
+
+### Binary slope tests and adjustment
+
+```bash
+orthogroup_copy_number_trait_binomial_inference="wald"
+orthogroup_copy_number_trait_binomial_replicates=999
+orthogroup_copy_number_trait_binomial_seed=1
+orthogroup_copy_number_trait_adjustment_scope="estimable"
+```
+
+These defaults use unpenalized Wald tests. With up to 500 observed tips,
+the NWKIT Python `BinaryScan` interface shares the tree factorization across
+separate slope fits. A variance estimate at a search bound or unreliable
+curvature precludes a Wald P-value and interval. Inspect `status`,
+`inference_status` and optimizer diagnostics. Larger cohorts use sparse
+Wald fitting and reject other binary methods.
+
+Optional methods need calibration for the study design, especially with few
+independent transitions or variance estimates at a bound.
+
+| Method | Statistic and reference distribution |
+|---|---|
+| `likelihood-ratio` | Twice the log-likelihood gain, asymptotic chi-square with one degree of freedom |
+| `null-bootstrap` | Same gain with both models refitted to each simulated response |
+| `score` | Squared slope score divided by efficient observed information, asymptotic chi-square |
+| `score-bootstrap` | Signed raw score with a two-sided empirical test using shared refitted nulls |
+
+Score methods report the null fit and leave slope estimates empty. Only
+Wald tests report slope intervals. Bootstrap P-values have a minimum of
+`1 / (replicates + 1)`. Choose the count before analysis with the intended
+multiple-testing threshold in mind. Failed simulations are never redrawn.
+BUSCO sensitivity analyses use the same binary settings.
+
+Global and per-trait BH adjustments count successful finite tests by default.
+Use `planned` to count all selected tests, including skipped and unavailable
+ones, in each family of tests. Missing P-values and adjusted values stay
+missing. The significant table uses the global adjusted P-value cutoff.
+Quality sensitivity analyses always count the planned tests per variant.
 
 The result adds `response_family`, `link_function` and `coefficient_penalty`.
 `covariance_estimator` is Gaussian REML or Laplace ML as appropriate. The old
