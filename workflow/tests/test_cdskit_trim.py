@@ -25,6 +25,7 @@ gg_workspace_dir="$PWD"
 file_og_untrimmed_aln_analysis="$PWD/input.fa"
 file_og_cdskit_trim="$PWD/result/alignment.fa.gz"
 file_og_cdskit_trim_log="$PWD/result/alignment.log"
+file_og_cdskit_trim_map="$PWD/result/alignment.columns.tsv"
 genetic_code=1
 GG_TASK_CPUS=1
 artifact_legacy_policy=adopt
@@ -198,3 +199,73 @@ wait_for_background_jobs() { :; }
     for index in range(35):
         with gzip.open(tmp_path / f"{index}.trim.gz", "rt") as handle:
             assert handle.read().splitlines()[1::2] == ["ATGTTTAAAGTT", "ATGTTCAAGGTG", "ATGTTCAAAGTC"]
+
+
+def test_cds_final_columns_follow_occupancy_filter(tmp_path):
+    data = ">A\nATGGGCAAA\n>B\nATG---AAA\n>C\nATG---ACC\n>D\nATG---CTG\n"
+    result = run_stage(tmp_path, mode="cds", alignment=data)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "result/alignment.log").read_text().count(" keep ") == 9
+    assert (tmp_path / "result/alignment.columns.tsv").read_text().splitlines()[1:] == [
+        "1\t1", "2\t2", "3\t3", "4\t", "5\t", "6\t", "7\t4", "8\t5", "9\t6"]
+    with gzip.open(tmp_path / "result/alignment.fa.gz", "rt") as handle:
+        assert handle.read().splitlines()[1::2] == ["ATGAAA", "ATGAAA", "ATGACC", "ATGCTG"]
+
+
+@pytest.mark.parametrize("mode", ["protein", "cds"])
+def test_species_alignment_uses_selected_translation_table(tmp_path, mode):
+    core = (CORE.parent / "gg_genome_evolution_core.sh").read_text()
+    helper = core[core.index("align_species_family() {"):core.index('task="MAFFT alignment"')]
+    sequence = "ATGTGA" if mode == "cds" else "MW"
+    data = f">A\n{sequence}\n>B\n{sequence}\n"
+    (tmp_path / "raw.fa").write_text(data)
+    marker = core[core.index("write_busco_marker() {"):core.index('task="Generating FASTA files for species-tree BUSCO genes"')]
+    script = marker + helper + '''
+write_busco_marker raw.fa source.fa.gz none
+mv_out() { mv -- "$1" "$2"; }
+align_species_family source.fa.gz aligned.fa.gz family
+'''
+    subprocess.run(["bash", "-euc", script], cwd=tmp_path, check=True,
+                   env=dict(os.environ, input_sequence_mode=mode, genetic_code="2"))
+    assert gzip.decompress((tmp_path / "source.fa.gz").read_bytes()).decode() == data
+    assert gzip.decompress((tmp_path / "aligned.fa.gz").read_bytes()).decode() == data
+
+
+@pytest.mark.parametrize("bad_tree", [False, True])
+def test_pruning_publishes_literal_id_alignments_and_nhx_together(tmp_path, bad_tree):
+    core = CORE.read_text()
+    start = core.index('  pruning_outputs=()')
+    end = core.index('  gg_artifact_record "${tree_pruning_provenance_args[@]}"', start)
+    script = '''set -euo pipefail
+source "$gg_support_dir/gg_util.sh"
+og_id=OG
+GG_TASK_CPUS=1
+file_og_expression=expression
+''' + core[start:end]
+    (tmp_path / "expression").write_text("id\tlevel\na.b\t1\nc\t2\nd\t3\n")
+    data = ">a.b description\nATG\n>axb\nGCC\n>c\nACC\n>d\nGGT\n"
+    tree = "((a.b:1,c:1)n:1[&&NHX:D=N],axb:1,d:1);"
+    env = dict(os.environ, gg_support_dir=str(CORE.parent.parent / "support"))
+    outputs = []
+    for stage in ("trimmed_aln", "untrimmed_aln", "unrooted_tree", "rooted_tree", "dated_tree"):
+        source = tmp_path / (stage + (".fa.gz" if stage.endswith("aln") else ".nwk"))
+        out = tmp_path / ("new." + source.name)
+        outputs.append(out)
+        if stage.endswith("aln"):
+            source.write_bytes(gzip.compress(data.encode()))
+        else:
+            source.write_text("malformed(" if bad_tree and stage == "dated_tree" else tree)
+        out.write_bytes(b"previous")
+        env["file_og_" + stage + "_analysis"] = str(source)
+        env["file_og_" + stage + "_pruned"] = str(out)
+    result = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, text=True, capture_output=True)
+    if bad_tree:
+        assert result.returncode != 0
+        assert all(path.read_bytes() == b"previous" for path in outputs)
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        for out in outputs[:2]:
+            assert gzip.decompress(out.read_bytes()).decode() == data.replace(">axb\nGCC\n", "")
+        for out in outputs[2:]:
+            assert "axb" not in out.read_text() and "a.b" in out.read_text()
+        assert "D=N" in outputs[3].read_text()

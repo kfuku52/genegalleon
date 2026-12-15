@@ -463,28 +463,12 @@ gg_prepare_cds_fasta_stream() {
   local codontable=${2:-}
   local padding_mode=${3:-min-stop}
   if [[ -n "${codontable}" ]]; then
-    seqkit replace --pattern X --replacement N --by-seq --ignore-case --threads "${threads}" \
-    | seqkit replace --pattern " .*" --replacement "" --ignore-case --threads "${threads}" \
-    | cdskit pad --codon_table "${codontable}" --mode "${padding_mode}"
+    seqkit replace --pattern " .*" --replacement "" --ignore-case --threads "${threads}" \
+    | cdskit pad --normalize_unknown --codon_table "${codontable}" --mode "${padding_mode}"
   else
-    seqkit replace --pattern X --replacement N --by-seq --ignore-case --threads "${threads}" \
-    | seqkit replace --pattern " .*" --replacement "" --ignore-case --threads "${threads}" \
-    | cdskit pad --mode "${padding_mode}"
+    seqkit replace --pattern " .*" --replacement "" --ignore-case --threads "${threads}" \
+    | cdskit pad --normalize_unknown --mode "${padding_mode}"
   fi
-}
-
-gg_prepare_cdskit_localize_cds_input() {
-  local infile=$1
-  local outfile=$2
-  local threads=${3:-1}
-  local codontable=${4:-1}
-
-  seqkit seq --remove-gaps --upper-case --only-id --threads "${threads}" "${infile}" |
-    seqkit replace --pattern X --replacement N --by-seq --ignore-case --threads "${threads}" |
-    cdskit pad --codon_table "${codontable}" |
-    cdskit mask --codon_table "${codontable}" --stop_codon yes --preserve_terminal_stop yes \
-      --ambiguous_codon yes --mask_char 'N' \
-      > "${outfile}"
 }
 
 gg_run_cdskit_localize() {
@@ -515,7 +499,7 @@ gg_run_cdskit_localize() {
       --model-download "${model_download_arg}") || return 1
   fi
 
-  cdskit localize \
+  cdskit localize --prepare_input \
     --seq_file "${seqfile}" \
     --in_seq_format fasta \
     --codon_table "${codontable}" \

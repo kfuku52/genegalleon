@@ -218,11 +218,14 @@ gg_step_skip() {{ :; }}
 {stage(core, "Orthogroup extraction with NWKIT")}
 {stage(core, "NWKIT reconciliation")}
 ''')
-    for _ in range(2):
+    for attempt in range(2):
         result = subprocess.run(["bash", str(script)], cwd=tmp_path, text=True, capture_output=True)
         assert result.returncode == 0, result.stdout + result.stderr
+        if attempt == 0:
+            first_run = result
     assert (tmp_path / "ran.txt").read_text().splitlines() == ["Orthogroup extraction with NWKIT", "NWKIT reconciliation"]
-    assert len(pd.read_csv(tmp_path / "tmp_num_leaf.tsv", sep="\t")) == 5
+    assert "Candidate trees: 5," in first_run.stderr
+    assert not (tmp_path / "tmp_num_leaf.tsv").exists()
     extracted = read_tree(str(tmp_path / "output/extracted_root/OG1.nwk"), "auto", True)
     assert set(extracted.leaf_names()) == {"A_a_1", "A_a_2"}
     table = pd.read_csv(tmp_path / "output/reconciliation/OG1_reconciliation.tsv", sep="\t")

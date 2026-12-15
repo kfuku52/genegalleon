@@ -8,7 +8,6 @@ import argparse
 import csv
 import gzip
 import hashlib
-import heapq
 import json
 import math
 import os
@@ -24,15 +23,16 @@ import numpy as np
 from ete4.parser.newick import make_parser
 from nwkit import _sequence
 from nwkit import nj as nwkit_nj
+from nwkit.tree_features import nearest_tips
 
 try:
-    from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances, safe_token
+    from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, safe_token
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
     from input_generation_stage_resume import copy_atomic, reject_output_overlap
     from species_labeling import assembly_only_species, extract_species_label
 except ImportError:
-    from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances, safe_token
+    from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, safe_token
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
     from .input_generation_stage_resume import copy_atomic, reject_output_overlap
@@ -216,7 +216,7 @@ def execute(command, root, label):
 
 def nj(matrix, names, root, label):
     start = time.perf_counter()
-    tree = nwkit_nj.neighbor_joining(matrix, names, method="bionj", negative_lengths="clip")
+    tree = nwkit_nj.neighbor_joining(matrix, names, method="bionj", negative_lengths="clip", overwrite=True)
     if not any(node.dist > 0 for node in tree.descendants()):
         raise ValueError("No informative guide-tree branch lengths; provide an external tree")
     newick = tree.write(parser=make_parser(1, dist="%.17g"))
@@ -227,17 +227,7 @@ def nj(matrix, names, root, label):
 def neighbors(tree, names, count, qualities):
     if count == 0:
         return {name: [] for name in names}
-    # Precompute distances once, avoiding repeated tree traversal in sorting.
-    distances = patristic_distances(tree)
-    quality_rank = {name: -qualities[name]["complete_pct"] for name in names}
-    nearest = {}
-    for name in names:
-        distances_from_name = distances[name]
-        candidates = [other for other in names if other != name]
-        nearest[name] = heapq.nsmallest(
-            count, candidates, key=lambda other: (distances_from_name[other], quality_rank[other], other)
-        )
-    return nearest
+    return nearest_tips(tree, count, priority={name: qualities[name]["complete_pct"] for name in names})
 
 
 def _read_pairwise_distances(path, names, marker_count, minimum_required):
@@ -326,7 +316,7 @@ def build(args):
     boundary = FreshDigestBatch()
     hashes = boundary.read(files)
     support = {name: function.__globals__["__file__"] for name, function in
-               (("reader", fasta_records), ("state", digest), ("selection", patristic_distances),
+               (("reader", fasta_records), ("state", digest), ("selection", nearest_tips),
                 ("publication", copy_atomic), ("species_labels", extract_species_label))}
     support.update(nwkit_nj=nwkit_nj.__file__, nwkit_sequence=_sequence.__file__)
     tools_boundary = FreshDigestBatch()
@@ -438,6 +428,7 @@ def build(args):
                 tree, seconds = nj(matrix, names, root, label)
                 trees.append(tree)
                 nj_seconds += seconds
+            del matrix, matrices
             selected = [neighbors(tree, names, args.nearest, qualities) for tree in trees]
             stability = {n: {"nearest": selected[0][n], "panel_0": selected[1][n], "panel_1": selected[2][n],
                              "stable": set(selected[0][n]) == set(selected[1][n]) == set(selected[2][n])}

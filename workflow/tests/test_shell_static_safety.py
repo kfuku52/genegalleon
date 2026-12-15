@@ -442,8 +442,8 @@ def test_gg_prepare_cds_fasta_stream_pipes_to_cdskit_pad():
     util_path = WORKFLOW_DIR / "support" / "gg_util.sh"
     text = _read_text(util_path)
     body = _function_body(text, "gg_prepare_cds_fasta_stream")
-    assert "| cdskit pad --codon_table" in body
-    assert "| cdskit pad" in body
+    assert "| cdskit pad --normalize_unknown --codon_table" in body
+    assert "| cdskit pad --normalize_unknown --mode" in body
 
 
 def test_debug_tree_annotation_paths_do_not_use_legacy_gg_pipeline_repo():
@@ -1096,10 +1096,8 @@ def test_gene_evolution_uses_shared_input_mode_and_limits_protein_mode_to_suppor
     assert '--parameter "gff_annotation_schema=5"' in core
     assert '--input "sequence_source_index=${gff_info_sequence_manifest}"' in core
     assert '--sequence-store "${gff_info_sequence_store}"' in core
-    assert (
-        'seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_primary_fasta}" --out-file "${og_id}.gff2genestat_input.fasta"'
-        in core
-    )
+    assert '--seqfile "${file_og_primary_fasta}"' in core
+    assert "gff2genestat_input.fasta" not in core
     assert 'disable_if_no_input_file "run_extract_promoter_fasta" "${file_og_gff_info}"' in core
     assert 'disable_if_no_input_file "run_fimo" "${file_og_promoter_fasta}" "${jaspar_path}"' in core
     assert (
@@ -1673,7 +1671,10 @@ def test_gene_evolution_core_uses_writable_orthogroup_intersection_outputs():
     assert "--outfile /dev/null" not in extraction_block
     assert "--seqout /dev/null" not in extraction_block
     assert '--outfile "${og_id}.orthogroup_extraction.rooted.tmp.nwk"' in extraction_block
-    assert '--seqout "${og_id}.orthogroup_extraction.intersected.tmp.fasta"' in extraction_block
+    assert '--seqout "${intersection_output}"' in extraction_block
+    assert 'intersection_output="${og_id}.orthogroup_extraction.intersected.tmp.fasta"' in extraction_block
+    assert 'intersection_output="${og_id}.orthogroup_extraction.out.fa.gz"' in extraction_block
+    assert 'cdskit hammer --nail 4 --codon_table "${genetic_code}"' in extraction_block
 
 
 def test_gene_evolution_core_uses_array_optional_args_for_iqtree_and_csubst():
@@ -2002,31 +2003,18 @@ def test_core_scripts_quote_is_output_older_than_inputs_target_path():
         )
 
 
-def test_gene_evolution_core_tree_pruning_uses_awk_id_match_instead_of_python_split_filter():
-    script = CORE_DIR / "gg_gene_evolution_core.sh"
-    text = _read_text(script)
-    banned_tokens = [
-        "python -c \"import sys,re; keys = open(sys.argv[1]).read().split('\\n'); entries = open(sys.argv[2]).read().split('>'); [ sys.stdout.write('>'+e) for e in entries if (re.sub('\\n.*','',e) in keys)&(len(e)!=0) ]\"",
-    ]
-    for token in banned_tokens:
-        assert token not in text
-    assert 'sub(/[[:space:]].*$/, "", id)' in text
-    assert "keep_seq = (id in keep)" in text
-    assert '\' target_genes.txt "${og_id}.untrimmed.input.fasta" > "${og_id}.untrimmed.pruned.tmp.fasta"' in text
-    assert '\' target_genes.txt "${og_id}.trimmed.input.fasta" > "${og_id}.trimmed.pruned.tmp.fasta"' in text
-
-
-def test_gene_evolution_rooted_pruning_preserves_reconciliation_properties():
-    script = CORE_DIR / "gg_gene_evolution_core.sh"
-    text = _read_text(script)
-    pruning_start = text.index('task="Tree pruning"')
-    rooted_start = text.index('if [[ -s "${file_og_rooted_tree_analysis}" ]]; then', pruning_start)
-    rooted_end = text.index('if [[ -s "${file_og_dated_tree_analysis}" ]]; then', rooted_start)
-    rooted_block = text[rooted_start:rooted_end]
-
-    assert "--preserve-properties yes" in rooted_block
-    assert "nwkit drop --target root --length yes --preserve-properties yes" in rooted_block
-    assert "nwkit sanitize --remove-singleton yes --resolve-polytomy no --preserve-properties yes" in rooted_block
+def test_gene_evolution_tree_pruning_uses_literal_ids_and_rooted_properties():
+    text = _read_text(CORE_DIR / "gg_gene_evolution_core.sh")
+    start = text.index('task="Tree pruning"')
+    pruning = text[start:text.index('gg_artifact_record "${tree_pruning_provenance_args[@]}"', start)]
+    assert 'for stage in untrimmed trimmed' in pruning
+    assert 'seqkit grep --threads "${GG_TASK_CPUS}" --pattern-file target_genes.txt' in pruning
+    assert 'prune_selection=(--keep-file target_genes.txt)' in pruning
+    assert 'for stage in unrooted rooted dated' in pruning
+    assert 'if [[ "${stage}" == rooted ]]; then preserve=yes; fi' in pruning
+    assert '--preserve-properties "${preserve}"' in pruning
+    assert '--clean-root yes' in pruning
+    assert 'prune_pattern=' not in pruning
 
 
 def test_gg_util_python_package_check_uses_importlib_with_argv():

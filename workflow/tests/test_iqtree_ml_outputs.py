@@ -249,7 +249,7 @@ set_analysis_file() { :; }
     assert (tmp_path / "support.nwk").stat().st_size > 0
 
 
-@pytest.mark.parametrize("retry", ["matching", "input_changed", "options_changed", "binary_changed",
+@pytest.mark.parametrize("retry", ["matching", "gzip_rewrap", "input_changed", "options_changed", "binary_changed",
                                    "truncated", "finished"])
 def test_large_search_only_resumes_an_intact_matching_native_checkpoint(tmp_path, retry):
     fake_iqtree = tmp_path / "iqtree"
@@ -267,6 +267,9 @@ fi
     retry_input = tmp_path / "retry.fa"
     first_input.write_text(">one\nACGT\n")
     retry_input.write_text(">one\nACGA\n" if retry == "input_changed" else first_input.read_text())
+    if retry == "gzip_rewrap":
+        retry_input = tmp_path / "retry.fa.gz"
+        retry_input.write_bytes(gzip.compress(b">one\nAC\nGT\n"))
     state = tmp_path / "output" / "tmp" / "0_OG0001" / "iqtree"
     options = ["-m", "LG", "--fast"]
 
@@ -287,7 +290,7 @@ fi
         with fake_iqtree.open("a") as stream:
             stream.write("# changed executable\n")
     search(retry_input)
-    expected = "resumed" if retry == "matching" else "fresh"
+    expected = "resumed" if retry in {"matching", "gzip_rewrap"} else "fresh"
     assert (state / "search.treefile").read_text() == expected
     assert "interrupted publication" in search(retry_input).stdout
     assert (state / "search.treefile").read_text() == expected

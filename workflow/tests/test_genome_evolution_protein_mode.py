@@ -213,8 +213,6 @@ def main():
                 input_path = arg
                 idx += 1
         records = load_records(input_path)
-        if os.environ.get("GG_TEST_FAIL_SEQKIT_FINALIZE") and out_path and out_path.endswith(".cds.fa.gz"):
-            raise SystemExit(43)
         if remove_gaps:
             records = [(header, sequence.replace("-", "")) for header, sequence in records]
         opener = gzip.open if out_path and out_path.endswith(".gz") else open
@@ -296,18 +294,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-""",
-    )
-
-    _write_executable(
-        bin_dir / "cdskit",
-        """#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" != "pad" ]]; then
-  echo "Unsupported cdskit subcommand: ${1:-}" >&2
-  exit 1
-fi
-cat
 """,
     )
 
@@ -1543,9 +1529,18 @@ def test_busco_copy_failed_regeneration_preserves_previous_fastas_audit_and_rece
     saved = {path: path.read_bytes() for path in paths}
     table = full / "Oryza_sativa.busco.full.tsv"
     table.write_text(table.read_text().replace("_d1\t110", "_d1\t" + ("nan" if failure == "score" else "111")))
-    extra = {"GG_TEST_FAIL_SEQKIT_FINALIZE": "1"} if failure == "finalization" else {}
-    failed = _run_core(tmp_path, {**config, **extra})
+    if failure == "finalization":
+        _write_executable(tmp_path / "bin/cdskit", r"""#!/usr/bin/env bash
+if [[ "$1" == pad && "$*" == *".cds.fa.gz"* ]]; then
+  echo "Injected marker padding failure" >&2
+  exit 43
+fi
+exec python -m cdskit.cli "$@"
+""")
+    failed = _run_core(tmp_path, config)
     assert failed.returncode != 0, failed.stdout + failed.stderr
+    if failure == "finalization":
+        assert "Injected marker padding failure" in failed.stderr
     assert all(path.exists() and path.read_bytes() == content for path, content in saved.items())
 
 

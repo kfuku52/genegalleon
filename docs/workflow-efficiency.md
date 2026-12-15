@@ -1,13 +1,35 @@
 # Workflow helper efficiency
 
-## Alignment trimming
+## Family sequence and tree processing
 
-`run_cdskit_trim` controls one gene-family trimming stage. `cdskit trim`
-reads the compressed alignment directly and writes the one-based keep/trim
-log used by downstream plots. Codon alignments pass through `hammer` and
-then `rmseq`. The protein backbone strategy reports empty rows.
-The `clipkit/` and `clipkit_log/` storage names remain stable for archived
-families, tree plots and HGT analysis.
+The FASTA index checks requested IDs and rejects collisions introduced by
+normalization. CDSKIT can translate a mixed family in one read using the
+resolved species genetic codes. Domain search maps ambiguous B, Z and J
+translations to X. Alignment masks stop and ambiguous codons before MAFFT.
+Localization preserves terminal stops during preparation. These operations
+have different sequence contracts.
+
+`cdskit align` handles standard and query-backbone alignment. GeneGalleon
+still assigns query and species priorities. `run_cdskit_trim` controls one
+trimming stage. For CDS, `cdskit trim` applies the gap cutoff, the adaptive
+`hammer --nail 4` occupancy rule and fully missing row removal in order.
+Only protein backbone runs request the protein empty-row report. The
+`clipkit/` and `clipkit_log/` directories retain their historical names.
+Tree plots prefer the final map, since the gap log precedes occupancy filtering.
+
+Alignment statistics, MaxAlign, GFF, expression, summaries and RADTE read
+compressed inputs directly. IQ-TREE uses the alignment directly unless the
+GeneRax model requires a translation. The family task reuses the GeneRax
+input for support estimation while the selected alignment and model agree.
+Old checkpoints can resume when the previous SeqKit formatting gives the
+same alignment digest and the executable and search options still match.
+
+NWKIT labels the selected root, evaluates all candidate subtrees in file
+order, and prunes by literal IDs with rooted event properties retained.
+BUSCO guide trees reuse the three disposable distance matrices and keep only
+the requested nearest tips. The full BioNJ matrix still uses quadratic space.
+
+## Species-tree trimming
 
 Species-tree alignments use CDSKIT `automated1` with protein scoring and
 projection onto the original triplets in CDS mode. Each worker processes
@@ -15,7 +37,7 @@ up to 32 files per CDSKIT process with one scoring thread. This amortizes
 Python startup for short alignments. Each batch stages all output files
 before publication. The workflow records the stage after every worker succeeds.
 
-Rebuild the runtime with the NWKIT BioNJ and CDSKIT trim APIs before use.
+Rebuild the runtime with the current NWKIT and CDSKIT APIs before use.
 See [configuration](configuration-and-common-parameters.md) for how to
 migrate previous trimming settings and rebuild tracked outputs.
 

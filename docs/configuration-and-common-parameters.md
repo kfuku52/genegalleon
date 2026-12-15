@@ -464,7 +464,10 @@ The entrypoint rejects retired settings, including environment overrides.
 The former `automated1` family option is retired. The separate genome
 evolution workflow still uses `automated1` for species-tree alignments.
 
-The `clipkit` manifest records the CDSKIT mode and any fixed cutoff used.
+The `clipkit` manifest records the CDSKIT mode, any fixed cutoff and the
+final column map. For existing families, rebuilding the alignment and trimming
+stages refreshes these contracts. Archived plots can still use a verified
+legacy keep/trim log if no final map was recorded.
 To replace tracked outputs from different settings, use
 `artifact_stale_policy=rebuild`. For an alignment without provenance, use
 `artifact_legacy_policy=rebuild` to apply the fixed cutoff. See

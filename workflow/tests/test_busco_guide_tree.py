@@ -26,7 +26,7 @@ def test_nearest_species_resolve_distance_and_quality_ties(monkeypatch):
     def unexpected_distance_calculation(_tree):
         pytest.fail("No distances are needed for zero neighbors")
 
-    monkeypatch.setattr(guide, "patristic_distances", unexpected_distance_calculation)
+    monkeypatch.setattr(guide, "nearest_tips", unexpected_distance_calculation)
     assert guide.neighbors(tree, names, 0, qualities) == {name: [] for name in names}
 
 
@@ -92,7 +92,7 @@ def test_matching_sketch_proof_rejects_same_byte_replacements(tmp_path, changed)
 def test_existing_quality_and_identifier_imports_keep_the_same_implementations():
     assert rescue_gene_models.COMPARABLE_QUALITY == guide.COMPARABLE_QUALITY == quality.COMPARABLE_QUALITY
     for name, consumers in (("busco_quality", (rescue_gene_models, guide)),
-                            ("patristic_distances", (rescue_gene_models, guide)),
+                            ("patristic_distances", (rescue_gene_models,)),
                             ("safe_token", (pairwise_synteny, rescue_gene_models, guide))):
         for consumer in consumers:
             function = getattr(consumer, name)
