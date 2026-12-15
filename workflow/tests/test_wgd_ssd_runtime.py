@@ -69,6 +69,19 @@ def run_core(workspace, **overrides):
     return subprocess.run(["bash", str(CORE)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
 
 
+def check_compact_tree_pdf(path, branches):
+    from pypdf import PdfReader
+
+    page, = PdfReader(path).pages
+    assert float(page.mediabox.width) == pytest.approx(7.2 * 72)
+    assert float(page.mediabox.height) <= 65 + 9.5 * branches
+    fonts = page["/Resources"]["/Font"]
+    used = {(str(fonts[args[0]]["/BaseFont"]), float(args[1]))
+            for args, op in page.get_contents().operations if op == b"Tf"}
+    assert used == {("/Helvetica", 8)}
+    assert "Alpha one" in page.extract_text()
+
+
 def replot_with_custom_style(args):
     import matplotlib
 
@@ -287,6 +300,7 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
     assert not read_table(root / "self_tree_copy_groups.tsv")
     assert {r["complete_family"] for r in read_table(root / "self_tree_pairs.tsv")} == {"1"}
     assert {"wgd_self_tree.pdf", "wgd_self_tree.png"} <= summary["plot_hashes"].keys()
+    check_compact_tree_pdf(root / "wgd_self_tree.pdf", 4)
     records = {r["descendant_taxa"]: r for r in read_table(root / "self_tree_branches.tsv")}
     assert len(records) == 4
     row = records["Alpha_one"]
@@ -304,7 +318,8 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
     assert (redraw.output / "wgd_self_tree.png").read_bytes() == (root / "wgd_self_tree.png").read_bytes()
 
 
-def test_default_age_weighting_with_self_manifest(tmp_path):
+@pytest.mark.parametrize("with_depth", [False, True])
+def test_default_age_weighting_with_self_manifest(tmp_path, with_depth):
     from zipfile import ZipFile
 
     workspace = tmp_path / "workspace"
@@ -332,14 +347,29 @@ def test_default_age_weighting_with_self_manifest(tmp_path):
     (og / "Orthogroups.GeneCount.tsv").write_text("\n".join(counts))
     with ZipFile(workspace / "trees.zip", "w") as f:
         f.writestr("event_root.nwk", "(((Alpha_one_x,Beta_two_x),(Alpha_one_y,Beta_two_y)),(Gamma_three_x,Delta_four_y));")
-    result = run_core(workspace, wgd_gene_trees_file="trees.zip", wgd_cross_synteny_file="self.tsv")
+    extra = {}
+    if with_depth:
+        extra["wgd_depth_synteny_file"] = "depth.tsv"
+        (workspace / "depth.tsv").write_text(
+            manifest[0] + "\nGamma_three\tAlpha_one\tGamma_three.bed\tAlpha_one.bed\tab.anchors\n")
+        (workspace / "ab.anchors").write_text("###\nGamma_three_x\tAlpha_one_x\n")
+    result = run_core(workspace, wgd_gene_trees_file="trees.zip", wgd_cross_synteny_file="self.tsv", **extra)
     assert result.returncode == 0, result.stdout + result.stderr
     root = workspace / "output/genome_evolution/wgd_ssd"
     summary = json.loads((root / "summary.json").read_text())
+    if with_depth:
+        assert str(workspace / "ab.anchors") in summary["plan"]["input_hashes"]
+        assert len(read_table(root / "depth_branches.tsv")) == 6
+        assert read_table(root / "depth_pairs.tsv")[0]["repeated_depth"] == "NA"
+        assert {f"depth_{name}.tsv" for name in ("branches", "tracks", "windows", "pairs")} <= set(summary["output_hashes"])
+    else:
+        assert "depth_pairs" not in summary["plan"]
+        assert not list(root.glob("depth_*.tsv"))
     assert summary["plan"]["parameters"]["age_weighting"] == "auto"
     assert summary["age_weighting"]["status"] == "applied"
     assert summary["primary_branch_evidence"] == "age_branches.tsv"
     assert summary["primary_branch_assessment"] == "age_assessment"
+    check_compact_tree_pdf(root / "wgd_self_tree.pdf", 6)
     assert {"age_fit.json", "age_branches.tsv", "age_pairs.tsv", "age_tree_only.tsv",
             "self_tree_branches.tsv"} <= summary["output_hashes"].keys()
     data = read_table(root / "age_branches.tsv")
@@ -349,9 +379,11 @@ def test_default_age_weighting_with_self_manifest(tmp_path):
                              count_overlay_table=None, count_overlay_model=None)
     replot_with_custom_style(redraw)
     assert (redraw.output / "wgd_self_tree.png").read_bytes() == (root / "wgd_self_tree.png").read_bytes()
-    (root / "age_branches.tsv").write_text("changed")
+    check_compact_tree_pdf(redraw.output / "wgd_self_tree.pdf", 6)
+    changed = "depth_branches.tsv" if with_depth else "age_branches.tsv"
+    (root / changed).write_text("changed")
     redraw.output = tmp_path / "tampered"
-    with pytest.raises(ValueError, match="age_branches.tsv"):
+    with pytest.raises(ValueError, match=changed):
         replot(redraw)
 
 

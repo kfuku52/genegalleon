@@ -378,7 +378,119 @@ class SelfTreeScan:
         return result
 
 
-def plot(tree, rows, output, *, age_rows=()):
+def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
+    """Fit the same branch data to the journal width using native Helvetica point metrics."""
+    from matplotlib import pyplot as plt
+    from matplotlib.backends.backend_pdf import RendererPdf
+    from matplotlib.font_manager import FontProperties
+
+    width, margin, pitch = 7.2 * 72, 7, 9.25
+    headers = ["ID", "Tip or clade", "OGs/eligible", "Score", "Assessment", "Ks", "Complete", "Triples", "Block"]
+    if weighted:
+        headers[6], headers[7] = "Anchor", "Young-old"
+    if depths:
+        headers.extend(("Depth", "Replication"))
+    show_ks = any(values[5] != "NA" for values, _, _ in records.values())
+    columns = [i for i in range(len(headers)) if i != 5 or show_ks]
+    cells = {}
+    for node, (values, _, _) in records.items():
+        row = [str(v) for v in values]
+        for i in (2, 3, 5, 6, 7, 8):
+            row[i] = row[i].replace("%", "").replace(" ", "")
+        cells[node] = row
+
+    with plt.rc_context({"pdf.use14corefonts": True, "text.usetex": False, "savefig.bbox": None}):
+        renderer = RendererPdf(None, 72, 1, 7.2)
+        font = FontProperties(family="Helvetica", size=8, weight="normal", style="normal")
+
+        @lru_cache(maxsize=1024)
+        def measure(text):
+            return renderer.get_text_width_height_descent(text, font, False)[0]
+
+        def wrap(text, limit):
+            lines = []
+            while measure(text) > limit:
+                end = 1
+                while end < len(text) and measure(text[:end+1]) <= limit:
+                    end += 1
+                split = text.rfind(" ", 0, end+1)
+                end = split if split > 0 else end
+                lines.append(text[:end])
+                text = text[end:].lstrip()
+            return [*lines, text]
+
+        # Reserve space for topology. Wrap unusually long labels rather than shrinking the font.
+        widths = {i: max(measure(headers[i]), max(measure(r[i]) for r in cells.values())) for i in columns}
+        available = width - 2 * margin - 60
+        gap = min(7, max(4, (available - sum(widths.values())) / len(columns)))
+        excess = sum(widths.values()) + gap * len(columns) - available
+        for i in sorted(columns, key=lambda j: widths[j] - measure(headers[j]), reverse=True):
+            if excess <= 0:
+                break
+            shrink = min(excess, widths[i] - measure(headers[i]))
+            widths[i] -= shrink
+            excess -= shrink
+        right = width - margin
+        positions = {}
+        for i in reversed(columns):
+            left = right - widths[i]
+            positions[i] = (left, "left") if i in (1, 4, 10) else (right, "right")
+            right = left - gap
+        tx = {n: margin + f * (right - margin) for n, f in x.items()}
+        body = {n: {i: wrap(row[i], widths[i]) for i in columns} for n, row in cells.items()}
+        y = {}
+        cursor = 32
+        for node in order:
+            if node is tree:
+                continue
+            advance = max(map(len, body[node].values())) * pitch
+            y[node] = cursor + advance / 2
+            cursor += advance
+        metric = ("Age-weighted score, anchored component, young and old endpoints, and block score in %." if weighted else
+                  "Score, complete-case and block scores in %. Triples = three groups / triangles.")
+        notes = [metric + (" Ks = agreeing / placed pairs." if show_ks else " No Ks pairs placed.")]
+        if depths:
+            notes.append("Depth counts target contigs replicated across reference contigs. Mixed shows support for the upper value.")
+        height = cursor + 10 * len(notes) + 12
+        fig = plt.figure(figsize=(7.2, height / 72))
+        ax = fig.add_axes([0, 0, 1, 1], xlim=(0, width), ylim=(height, 0))
+        ax.axis("off")
+        ink = "#193749"
+
+        def label(pos, top, text, color=ink, align="left"):
+            ax.text(pos, top, text, ha=align, va="center", fontproperties=font, color=color, parse_math=False)
+
+        label(margin, 9, "Self-synteny and rooted gene duplications" + ("   /   Age-weighted" if weighted else ""))
+        label(width - margin, 9, f"{len(y)} branches   /   Branching order only", align="right")
+        ax.axhspan(16, 29, facecolor="#e6eef2", linewidth=0)
+        for i, (pos, align) in positions.items():
+            label(pos, 22.5, headers[i], align=align)
+        for node in order:
+            if not node.is_leaf:
+                ax.plot([tx[node]] * 2, [y[c] for c in node.children], color="#869eab", lw=.55)
+            if node is tree:
+                continue
+            _, color, highlight = records[node]
+            if highlight:
+                ax.axhspan(y[node] - pitch/2, y[node] + pitch/2, xmin=(right+1)/width,
+                           facecolor="#eaf6f2", linewidth=0)
+            ax.plot([tx[node.up], tx[node]], [y[node]] * 2, lw=1.5 if highlight else .6, color=color)
+            ax.plot(tx[node], y[node], "o", ms=2.3, color=color, markeredgewidth=0)
+            ax.plot([tx[node]+1.6, right+1.6], [y[node]] * 2, lw=.4, color="#a6b8c3", ls=":")
+            for i, lines in body[node].items():
+                pos, align = positions[i]
+                for k, line in enumerate(lines):
+                    label(pos, y[node] + pitch * (k - (len(lines)-1)/2), line, color, align)
+        ax.plot([margin, width-margin], [cursor+2] * 2, color="#97b1bd", lw=.55)
+        for i, text in enumerate(notes):
+            label(margin, cursor+10+10*i, text)
+        try:
+            fig.savefig(path, format="pdf")
+        finally:
+            plt.close(fig)
+
+
+def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
     """Draw one labelled row per non-root branch, even for zero-length edges."""
     from matplotlib import pyplot as plt
     from nwkit.clade_index import CladeIndex
@@ -387,6 +499,9 @@ def plot(tree, rows, output, *, age_rows=()):
     weighted = {r["species_event_id"]: r for r in age_rows}
     if age_rows and (weighted.keys() != by_clade.keys() or len(weighted) != len(age_rows)):
         raise ValueError("Age and self-synteny branches must match")
+    depths = {r["species_event_id"]: r for r in depth_rows}
+    if depth_rows and (depths.keys() != by_clade.keys() or len(depths) != len(depth_rows)):
+        raise ValueError("Depth and self-synteny branches must match")
     index = CladeIndex(tree)
     nodes = list(tree.traverse("preorder"))
     order, depth = [], {tree: 0}
@@ -404,12 +519,14 @@ def plot(tree, rows, output, *, age_rows=()):
     height = max(depth.values())
     x = {node: depth[node] / height if not node.is_leaf else 1 for node in nodes}
     names = ("wgd_self_tree.pdf", "wgd_self_tree.png")
-    fig, ax = plt.subplots(figsize=(19, 1.8 + .28 * len(nodes)))
-    ax.set(xlim=(-.04, 5.04), ylim=(-.8, len(nodes) + 1.9))
+    fig, ax = plt.subplots(figsize=(22 if depths else 19, 1.8 + .28 * len(nodes)))
+    ax.set(xlim=(-.04, 5.86 if depths else 5.04), ylim=(-.8, len(nodes) + 1.9))
     ax.axis("off")
     title = "Self-synteny and rooted duplication screen"
     if weighted:
         title += "   /   age-weighted score, endpoint assessment"
+    if depths:
+        title += "   /   depth counts target contigs replicated across reference contigs"
     ax.text(0, len(nodes) + 1.1, title + "   /   branching order only", fontsize=13, weight="bold")
     headers = ((1.08, "Branch"), (1.27, "Tip or clade"), (2.1, "OGs / eligible"), (2.5, "Score"),
                (2.72, "Assessment"), (3.26, "Ks agree / placed"), (3.73, "Complete"),
@@ -421,8 +538,11 @@ def plot(tree, rows, output, *, age_rows=()):
     def percent(value):
         return "NA" if value == "NA" else f"{float(value):.2%}"
 
+    if depths:
+        headers += ((4.98, "Depth"), (5.24, "Replication"))
     for col, label in headers:
         ax.text(col, len(nodes), label, weight="bold", fontsize=9)
+    records = {}
     for node in nodes:
         if not node.is_leaf:
             ax.plot([x[node]] * 2, [y[node.children[0]], y[node.children[-1]]], color="#a7b5bf", lw=1)
@@ -459,10 +579,22 @@ def plot(tree, rows, output, *, age_rows=()):
                   f"{same} / {placed}" if placed else "NA",
                   percent(age["density_only_score"] if age else row.get("complete_case_score", "NA")),
                   detail, percent(block_score))
+        if depths:
+            record = depths[row["species_event_id"]]
+            estimate = record["repeated_depth"]
+            evidence = record["depth_status"]
+            if evidence == "discordant":
+                high = record["max_repeated_depth"]
+                values += (f"{record['min_repeated_depth']}-{high}x",
+                           f"mixed ({record['pairs_at_max']}/{record['informative_pairs']} at {high}x)")
+            else:
+                values += (f"{estimate}x" if str(estimate) not in ("1", "NA") else "-",
+                           evidence.replace("_", " ") if evidence != "not_supported" else "-")
+        records[node] = values, color, bold
         for (col, _), value in zip(headers, values, strict=True):
             ax.text(col, y[node], value, va="center", fontsize=9, color=color, weight="bold" if bold else "normal")
     fig.subplots_adjust(left=.02, right=.96, bottom=.02, top=.98)
-    for name in names:
-        fig.savefig(output / name, dpi=160, bbox_inches="tight")
+    fig.savefig(output / names[1], dpi=160, bbox_inches="tight")
     plt.close(fig)
+    _tree_pdf(output / names[0], tree, order, x, records, weighted=weighted, depths=depths)
     return names

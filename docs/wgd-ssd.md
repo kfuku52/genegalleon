@@ -165,7 +165,10 @@ Use `primary_branch_evidence` and `primary_branch_assessment` in
 `summary.json` to locate the table and decision column. Each non-root
 branch has one row, including tips. `num_primary_supported` counts
 the corresponding candidates. `wgd_self_tree.pdf` and `wgd_self_tree.png`
-show the primary result. Replotting verifies the saved table hashes.
+show the primary result. The PDF uses a fixed 7.2-inch width, 8 pt
+Helvetica and 9.25 pt per single-line row. Score columns are percentages.
+The Ks column becomes a footnote when no pairs could be placed.
+The PNG retains its wider layout. Replotting verifies the saved table hashes.
 The basic `self_tree_branches.tsv` and `num_self_tree_supported` remain
 available for comparison. Existing internal-branch, count-model and
 gene-origin outputs retain their original definitions.
@@ -253,6 +256,68 @@ branch. Neither screen uses Ks to accept or reject a pair.
   recorded in the branch table. The defaults of three and zero are
   exploratory. Erosion of ancient blocks, fragmentation and superimposed
   duplications can all reduce support. No OG or genome is removed.
+
+#### Outgroup synteny depth
+
+To investigate multiplicity on already supported paths, set
+`wgd_depth_synteny_file` (planner option `--depth-synteny`) alongside
+the rooted archive and a self screen. Leave it empty to omit this analysis.
+This diagnostic keeps WGD calls, Ks, gene origins and count model parameters
+unchanged. It reads precomputed comparisons and shares the gene-tree scan.
+
+Use a tab-separated manifest with the same five columns as the cross
+manifest. Each pair has a direction. Put the reference in `species_a`
+and the target in `species_b`. Use separate species, one BED per species,
+one row per species pair, and direct unquotaed JCVI anchors in BED order
+(a then b, original `###` blocks, plain or gzip). BED coordinates and gene
+IDs must describe the same final representatives used in the OG table.
+Inputs can be absolute or relative to the workspace.
+
+```tsv
+species_a	species_b	bed_a	bed_b	anchors
+Ref_one	Target_two	ref.bed	target.bed	ref.target.anchors
+```
+
+Choose references that diverged before the candidate event, preferably
+with few intervening events and chromosome-scale coordinates. Include
+multiple references for a tip and targets on both sides of an internal
+branch. Reference duplications and loss can create ambiguous comparisons.
+Use placed chromosomes when possible. Separate fragments of a broken
+chromosome can inflate depth and fusions can lower it.
+
+- `depth_tracks.tsv` retains a single longest collinear track per target
+  contig per complete 100-gene reference window. Within each JCVI block
+  use same-OG pairs, select one pair per OG nearest to its median ranks,
+  and require a forward or reverse chain of at least four OGs spanning
+  at least eight rank steps on each genome and straddling reference gene
+  50. Ranks are 1-based and the target endpoints preserve orientation.
+  Ties between blocks favor the first in the file. For each selected pair,
+  count tree support only if the two child clades of its gene-tree MRCA
+  fall on opposite sides of the reference–target species split. Missing
+  trees or copies contribute no votes. The table distinguishes tested and
+  supporting OGs.
+- `depth_windows.tsv` includes uncovered windows, raw depth and counts
+  requiring one, two or three supporting OGs per track. Two is the
+  exploratory primary cutoff. `depth_pairs.tsv` reports the full depth
+  histogram, peak support and the highest depth reached on at least two
+  distinct reference contigs (`repeated_depth`). A single peak cannot set
+  this value. Zero qualifying windows yield `NA` for repeated depth.
+- `depth_branches.tsv` joins by stable clade ID. Attribute a comparison
+  only if exactly one supported branch lies strictly below the species
+  split on the path to the target, including the terminal branch.
+  Paths with no or multiple supported events remain in the pair table.
+  The self-tree plot shows repeated depths of at least two and indicates
+  replication by reference or daughter lineage. Disagreement between
+  informative pairs is flagged as `discordant` and leaves the point
+  estimate unset. The plot reports the range and the fraction of informative
+  comparisons at its upper end. `repeated_depth_histogram` gives all
+  depth:pair-count bins. Depth one is unresolved.
+
+A depth of five supports five retained homologous regions. It does not
+establish a single fivefold event. Successive events, biased fractionation,
+small-scale duplications and assembly artifacts can yield similar patterns.
+Inspect track identities and sensitivity to support thresholds before
+interpreting depth as ancestral multiplicity.
 
 #### Age weighting
 

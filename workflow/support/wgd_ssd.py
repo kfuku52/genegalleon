@@ -23,6 +23,7 @@ from pathlib import Path
 try:
     import wgd_age_weight
     import wgd_busco_detection
+    import wgd_depth
     import wgd_joint_evidence
     import wgd_self_tree
     from content_digest_cache import cached_sha256_file
@@ -99,7 +100,7 @@ try:
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
 except ImportError:
-    from . import wgd_age_weight, wgd_busco_detection, wgd_joint_evidence, wgd_self_tree
+    from . import wgd_age_weight, wgd_busco_detection, wgd_depth, wgd_joint_evidence, wgd_self_tree
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from .pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -232,6 +233,7 @@ def owned_identity():
               Path(__file__).with_name("wgd_joint_evidence.py").resolve(),
               Path(__file__).with_name("wgd_self_tree.py").resolve(),
               Path(__file__).with_name("wgd_age_weight.py").resolve(),
+              Path(__file__).with_name("wgd_depth.py").resolve(),
               Path(__file__).with_name("wgd_count_plot.py").resolve(),
               Path(__file__).with_name("wgd_mul_diagnostics.py").resolve(),
               Path(__file__).with_name("wgd_tree_scan.py").resolve(),
@@ -282,19 +284,25 @@ def make_plan(args):
             path = resolve(value, "")
             inputs[str(path)] = digest(path)
             overlay_paths[key] = str(path)
-    cross_manifest = getattr(args, "cross_synteny", "")
-    cross_pairs = None
-    if cross_manifest:
+
+    def manifest_pairs(value):
+        if not value:
+            return None
         if tree_archive is None:
             raise ValueError("Cross synteny requires --gene-trees for exact copy-level tree agreement")
-        cross_path = resolve(cross_manifest, "")
+        cross_path = resolve(value, "")
         inputs[str(cross_path)] = digest(cross_path)
 
         def hash_input(path):
             if str(path) not in inputs:
                 inputs[str(path)] = digest(path)
 
-        cross_pairs = read_pairs(cross_path, lambda path: resolve(path, ""), set(names), hash_input)
+        return read_pairs(cross_path, lambda path: resolve(path, ""), set(names), hash_input)
+
+    cross_pairs = manifest_pairs(getattr(args, "cross_synteny", ""))
+    depth_pairs = manifest_pairs(getattr(args, "depth_synteny", ""))
+    if depth_pairs and any(row["species_a"] == row["species_b"] for row in depth_pairs):
+        raise ValueError("Outgroup depth needs distinct reference and target species")
     support_archive = ""
     if getattr(args, "cross_tree_support", ""):
         if tree_archive is None:
@@ -310,6 +318,8 @@ def make_plan(args):
             raise ValueError("Invalid genome manifest columns")
     else:
         genomes = []
+    if depth_pairs and not (genomes or any(r["species_a"] == r["species_b"] for r in cross_pairs or ())):
+        raise ValueError("Outgroup depth needs a self-synteny screen via --genomes or self rows in --cross-synteny")
     codes = {}
     code_file = workspace / "input/species_genetic_code/species_genetic_code.tsv"
     if code_file.is_file():
@@ -582,6 +592,7 @@ def make_plan(args):
     protect_output(args.outfile, inputs, workspace)
     return {"schema_version": 1, "workspace": str(workspace), "species_tree": str(tree_path),
             "counts": str(counts), "members": str(members), "gene_trees": str(tree_archive) if tree_archive else "",
+            **({"depth_pairs": depth_pairs} if depth_pairs else {}),
             "cross_pairs": cross_pairs, "cross_ks_sources": cross_ks_sources, "cross_tree_support": support_archive,
             "alignment_identity": alignment, "reused_cross_ks_alignments": reused_alignments,
             **({"cross_ks_likelihood_identity": likelihood, "reused_cross_ks_likelihood": reused_reports} if likelihood else {}),
@@ -1393,13 +1404,14 @@ def plot_candidates(rows, output, tree=None, alpha=0.05, duplication_threshold=N
 
 
 def plot_wgd_evidence(rows, output, tree, *, focal_rows=(), count_scan=(), copy_number_cap=0,
-                      copy_number_cap_mode="clip", self_tree_rows=(), age_rows=(), **options):
+                      copy_number_cap_mode="clip", self_tree_rows=(), age_rows=(), depth_rows=(), **options):
     from matplotlib import style
 
     # Match the original and redrawn PNGs even in a process that rendered other plots.
     with style.context("default"):
         plot_candidates(rows, output, tree=tree, focal_rows=focal_rows, **options)
-        self_plots = wgd_self_tree.plot(tree, self_tree_rows, output, age_rows=age_rows) if self_tree_rows else ()
+        self_plots = (wgd_self_tree.plot(tree, self_tree_rows, output, age_rows=age_rows, depth_rows=depth_rows)
+                      if self_tree_rows else ())
         cross_plots = plot_cross_ks(focal_rows, output)
         count_plots = plot_count_scan(count_scan, output, tree, copy_number_cap=copy_number_cap,
                                       copy_number_cap_mode=copy_number_cap_mode) if count_scan else ()
@@ -1470,7 +1482,8 @@ def replot(args):
                 inputs[path] = expected
             overlay, overlay_alpha = load_count_overlay(tree, *original)
     render = {
-        "self_tree_rows": rows("self_tree_branches.tsv"),
+        "self_tree_rows": rows("self_tree_branches.tsv", required=bool(plan.get("depth_pairs"))),
+        "depth_rows": rows("depth_branches.tsv", required=bool(plan.get("depth_pairs"))),
         "age_rows": rows("age_branches.tsv", required=summary.get("primary_branch_evidence") == "age_branches.tsv"),
         "region_rows": rows("cross_synteny_region_summary.tsv"),
         "matched_trios": rows("cross_ks_matched_trios.tsv"),
@@ -1650,7 +1663,8 @@ def run_analysis(plan, output, cpus):
     traced_ks_hits = ()
     orientation = ()
     self_scan = None
-    self_rows = age_rows = ()
+    self_rows = age_rows = depth_rows = ()
+    depth_scan = None
     calibration = None
     if tree_mode:
         positions, sequences, summaries, anchors = prepare_sources(plan, output, cpus)
@@ -1671,6 +1685,10 @@ def run_analysis(plan, output, cpus):
             if terminal_limit:
                 terminal = TerminalKs(tree, members, family_key, age_sources, inputs, terminal_limit, p["seed"])
         has_self = bool(positions or (inputs and inputs[1]))
+        if plan.get("depth_pairs"):
+            if not has_self:
+                raise ValueError("Outgroup depth requires self-synteny evidence")
+            depth_scan = wgd_depth.DepthScan(tree, plan["depth_pairs"], members, family_key)
         check_members = cross is not None or has_self
         by_family = {row[family_key]: row for row in members} if check_members else {}
         calibration, age_status = branch_calibration(plan, tree, by_family, positions, inputs)
@@ -1681,6 +1699,8 @@ def run_analysis(plan, output, cpus):
         del inputs, intervals
 
         def observe_topology(family, gene_tree, membership):
+            if depth_scan is not None:
+                depth_scan.observe(family, gene_tree, membership)
             if terminal is not None:
                 terminal.observe(family, gene_tree, membership)
             if self_scan is not None:
@@ -1903,6 +1923,11 @@ def run_analysis(plan, output, cpus):
         if calibration is not None:
             age_rows = write_age_results(output, self_scan, calibration, num_trees, p["min_duplication_score"],
                                          p["min_blocks"], strict=self_rows)
+        if depth_scan is not None:
+            for name, rows, fields in depth_scan.results(age_rows or self_rows):
+                write_table(output / f"{name}.tsv", rows, fields)
+                if name == "depth_branches":
+                    depth_rows = rows
         write_table(output / "self_tree_blocks.tsv", block_rows, wgd_self_tree.BLOCK_FIELDS)
         write_table(output / "self_tree_branches.tsv", self_rows, list(self_rows[0]))
         write_table(output / "self_tree_pairs.tsv", self_scan.pairs(anchors), wgd_self_tree.PAIR_FIELDS)
@@ -1922,7 +1947,8 @@ def run_analysis(plan, output, cpus):
     plot_names = plot_wgd_evidence(
         candidates, output, tree, alpha=p["alpha"],
         duplication_threshold=p["min_duplication_score"] if tree_mode else None,
-        self_tree_rows=self_rows, age_rows=age_rows, focal_rows=focal_rows, region_rows=region_summary,
+        self_tree_rows=self_rows, age_rows=age_rows, depth_rows=depth_rows,
+        focal_rows=focal_rows, region_rows=region_summary,
         matched_trios=read_table(output / "cross_ks_matched_trios.tsv") if cross_ks else (),
         phase_diagnostics=phase_diagnostics, common_outgroups=cross_ks.outgroup_rows if cross_ks else (),
         terminal_rows=cross_ks.terminal_rows if cross_ks else (), orientation_rows=orientation,
@@ -2227,7 +2253,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan")
     plan.add_argument("--workspace", required=True, type=Path)
-    for field in ("species-tree", "counts", "members", "genomes", "gene-trees", "cross-synteny", "cross-ks-cds",
+    for field in ("species-tree", "counts", "members", "genomes", "gene-trees", "cross-synteny", "depth-synteny", "cross-ks-cds",
                   "cross-tree-support", "count-bootstrap-checkpoint", "count-fit-checkpoint", "count-detection-tsv",
                   "count-rate-groups-tsv", "count-fixed-events-tsv", "count-event-fractions", "count-family-gamma-shape",
                   "count-overlay-table", "count-overlay-model", "count-rate-model"):
