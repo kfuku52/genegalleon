@@ -172,6 +172,7 @@ gene_evolution_plot_producer_support="" # Optional host support directory of tha
 gene_evolution_statistics_only=0 # Reuse existing gene trees; regenerate LCA reconciliation and summary statistics only.
 
 # dN/dS workflow flags
+mapdnds_backend="nwkit" # nwkit: normalized dN/dS. mapnh: legacy raw counts, needs an external MapNH.
 run_mapdnds_parameter_estimation=0 # Parameter estimation for mapdNdS.
 run_mapdnds=0 # Stochastic substitution mapping to estimate dN/dS by mapdNdS.
 run_codeml_two_ratio=0 # Run codeml two-ratio model for dN/dS.

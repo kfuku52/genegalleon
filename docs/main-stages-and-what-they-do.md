@@ -760,6 +760,41 @@ Wrapper-specific note:
   enabled, this selected root is passed as a rooted starting tree and enforced
   during GeneRax correction instead of being replaced by GeneRax MAD rooting.
 
+#### Branch dN/dS
+
+Enable both stages for a new analysis. They are off by default.
+
+```bash
+GG_GENE_EVOLUTION_RUN_MAPDNDS_PARAMETER_ESTIMATION=1 \
+GG_GENE_EVOLUTION_RUN_MAPDNDS=1 \
+GG_GENE_EVOLUTION_MAPDNDS_BACKEND=nwkit \
+bash workflow/gg_gene_evolution_entrypoint.sh
+```
+
+The default `nwkit` backend requires an image with `nwkit mapdnds`. The first
+stage estimates GY+F3X4+G4 on the rooted topology and saves `model.json` under
+the existing family prefix in `mapdnds_parameter/<family>_parameter.zip`.
+For an unchanged fit, enable just `run_mapdnds` to resume. Each family must
+use one supported genetic code. Complete gaps and ambiguous observations
+are integrated over the possible sense codons. Fix partial gaps and stop
+codons in the input before fitting.
+
+The two existing `mapdnds_dn_tree` and `mapdnds_ds_tree` paths now carry rates
+per nucleotide normalized using neutral opportunities at omega one.
+`mapdnds_branch/<family>_mapdNdS.tsv` also reports expected counts and status.
+Branch statistics retain `mapdnds_dn`, `mapdnds_ds` and `mapdnds_omega`.
+A zero dS gives an undefined ratio. Branch ratios describe mapped changes
+under a shared model and do not supply a selection test.
+
+Earlier IQ-TREE and MapNH runs wrote expected counts to the same tree paths.
+Their ratios have different units. Keep old results separate. Use a fresh
+output workspace or set both `artifact_legacy_policy=rebuild` and
+`artifact_stale_policy=rebuild` to recompute the fit, maps and dependent
+summaries. These stages reject silent adoption or reuse of mismatched
+artifacts. To reproduce historical counts, select `mapdnds_backend=mapnh`
+in a runtime that also provides the legacy MapNH executable. The standard
+image no longer installs it.
+
 ### Inlined Stage: Genome Evolution
 
 Purpose:

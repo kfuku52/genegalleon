@@ -1229,7 +1229,7 @@ def main():
         df_tmp_dn = nwk2table(tree=params["mapdnds_tree_dn"], attr="dist")
         df_tmp_dn.columns = ["branch_id", "mapdnds_dn"]
         df_tmp = pandas.merge(df_tmp_ds, df_tmp_dn, on="branch_id", how="outer")
-        df_tmp["mapdnds_omega"] = df_tmp["mapdnds_dn"] / df_tmp["mapdnds_ds"]
+        df_tmp["mapdnds_omega"] = df_tmp["mapdnds_dn"] / df_tmp["mapdnds_ds"].where(df_tmp["mapdnds_ds"] > 0)
         numlabel_merge_tables.append(df_tmp)
     if all([os.path.exists(params[key]) for key in ["hyphy_dnds_json"]]):
         with open(params["hyphy_dnds_json"], "r") as json_file:

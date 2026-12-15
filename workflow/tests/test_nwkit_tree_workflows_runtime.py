@@ -819,3 +819,88 @@ def test_root_selection_rejects_different_topology_after_compatible_candidate(tm
     assert result.returncode != 0
     assert 'different unrooted topology' in result.stderr
     assert all(path.read_bytes() == b'previous output' for path in outputs)
+
+
+def test_native_mapdnds_two_stage_replay_and_summary(tmp_path):
+    from zipfile import ZipFile
+
+    import numpy as np
+    import pandas as pd
+
+    core = (ROOT / "workflow/core/gg_gene_evolution_core.sh").read_text()
+    extract = core[core.index("gg_extract_expected_zip_prefix() {"):core.index("delete_preexisting_tmp_dir=")]
+    stages = core[core.index('task="Parameter estimation for mapdNdS"'):core.index('task="CodeML two-ratio model"')]
+    tree = tmp_path / "tree.nwk"
+    tree.write_text("((Genus_a_one:0.12,Genus_b_two:0.2)AB:0.04,(Genus_c_three:0.08,Genus_d_four:0.1)CD:0.05)Root;")
+    aln = tmp_path / "cds.fa"
+    aln.write_text(">Genus_a_one\nAAAGCTGATCCAGGTTTT\n>Genus_b_two\nAAGGCTGATCCGGGTTTC\n"
+                   ">Genus_c_three\nAAAGTTGAGCCTGGTTTT\n>Genus_d_four\nAAAGTGGAGCCTGGCTTT\n")
+    out = tmp_path / "out"
+    out.mkdir()
+    script = tmp_path / "run.sh"
+    script.write_text(f'''set -euo pipefail
+gg_support_dir={shlex.quote(str(SUPPORT))}
+source "${{gg_support_dir}}/gg_util.sh"
+gg_workspace_dir="$PWD"
+dir_output_active="$PWD/out"
+dir_tmp="$(mktemp -d "$PWD/tmp.XXXXXXXX")"
+file_og_rooted_tree_analysis="$PWD/tree.nwk"
+file_og_trimmed_aln_analysis="$PWD/cds.fa"
+file_species_genetic_code="$PWD/codes.tsv"
+species_label_parser=extended-taxonomic
+species_label_regex=""
+species_label_map_tsv=""
+file_og_mapdnds_parameter="$PWD/out/mapdnds_parameter/OG_parameter.zip"
+file_og_mapdnds_dn="$PWD/out/mapdnds_dn_tree/OG_mapdNdS.dN.nwk"
+file_og_mapdnds_ds="$PWD/out/mapdnds_ds_tree/OG_mapdNdS.dS.nwk"
+file_og_mapdnds_table="$PWD/out/mapdnds_branch/OG_mapdNdS.tsv"
+run_mapdnds_parameter_estimation=$1
+run_mapdnds=$2
+mapdnds_backend=${{3:-nwkit}}
+gene_nwkit_identity=${{4:-candidate}}
+artifact_stale_policy=${{5:-stop}}
+genetic_code=1
+GG_TASK_CPUS=2
+og_id=OG
+cd "${{dir_tmp}}"
+gg_step_start() {{ echo "run $1"; }}
+gg_step_skip() {{ echo "skip $1"; }}
+mapnh() {{ echo "unexpected legacy mapping" >&2; exit 99; }}
+iqtree() {{ echo "unexpected external fit" >&2; exit 99; }}
+{extract}
+{stages}
+''')
+
+    def execute(*args):
+        return subprocess.run(["bash", str(script), *args], cwd=tmp_path, capture_output=True, text=True)
+
+    fit = execute("1", "0")
+    assert fit.returncode == 0, fit.stdout + fit.stderr
+    with ZipFile(out / "mapdnds_parameter/OG_parameter.zip") as archive:
+        model = json.loads(archive.read("OG.mapdnds_parameter/model.json"))
+    assert model["model"] == "GY+F3X4+G4" and model["genetic_code"] == 1
+    assert not (out / "mapdnds_branch/OG_mapdNdS.tsv").exists()
+    mapped = execute("0", "1")
+    assert mapped.returncode == 0, mapped.stdout + mapped.stderr
+    assert "skip Parameter estimation" in mapped.stdout and "run mapdNdS main" in mapped.stdout
+    manifest = out / "artifact_provenance/OG.mapdnds.json"
+    assert "neutral-omega-1-per-nucleotide" in manifest.read_text()
+    saved = {f: f.read_bytes() for f in out.glob("mapdnds*/OG*")}
+    again = execute("1", "1")
+    assert again.returncode == 0 and "skip mapdNdS main" in again.stdout, again.stdout + again.stderr
+    result = subprocess.run([sys.executable, str(SUPPORT / "orthogroup_statistics.py"),
+                             "--rooted_tree", str(tree), "--mapdnds_tree_dn", str(out / "mapdnds_dn_tree/OG_mapdNdS.dN.nwk"),
+                             "--mapdnds_tree_ds", str(out / "mapdnds_ds_tree/OG_mapdNdS.dS.nwk")], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    stats = pd.read_csv(tmp_path / "orthogroup.branch.tsv", sep="\t").set_index("branch_id")
+    table = pd.read_csv(out / "mapdnds_branch/OG_mapdNdS.tsv", sep="\t").set_index("branch_id")
+    assert len(table) == 6
+    for field in ("dn", "ds", "omega"):
+        np.testing.assert_allclose(stats.loc[table.index, "mapdnds_" + field], table[field], rtol=1e-9)
+    assert execute("1", "1", "mapnh", "candidate", "reuse").returncode != 0
+    assert execute("1", "1", "nwkit", "different", "reuse").returncode != 0
+    assert execute("1", "1", "unknown").returncode != 0
+    (tmp_path / "codes.tsv").write_text("species\tgenetic_code\nGenus_a\t2\n")
+    failed = execute("1", "1", "nwkit", "candidate", "rebuild")
+    assert failed.returncode != 0 and "one genetic code" in failed.stderr, failed.stdout + failed.stderr
+    assert {f: f.read_bytes() for f in saved} == saved
