@@ -170,16 +170,29 @@ discard self, same-locus, overlapping and immediately adjacent pairs.
 Each eligible OG has a representative in a sister lineage and at least
 one positioned gene in each daughter lineage, or in the focal tip.
 `complete_families` counts the subset containing every descendant taxon.
-Branches lacking genome coverage on a required side or any complete
+Branches lacking genome coverage on a required side or any eligible
 family have an unavailable score.
 
-For each self pair in the same rooted tree, map its common ancestor to
-the exact set of descendant species. Require two copy groups, each
-covering every daughter lineage. `matched_families` counts OGs with such
+For each self pair, compare the species under its common ancestor with
+the branch descendants **present anywhere in this rooted OG tree**.
+Require exact agreement with that intersection. A species present elsewhere
+in the OG cannot be discarded to rescue a match. The original sister and
+each original daughter lineage must still be represented. Require two
+copy groups, each covering every daughter lineage. `matched_families` counts OGs with such
 pairs. A supporting OG also needs pairs from **every** daughter lineage
 at the **same** duplication node. One pair can suffice at a tip.
-`self_tree_pairs.tsv` records matched pairs and this replication flag.
-An OG contributes at most one vote per branch.
+`self_tree_pairs.tsv` records matched pairs, this replication flag and
+whether every descendant was observed (`complete_family`). An OG
+contributes at most one vote per branch.
+
+The default matching rule is recorded as `observed_descendants` in
+`summary.json`. The supporting count is the sum of
+`complete_supporting_families` and `partial_supporting_families`.
+For sensitivity analysis, divide the complete votes by the complete OG
+count (`complete_case_score`) or by all eligible OGs (`strict_score`,
+the prior score). Both are unavailable if there are no complete OGs.
+The primary score remains estimable when only partial OGs are eligible.
+Complete OGs may be enriched in conserved or copy-rich families.
 
 `self_tree_score` is supporting OGs divided by eligible OGs. The exploratory
 screen requires a score of at least `wgd_min_duplication_score` (default
@@ -193,11 +206,37 @@ can still be linked. A passing score is a WGD candidate. Root errors,
 segmental duplications and loss of older copies can mimic terminal events.
 Deep branches with missing taxa or eroded synteny can have low sensitivity.
 
-Ks is supplementary. For replicated pairs the last columns count same-branch,
+Ks is supplementary. For replicated pairs the Ks columns count same-branch,
 other-branch and unavailable placements. Only positive, interval-supported
 native Ks measurements contribute to the first two counts. BED-only pairs
 have no native Ks. Neither the Ks results nor a count overlay changes the
 primary screen.
+
+#### Three-copy diagnostics
+
+`self_tree_copy_groups.tsv` reports one row per branch and supporting OG
+with a three-group topology. At the replicated split, one child must
+itself split into two groups, each containing every daughter lineage.
+The other child supplies the third group. Branch-level OG counts are
+in `self_tree_branches.tsv` (`three_group_families` and the following
+flags with suffix `_families`).
+
+- `nested_replicated` requires self pairs at the inner split in every
+  daughter lineage. Species can differ from those at the outer split.
+- `depth_three` requires one gene from each group in the same genome and
+  two distinct blocks linking one focal gene to the other two. The outer
+  loci must also be separate, nonoverlapping and nonadjacent.
+- `triangle` requires all three pairs in three distinct blocks.
+  `replicated_triangle` requires triangles in every daughter lineage for
+  the same three-group split. At a tip both triangle counts coincide.
+
+Each flag records whether any one split passed its own test. A single
+representative triplet with gene and block IDs is retained per OG and
+branch, preferring a closed triangle. An absent third block is `NA`.
+The depth measure describes anchored loci within an OG, not a chromosome
+depth ratio against an outgroup. Later duplications, loss and assembly
+artifacts can affect all four diagnostics. These counts do not establish
+genome triplication or change branch selection.
 
 ### Sparse Cross-Species Synteny
 

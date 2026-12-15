@@ -1,6 +1,7 @@
 """All-branch, rooted duplication evidence from within-genome anchor pairs."""
 
 from collections import Counter, defaultdict
+from itertools import chain, combinations, product
 
 try:
     from wgd_evidence import number, positional_feature, valid_position
@@ -9,7 +10,10 @@ except ImportError:
 
 
 PAIR_FIELDS = ("species_event_id", "branch_id", "family_id", "species", "gene_a", "gene_b",
-               "replicated_node", "ks_species_event_id", "ks_agreement")
+               "replicated_node", "ks_species_event_id", "ks_agreement", "complete_family")
+COPY_FLAGS = ("nested_replicated", "depth_three", "triangle", "replicated_triangle")
+WITNESS_FIELDS = ("species", "gene_a", "gene_b", "gene_c", "block_ab", "block_ac", "block_bc")
+COPY_FIELDS = ("species_event_id", "branch_id", "family_id", *COPY_FLAGS, *WITNESS_FIELDS)
 
 
 def _components(observations):
@@ -49,7 +53,7 @@ class SelfTreeScan:
         self.groups = {node: tuple(self.taxa[c] for c in node.children) or (self.taxa[node],)
                        for node in tree.descendants()}
         self.sisters = {node: self.taxa[node.up] - self.taxa[node] for node in self.groups}
-        self.clades = {self.taxa[node]: node for node in self.groups}
+        self.copy_groups = defaultdict(dict)
         self.eligible = Counter()
         self.complete = Counter()
         self.matches = defaultdict(list)
@@ -93,6 +97,77 @@ class SelfTreeScan:
                             continue
                     self.links[a][b] = ((a, b), blocks)
 
+        # Retain only linked loci for testing the two ends of an open three-copy path.
+        self.coords = {}
+        for a, partners in self.links.items():
+            for gene in (a, *partners):
+                if gene in self.coords:
+                    continue
+                if gene in pos:
+                    r = pos[gene]
+                    self.coords[gene] = (r["locus_id"], r["seqid"], int(r["rank"]), int(r["start"]), int(r["end"]))
+                else:
+                    chrom, rank = beds[self.genes[gene]][gene]
+                    self.coords[gene] = (gene, chrom, rank, *intervals[gene])
+
+    def _separate(self, a, b):
+        la, ca, ra, sa, ea = self.coords[a]
+        lb, cb, rb, sb, eb = self.coords[b]
+        return la != lb and (ca != cb or (abs(ra - rb) > 1 and max(sa, sb) >= min(ea, eb)))
+
+    def _triplets(self, copies, edges):
+        """One gene per copy group, with two or three distinct self blocks in one genome."""
+        group = {g: i for i, genes in enumerate(copies) for g in genes}
+        neighbors = defaultdict(dict)
+        for a, b in edges:
+            blocks = self.links[a][b][1]
+            neighbors[a][b] = neighbors[b][a] = blocks
+        for a, links in neighbors.items():
+            for b, c in combinations(sorted(links), 2):
+                if group[b] == group[c] or not self._separate(b, c):
+                    continue
+                # All edges cross groups by construction. The outer ends can lack a direct link.
+                closure = neighbors[b].get(c, set())
+                for ab, ac in product(sorted(links[b]), sorted(links[c])):
+                    if ab != ac:
+                        third = closure - {ab, ac}
+                        yield (bool(third), self.genes[a], a, b, c, ab, ac, min(third) if third else "NA")
+
+    def _observe_copies(self, node, family, ancestor, pairs, membership):
+        """Count three-clade patterns within a single replicated primary split."""
+        groups = self.groups[node]
+        for inner, other in (ancestor.children, reversed(ancestor.children)):
+            if len(inner.children) != 2:
+                continue
+            copies = [list(c.leaf_names()) for c in (*inner.children, other)]
+            if not all(group & {membership[g] for g in genes} for genes in copies[:2] for group in groups):
+                continue
+            inner_hits = pairs.get(inner, ())
+            nested = {membership[a] for a, _ in inner_hits}
+            result = self.copy_groups[node].setdefault(family, dict.fromkeys(COPY_FLAGS, 0))
+            if all(group & nested for group in groups):
+                result["nested_replicated"] = 1
+            closed = set()
+            for hit in self._triplets(copies, chain(pairs[ancestor], inner_hits)):
+                if hit[0]:
+                    closed.add(hit[1])
+                if "witness" not in result or hit > result["witness"]:
+                    result["witness"] = hit
+            if closed:
+                result["triangle"] = 1
+            if all(group & closed for group in groups):
+                result["replicated_triangle"] = 1
+            if "witness" in result:
+                result["depth_three"] = 1
+
+    def copy_rows(self):
+        for node in sorted(self.copy_groups, key=self.ids.get):
+            for family, record in sorted(self.copy_groups[node].items()):
+                hit = record.get("witness")
+                yield dict(species_event_id=self.index.clade_id_for_node(node), branch_id=self.ids[node],
+                           family_id=family, **{flag: record[flag] for flag in COPY_FLAGS},
+                           **dict(zip(WITNESS_FIELDS, hit[1:] if hit else ["NA"] * len(WITNESS_FIELDS), strict=True)))
+
     def observe(self, family, gene_tree, membership):
         """Called by scan_duplications after checking archive and membership identity."""
         leaves = {n.name: n for n in gene_tree.leaves()}
@@ -107,8 +182,14 @@ class SelfTreeScan:
             for b in self.links.get(a, ()):
                 if b in leaves:
                     pairs[gene_tree.common_ancestor([leaf, leaves[b]])].append((a, b))
+        # Project only absent tips. Retain the original sister and every daughter
+        # so that two branches on a collapsed path cannot claim the same split.
+        projected = {}
         for node, groups in self.groups.items():
-            if full & self.sisters[node] and all(placed & group for group in groups):
+            if not full & self.sisters[node] or not all(full & group for group in groups):
+                continue
+            projected[self.taxa[node] & full] = node
+            if all(placed & group for group in groups):
                 self.eligible[node] += 1
                 if self.taxa[node] <= full:
                     self.complete[node] += 1
@@ -116,15 +197,18 @@ class SelfTreeScan:
             if len(ancestor.children) != 2:
                 continue
             copies = [{membership[g] for g in c.leaf_names()} for c in ancestor.children]
-            node = self.clades.get(frozenset(copies[0] | copies[1]))
-            if node is None or not full & self.sisters[node]:
+            node = projected.get(frozenset(copies[0] | copies[1]))
+            if node is None:
                 continue
             groups = self.groups[node]
             if not all(group & copy for group in groups for copy in copies):
                 continue
             represented = {membership[a] for a, _ in hits}
             replicated = all(group & represented for group in groups)
-            self.matches[node].extend((family, a, b, replicated) for a, b in hits)
+            complete = self.taxa[node] <= full
+            self.matches[node].extend((family, a, b, replicated, complete) for a, b in hits)
+            if replicated:
+                self._observe_copies(node, family, ancestor, pairs, membership)
 
     def pairs(self, anchors):
         """Annotate primary observations with optional Ks placements after scoring."""
@@ -137,11 +221,11 @@ class SelfTreeScan:
                     raise ValueError("Inconsistent Ks assignment for one self pair")
         for node in sorted(self.matches, key=self.ids.get):
             clade = self.index.clade_id_for_node(node)
-            for family, a, b, replicated in sorted(self.matches[node]):
+            for family, a, b, replicated, complete in sorted(self.matches[node]):
                 age = ages.get((a, b))
                 yield dict(species_event_id=clade, branch_id=self.ids[node], family_id=family,
                            species=self.genes[a], gene_a=a, gene_b=b, replicated_node=int(replicated),
-                           ks_species_event_id=age or "NA",
+                           ks_species_event_id=age or "NA", complete_family=int(complete),
                            ks_agreement=("unavailable" if age is None else "same" if age == clade else "other"))
 
     def rows(self, anchors, min_score, min_blocks):
@@ -150,21 +234,24 @@ class SelfTreeScan:
         for node in sorted(self.groups, key=self.ids.get):
             groups = self.groups[node]
             branch = self.ids[node]
-            matched, votes = set(), set()
+            matched, votes, exact = set(), set(), set()
             sides = [[] for group in groups]
-            for family, a, b, replicated in self.matches[node]:
+            for family, a, b, replicated, complete in self.matches[node]:
                 matched.add(family)
                 if replicated:
                     votes.add(family)
+                    if complete:
+                        exact.add(family)
                     species = self.genes[a]
                     side = next(i for i, group in enumerate(groups) if species in group)
                     sides[side].append((family, species, *self.links[a][b]))
             counts, losses = zip(*(_components(side) for side in sides), strict=True)
             n = self.eligible[node]
-            score = len(votes) / n if self.complete[node] else None
+            score = len(votes) / n if n else None
+            copies = self.copy_groups.get(node, {})
             if not all(group & self.species for group in groups):
                 status = "missing_genome"
-            elif not self.complete[node]:
+            elif not n:
                 status = "insufficient_families"
             elif score < min_score or len(votes) < min_blocks:
                 status = "below_threshold"
@@ -178,11 +265,15 @@ class SelfTreeScan:
                 complete_families=self.complete[node], matched_families=len(matched),
                 supporting_families=len(votes), self_tree_score=score if score is not None else "NA",
                 minimum_score=min_score, minimum_blocks=min_blocks, fewest_components=min(counts),
-                worst_one_component_score=(len(votes) - max(losses)) / n if self.complete[node] else "NA",
+                worst_one_component_score=(len(votes) - max(losses)) / n if n else "NA",
                 assessment=status, ks_same_pairs=agreement[branch, "same"], ks_other_pairs=agreement[branch, "other"],
-                ks_unavailable_pairs=agreement[branch, "unavailable"]))
+                ks_unavailable_pairs=agreement[branch, "unavailable"],
+                complete_supporting_families=len(exact), partial_supporting_families=len(votes - exact),
+                complete_case_score=len(exact) / self.complete[node] if self.complete[node] else "NA",
+                strict_score=len(exact) / n if self.complete[node] else "NA",
+                three_group_families=len(copies),
+                **{flag + "_families": sum(r[flag] for r in copies.values()) for flag in COPY_FLAGS}))
         return result
-
 
 
 def plot(tree, rows, output):
@@ -208,13 +299,14 @@ def plot(tree, rows, output):
     height = max(depth.values())
     x = {node: depth[node] / height if not node.is_leaf else 1 for node in nodes}
     names = ("wgd_self_tree.pdf", "wgd_self_tree.png")
-    fig, ax = plt.subplots(figsize=(14, 1.8 + .28 * len(nodes)))
-    ax.set(xlim=(-.04, 3.45), ylim=(-.8, len(nodes) + 1.9))
+    fig, ax = plt.subplots(figsize=(17, 1.8 + .28 * len(nodes)))
+    ax.set(xlim=(-.04, 4.32), ylim=(-.8, len(nodes) + 1.9))
     ax.axis("off")
     ax.text(0, len(nodes) + 1.1, "Self-synteny and rooted duplication screen   /   branching order only",
             fontsize=13, weight="bold")
     headers = ((1.08, "Branch"), (1.27, "Tip or clade"), (2.1, "OGs / eligible"), (2.5, "Score"),
-               (2.72, "Assessment"), (3.17, "Ks agree / placed"))
+               (2.72, "Assessment"), (3.17, "Ks agree / placed"), (3.64, "Complete"),
+               (3.93, "3 groups / triangles"))
     for col, label in headers:
         ax.text(col, len(nodes), label, weight="bold", fontsize=9)
     for node in nodes:
@@ -235,7 +327,9 @@ def plot(tree, rows, output):
         placed = same + int(row["ks_other_pairs"])
         values = (row["branch_id"], name, f"{row['supporting_families']} / {row['eligible_families']}",
                   "NA" if score == "NA" else f"{float(score):.2%}", status.replace("_", " "),
-                  f"{same} / {placed}" if placed else "NA")
+                  f"{same} / {placed}" if placed else "NA",
+                  "NA" if row.get("complete_case_score", "NA") == "NA" else f"{float(row['complete_case_score']):.2%}",
+                  f"{row['three_group_families']} / {row['triangle_families']}" if "triangle_families" in row else "NA")
         for (col, _), value in zip(headers, values, strict=True):
             ax.text(col, y[node], value, va="center", fontsize=9, color=color, weight="bold" if bold else "normal")
     fig.subplots_adjust(left=.02, right=.96, bottom=.02, top=.98)

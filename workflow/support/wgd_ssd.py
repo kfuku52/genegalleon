@@ -1859,6 +1859,7 @@ def run_analysis(plan, output, cpus):
         self_rows = self_scan.rows(anchors, p["min_duplication_score"], p["min_blocks"])
         write_table(output / "self_tree_branches.tsv", self_rows, list(self_rows[0]))
         write_table(output / "self_tree_pairs.tsv", self_scan.pairs(anchors), wgd_self_tree.PAIR_FIELDS)
+        write_table(output / "self_tree_copy_groups.tsv", self_scan.copy_rows(), wgd_self_tree.COPY_FIELDS)
     if count_overlay or p.get("count_max_joint_events", 1) > 1:
         model_path = Path(plan["count_overlay_model"]) if count_overlay else output / "count_model.json"
         count_model = json.loads(model_path.read_text())
@@ -1897,6 +1898,8 @@ def run_analysis(plan, output, cpus):
             row["event_support"] == "duplication-and-synteny-candidate" for row in candidates),
         "num_input_gene_trees": num_trees,
         **({"primary_branch_evidence": "self_tree_branches.tsv",
+            "self_tree_matching": "observed_descendants",
+            "self_tree_copy_groups": "self_tree_copy_groups.tsv",
             "num_self_tree_supported": sum(row["assessment"] == "supported" for row in self_rows)}
            if self_rows else {}),
         **({"cross_ks_branch_status_counts": age_summary} if cross_ks else {}),

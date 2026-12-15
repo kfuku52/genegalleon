@@ -276,12 +276,17 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
     root = workspace / "output/genome_evolution/wgd_ssd"
     summary = json.loads((root / "summary.json").read_text())
     assert summary["primary_branch_evidence"] == "self_tree_branches.tsv"
-    assert {"self_tree_branches.tsv", "self_tree_pairs.tsv"} <= summary["output_hashes"].keys()
+    assert summary["self_tree_matching"] == "observed_descendants"
+    assert {"self_tree_branches.tsv", "self_tree_pairs.tsv", "self_tree_copy_groups.tsv"} <= summary["output_hashes"].keys()
+    assert not read_table(root / "self_tree_copy_groups.tsv")
+    assert {r["complete_family"] for r in read_table(root / "self_tree_pairs.tsv")} == {"1"}
     assert {"wgd_self_tree.pdf", "wgd_self_tree.png"} <= summary["plot_hashes"].keys()
     records = {r["descendant_taxa"]: r for r in read_table(root / "self_tree_branches.tsv")}
     assert len(records) == 4
     row = records["Alpha_one"]
     assert row["self_tree_score"] == "0.5" and row["ks_unavailable_pairs"] == "4"
+    assert row["strict_score"] == row["complete_case_score"] == "0.5"
+    assert row["three_group_families"] == row["triangle_families"] == "0"
     assert row["assessment"] == ("supported" if use_manifest else "localized")
     assert records["Beta_two"]["assessment"] == ("missing_genome" if use_manifest else "below_threshold")
     redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw",

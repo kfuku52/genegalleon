@@ -93,3 +93,72 @@ def test_terminal_excludes_tandems_and_overlaps(rank, start, votes):
     observe(s, "og", "(((A0x,A0y),B0x),C0);")
     assert results(s)["A"]["supporting_families"] == votes
     assert results(s)["A,B"]["supporting_families"] == 0
+
+def test_project_only_genes_missing_from_the_family():
+    pos, pairs = example(species="ABD")
+    s = SelfTreeScan(tree("(((A:1,D:1):1,B:2):1,C:3);"), pos, pairs)
+    observe(s, "partial", "(((A0x,B0x),(A0y,B0y)),C0);")
+    partial = results(s)["A,B,D"]
+    assert partial["assessment"] == "supported"
+    assert partial["complete_case_score"] == partial["strict_score"] == "NA"
+    assert partial["partial_supporting_families"] == 1
+    assert results(s)["A,D"]["assessment"] == "insufficient_families"
+    # D is observed elsewhere in the tree. Dropping it from the target split would be wrong.
+    observe(s, "discordant", "(((A0x,B0x),(A0y,B0y)),(D0x,C0));")
+    observe(s, "full", "((((A0x,D0x),B0x),(A0y,B0y)),C0);")
+    observe(s, "no_sister", "((A0x,B0x),(A0y,B0y));")
+    r = results(s)["A,B,D"]
+    assert (r["eligible_families"], r["complete_families"], r["supporting_families"]) == (3, 2, 2)
+    assert r["self_tree_score"] == pytest.approx(2 / 3)
+    assert r["strict_score"] == pytest.approx(1 / 3)
+    assert r["complete_case_score"] == .5
+    pairs = {p["family_id"]: p["complete_family"] for p in s.pairs([])}
+    assert pairs == {"partial": 0, "full": 1}
+
+
+def triple_scan(edges, *, tandem=False):
+    pos, _ = example()
+    pairs = []
+    for sp, blocks in edges.items():
+        pos.append(dict(gene_id=sp+"0z", species=sp, locus_id=sp+"0z", seqid="x" if tandem else "z",
+                        rank=2, start=20, end=25))
+        for (a, b), block in zip(("xy", "yz", "xz"), blocks, strict=True):
+            if block:
+                pairs.append(dict(gene_a=sp+"0"+a, gene_b=sp+"0"+b, species=sp, block_id=block))
+    s = SelfTreeScan(tree("((A:1,B:1):1,C:2);"), pos, pairs)
+    observe(s, "og", "((((A0x,B0x),(A0y,B0y)),(A0z,B0z)),C0);")
+    return s
+
+
+@pytest.mark.parametrize("edges, nested, depth, closed, replicated", [
+    ({"A": ("a", "a", "a"), "B": ("d", "d", "d")}, 1, 0, 0, 0),
+    ({"A": ("a", "b", None), "B": (None, "d", None)}, 0, 1, 0, 0),
+    ({"A": ("a", "b", "c"), "B": ("d", "e", None)}, 1, 1, 1, 0),
+    ({"A": ("a", "b", "c"), "B": ("a", "b", "c")}, 1, 1, 1, 1),
+])
+def test_triplication_requires_three_distinct_groups_and_blocks(edges, nested, depth, closed, replicated):
+    s = triple_scan(edges)
+    r = results(s)["A,B"]
+    assert r["three_group_families"] == r["supporting_families"] == 1
+    assert (r["nested_replicated_families"], r["depth_three_families"],
+            r["triangle_families"], r["replicated_triangle_families"]) == (nested, depth, closed, replicated)
+    record, = s.copy_rows()
+    assert record["family_id"] == "og"
+    if closed:
+        assert len({record[key] for key in ("block_ab", "block_ac", "block_bc")}) == 3
+    else:
+        assert record["block_bc"] == "NA"
+
+
+def test_open_triplet_does_not_merge_adjacent_outer_loci():
+    s = triple_scan({"A": ("a", "b", None), "B": ("d", "e", None)}, tandem=True)
+    assert results(s)["A,B"]["nested_replicated_families"] == 1
+    assert results(s)["A,B"]["depth_three_families"] == 0
+
+
+def test_one_group_with_multiple_genes_is_not_an_extra_copy_group():
+    s = scan(2)
+    observe(s, "og", "((((A0x,A1x),B0x),((A0y,A1y),B0y)),C0);")
+    assert results(s)["A,B"]["supporting_families"] == 1
+    assert results(s)["A,B"]["three_group_families"] == 0
+    assert list(s.copy_rows()) == []
