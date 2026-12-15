@@ -5493,7 +5493,11 @@ if [[ ${mapdnds_needs_update} -eq 1 && ${run_mapdnds} -eq 1 ]]; then
       exit 1
     fi
     mv_out_bundle "${og_id}.dN.dnd" "${file_og_mapdnds_dn}" "${og_id}.dS.dnd" "${file_og_mapdnds_ds}"
-    rm -f -- "${file_og_mapdnds_table}"
+    if [[ -e "${file_og_mapdnds_table}" ]]; then
+      # A plain unlink would reveal an archived copy of the previous map.
+      python "${gene_family_store_script}" delete --root "${dir_output_active}" \
+        --path "${file_og_mapdnds_table#"${dir_output_active}"/}" --family-id "${og_id}"
+    fi
   fi
   cd "${dir_tmp}" || exit 1
   gg_artifact_record "${mapdnds_provenance_args[@]}"
