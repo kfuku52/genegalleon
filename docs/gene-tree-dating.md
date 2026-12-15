@@ -26,11 +26,36 @@ are reported by NWKIT, without silently changing uncertainty methods. In auto
 mode, a failed quadratic check during profile exploration triggers a recorded
 refit of both point estimates and profile intervals with exact likelihood.
 
-Species ages remain fixed. `radte_species_intervals_tsv` optionally supplies
-external uncertainty for display only, with columns `node` (or stable
-`species_event_id`), `lower`, `upper`, `level`, `kind`, `source`. These intervals
-are neither hard calibration bounds nor propagated samples. Species not included
-in the family's pruned tree must be removed from this table before use.
+### Species age intervals
+
+Species ages stay fixed. The fitted interval for a fixed age has equal
+endpoints when intervals are available. External intervals describe the
+uncertainty reported by the species dating analysis. They are displayed
+separately and do not change the calibration, the fitted gene ages or the
+profile intervals for duplications.
+
+With `radte_species_intervals_tsv=auto` (the default), GeneGalleon looks for
+`mcmctree_95CI.nhx` beside the pruned species tree in `parameters/`, then in
+`output/species_tree/mcmctree_main/`, as in the gene-summary plots. It
+matches surviving splits to the pruned dated tree by their descendant
+species, checks the ages, and discards splits collapsed during pruning.
+Internal labels and child order can differ. Incompatible trees or malformed
+intervals cause an error. Without the annotated tree, dating continues
+without external intervals.
+
+Families sharing the same pruned tree reuse
+`parameters/dated_species_tree.pruned.intervals.tsv`. The cache tracks both
+input trees and the generated table. RADTE receives the table through
+`--species-node-intervals-tsv` and records the annotations in
+`*.species.tsv` under `input_interval_*`. MCMCtree HPD intervals retain
+their level and kind. Equal-tailed intervals use the `credible` kind.
+
+To disable automatic annotation, set
+`GG_GENE_EVOLUTION_RADTE_SPECIES_INTERVALS_TSV=none`. To override the
+automatic source, set it to an absolute or workspace-relative TSV path.
+Supply columns `node` (or `species_event_id`), `lower`, `upper`, `level`,
+`kind`, and `source` for the pruned tree only. RADTE checks explicitly
+supplied tables as given.
 
 ## Configuration
 
@@ -87,7 +112,7 @@ limit uses exact likelihood with conditional joint MAP.
 | `radte_rate_sd` | empty | Estimate log-rate SD; a number fixes it |
 | `radte_max_age` | `1000` | Upper age limit for above-root duplications, in the species tree's time units |
 | `radte_maxiter`, `radte_seed` | `1000`, `1` | Optimizer iterations and random seed |
-| `radte_species_intervals_tsv` | empty | Workspace-relative or absolute external interval table |
+| `radte_species_intervals_tsv` | `auto` | MCMCtree annotations if present, `none`, or a workspace-relative or absolute interval table |
 
 GeneGalleon caps each fit at the allocated task CPUs divided by concurrent
 bootstrap workers, rounded down. For example, eight CPUs and two workers

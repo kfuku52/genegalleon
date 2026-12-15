@@ -238,7 +238,7 @@ radte_interval_level="${radte_interval_level:-0.95}" # Nominal conditional inter
 radte_rate_sd="${radte_rate_sd:-}" # Empty estimates relaxed-clock SD; 0 selects a strict clock.
 radte_maxiter="${radte_maxiter:-1000}" # Maximum optimizer iterations.
 radte_seed="${radte_seed:-1}" # Random seed.
-radte_species_intervals_tsv="${radte_species_intervals_tsv:-}" # Optional external species intervals for display only; workspace-relative or absolute TSV.
+radte_species_intervals_tsv="${radte_species_intervals_tsv:-auto}" # auto uses MCMCtree age intervals for display only. Use none or a workspace-relative or absolute TSV to override.
 
 
 # species_expression data (value in input files)

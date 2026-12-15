@@ -101,7 +101,7 @@ radte_interval_level="${radte_interval_level:-0.95}"
 radte_rate_sd="${radte_rate_sd:-}"
 radte_maxiter="${radte_maxiter:-1000}"
 radte_seed="${radte_seed:-1}"
-radte_species_intervals_tsv="${radte_species_intervals_tsv:-}"
+radte_species_intervals_tsv="${radte_species_intervals_tsv:-auto}"
 
 # Unified RSC/species-tree expression-trait PGLS. Defaults are repeated here so
 # direct core-script invocations remain safe under set -u.
@@ -1858,7 +1858,7 @@ if [[ -n "${frozen_plot_runtime}" ]]; then
   species_tree_pruned="${frozen_plot_runtime}/${species_tree_basename}.pruned.nwk"
 fi
 ensure_dir "${file_og_parameters_dir}"
-if [[ -n "${radte_species_intervals_tsv}" && "${radte_species_intervals_tsv}" != /* ]]; then
+if [[ "${radte_species_intervals_tsv}" != auto && "${radte_species_intervals_tsv}" != none && "${radte_species_intervals_tsv}" != /* ]]; then
   radte_species_intervals_tsv="${gg_workspace_dir}/${radte_species_intervals_tsv}"
 fi
 dir_rpsblastdb="/usr/local/db/Pfam_LE"
@@ -4741,6 +4741,61 @@ fi
 if [[ -n "${species_label_map_tsv}" ]]; then
   tree_dating_provenance_args+=(--input "species_map=${species_label_map_tsv}")
 fi
+# All families sharing this pruned species tree can use the same projected
+# intervals. Check the shared inputs before locking, then recheck as writer.
+radte_species_intervals_current() {
+  local pending=1
+  gg_artifact_set_needs_update pending --dry-run "$@" && [[ ${pending} -eq 0 ]]
+}
+
+prepare_radte_species_intervals() {
+  local source=$1 output=$2 needs_update=0
+  local artifact_legacy_policy=rebuild artifact_stale_policy=rebuild
+  local args=(
+    --manifest "${output}.provenance.json"
+    --step "radte_species_intervals" --family-id "shared_species_tree"
+    --logical-root "${dir_output_active}" --workspace-root "${gg_workspace_dir}"
+    --input "interval_tree=${source}" --input "pruned_tree=${species_tree_pruned}"
+    --output "intervals=${output}" --parameter "projection=retained-splits-v1"
+  )
+  if radte_species_intervals_current "${args[@]}"; then
+    return 0
+  fi
+  (
+    local lock_file="${output}.lock" status
+    local GG_LOCK_POLL_SECONDS=${GG_LOCK_POLL_SECONDS:-1}
+    gg_shared_lock_acquire "${lock_file}" "RADTE species intervals" \
+      --ready radte_species_intervals_current "${args[@]}" || {
+      status=$?
+      if [[ ${status} -eq 3 ]]; then exit 0; fi
+      exit "${status}"
+    }
+    trap 'gg_shared_lock_release "${lock_file}"' EXIT
+    gg_artifact_set_needs_update needs_update "${args[@]}" || exit $?
+    if [[ ${needs_update} -eq 1 ]]; then
+      python "${gg_support_dir}/radte_species_intervals.py" \
+        --source "${source}" --pruned "${species_tree_pruned}" --output "${output}" || exit $?
+      gg_artifact_record "${args[@]}" || exit $?
+    fi
+  )
+}
+
+case "${radte_species_intervals_tsv}" in
+  auto)
+    radte_species_intervals_tsv=""
+    # Use the same source order as gene-summary presence/absence plots.
+    radte_interval_tree="${species_tree_pruned%/*}/mcmctree_95CI.nhx"
+    if [[ ! -s "${radte_interval_tree}" ]]; then
+      radte_interval_tree="${dir_species_tree}/mcmctree_main/mcmctree_95CI.nhx"
+    fi
+    if [[ "${species_tree_basename}" == dated_species_tree && -s "${radte_interval_tree}" ]]; then
+      radte_species_intervals_tsv="${species_tree_pruned%.nwk}.intervals.tsv"
+      if [[ ${run_tree_dating} -eq 1 ]]; then
+        prepare_radte_species_intervals "${radte_interval_tree}" "${radte_species_intervals_tsv}" || exit $?
+      fi
+    fi ;;
+  none) radte_species_intervals_tsv="" ;;
+esac
 if [[ -n "${radte_species_intervals_tsv}" ]]; then
   tree_dating_provenance_args+=(--input "species_intervals=${radte_species_intervals_tsv}")
 fi

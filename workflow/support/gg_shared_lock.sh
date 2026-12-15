@@ -535,6 +535,11 @@ gg_shared_lock_acquire() {
       return 1
     fi
     sleep "${poll_seconds}"
+    # With --ready COMMAND [ARGS...], a reader may find the completed
+    # artifact after waiting. Status 3 means ready without lock ownership.
+    if [[ "${3:-}" == --ready && $# -ge 4 ]] && "${@:4}"; then
+      return 3
+    fi
   done
 }
 

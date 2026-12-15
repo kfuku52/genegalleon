@@ -81,6 +81,7 @@ def _fixture(tmp_path, model, route, bad_codon=False, use_defaults=False, engine
         input_sequence_mode="cds",
         run_tree_dating="1",
         run_generax="1" if route == "generax" else "0",
+        dir_species_tree=str(tmp_path),
         species_tree_basename="dated_species_tree",
         species_tree_pruned=str(tmp_path / "species.nwk"),
         species_tree_generax=str(tmp_path / "generax.nwk"),
@@ -144,7 +145,13 @@ gg_step_start() { :; }
 gg_step_skip() { :; }
 gg_extract_expected_zip_prefix() { :; }
 gg_artifact_prepare_stage() { printf -v "$1" 1; }
-gg_artifact_record() { printf '%s\\n' "$@" > recorded-provenance.txt; }
+gg_artifact_record() {
+  if [[ "$2" == *.intervals.tsv.provenance.json ]]; then
+    python "${gg_support_dir}/artifact_provenance.py" record "$@"
+  else
+    printf '%s\\n' "$@" > recorded-provenance.txt
+  fi
+}
 """
     script += core[core.index("resolve_gene_tree_model() {"):core.index("apply_gene_evolution_input_sequence_mode() {")]
     script += "resolve_gene_tree_model\n"
@@ -194,6 +201,82 @@ def test_native_dating_stage_publishes_complete_codon_bundle(tmp_path, model, ro
     species = pd.read_csv(str(prefix) + ".species.tsv", sep="\t")
     root = species[species.node == "Root"].iloc[0]
     assert root.age == root.age_min == root.age_max == 10
+
+
+def _interval_tree(tmp_path):
+    path = tmp_path / "mcmctree_main/mcmctree_95CI.nhx"
+    path.parent.mkdir()
+    # Extra species above and below the surviving split, and reversed child order.
+    path.write_text("((B:10,(X:5,A:5):5[&&NHX:age_ci_low=4:age_ci_high=6:age_ci_kind=HPD:age_ci_level=0.95])"
+                    ":10[&&NHX:age_ci_low=7:age_ci_high=13:age_ci_kind=HPD:age_ci_level=0.95],"
+                    "C:20)[&&NHX:age_ci_low=18:age_ci_high=22:age_ci_kind=HPD:age_ci_level=0.95];")
+    return path
+
+
+def test_auto_species_intervals_follow_retained_split_and_reuse_projection(tmp_path):
+    import pandas as pd
+
+    source = _interval_tree(tmp_path)
+    options = {"radte_species_intervals_tsv": "auto"}
+    result = _fixture(tmp_path, "gy94", "lca", use_defaults=True, overrides=options)
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = tmp_path / "out/dated_tree_native/OG0000001_radte.species.tsv"
+    species = pd.read_csv(output, sep="\t")
+    root = species.loc[species.node == "Root"].iloc[0]
+    assert root.age == root.age_min == root.age_max == 10
+    assert root.input_interval_lower == 7 and root.input_interval_upper == 13
+    assert root.input_interval_level == 0.95 and root.input_interval_kind == "hpd"
+    assert root.input_interval_source == "MCMCtree"
+    cache = tmp_path / "species.intervals.tsv"
+    assert f"species_intervals={cache}" in (tmp_path / "recorded-provenance.txt").read_text()
+    original = cache.read_bytes()
+    modified = cache.stat().st_mtime_ns
+
+    def probe():
+        return _fixture(tmp_path, "gy94", "generax", bootstrap_probe=True, overrides=options)
+
+    result = probe()
+    assert result.returncode == 27, result.stdout + result.stderr
+    assert f"--species-node-intervals-tsv={cache}" in result.stdout.splitlines()
+    assert cache.stat().st_mtime_ns == modified
+    source.write_text("(A:11,B:11);")
+    result = probe()
+    assert result.returncode != 27 and "ages disagree" in result.stderr
+    assert cache.read_bytes() == original
+    (tmp_path / "mcmctree_95CI.nhx").write_text("(A:10,B:10)[&&NHX:age_ci_low=9:age_ci_high=11:age_ci_kind=equal-tail:age_ci_level=0.9];")
+    result = probe()
+    assert result.returncode == 27, result.stdout + result.stderr
+    assert "\t9\t11\t0.9\tcredible\tMCMCtree" in cache.read_text()
+
+
+@pytest.mark.parametrize("setting", ["auto", "none", "explicit"])
+def test_species_interval_overrides_and_no_evidence(tmp_path, setting):
+    if setting != "auto":
+        _interval_tree(tmp_path).write_text("invalid tree")
+    explicit = tmp_path / "species_intervals.tsv"
+    options = {"radte_species_intervals_tsv": str(explicit) if setting == "explicit" else setting}
+    result = _fixture(tmp_path, "gy94", "lca", bootstrap_probe=True, overrides=options)
+    assert result.returncode == 27, result.stdout + result.stderr
+    flags = [v for v in result.stdout.splitlines() if v.startswith("--species-node-intervals-tsv=")]
+    assert flags == ([f"--species-node-intervals-tsv={explicit}"] if setting == "explicit" else [])
+    assert not (tmp_path / "species.intervals.tsv").exists()
+
+
+@pytest.mark.parametrize("tree, error", [
+    ("((C:5,A:5):5,B:10);", "splits disagree"),
+    ("(A:10,B:10);", "missing retained species"),
+    ("((A:5,B:5):5,C:10)[&&NHX:age_ci_high=11];", "require low"),
+])
+def test_species_interval_projection_rejects_unmatched_evidence(tmp_path, tree, error):
+    from nwkit.util import read_tree
+
+    from workflow.support.radte_species_intervals import project_intervals
+
+    source, target = tmp_path / "mcmc.nhx", tmp_path / "pruned.nwk"
+    source.write_text(tree)
+    target.write_text("((A:5,B:5)AB:5,C:10)R;")
+    with pytest.raises(ValueError, match=error):
+        list(project_intervals(read_tree(str(source), "auto", True), read_tree(str(target), "auto", True)))
 
 
 def test_failed_codon_dating_keeps_previous_results(tmp_path):
