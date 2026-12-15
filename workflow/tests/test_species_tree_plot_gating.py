@@ -1,6 +1,5 @@
 import hashlib
 import json
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -96,6 +95,8 @@ def test_species_tree_plot_stages_do_not_mutate_the_shared_user_flag():
 @pytest.mark.skipif(shutil.which("Rscript") is None, reason="requires the GeneGalleon R runtime")
 @pytest.mark.parametrize(("tips", "pages"), [(12, 1), (374, 2)])
 def test_species_tree_comparison_pdf_paginates_without_an_extra_render(tmp_path, tips, pages):
+    from pypdf import PdfReader
+
     def balanced_tree(labels):
         if len(labels) == 1:
             return labels[0] + ":1"
@@ -111,9 +112,15 @@ def test_species_tree_comparison_pdf_paginates_without_an_extra_render(tmp_path,
         cwd=tmp_path, capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    pdf = (tmp_path / "species_trees.pdf").read_bytes()
+    output = tmp_path / "species_trees.pdf"
+    pdf = output.read_bytes()
     assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
-    assert len(re.findall(rb"/Type\s*/Page\b", pdf)) == pages
+    reader = PdfReader(output)
+    assert len(reader.pages) == pages
+    text = "\n".join(page.extract_text() for page in reader.pages)
+    assert text.count("ASTRAL quartet support (q1)") == 2
+    assert "local posterior" not in text
+    assert text.count("ultrafast bootstrap (%)") == 2
     assert not (tmp_path / "Rplots.pdf").exists()
 
 
