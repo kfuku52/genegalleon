@@ -49,6 +49,15 @@ quality_load_busco <- function(file_busco, busco_short_dir, species, work) {
     if (any(busco$busco_complete_pct < 0 | busco$busco_complete_pct > 100, na.rm = TRUE)) {
       stop("busco_complete_pct must be in percent units, between 0 and 100.")
     }
+    if ("source_type" %in% names(busco)) {
+      invalid <- !is.na(busco$source_type) & !busco$source_type %in% c("genome", "transcriptome")
+      if (any(invalid)) stop("source_type must be genome, transcriptome or missing.")
+    }
+    if ("reference_mean_log1p" %in% names(busco)) {
+      if (!"source_type" %in% names(busco)) stop("reference_mean_log1p requires source_type.")
+      busco$reference_mean_log1p <- quality_numeric(busco$reference_mean_log1p, "reference_mean_log1p")
+      if (any(busco$reference_mean_log1p < 0, na.rm = TRUE)) stop("reference_mean_log1p must be non-negative.")
+    }
   } else busco <- data.frame(species = character(), busco_complete_pct = numeric())
   busco <- busco[match(species, busco$species), , drop = FALSE]
   busco$species <- species
@@ -195,18 +204,46 @@ quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, h
     observed <- complete & is.finite(data$busco_quality)
     masks <- list(baseline_all = complete, baseline_busco_observed = observed,
                   busco_adjusted = observed, high_completeness = observed & data$busco_quality >= high_threshold)
-    membership[[length(membership) + 1L]] <- data.frame(species = species, trait = trait,
+    cohort <- data.frame(species = species, trait = trait,
       baseline_all = complete, busco_observed = observed, high_completeness = masks$high_completeness)
+    adjustments <- list(busco_adjusted = "busco_quality")
+    if ("source_type" %in% names(busco)) {
+      metadata <- busco[match(species, busco$species), , drop = FALSE]
+      cohort$source_type <- metadata$source_type
+      if ("reference_mean_log1p" %in% names(metadata)) {
+        cohort$reference_observed <- is.finite(metadata$reference_mean_log1p)
+      }
+      if (family_map[[trait]] == "binomial" && binomial_inference == "conditional-ctmc") {
+        data$source_indicator <- as.integer(metadata$source_type == "transcriptome")
+        sourced <- complete & !is.na(data$source_indicator)
+        both <- sourced & observed
+        masks$baseline_source_observed <- masks$source_adjusted <- sourced
+        masks$baseline_source_busco_observed <- masks$source_busco_adjusted <- both
+        masks$genome_only <- sourced & data$source_indicator == 0L
+        masks$transcriptome_only <- sourced & data$source_indicator == 1L
+        adjustments$source_adjusted <- "source_indicator"
+        adjustments$source_busco_adjusted <- c("source_indicator", "busco_quality")
+        if ("reference_mean_log1p" %in% names(metadata)) {
+          data$reference_mean_log1p <- metadata$reference_mean_log1p
+          masks$baseline_reference_observed <- masks$source_busco_reference_adjusted <- both & cohort$reference_observed
+          adjustments$source_busco_reference_adjusted <- c(adjustments$source_busco_adjusted, "reference_mean_log1p")
+        }
+      }
+    }
+    membership[[length(membership) + 1L]] <- cohort
     variants <- list()
     for (variant in names(masks)) {
       keep <- masks[[variant]]
-      adjusted <- variant == "busco_adjusted"
-      if (variant == "baseline_busco_observed" && identical(keep, complete)) {
-        result <- variants$baseline_all
+      covariates <- adjustments[[variant]]
+      # Reuse only identical, unadjusted masks within this trait.
+      previous <- setdiff(names(variants), names(adjustments))
+      same <- previous[vapply(previous, function(key) identical(masks[[key]], keep), logical(1))]
+      if (!length(covariates) && length(same)) {
+        result <- variants[[same[1]]]
       } else if (family_map[[trait]] == "binomial" && sum(keep) <= 500L) {
         result <- .quality_pgls$fit_binary_cohort(copy_matrix, data[keep, , drop = FALSE],
           tree, trait, min_species, binomial_inference, binomial_replicates, binomial_seed,
-          covariates = if (adjusted) "busco_quality" else character())
+          covariates = as.character(covariates))
       } else {
         if (family_map[[trait]] == "binomial" && binomial_inference != "wald") {
           stop("Binary scans above 500 tips require the sparse Wald path.")
@@ -214,7 +251,7 @@ quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, h
         result <- do.call(rbind, lapply(colnames(copy_matrix), function(family) {
           model <- data[keep, , drop = FALSE]
           model$copy_number <- copy_matrix[keep, family]
-          quality_fit(model, tree, family, trait, min_species, adjusted, family_map[[trait]])
+          quality_fit(model, tree, family, trait, min_species, length(covariates) > 0L, family_map[[trait]])
         }))
       }
       result$variant <- variant

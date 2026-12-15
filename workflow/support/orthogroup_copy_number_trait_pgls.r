@@ -559,12 +559,6 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
   variable <- colSums(x != x[rep(1L, n), , drop = FALSE]) > 0
   out$skip_reason <- "invariant_copy_number"
   if (!any(variable)) return(out)
-  if (conditional && length(covariates)) {
-    out$status[variable] <- "not_estimable"
-    out$skip_reason[variable] <- "conditional_ctmc_unsupported_covariates"
-    out$inference_status[variable] <- "unsupported-covariates"
-    return(out)
-  }
   design <- cbind(1, as.matrix(data[, covariates, drop = FALSE]))
   eligible <- which(variable)
   if (n <= ncol(design) + 1L || length(covariates)) {

@@ -8,11 +8,28 @@ from nwkit.binary_scan import BinaryScan
 from nwkit.util import read_tree
 
 
-def conditional_rows(tree, names, response, predictors, replicates, seed):
-    from nwkit.conditional_binary import ConditionalBinaryNull
+def conditional_rows(tree, names, response, predictors, replicates, seed, adjustments):
+    from nwkit.conditional_binary import ConditionalBinaryNull, ConditionalTestUnavailable
 
     null = ConditionalBinaryNull(tree, names)
-    test = null.test(response, predictors, replicates=replicates, seed=seed)
+    source = adjustments.get("source_indicator")
+    columns = [values for key, values in adjustments.items() if key != "source_indicator"]
+    try:
+        test = null.test(
+            response,
+            predictors,
+            replicates=replicates,
+            seed=seed,
+            strata=source,
+            covariates=np.column_stack(columns) if columns else None,
+        )
+    except ConditionalTestUnavailable as exc:
+        for i in range(predictors.shape[1]):
+            yield {"index": i + 1, "inference_status": "adjustment-unavailable", "error_message": str(exc)}
+        return
+    detail = f"adjustment={','.join(adjustments) or 'none'} effective_replicates={test.effective_replicates}"
+    if source is not None:
+        detail += f" stratum1_positive={int(source @ response)} stratum1_size={int(source.sum())}"
     for i, p in enumerate(test.p_value):
         yield {
             "index": i + 1,
@@ -21,7 +38,7 @@ def conditional_rows(tree, names, response, predictors, replicates, seed):
             "inference_status": "conditional-ctmc" if np.isfinite(p) else "rank-deficient",
             "optimizer_message": (
                 f"positive_tips={test.positive_tips} positive_clades={test.positive_clades} "
-                f"replicates={replicates} seed={seed} "
+                f"replicates={replicates} seed={seed} {detail} "
                 f"r_strong={test.correlations[0, i]} p_strong={test.component_p_values[0, i]} "
                 f"r_moderate={test.correlations[1, i]} p_moderate={test.component_p_values[1, i]}"
             ),
@@ -90,9 +107,10 @@ def main():
     names = [r[0] for r in rows]
     predictors = values[:, first - 1 :]
     if args.method == "conditional-ctmc":
-        if first != 2:
-            raise ValueError("Conditional CTMC randomization does not support covariates.")
-        results = conditional_rows(tree, names, values[:, 0], predictors, args.replicates, args.seed)
+        if len(set(header)) != len(header):
+            raise ValueError("Duplicate conditional cohort columns.")
+        adjustments = {header[i]: values[:, i - 1] for i in range(2, first)}
+        results = conditional_rows(tree, names, values[:, 0], predictors, args.replicates, args.seed, adjustments)
     else:
         scan = BinaryScan(tree, names, values[:, 0], values[:, 1 : first - 1])
         results = fit_rows(scan, predictors, args.method, args.replicates, args.seed)

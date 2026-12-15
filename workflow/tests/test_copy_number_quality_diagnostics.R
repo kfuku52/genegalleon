@@ -120,9 +120,41 @@ conditional <- quality_sensitivity(copies, numeric_traits$values[, c("species", 
   loaded, tree, 4, 95, "binary=binomial", "conditional-ctmc", 19L, 5L)$results
 adjusted <- subset(conditional, variant == "busco_adjusted" & Orthogroup == "OG1")
 baseline <- subset(conditional, variant == "baseline_all" & Orthogroup == "OG1")
-stopifnot(nrow(adjusted) == 1, adjusted$status == "not_estimable", is.na(adjusted$pval),
-          adjusted$inference_status == "unsupported-covariates", is.na(adjusted$quality_qvalue),
+stopifnot(nrow(adjusted) == 1, adjusted$status == "ok", is.finite(adjusted$pval),
+          grepl("adjustment=busco_quality ", adjusted$optimizer_message),
+          isTRUE(all.equal(adjusted$quality_qvalue, min(1, adjusted$pval * 2))),
           nrow(baseline) == 1, baseline$status == "ok", is.finite(baseline$pval))
+# A source indicator preserves the actual count in each source and adjusts
+# both projections. Metadata are keyed by species even with a shuffled table.
+sources <- busco_missing
+sources$source_type <- rep(c("genome", "transcriptome"), each = 4)
+sources$reference_mean_log1p <- c(.6, .9, .5, .7, .2, .4, .8, .5)
+write(sources[8:1, ], file.path(tmp, "source.tsv"))
+joined <- quality_load_busco(file.path(tmp, "source.tsv"), "", species, tmp)
+by_source <- quality_sensitivity(copies, numeric_traits$values[, c("species", "binary")],
+  joined, tree, 4, 95, "binary=binomial", "conditional-ctmc", 399L, 13L)
+source_rows <- subset(by_source$results, Orthogroup == "OG1")
+stratified <- subset(source_rows, variant == "source_adjusted")
+joint <- subset(source_rows, variant == "source_busco_adjusted")
+reference <- subset(source_rows, variant == "source_busco_reference_adjusted")
+stopifnot(identical(by_source$cohorts$source_type, sources$source_type),
+          nrow(stratified) == 1, stratified$n_species == 8, stratified$status == "ok",
+          grepl("stratum1_positive=2 stratum1_size=4", stratified$optimizer_message),
+          nrow(joint) == 1, joint$n_species == 7, joint$status == "ok",
+          grepl("stratum1_positive=1 stratum1_size=3", joint$optimizer_message),
+          nrow(reference) == 1, reference$status == "ok",
+          grepl("source_indicator,busco_quality,reference_mean_log1p", reference$optimizer_message),
+          all(source_rows$n_species[source_rows$variant %in% c("genome_only","transcriptome_only")] == 4),
+          all(is.na(by_source$results$pval[by_source$results$Orthogroup == "OG_constant"])))
+retained <- as.numeric(sub(".*effective_replicates=([0-9]+).*", "\\1", joint$optimizer_message))
+stopifnot(retained >= 2, retained < 399, abs(joint$pval * (retained + 1) - round(joint$pval * (retained + 1))) < 1e-8)
+sources$source_type[1] <- "unknown"
+write(sources, file.path(tmp, "invalid-source.tsv"))
+expect_error(quality_load_busco(file.path(tmp, "invalid-source.tsv"), "", species, tmp), "source_type")
+sources$source_type[1] <- NA_character_
+sources$reference_mean_log1p[2] <- -1
+write(sources, file.path(tmp, "negative-reference.tsv"))
+expect_error(quality_load_busco(file.path(tmp, "negative-reference.tsv"), "", species, tmp), "non-negative")
 # A missing fitting executable is a workflow failure, not an unassessable biological result.
 saved_path <- Sys.getenv("PATH")
 Sys.setenv(PATH = file.path(tmp, "no-executables"))

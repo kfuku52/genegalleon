@@ -101,8 +101,11 @@ P-value and the weaker signed correlation. On sign disagreement it returns
 P = 1 and statistic = 0. It uses the binary replicate count and seed above.
 The `optimizer_message` field records both counts and component results.
 No logit model is fitted. Slope, interval and log-likelihood fields stay empty.
-Covariate-adjusted BUSCO rows report `unsupported-covariates`. The unadjusted
-and completeness-restricted variants use their respective observed tips.
+The [quality sensitivity stage](copy-number-quality-diagnostics.md#source-and-completeness-in-conditional-ctmc)
+can adjust both correlations for BUSCO completeness and condition on the
+positive count within each sequence source. Check `effective_replicates` in
+the diagnostic field for the number of matching simulations. The primary
+association table remains unadjusted for these quality covariates.
 
 Global and per-trait BH adjustments count successful finite tests by default.
 Use `planned` to count all selected tests, including skipped and unavailable
