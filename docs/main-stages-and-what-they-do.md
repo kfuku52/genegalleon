@@ -802,7 +802,9 @@ output workspace or set both `artifact_legacy_policy=rebuild` and
 `artifact_stale_policy=rebuild` to recompute the fit, maps and dependent
 summaries. These stages reject silent adoption or reuse of mismatched
 artifacts. The former backend selector and count-tree converter have been
-removed. Historical counts require the corresponding historical software.
+removed. Unset `GG_GENE_EVOLUTION_MAPDNDS_BACKEND` before running. Requests
+for the old backend stop before launch to avoid changing units silently.
+Historical counts require the corresponding historical software.
 
 ### Inlined Stage: Genome Evolution
 

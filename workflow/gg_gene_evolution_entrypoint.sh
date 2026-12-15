@@ -382,6 +382,11 @@ delete_tmp_dir=1 # After this run, delete tmp directory created for each job. Se
 delete_preexisting_tmp_dir=1 # Before starting this job, delete tmp directory created by previous run.
 
 source "${gg_support_dir}/gg_util.sh" # loading utility functions
+# An ignored count-backend request would silently change the units of the output.
+if [[ "${mapdnds_backend:-nwkit}" != nwkit || "${GG_GENE_EVOLUTION_MAPDNDS_BACKEND:-nwkit}" != nwkit ]]; then
+  echo "The mapdnds backend selector is retired. Remove the override to compute normalized dN/dS with NWKIT." >&2
+  exit 1
+fi
 # Reject retired SCM overrides instead of silently leaving ASR disabled.
 if [[ -n "${run_scm_intron+x}" || -n "${GG_GENE_EVOLUTION_RUN_SCM_INTRON+x}" ]]; then
   echo "run_scm_intron is retired; use run_asr_intron (GG_GENE_EVOLUTION_RUN_ASR_INTRON for environment overrides)." >&2

@@ -1,6 +1,7 @@
 """Real NWKIT rendering and reconciliation-guided root selection in the GG runtime."""
 
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -819,6 +820,14 @@ def test_root_selection_rejects_different_topology_after_compatible_candidate(tm
     assert result.returncode != 0
     assert 'different unrooted topology' in result.stderr
     assert all(path.read_bytes() == b'previous output' for path in outputs)
+
+
+@pytest.mark.parametrize("variable", ["GG_GENE_EVOLUTION_MAPDNDS_BACKEND", "mapdnds_backend"])
+def test_retired_mapdnds_backend_cannot_silently_change_units(tmp_path, variable):
+    result = subprocess.run(["bash", str(ROOT / "workflow/gg_gene_evolution_entrypoint.sh")],
+                            cwd=ROOT, env={**os.environ, variable: "mapnh", "GG_COMMON_TMP_ROOT": str(tmp_path)},
+                            capture_output=True, text=True)
+    assert result.returncode != 0 and "backend selector is retired" in result.stderr
 
 
 @pytest.mark.parametrize("joint", [False, True])
