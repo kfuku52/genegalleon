@@ -3669,6 +3669,44 @@ run_amalgkit_getfastq_or_fallback() {
 
 
 
+# Bind an explicitly supplied reference set before downloading reads. Its
+# historical ORF selection settings cannot be inferred from the three FASTAs.
+verify_existing_transcriptome_representatives() {
+  local path needs_update
+  local -a existing_args
+  if [[ ${run_assembly} != 0 || ${run_longestcds} != 0 ||
+        ${orf_homology_split:-off} != off || ${orf_catalog_rescue:-auto} == on ||
+        ${rnaspades_group_audit:-no} != no || -n "${rnaspades_locus_table:-}${rnaspades_junction_table:-}" ||
+        ${artifact_stale_policy:-stop} != stop || ${artifact_legacy_policy:-adopt} == rebuild ]]; then
+    echo "orf_representative_mode=existing requires disabled assembly and ORF selection, no grouping overrides and no stale reuse or rebuild." >&2
+    return 2
+  fi
+  for path in "${transcriptome_provenance_dir}/${sp_ub}."{assembly,corset,longest_cds}.json \
+              "${dir_transcriptome_assembly_output}/orf_representative_selection/${sp_ub}_orf_selection.tsv" \
+              "${dir_transcriptome_assembly_output}/orf_catalog_rescue/${sp_ub}.tsv"; do
+    if [[ -e "${path}" || -L "${path}" ]]; then
+      echo "Found producer artifacts (${path}). Use the original producer settings or stage a verified FASTA set in a separate workspace." >&2
+      return 1
+    fi
+  done
+  for path in "${file_isoform}" "${file_longestcds}" "${file_longestcds_transcript}"; do
+    if [[ ! -f "${path}" || ! -s "${path}" || -L "${path}" ]]; then
+      echo "Expected a regular, nonempty transcriptome FASTA: ${path}" >&2
+      return 1
+    fi
+  done
+  gg_artifact_contract_init existing_args transcriptome_existing_representatives "${sp_ub}" \
+    "${transcriptome_provenance_dir}/${sp_ub}.existing_representatives.json" || return $?
+  gg_artifact_set_needs_update needs_update "${existing_args[@]}" \
+    --output "isoforms=${file_isoform}" --output-fasta-type isoforms=dna \
+    --output "longest_cds=${file_longestcds}" --output-fasta-type longest_cds=dna \
+    --output "longest_transcript=${file_longestcds_transcript}" --output-fasta-type longest_transcript=dna || return $?
+  if [[ ${needs_update} != 0 ]]; then
+    echo "Could not verify existing transcriptome representatives for ${sp_ub}." >&2
+    return 1
+  fi
+}
+
 require_rnaspades_memory_budget() {
   if [[ "${GG_SCHEDULER_KIND:-}" == slurm || -n "${SLURM_JOB_ID:-}" ]]; then
     case "${GG_MEM_TOTAL_SOURCE:-unknown}" in
@@ -4107,6 +4145,10 @@ fi
 detect_transcriptome_read_technology_from_metadata "${file_amalgkit_metadata}" "${file_amalgkit_read_technology}" "${file_amalgkit_read_technology_summary_sh}"
 configure_transcriptome_runtime_from_detected_metadata
 
+if [[ "${orf_representative_mode:-}" == existing ]]; then
+  verify_existing_transcriptome_representatives || exit $?
+fi
+
 select_transcriptome_quant_reference() {
   file_kallisto_reference_fasta=""
   file_quant_transcript_map=""
@@ -4360,7 +4402,9 @@ if [[ "${effective_assembly_method}" == rnaspades ]]; then
     --optional-output "graph_kmer=${rnaspades_graph_prefix}.kmer.txt"
   )
 fi
-gg_artifact_prepare_stage assembly_needs_update run_assembly "${assembly_provenance_args[@]}" || exit $?
+if [[ "${orf_representative_mode:-}" != existing ]]; then
+  gg_artifact_prepare_stage assembly_needs_update run_assembly "${assembly_provenance_args[@]}" || exit $?
+fi
 if [[ ${assembly_needs_update} -eq 1 && ${run_assembly} -eq 1 ]]; then
   gg_step_start "${task}"
   if [[ "${selected_transcriptome_mode}" == "sraid" ]] && \
@@ -4717,7 +4761,7 @@ corset_provenance_args+=(
   --parameter "minimap2_N=50"
   --parameter "corset_D=99999999999"
 )
-if [[ "${effective_assembly_method}" == 'rna-bloom2' ]]; then
+if [[ "${effective_assembly_method}" == 'rna-bloom2' && "${orf_representative_mode:-}" != existing ]]; then
   gg_artifact_prepare_stage corset_needs_update run_longestcds "${corset_provenance_args[@]}" || exit $?
 fi
 if [[ "${effective_assembly_method}" == 'rna-bloom2' && -s "${file_isoform}" && ${corset_needs_update} -eq 1 && ${run_longestcds} -eq 1 ]]; then
@@ -4807,9 +4851,9 @@ rnaspades_group_audit="${rnaspades_group_audit:-no}"
 rnaspades_locus_table="${rnaspades_locus_table:-}"
 rnaspades_junction_table="${rnaspades_junction_table:-}"
 case "${orf_representative_mode}" in
-  length|homology|homology-orfs) ;;
+  length|homology|homology-orfs|existing) ;;
   *)
-    echo "Invalid orf_representative_mode=${orf_representative_mode}; expected length, homology, or homology-orfs." >&2
+    echo "Invalid orf_representative_mode=${orf_representative_mode}; expected length, homology, homology-orfs, or existing." >&2
     exit 2
     ;;
 esac
@@ -4906,7 +4950,7 @@ if [[ "${rnaspades_group_audit}" != no || -n "${rnaspades_unconditional_loci}${r
     longestcds_provenance_args+=(--input "rnaspades_junctions=${rnaspades_junction_table}")
   fi
 fi
-if [[ "${orf_representative_mode}" != length && ( ${run_longestcds} -eq 1 || -e "${file_longestcds}" ) ]]; then
+if [[ "${orf_representative_mode}" != existing && "${orf_representative_mode}" != length && ( ${run_longestcds} -eq 1 || -e "${file_longestcds}" ) ]]; then
   orf_swissprot_db=$(ensure_uniprot_sprot_db "${gg_workspace_dir}") || exit $?
   orf_cdskit_version=$(cdskit --version) || exit $?
   orf_diamond_version=$(diamond version) || exit $?
@@ -4948,7 +4992,9 @@ if [[ "${orf_representative_mode}" != length && ( ${run_longestcds} -eq 1 || -e 
     )
   fi
 fi
-gg_artifact_prepare_stage longestcds_needs_update run_longestcds "${longestcds_provenance_args[@]}" || exit $?
+if [[ "${orf_representative_mode}" != existing ]]; then
+  gg_artifact_prepare_stage longestcds_needs_update run_longestcds "${longestcds_provenance_args[@]}" || exit $?
+fi
 if [[ ${longestcds_needs_update} -eq 1 && ${run_longestcds} -eq 1 ]]; then
   gg_step_start "${task}"
   ensure_parent_dir "${file_longestcds}"

@@ -173,6 +173,21 @@ the longer ORF when its hit has at least as high a bit score and target coverage
 with a strict advantage in either metric. The selection report records the
 retained hit and the reason `retain_dominant_baseline_hit`.
 
+To run BUSCO or quantification on a previously selected reference, stage
+verified copies of the isoform, representative CDS and matching transcript
+FASTAs in their usual output paths in a separate workspace. Set
+`GG_TRANSCRIPTOME_RUN_ASSEMBLY=0`, `GG_TRANSCRIPTOME_RUN_LONGESTCDS=0` and
+`GG_TRANSCRIPTOME_ORF_REPRESENTATIVE_MODE=existing`. For expression against
+full transcripts, use `GG_TRANSCRIPTOME_KALLISTO_REFERENCE=longest_transcript`.
+Enable only the downstream steps you need.
+
+This mode validates the three nucleotide FASTAs before downloading reads and
+records their digests in `artifact_provenance/<species>.existing_representatives.json`.
+It cannot infer the historical selection method or establish that unrelated
+FASTAs came from the same run. Verify that association at the source.
+It rejects mixed producer manifests, changed inputs and rebuild requests.
+Normal selection still requires its configured reports.
+
 For Trinity and rnaSPAdes with aggregation level `i` and `homology-orfs`,
 `GG_TRANSCRIPTOME_ORF_CATALOG_RESCUE=auto` enables rescue by default
 when the regular assembler groups are used. Rescue first checks that the
