@@ -1856,7 +1856,9 @@ def run_analysis(plan, output, cpus):
             status = row["cross_ks_status"]
             age_summary[status] = age_summary.get(status, 0) + 1
     if self_scan is not None:
-        self_rows = self_scan.rows(anchors, p["min_duplication_score"], p["min_blocks"])
+        block_rows = []
+        self_rows = self_scan.rows(anchors, p["min_duplication_score"], p["min_blocks"], block_output=block_rows)
+        write_table(output / "self_tree_blocks.tsv", block_rows, wgd_self_tree.BLOCK_FIELDS)
         write_table(output / "self_tree_branches.tsv", self_rows, list(self_rows[0]))
         write_table(output / "self_tree_pairs.tsv", self_scan.pairs(anchors), wgd_self_tree.PAIR_FIELDS)
         write_table(output / "self_tree_copy_groups.tsv", self_scan.copy_rows(), wgd_self_tree.COPY_FIELDS)
@@ -1900,6 +1902,8 @@ def run_analysis(plan, output, cpus):
         **({"primary_branch_evidence": "self_tree_branches.tsv",
             "self_tree_matching": "observed_descendants",
             "self_tree_copy_groups": "self_tree_copy_groups.tsv",
+            "self_tree_blocks": "self_tree_blocks.tsv",
+            "num_self_tree_block_sensitive": sum(row["block_sensitive"] for row in self_rows),
             "num_self_tree_supported": sum(row["assessment"] == "supported" for row in self_rows)}
            if self_rows else {}),
         **({"cross_ks_branch_status_counts": age_summary} if cross_ks else {}),

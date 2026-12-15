@@ -65,7 +65,7 @@ def read_pairs(path, resolve, species, hash_input):
 
 
 def coordinates(path, species, *, intervals=None):
-    entries = {}
+    entries, contigs = {}, {}
     with Path(path).open(encoding="utf-8", newline="") as stream:
         for row in csv.reader(stream, delimiter="\t", strict=True):
             if not row or row[0].startswith("#"):
@@ -73,10 +73,11 @@ def coordinates(path, species, *, intervals=None):
             if len(row) < 4:
                 raise ValueError(f"Malformed cross-synteny BED row in {path}")
             chrom, start, end, gene = row[:4]
+            start, end = int(start), int(end)
             if (not chrom or not gene.startswith(species + "_") or gene == species + "_"
-                    or gene in entries or not 0 <= int(start) < int(end)):
+                    or gene in entries or not 0 <= start < end):
                 raise ValueError(f"Invalid or duplicate cross-synteny BED locus in {path}: {gene}")
-            entries[gene] = chrom, int(start), int(end)
+            entries[gene] = contigs.setdefault(chrom, chrom), start, end
     if not entries:
         raise ValueError(f"Empty cross-synteny BED: {path}")
     ranks = defaultdict(int)

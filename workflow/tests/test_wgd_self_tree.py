@@ -162,3 +162,82 @@ def test_one_group_with_multiple_genes_is_not_an_extra_copy_group():
     assert results(s)["A,B"]["supporting_families"] == 1
     assert results(s)["A,B"]["three_group_families"] == 0
     assert list(s.copy_rows()) == []
+
+
+def test_block_screen_preserves_primary_votes_and_records_conflict():
+    s = scan(4, separate=False)
+    for i in range(3):
+        observe(s, f"tip{i}", f"(((A{i}x,A{i}y),B{i}x),C0);")
+    observe(s, "older", "(((A3x,B3x),(A3y,B3y)),C0);")
+    blocks = []
+    rows = {r["descendant_taxa"]: r for r in s.rows([], .01, 1, block_output=blocks)}
+    tip = rows["A"]
+    assert tip["assessment"] == "supported" and tip["supporting_families"] == 3
+    assert tip["block_sensitive"] == 1 and tip["block_score"] == 0
+    assert tip["dense_block_families"] == 3 and tip["block_review"] == "ancestor_conflict"
+    assert tip["block_assessment"] == "below_threshold"
+    assert rows["C"]["block_score"] == "NA"
+    assert rows["C"]["block_assessment"] == "missing_genome"
+    assert len(blocks) == 3
+    detail, = [r for r in blocks if r["branch_id"] == tip["branch_id"]]
+    assert detail["ancestor_branch_ids"] == str(rows["A,B"]["branch_id"])
+    assert detail["family_ids"] == "tip0,tip1,tip2"
+    assert detail["placement"] == "mixed" and detail["leading_branch_id"] == tip["branch_id"]
+    assert next(r for r in blocks if r["species"] == "B")["placement"] == "sparse"
+    relaxed = {r["descendant_taxa"]: r for r in s.rows([], .01, 1, max_ancestor_families=1)}
+    assert relaxed["A"]["block_supporting_families"] == 3
+    assert relaxed["A"]["block_sensitive"] == 0
+
+
+def test_block_votes_deduplicate_ogs_and_exclude_same_family_from_conflicts():
+    s = scan(3, separate=False)
+    observe(s, "og", "((((A0x,A0y),(A1x,A1y)),((A2x,B2x),(A2y,B2y))),C0);")
+    blocks = []
+    rows = {r["descendant_taxa"]: r for r in s.rows([], .01, 1, block_output=blocks, min_block_families=1)}
+    assert rows["A"]["block_supporting_families"] == 1
+    tied = [r for r in blocks if r["species"] == "A"]
+    assert len(tied) == 2
+    assert all(r["supporting_families"] == 1 and r["placement"] == "tie" and
+               r["leading_branch_id"] == "NA" for r in tied)
+    assert results(s)["A"]["block_supporting_families"] == 0
+    assert results(s)["A"]["block_review"] == "sparse_blocks"
+
+
+def test_block_filter_cannot_pool_daughters_from_different_splits():
+    pos, pairs = example(3)
+    for r in pairs:
+        if r["block_id"] == "2":
+            r["block_id"] = "0" if r["species"] == "A" else "1"
+    s = SelfTreeScan(tree("((A:1,B:1):1,C:2);"), pos, pairs)
+    observe(s, "multi", "((((A0x,B0x),(A0y,B0y)),((A1x,B1x),(A1y,B1y))),C0);")
+    observe(s, "single", "(((A2x,B2x),(A2y,B2y)),C0);")
+    r = next(r for r in s.rows([], .01, 1, min_block_families=2) if r["descendant_taxa"] == "A,B")
+    assert r["supporting_families"] == 2
+    assert r["block_supporting_families"] == r["block_fewest_components"] == 1
+    assert r["block_score"] == .5 and not r["block_sensitive"]
+
+
+def test_block_link_can_be_rescued_elsewhere_without_adding_spread():
+    pos, pairs = example(4, separate=False)
+    pairs.extend([dict(p, block_id="extra") for p in pairs if p["gene_a"][1] != "3"])
+    s = SelfTreeScan(tree("((A:1,B:1):1,C:2);"), pos, pairs)
+    for i in range(3):
+        observe(s, f"tip{i}", f"(((A{i}x,A{i}y),B{i}x),C0);")
+    observe(s, "older", "(((A3x,B3x),(A3y,B3y)),C0);")
+    r = results(s, minimum=2)["A"]
+    assert r["block_supporting_families"] == 3 and r["block_fewest_components"] == 1
+    assert r["block_assessment"] == "localized"
+    with pytest.raises(ValueError, match="threshold"):
+        s.rows([], .01, 1, min_block_families=0)
+
+
+def test_strict_spread_recomputed_after_sparse_block_is_dropped():
+    pos, pairs = example(4, species="A", separate=False)
+    pairs[-1]["block_id"] = "other"
+    s = SelfTreeScan(tree("((A:1,B:1):1,C:2);"), pos, pairs)
+    for i in range(4):
+        observe(s, f"tip{i}", f"(((A{i}x,A{i}y),B{i}x),C0);")
+    row = results(s, minimum=2)["A"]
+    assert row["assessment"] == "supported" and row["block_assessment"] == "localized"
+    assert row["block_review"] == "limited_spread"
+    assert row["fewest_components"] == 2 and row["block_fewest_components"] == 1

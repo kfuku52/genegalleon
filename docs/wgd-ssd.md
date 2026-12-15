@@ -212,6 +212,79 @@ native Ks measurements contribute to the first two counts. BED-only pairs
 have no native Ks. Neither the Ks results nor a count overlay changes the
 primary screen.
 
+#### Block concordance and ancestor competition
+
+The primary assessment stays available. The accompanying block screen
+asks how much evidence remains if neighbouring OGs must agree on a
+branch. Neither screen uses Ks to accept or reject a pair.
+
+- `self_tree_blocks.tsv` has a row per genome, self block and branch with
+  replicated evidence. Each distinct OG votes once per branch and block.
+  `family_ids` lists these OGs. `ancestor_families` is the union count
+  across all strictly older branches in this block. A unique highest
+  count of at least three gives a `leading_branch_id`. The placement is
+  `concordant` for one represented branch, `mixed` if a leader has
+  competition, `tie` for equal maxima and `sparse` if no count reaches
+  three. A mixed block may contain more than one duplication.
+- In `self_tree_branches.tsv`, `dense_block_families` counts OGs supported
+  in blocks with at least three OGs for the focal branch.
+  `block_supporting_families` adds a second requirement. No **other**
+  OG may support an ancestral branch in that block. A pair can qualify
+  through any one of its blocks. At either step an internal branch must
+  retain pairs from every daughter at the same gene-tree duplication.
+  The main denominator stays fixed. The surviving links determine
+  `block_fewest_components`. `block_score` and `block_assessment` use
+  the same score and spread cutoffs as the primary screen.
+- A primary candidate failing this sensitivity check has
+  `block_sensitive=1` and appears in orange in the tree. `block_review`
+  distinguishes failure of the OG count or score under the density rule
+  (`sparse_blocks`), subsequent loss under the ancestor rule
+  (`ancestor_conflict`), and insufficient spread despite a passing count
+  and score (`limited_spread`). Missing genomes remain unassessed.
+  `SelfTreeScan.rows` accepts `min_block_families` and
+  `max_ancestor_families` for sensitivity analyses. Both values are
+  recorded in the branch table. The defaults of three and zero are
+  exploratory. Erosion of ancient blocks, fragmentation and superimposed
+  duplications can all reduce support. No OG or genome is removed.
+
+#### Optional haplotig review
+
+Use `workflow/support/wgd_haplotig_qc.py` on one species at a time
+after the screen. For example, with the paths set to matching files
+inside the container, run
+
+```bash
+python workflow/support/wgd_haplotig_qc.py \
+  --pairs "$results/self_tree_pairs.tsv" --species "$species" \
+  --bed "$bed" --genome "$genome" --depth "$relative_depth" \
+  --output "$review_dir/$species.tsv"
+```
+
+Use the same genome FASTA (plain or gzipped) and BED coordinates as
+the self anchors. BED columns 1–4 are contig, zero-based start, exclusive
+end and the exact species-prefixed gene ID. Use a new output path.
+Omit `--depth` for sequence-only review. If supplied, the depth TSV
+needs `library`, `gene_id` and `relative_depth` for every tested locus
+in every library of this species, one row per combination. Normalise
+within library, for example by dividing depth around the gene by the
+median around a set of single-copy controls from the same reference.
+A value of one denotes ordinary depth. Record control selection, window
+size and mapping quality with this input.
+
+For each replicated pair, compare the two 5 kb flanks outside the gene
+bodies in both orientations. The score on each side is the shared count
+of distinct ACGT 21-mers divided by the smaller distinct count. Use the
+orientation giving the larger minimum across sides. Overlapping windows
+or fewer than 1,000 distinct words on any flank give `insufficient_flanks`.
+Both sides must share at least 30% to flag a sequence match. This fraction
+is a screening heuristic, not nucleotide identity. A `possible_haplotig`
+also requires both copies to have relative depth 0.3–0.7 in **every**
+library. Without depth, high similarity is labelled `sequence_only`.
+`depth_discordant` indicates a match without consistent half depth.
+Repeats, recent duplications, read mapping ambiguity and coverage bias
+can mislead either diagnostic. Inspect flagged loci before curation.
+This optional check does not modify branch evidence or sequences.
+
 #### Three-copy diagnostics
 
 `self_tree_copy_groups.tsv` reports one row per branch and supporting OG

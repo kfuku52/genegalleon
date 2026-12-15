@@ -278,6 +278,9 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
     assert summary["primary_branch_evidence"] == "self_tree_branches.tsv"
     assert summary["self_tree_matching"] == "observed_descendants"
     assert {"self_tree_branches.tsv", "self_tree_pairs.tsv", "self_tree_copy_groups.tsv"} <= summary["output_hashes"].keys()
+    assert summary["self_tree_blocks"] == "self_tree_blocks.tsv" and "self_tree_blocks.tsv" in summary["output_hashes"]
+    blocks = read_table(root / "self_tree_blocks.tsv")
+    assert blocks and all(r["species"] == "Alpha_one" for r in blocks)
     assert not read_table(root / "self_tree_copy_groups.tsv")
     assert {r["complete_family"] for r in read_table(root / "self_tree_pairs.tsv")} == {"1"}
     assert {"wgd_self_tree.pdf", "wgd_self_tree.png"} <= summary["plot_hashes"].keys()
@@ -288,6 +291,9 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
     assert row["strict_score"] == row["complete_case_score"] == "0.5"
     assert row["three_group_families"] == row["triangle_families"] == "0"
     assert row["assessment"] == ("supported" if use_manifest else "localized")
+    assert row["block_sensitive"] == str(int(use_manifest))
+    assert summary["num_self_tree_block_sensitive"] == int(use_manifest)
+    assert records["Beta_two"]["block_assessment"] == records["Beta_two"]["assessment"]
     assert records["Beta_two"]["assessment"] == ("missing_genome" if use_manifest else "below_threshold")
     redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw",
                              count_overlay_table=None, count_overlay_model=None)
