@@ -2584,7 +2584,7 @@ tree_attempt=""
 species_tree_prepare_individual() {
   local kind=$1 model=$2 pattern=$3
   tree_cache="${dir_species_tree}/.gg-individual-${kind}-v1"
-  mkdir -p -m 700 -- "${tree_cache}"
+  (umask 077; mkdir -p -- "${tree_cache}") || return 1
   [[ ! -L "${tree_cache}" ]] || { echo "Symlinked checkpoint root: ${tree_cache}" >&2; exit 1; }
   # Keep the descriptor in the parent and in-flight workers across signals.
   exec {tree_lock_fd}<"${tree_cache}"
