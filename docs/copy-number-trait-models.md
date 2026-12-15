@@ -53,7 +53,7 @@ integers; an invalid count is not treated as a missing species. After editing a
 generated table, regenerate its schema with the declared types, rather than
 reusing a fingerprint from another version of the table.
 
-### Binary slope tests and adjustment
+### Binary tests and adjustment
 
 ```bash
 orthogroup_copy_number_trait_binomial_inference="wald"
@@ -78,12 +78,31 @@ independent transitions or variance estimates at a bound.
 | `null-bootstrap` | Same gain with both models refitted to each simulated response |
 | `score` | Squared slope score divided by efficient observed information, asymptotic chi-square |
 | `score-bootstrap` | Signed raw score with a two-sided empirical test using shared refitted nulls |
+| `conditional-ctmc` | Two phylogenetic correlations compared to simulated traits with matching positive tip and clade counts |
 
 Score methods report the null fit and leave slope estimates empty. Only
 Wald tests report slope intervals. Bootstrap P-values have a minimum of
 `1 / (replicates + 1)`. Choose the count before analysis with the intended
 multiple-testing threshold in mind. Failed simulations are never redrawn.
 BUSCO sensitivity analyses use the same binary settings.
+
+The experimental `conditional-ctmc` method uses NWKIT's
+`ConditionalBinaryNull` on a rooted bifurcating tree. A stationary two-state
+Markov model samples patterns with the observed number of positive tips and
+maximal all-positive subtrees, including singletons. The latter count can
+differ from the number of gains when ancestral states are uncertain or losses
+occur. Rates per mean tree height are 0.25, 1, 4 and 16, crossed with state-1
+frequencies 0.2, 0.5 and 0.8. Equal prior weights are updated by the probability
+of the two counts.
+
+With normalized Brownian shared history K, the two correlations use
+`K + 0.1 I` and `K + I`. The test reports the larger two-sided Monte Carlo
+P-value and the weaker signed correlation. On sign disagreement it returns
+P = 1 and statistic = 0. It uses the binary replicate count and seed above.
+The `optimizer_message` field records both counts and component results.
+No logit model is fitted. Slope, interval and log-likelihood fields stay empty.
+Covariate-adjusted BUSCO rows report `unsupported-covariates`. The unadjusted
+and completeness-restricted variants use their respective observed tips.
 
 Global and per-trait BH adjustments count successful finite tests by default.
 Use `planned` to count all selected tests, including skipped and unavailable

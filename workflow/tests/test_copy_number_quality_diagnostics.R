@@ -116,6 +116,13 @@ binary_sensitivity <- quality_sensitivity(copies[, "OG1", drop = FALSE],
 stopifnot(all(binary_sensitivity$results$response_family == "binomial"),
           all(binary_sensitivity$results$link_function == "logit"),
           !any(binary_sensitivity$results$status == "error"))
+conditional <- quality_sensitivity(copies, numeric_traits$values[, c("species", "binary")],
+  loaded, tree, 4, 95, "binary=binomial", "conditional-ctmc", 19L, 5L)$results
+adjusted <- subset(conditional, variant == "busco_adjusted" & Orthogroup == "OG1")
+baseline <- subset(conditional, variant == "baseline_all" & Orthogroup == "OG1")
+stopifnot(nrow(adjusted) == 1, adjusted$status == "not_estimable", is.na(adjusted$pval),
+          adjusted$inference_status == "unsupported-covariates", is.na(adjusted$quality_qvalue),
+          nrow(baseline) == 1, baseline$status == "ok", is.finite(baseline$pval))
 # A missing fitting executable is a workflow failure, not an unassessable biological result.
 saved_path <- Sys.getenv("PATH")
 Sys.setenv(PATH = file.path(tmp, "no-executables"))

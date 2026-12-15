@@ -306,6 +306,19 @@ for (method in c("null-bootstrap", "score-bootstrap")) {
   stopifnot(result$status[1] == "ok", result$inference_status[1] == method,
             result$pval[1] %in% (1:4 / 4), is.na(result$standard_error[1]))
 }
+conditional <- run_binary("conditional-ctmc")
+stopifnot(identical(conditional$status, c("ok", "skipped")),
+          conditional$pval[1] %in% (1:4 / 4), is.na(conditional$pval[2]),
+          isTRUE(all.equal(conditional$p.adj.global[1], min(1, conditional$pval[1] * 2))),
+          all(is.na(conditional$logLik)), all(is.na(conditional$coefficient)),
+          all(is.na(conditional$degrees_of_freedom)), all(is.na(conditional$standard_error)),
+          conditional$fit_mode[1] == "nwkit_conditional_ctmc", conditional$link_function[1] == "none",
+          conditional$evolution_model[1] == "two-state-ctmc",
+          grepl("positive_tips=4 positive_clades=3", conditional$optimizer_message[1]))
+reordered <- run_binary("conditional-ctmc", values = binary_traits[8:1, ], copies = binary_copies[8:1, 2:1])
+stopifnot(identical(reordered$pval, conditional$pval), identical(reordered$statistic, conditional$statistic))
+partial <- run_binary("conditional-ctmc", values = missing)
+stopifnot(all(partial$n_species == 7), sum(is.finite(partial$pval)) == 1L)
 stopifnot(inherits(tryCatch(run_binary("unknown"), error = identity), "error"),
           inherits(tryCatch(validate_binomial_options("wald", 2.5, 1), error = identity), "error"),
           inherits(tryCatch(validate_binomial_options("wald", 10, 2^31), error = identity), "error"),

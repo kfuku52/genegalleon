@@ -340,7 +340,7 @@ orthogroup_copy_number_trait_selection_strengths="1,0.1,0.01" # Positive regular
 orthogroup_copy_number_trait_selection_l1_ratios="1,0.5" # 1=lasso; values in (0,1) use elastic net.
 orthogroup_copy_number_trait_selection_prediction="conditional" # conditional|fixed; plug-in predictions with training random modes or fixed effects only.
 orthogroup_copy_number_trait_response_families="" # Comma-separated trait=gaussian|binomial|poisson|negative-binomial; unspecified traits use Gaussian.
-orthogroup_copy_number_trait_binomial_inference="wald" # Binary slope method: wald|likelihood-ratio|score|null-bootstrap|score-bootstrap.
+orthogroup_copy_number_trait_binomial_inference="wald" # Binary test: wald|likelihood-ratio|score|null-bootstrap|score-bootstrap|conditional-ctmc.
 orthogroup_copy_number_trait_binomial_replicates=999 # Number of parametric bootstrap samples for binary tests.
 orthogroup_copy_number_trait_binomial_seed=1 # Random seed shared across binary families of each trait.
 orthogroup_copy_number_trait_adjustment_scope="estimable" # Use estimable or planned tests as the multiple-testing denominator.

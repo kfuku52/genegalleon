@@ -8,6 +8,26 @@ from nwkit.binary_scan import BinaryScan
 from nwkit.util import read_tree
 
 
+def conditional_rows(tree, names, response, predictors, replicates, seed):
+    from nwkit.conditional_binary import ConditionalBinaryNull
+
+    null = ConditionalBinaryNull(tree, names)
+    test = null.test(response, predictors, replicates=replicates, seed=seed)
+    for i, p in enumerate(test.p_value):
+        yield {
+            "index": i + 1,
+            "statistic": test.statistic[i],
+            "pval": p,
+            "inference_status": "conditional-ctmc" if np.isfinite(p) else "rank-deficient",
+            "optimizer_message": (
+                f"positive_tips={test.positive_tips} positive_clades={test.positive_clades} "
+                f"replicates={replicates} seed={seed} "
+                f"r_strong={test.correlations[0, i]} p_strong={test.component_p_values[0, i]} "
+                f"r_moderate={test.correlations[1, i]} p_moderate={test.component_p_values[1, i]}"
+            ),
+        }
+
+
 def fit_rows(scan, x, method, replicates, seed):
     if method == "score-bootstrap":
         scores, pvalues = scan.bootstrap_scores(x, replicates=replicates, seed=seed)
@@ -52,7 +72,9 @@ def main():
     parser.add_argument("tree")
     parser.add_argument("cohort")
     parser.add_argument("output")
-    parser.add_argument("method", choices=("wald", "likelihood-ratio", "score", "null-bootstrap", "score-bootstrap"))
+    parser.add_argument(
+        "method", choices=("wald", "likelihood-ratio", "score", "null-bootstrap", "score-bootstrap", "conditional-ctmc")
+    )
     parser.add_argument("replicates", type=int)
     parser.add_argument("seed", type=int)
     args = parser.parse_args()
@@ -65,7 +87,15 @@ def main():
     values = np.asarray([r[1:] for r in rows], dtype=float)
     if values.shape != (len(rows), len(header) - 1) or not np.isfinite(values).all():
         raise ValueError("Invalid or incomplete cohort.")
-    scan = BinaryScan(tree, [r[0] for r in rows], values[:, 0], values[:, 1 : first - 1])
+    names = [r[0] for r in rows]
+    predictors = values[:, first - 1 :]
+    if args.method == "conditional-ctmc":
+        if first != 2:
+            raise ValueError("Conditional CTMC randomization does not support covariates.")
+        results = conditional_rows(tree, names, values[:, 0], predictors, args.replicates, args.seed)
+    else:
+        scan = BinaryScan(tree, names, values[:, 0], values[:, 1 : first - 1])
+        results = fit_rows(scan, predictors, args.method, args.replicates, args.seed)
     fields = (
         "index",
         "coefficient",
@@ -86,7 +116,7 @@ def main():
     with open(args.output, "x", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fields, delimiter="\t", lineterminator="\n")
         writer.writeheader()
-        writer.writerows(fit_rows(scan, values[:, first - 1 :], args.method, args.replicates, args.seed))
+        writer.writerows(results)
 
 
 if __name__ == "__main__":

@@ -513,7 +513,7 @@ fit_one_orthogroup_copy_number_trait <- function(model_df, tree, family_id, trai
 }
 
 validate_binomial_options <- function(method, replicates, seed) {
-  if (!method %in% c("wald", "likelihood-ratio", "score", "null-bootstrap", "score-bootstrap")) {
+  if (!method %in% c("wald", "likelihood-ratio", "score", "null-bootstrap", "score-bootstrap", "conditional-ctmc")) {
     stop("Invalid binomial inference method.")
   }
   valid_count <- function(x, minimum) {
@@ -544,6 +544,13 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
   out$link_function <- "logit"
   out$covariance_estimator <- "laplace-ML"
   out$inference_method <- method
+  conditional <- method == "conditional-ctmc"
+  if (conditional) {
+    out$link_function <- "none"
+    out$evolution_model <- "two-state-ctmc"
+    out$covariance_estimator <- "fixed"
+    out$confidence_level <- NA_real_
+  }
   if (n < min_species || length(unique(data$trait_value)) < 2L) {
     out$skip_reason <- if (n < min_species) "too_few_species" else "invariant_trait"
     return(out)
@@ -552,6 +559,12 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
   variable <- colSums(x != x[rep(1L, n), , drop = FALSE]) > 0
   out$skip_reason <- "invariant_copy_number"
   if (!any(variable)) return(out)
+  if (conditional && length(covariates)) {
+    out$status[variable] <- "not_estimable"
+    out$skip_reason[variable] <- "conditional_ctmc_unsupported_covariates"
+    out$inference_status[variable] <- "unsupported-covariates"
+    return(out)
+  }
   design <- cbind(1, as.matrix(data[, covariates, drop = FALSE]))
   eligible <- which(variable)
   if (n <= ncol(design) + 1L || length(covariates)) {
@@ -586,14 +599,16 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
     if (is.numeric(out[[field]])) values <- as.numeric(values)
     out[[field]][eligible] <- values
   }
-  ok <- fitted$inference_status %in% c("ok", "null-bootstrap", "score-bootstrap") & is.finite(out$pval[eligible])
+  ok <- fitted$inference_status %in% c("ok", "null-bootstrap", "score-bootstrap", "conditional-ctmc") &
+    is.finite(out$pval[eligible])
   failed <- fitted$inference_status == "fit-failed"
   out$status[eligible] <- ifelse(ok, "ok", ifelse(failed, "error", "not_estimable"))
   out$skip_reason[eligible] <- ifelse(ok, "", ifelse(failed, "fit_failed", "nwkit_inference_unavailable"))
   out$fit_mode[eligible] <- if (startsWith(method, "score")) "nwkit_binomial_null" else "nwkit_binomial_ml"
+  if (conditional) out$fit_mode[eligible] <- "nwkit_conditional_ctmc"
   out$response_reference[eligible] <- "0"
   out$small_sample_warning[eligible] <- if (n < 20L) "yes" else "no"
-  out$degrees_of_freedom[eligible] <- if (endsWith(method, "bootstrap")) NA_real_ else 1
+  out$degrees_of_freedom[eligible] <- if (conditional || endsWith(method, "bootstrap")) NA_real_ else 1
   centered <- sweep(x, 2L, colMeans(x))
   sums <- colSums(centered^2)
   cross <- as.vector(crossprod(centered, data$trait_value - mean(data$trait_value)))
