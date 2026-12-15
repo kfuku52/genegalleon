@@ -61,7 +61,7 @@ Linux arm64のDockerイメージ（`e9bce943bc91`）でsmoke 13件、静的テ�
 | [source_identity.py](../../workflow/support/format_species_annotation/source_identity.py) | `iter_source_gff_lines` |
 | [reformat_uniprot_diamond.py](../../workflow/support/reformat_uniprot_diamond.py) | `init_output_frame` |
 | [format_species_manifest.py](../../workflow/support/format_species_manifest.py) | `manifest_has_cds_source`, `manifest_has_annotation_source` |
-| [iqtree2mapnh.py](../../workflow/support/iqtree2mapnh.py) | `normalize_nuc_counts` |
+| `iqtree2mapnh.py` (retired) | `normalize_nuc_counts` |
 | [format_species_common.py](../../workflow/support/format_species_common.py) | `figshare_gff_candidate_sort_key` |
 | [cafe_go_enrichment.r](../../workflow/support/cafe_go_enrichment.r) | `explode_rows_multi` |
 | [gg_shared_lock.sh](../../workflow/support/gg_shared_lock.sh) | `gg_stat_mtime_epoch`, `gg_lock_pid_is_alive`, `gg_lock_hostname`, `gg_lock_boot_id` |

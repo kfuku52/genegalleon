@@ -343,53 +343,6 @@ out.to_csv(file_out, sep="\t", index=False)
 PY
 }
 
-normalize_mapnh_params_for_mapnh_v1() {
-  local file_param="$1"
-  local default_genetic_code="$2"
-
-  if [[ ! -s "${file_param}" ]]; then
-    echo "MapNH parameter file is missing: ${file_param}"
-    return 1
-  fi
-
-  if grep -q '^input.sequence.file=' "${file_param}"; then
-    return 0
-  fi
-
-  if ! grep -q '^input.data1=' "${file_param}"; then
-    echo "Unknown MapNH parameter format (keeping original): ${file_param}"
-    return 0
-  fi
-
-  local kappa omega alpha gamma_n genetic_code_local
-  kappa=$(awk -F'kappa=|,omega=' '/kappa=/{ print $2; exit }' "${file_param}")
-  omega=$(awk -F'omega=|\\)' '/omega=/{ print $2; exit }' "${file_param}")
-  alpha=$(awk -F'alpha=|,Gamma.beta=' '/alpha=/{ print $2; exit }' "${file_param}")
-  gamma_n=$(awk -F'Gamma\\(n=|,alpha=' '/Gamma\\(n=/{ print $2; exit }' "${file_param}")
-  genetic_code_local=$(awk -F'=' '/^genetic_code=/{ print $2; exit }' "${file_param}")
-
-  [[ -z "${kappa}" ]] && kappa="2.0"
-  [[ -z "${omega}" ]] && omega="0.2"
-  [[ -z "${alpha}" ]] && alpha="0.5"
-  [[ -z "${gamma_n}" ]] && gamma_n="4"
-  [[ -z "${genetic_code_local}" ]] && genetic_code_local="${default_genetic_code}"
-
-  cat > "${file_param}" << EOF
-alphabet=Codon(letter=DNA)
-genetic_code=${genetic_code_local}
-input.sequence.file=\$(SEQ)
-input.sequence.format=Fasta
-input.sequence.remove_stop_codons=yes
-input.tree.file=\$(TREE)
-input.tree.format=Newick
-model=YN98(kappa=${kappa},omega=${omega},initFreqs=observed)
-rate_distribution=Gamma(n=${gamma_n},alpha=${alpha})
-map.type=DnDs
-output.counts=PerBranch(prefix=\$(OUT).)
-output.tree_with_id.file=\$(OUT).with_id.nwk
-EOF
-}
-
 assert_strictly_bifurcating_tree() {
   local file_tree="$1"
   local context="${2:-tree}"
@@ -1901,6 +1854,7 @@ file_og_root_candidates="${dir_output_active}/root_candidates/${og_id}_roots.nwk
 file_og_dated_tree="${dir_output_active}/dated_tree/${og_id}_dated.nwk"
 file_og_radte_prefix="${dir_output_active}/dated_tree_native/${og_id}_radte"
 file_og_dated_tree_log="${dir_output_active}/dated_tree_log/${og_id}_dated.log.txt"
+file_og_mapdnds_table="${dir_output_active}/mapdnds_branch/${og_id}_mapdNdS.tsv"
 file_og_mapdnds_parameter="${dir_output_active}/mapdnds_parameter/${og_id}_parameter.zip"
 file_og_mapdnds_dn="${dir_output_active}/mapdnds_dn_tree/${og_id}_mapdNdS.dN.nwk"
 file_og_mapdnds_ds="${dir_output_active}/mapdnds_ds_tree/${og_id}_mapdNdS.dS.nwk"
@@ -5235,6 +5189,7 @@ if [[ ${check_pruned} -eq 1 ]]; then
   file_to_remove=(
     "${file_og_mapdnds_dn}"
     "${file_og_mapdnds_ds}"
+    "${file_og_mapdnds_table}"
     "${file_og_hyphy_dnds}"
     "${file_og_gff_info}"
     "${file_og_asr_intron_summary}"
@@ -5318,6 +5273,21 @@ fi
 
 task="Parameter estimation for mapdNdS"
 disable_if_no_input_file "run_mapdnds_parameter_estimation" "${file_og_rooted_tree_analysis}" "${file_og_trimmed_aln_analysis}"
+mapdnds_contract=(
+  --parameter "backend=nwkit" --parameter "genetic_code=${genetic_code}"
+  --parameter "nwkit_identity=${gene_nwkit_identity}"
+  --parameter "normalization=neutral-omega-1-per-nucleotide"
+  --parameter "sites=all"
+)
+# Historical count trees share the normalized output names. Never silently adopt them.
+mapdnds_legacy_policy="${artifact_legacy_policy:-adopt}"
+mapdnds_stale_policy="${artifact_stale_policy:-stop}"
+if [[ ${mapdnds_legacy_policy} == adopt ]]; then
+  mapdnds_legacy_policy=stop
+fi
+if [[ ${mapdnds_stale_policy} == reuse ]]; then
+  mapdnds_stale_policy=stop
+fi
 mapdnds_parameter_needs_update=0
 mapdnds_parameter_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.mapdnds_parameter.json"
@@ -5329,61 +5299,52 @@ mapdnds_parameter_provenance_args=(
   --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
   --output "mapdnds_parameter=${file_og_mapdnds_parameter}"
   --parameter "model=GY+F3X4+G4"
-  --parameter "genetic_code=${genetic_code}"
+  "${mapdnds_contract[@]}"
 )
-gg_artifact_prepare_stage mapdnds_parameter_needs_update run_mapdnds_parameter_estimation "${mapdnds_parameter_provenance_args[@]}" || exit $?
+mapdnds_args=(--alignment "${file_og_trimmed_aln_analysis}" --threads "${GG_TASK_CPUS}")
+mapdnds_outputs=(--dn-tree-out dn.nwk --ds-tree-out ds.nwk --outfile branches.tsv)
+mapdnds_fit_args=(
+  --infile "${file_og_rooted_tree_analysis}" --remove-singleton yes
+  --genetic-code "${genetic_code}" --model GY+F3X4+G4 --sites all
+  --model-out "${og_id}.mapdnds_parameter/model.json"
+)
+if [[ -s "${file_species_genetic_code}" ]]; then
+  mapdnds_fit_args+=(--genetic-code-tsv "${file_species_genetic_code}" --species-parser "${species_label_parser}")
+  mapdnds_parameter_provenance_args+=(
+    --input "species_genetic_code=${file_species_genetic_code}"
+    --parameter "species_parser=${species_label_parser}" --parameter "species_regex=${species_label_regex}"
+  )
+  if [[ -n "${species_label_regex}" ]]; then
+    mapdnds_fit_args+=("--species-regex=${species_label_regex}")
+  fi
+  if [[ -n "${species_label_map_tsv}" ]]; then
+    mapdnds_fit_args+=(--species-map-tsv "${species_label_map_tsv}")
+    mapdnds_parameter_provenance_args+=(--input "species_map=${species_label_map_tsv}")
+  fi
+fi
+mapdnds_mapped_with_fit=0
+artifact_legacy_policy="${mapdnds_legacy_policy}" artifact_stale_policy="${mapdnds_stale_policy}" \
+  gg_artifact_prepare_stage mapdnds_parameter_needs_update run_mapdnds_parameter_estimation "${mapdnds_parameter_provenance_args[@]}" || exit $?
 if [[ ${mapdnds_parameter_needs_update} -eq 1 && ${run_mapdnds_parameter_estimation} -eq 1 ]]; then
   gg_step_start "${task}"
-
-  nwkit drop --target intnode --support yes --name yes \
-    --infile "${file_og_rooted_tree_analysis}" |
-    nwkit sanitize --remove-singleton yes --resolve-polytomy no \
-      > mapdnds_input.nwk
-
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file ./mapdnds_input.fasta
-
-  # F3X4+G4 shouldn not be changed otherwise iqtree2mapnh.py has to be updated.
-  build_iqtree_mem_args
-  iqtree \
-    -s mapdnds_input.fasta \
-    -m "GY+F3X4+G4" \
-    -te mapdnds_input.nwk \
-    -T AUTO \
-    --threads-max "${GG_TASK_CPUS}" \
-    --seqtype "CODON${genetic_code}" \
-    --prefix "${og_id}.iqtree2mapdNdS" \
-    "${IQTREE_MEM_ARGS[@]}" \
-    --ancestral \
-    --seed 12345 \
-    --redo
-
-  python "${gg_support_dir}/iqtree2mapnh.py" \
-    --iqtree "${og_id}.iqtree2mapdNdS.iqtree" \
-    --log "${og_id}.iqtree2mapdNdS.log" \
-    --state "${og_id}.iqtree2mapdNdS.state" \
-    --alignment mapdnds_input.fasta \
-    --treefile "${og_id}.iqtree2mapdNdS.treefile" \
-    --rooted_tree mapdnds_input.nwk \
-    --genetic_code "${genetic_code}"
-
-  if [[ -s "iqtree2mapnh.params" && -s "iqtree2mapnh.nwk" ]]; then
-    echo "iqtree2mapnh was successfully completed."
-    if [[ -e "${og_id}.mapdnds_parameter" ]]; then
-      rm -rf -- "${og_id}.mapdnds_parameter"
-    fi
-    mkdir -p "${og_id}.mapdnds_parameter"
-    mv_out "iqtree2mapnh.params" ./"${og_id}".mapdnds_parameter
-    mv_out "iqtree2mapnh.nwk" ./"${og_id}".mapdnds_parameter
-    rm -f -- "${og_id}.mapdnds_parameter.zip"
-    zip -r "${og_id}.mapdnds_parameter.zip" "${og_id}.mapdnds_parameter"
-    python "${gg_support_dir}/atomic_zip_publish.py" \
-      --source "${og_id}.mapdnds_parameter.zip" \
-      --destination "${file_og_mapdnds_parameter}" \
-      --expected-prefix "${og_id}.mapdnds_parameter" \
-      --remove-source
+  mapdnds_work=$(mktemp -d "${dir_tmp}/mapdnds.XXXXXXXX")
+  # A joint run shares the input and fitted likelihood. Keep the map private
+  # until its own publication and provenance checks below.
+  if [[ ${run_mapdnds} -eq 1 ]]; then
+    mapdnds_fit_args+=("${mapdnds_outputs[@]}")
+    mapdnds_mapped_with_fit=1
   else
-    echo "iqtree2mapnh.params was not generated."
+    mapdnds_fit_args+=(--fit-only yes)
   fi
+  (
+    cd "${mapdnds_work}" || exit 1
+    mkdir "${og_id}.mapdnds_parameter"
+    nwkit mapdnds "${mapdnds_args[@]}" "${mapdnds_fit_args[@]}"
+    zip -q parameter.zip "${og_id}.mapdnds_parameter/model.json"
+    python "${gg_support_dir}/atomic_zip_publish.py" \
+      --source parameter.zip --destination "${file_og_mapdnds_parameter}" \
+      --expected-prefix "${og_id}.mapdnds_parameter" --remove-source
+  )
   gg_artifact_record "${mapdnds_parameter_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -5402,38 +5363,23 @@ mapdnds_provenance_args=(
   --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
   --output "dN_tree=${file_og_mapdnds_dn}"
   --output "dS_tree=${file_og_mapdnds_ds}"
-  --parameter "genetic_code=${genetic_code}"
+  --output "branch_table=${file_og_mapdnds_table}"
+  "${mapdnds_contract[@]}"
 )
-gg_artifact_prepare_stage mapdnds_needs_update run_mapdnds "${mapdnds_provenance_args[@]}" || exit $?
+artifact_legacy_policy="${mapdnds_legacy_policy}" artifact_stale_policy="${mapdnds_stale_policy}" \
+  gg_artifact_prepare_stage mapdnds_needs_update run_mapdnds "${mapdnds_provenance_args[@]}" || exit $?
 if [[ ${mapdnds_needs_update} -eq 1 && ${run_mapdnds} -eq 1 ]]; then
   gg_step_start "${task}"
-
-  gg_extract_expected_zip_prefix \
-    "${file_og_mapdnds_parameter}" \
-    "${og_id}.mapdnds_parameter"
-  cd "${dir_tmp}/${og_id}.mapdnds_parameter" || exit 1
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file ./mapdnds_input.fasta
-  normalize_mapnh_params_for_mapnh_v1 "iqtree2mapnh.params" "${genetic_code}"
-
-  mapnh_exit_code=0
-  if ! mapnh \
-    SEQ=mapdnds_input.fasta \
-    TREE=iqtree2mapnh.nwk \
-    OUT=${og_id} \
-    param=iqtree2mapnh.params \
-    2>&1 | tee mapnh.log.txt; then
-    mapnh_exit_code=${PIPESTATUS[0]:-1}
+  if [[ ${mapdnds_mapped_with_fit} -eq 0 ]]; then
+    mapdnds_work=$(mktemp -d "${dir_tmp}/mapdnds.XXXXXXXX")
+    (
+      cd "${mapdnds_work}" || exit 1
+      gg_extract_expected_zip_prefix "${file_og_mapdnds_parameter}" "${og_id}.mapdnds_parameter"
+      nwkit mapdnds "${mapdnds_args[@]}" --model-in "${og_id}.mapdnds_parameter/model.json" "${mapdnds_outputs[@]}"
+    )
   fi
-
-  if [[ -s "${og_id}.dN.dnd" && -s "${og_id}.dS.dnd" ]]; then
-    echo "mapnh successfully generated dN and dS trees."
-    mv_out "${og_id}.dN.dnd" "${file_og_mapdnds_dn}"
-    mv_out "${og_id}.dS.dnd" "${file_og_mapdnds_ds}"
-  else
-    echo "mapnh did not generate dN/dS trees (exit code: ${mapnh_exit_code})."
-    echo "mapnh output and HyPhy output are managed separately; no cross-substitution is applied."
-  fi
-  cd "${dir_tmp}" || exit 1
+  mv_out_bundle "${mapdnds_work}/dn.nwk" "${file_og_mapdnds_dn}" \
+    "${mapdnds_work}/ds.nwk" "${file_og_mapdnds_ds}" "${mapdnds_work}/branches.tsv" "${file_og_mapdnds_table}"
   gg_artifact_record "${mapdnds_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -6944,8 +6890,7 @@ summary_input_files=(
   "${file_og_hyphy_relax}"
   "${file_og_hyphy_relax_reversed}"
   "${file_og_expression}"
-  "${file_og_mapdnds_dn}"
-  "${file_og_mapdnds_ds}"
+  "${file_og_mapdnds_table}"
   "${file_og_codeml_two_ratio}"
   "${file_og_gff_info}"
   "${file_og_fimo}"
@@ -7195,8 +7140,7 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     --hyphy_relax_reversed_json "${file_og_hyphy_relax_reversed}" \
     --native_ou_model "${file_og_native_ou_prefix}.model.json" \
     --expression "${file_og_expression}" \
-    --mapdnds_tree_dn "${file_og_mapdnds_dn}" \
-    --mapdnds_tree_ds "${file_og_mapdnds_ds}" \
+    --mapdnds_table "${file_og_mapdnds_table}" \
     --codeml_tsv "${file_og_codeml_two_ratio}" \
     --character_gff "${file_og_gff_info}" \
     --fimo "${file_og_fimo}" \

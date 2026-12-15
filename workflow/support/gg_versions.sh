@@ -65,14 +65,6 @@ gg_print_labelled_path_listing "UNIPROT database for DIAMOND annotation" "${dir_
 
 gg_print_labelled_path_listing "JASPAR database for cis element annotation" "${dir_jaspardb}"
 
-echo 'Map NH used in mapdNdS'
-if command -v mapnh >/dev/null 2>&1; then
-  mapnh
-else
-  echo "mapnh: not found"
-fi
-gg_print_spacer
-
 echo 'CDSKIT'
 if command -v cdskit >/dev/null 2>&1; then
   if cdskit --version >/dev/null 2>&1; then

@@ -172,8 +172,8 @@ gene_evolution_plot_producer_support="" # Optional host support directory of tha
 gene_evolution_statistics_only=0 # Reuse existing gene trees; regenerate LCA reconciliation and summary statistics only.
 
 # dN/dS workflow flags
-run_mapdnds_parameter_estimation=0 # Parameter estimation for mapdNdS.
-run_mapdnds=0 # Stochastic substitution mapping to estimate dN/dS by mapdNdS.
+run_mapdnds_parameter_estimation=0 # Fit the NWKIT codon model and save a reusable checkpoint.
+run_mapdnds=0 # Map branch dN/dS with NWKIT. Enable both flags for a joint fit and map.
 run_codeml_two_ratio=0 # Run codeml two-ratio model for dN/dS.
 run_hyphy_dnds=0 # ML dN/dS estimation by HyPhy FitMG94.bf.
 run_hyphy_relax="${run_hyphy_relax:-0}" # Run HyPhy RELAX.
@@ -382,6 +382,11 @@ delete_tmp_dir=1 # After this run, delete tmp directory created for each job. Se
 delete_preexisting_tmp_dir=1 # Before starting this job, delete tmp directory created by previous run.
 
 source "${gg_support_dir}/gg_util.sh" # loading utility functions
+# An ignored count-backend request would silently change the units of the output.
+if [[ "${mapdnds_backend:-nwkit}" != nwkit || "${GG_GENE_EVOLUTION_MAPDNDS_BACKEND:-nwkit}" != nwkit ]]; then
+  echo "The mapdnds backend selector is retired. Remove the override to compute normalized dN/dS with NWKIT." >&2
+  exit 1
+fi
 # Reject retired SCM overrides instead of silently leaving ASR disabled.
 if [[ -n "${run_scm_intron+x}" || -n "${GG_GENE_EVOLUTION_RUN_SCM_INTRON+x}" ]]; then
   echo "run_scm_intron is retired; use run_asr_intron (GG_GENE_EVOLUTION_RUN_ASR_INTRON for environment overrides)." >&2

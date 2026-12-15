@@ -105,7 +105,6 @@ genomescope_ref="${GENOMESCOPE_REPO_REF:-${GG_SOURCE_GENOMESCOPE_REPO_REF}}"
 smudgeplot_sha="${SMUDGEPLOT_REPO_SHA:-}"
 kmc_sha="${KMC_REPO_SHA:-}"
 genomescope_sha="${GENOMESCOPE_REPO_SHA:-}"
-testnh_sha="${TESTNH_TARBALL_SHA256:-598337183d2cec9c61cd364fab255a270062844b0ba5172913f7cf97512c43e2}"
 cafe5_sha="${CAFE5_TARBALL_SHA256:-71871bdc74c2ffc7c1c0f4500f4742f2ff46a15cfaba78dc179d21bb1ba67ba8}"
 
 context_digest="$(
@@ -178,6 +177,5 @@ context_digest="$(
     "smudgeplot_sha=${smudgeplot_sha}" \
     "kmc_sha=${kmc_sha}" \
     "genomescope_sha=${genomescope_sha}" \
-    "testnh_sha=${testnh_sha}" \
     "cafe5_sha=${cafe5_sha}"
 } | sha256_stream

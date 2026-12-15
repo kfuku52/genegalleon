@@ -201,7 +201,6 @@ run_build() {
     --build-arg SMUDGEPLOT_REPO_SHA="${SMUDGEPLOT_REPO_SHA}" \
     --build-arg KMC_REPO_SHA="${KMC_REPO_SHA}" \
     --build-arg GENOMESCOPE_REPO_SHA="${GENOMESCOPE_REPO_SHA}" \
-    --build-arg TESTNH_TARBALL_SHA256="${TESTNH_TARBALL_SHA256}" \
     --build-arg CAFE5_TARBALL_SHA256="${CAFE5_TARBALL_SHA256}" \
     --tag "${IMAGE}:${TAG}" \
     "$@" \

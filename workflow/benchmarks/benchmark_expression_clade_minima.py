@@ -44,6 +44,7 @@ PROFILES = {
 
 def load_helper(path):
     import numpy
+    from nwkit.branch_features import get_node_label
 
     parsed = ast.parse(path.read_text(), filename=str(path))
     main = next(node for node in parsed.body if isinstance(node, ast.FunctionDef) and node.name == "main")
@@ -52,7 +53,7 @@ def load_helper(path):
     functions.extend(node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in {
         "get_node_prop", "get_node_label", "compute_min_expression_corr_by_node",
     })
-    namespace = {"numpy": numpy}
+    namespace = {"numpy": numpy, "_get_node_label": get_node_label}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
     return namespace["compute_min_expression_corr_by_node"]
 

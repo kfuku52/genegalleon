@@ -1,4 +1,4 @@
-# Packages needed by installed tools, including mapnh's Bio++ shared libraries.
+# Packages needed by installed tools, including their shared libraries.
 augustus
 ca-certificates
 curl
@@ -8,7 +8,6 @@ gawk
 git
 less
 libarchive-tools
-libbpp-phyl12
 libgomp1
 locales
 parallel

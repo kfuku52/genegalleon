@@ -488,3 +488,14 @@ def test_smudgeplot_runtime_requires_its_complete_native_toolchain():
     assert "python -m venv /opt/smudgeplot" in installer
     assert "pip install 'numpy>=2.0'" in installer
     assert 'exec /opt/smudgeplot/bin/smudgeplot "$@"' in installer
+
+
+def test_branch_mapping_uses_standard_nwkit_installation():
+    container = REPO_ROOT / "container"
+    for path in ("spec/required_commands.tsv", "spec/required_commands.arm64.tsv"):
+        commands = (container / path).read_text().splitlines()
+        assert "base\tnwkit" in commands
+        assert "base\tmapnh" not in commands
+    for path in ("apt/runtime.txt", "apt/development.txt", "Dockerfile",
+                 "apptainer_local_build.def.template", "scripts/install_nonconda_fallbacks.sh"):
+        assert not re.search(r"libbpp|mapnh|testnh", (container / path).read_text(), re.IGNORECASE)

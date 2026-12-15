@@ -584,8 +584,9 @@ def test_genome_annotation_core_uses_clean_safe_mkdir_for_task_tmp_dirs():
 def test_gene_evolution_core_cleans_stale_packaging_dirs_before_mkdir():
     script = CORE_DIR / "gg_gene_evolution_core.sh"
     text = _read_text(script)
-    assert 'if [[ -e "${og_id}.mapdnds_parameter" ]]; then' in text
-    assert 'mkdir -p "${og_id}.mapdnds_parameter"' in text
+    assert 'mapdnds_work=$(mktemp -d "${dir_tmp}/mapdnds.XXXXXXXX")' in text
+    assert 'mkdir "${og_id}.mapdnds_parameter"' in text
+    assert 'zip -q parameter.zip "${og_id}.mapdnds_parameter/model.json"' in text
     assert 'if [[ -e "${og_id}.iqtree.anc" ]]; then' in text
     assert 'mkdir -p "${og_id}.iqtree.anc"' in text
 
