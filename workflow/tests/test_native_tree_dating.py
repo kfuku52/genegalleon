@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def _fixture(tmp_path, model, route, bad_codon=False, use_defaults=False, engine="native", iqtree_model="", iqtree_interface="auto", bootstrap_probe=False, overrides=None):
 
-    from nwkit.radte_codon import CODONS, codon_matrix
+    from nwkit.radte_codon import CODONS, TRANSLATION, codon_matrix
 
     tree = "((A_1:0.12[&&NHX:S=A:D=N],A_2:0.15[&&NHX:S=A:D=N])nA:0.17[&&NHX:S=A:D=Y],(B_1:0.13[&&NHX:S=B:D=N],B_2:0.11[&&NHX:S=B:D=N])nB:0.18[&&NHX:S=B:D=Y])Root:0[&&NHX:S=0:D=N];"
     (tmp_path / "gene.nhx").write_text(tree)
@@ -52,6 +52,9 @@ def _fixture(tmp_path, model, route, bad_codon=False, use_defaults=False, engine
             ("B_2", right, 0.11),
         ]
     }
+    if (overrides or {}).get("input_sequence_mode") == "protein":
+        sequences = {name: "".join(TRANSLATION[seq[i:i+3]] for i in range(0, len(seq), 3))
+                     for name, seq in sequences.items()}
     if bad_codon:
         sequences["A_1"] = "TAA" + sequences["A_1"][3:]
     (tmp_path / "alignment.fa").write_text("".join(f">{name}\n{seq}\n" for name, seq in sequences.items()))
@@ -143,6 +146,8 @@ gg_extract_expected_zip_prefix() { :; }
 gg_artifact_prepare_stage() { printf -v "$1" 1; }
 gg_artifact_record() { printf '%s\\n' "$@" > recorded-provenance.txt; }
 """
+    script += core[core.index("resolve_gene_tree_model() {"):core.index("apply_gene_evolution_input_sequence_mode() {")]
+    script += "resolve_gene_tree_model\n"
     script += core[start:end]
     started = time.monotonic()
     result = subprocess.run(
@@ -341,7 +346,9 @@ def test_complete_model_native_free_rate(tmp_path, model):
 
 
 @pytest.mark.parametrize("engine,model,mode,expected", [
-    ("native", "auto", "protein", "LG+G4"),
+    ("native", "auto", "protein", "LG+R4"),
+    ("iqtree", "auto", "protein", "LG+R4"),
+    ("native", "LG+G4", "protein", "LG+G4"),
     ("native", "GY+R4", "cds", "GY+R4"),
     ("iqtree", "GY+F3X4+R4", "cds", "GY+F3X4+R4"),
     ("native", "GTR", "cds", "GTR"),
@@ -373,3 +380,106 @@ def test_invalid_complete_model_settings_stop_before_dating(tmp_path, settings, 
     assert result.returncode not in (0, 27)
     assert message in result.stderr
     assert not (tmp_path / "recorded-provenance.txt").exists()
+
+
+@pytest.mark.parametrize("source", ["auto", "iqtree", "generax", "none"])
+@pytest.mark.parametrize("mode", ["cds", "protein"])
+def test_native_model_initialization(tmp_path, source, mode):
+    iq_start = "GTR{1,2,1,1,3}+F+R4{0.2,0.1,0.3,0.6,0.3,1,0.2,2.5}"
+    gene_start = "GTR{2,4,2,2,4,2}+F+R4{0.25,0.2,0.25,0.6,0.25,1,0.25,2.2}"
+    if mode == "protein":
+        iq_start = "LG+" + iq_start.split("+F+")[1]
+        gene_start = "LG+" + gene_start.split("+F+")[1]
+    path = tmp_path / "gene.nhx.model"
+    path.write_text(gene_start + "\n")
+    result = _fixture(
+        tmp_path, "gy94", "generax", use_defaults=True,
+        overrides=dict(input_sequence_mode=mode, radte_initial_model=source, iqtree_start_model=iq_start,
+                       generax_model_file=str(path), radte_uncertainty="none",
+                       radte_likelihood="exact", radte_maxiter="1000"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    prefix = tmp_path / "out/dated_tree_native/OG0000001_radte"
+    manifest = json.loads(Path(str(prefix) + ".manifest.json").read_text())
+    expected = dict(none=None, iqtree=iq_start, auto=iq_start, generax=gene_start)[source]
+    assert manifest["options"]["model"] == ("LG+R4" if mode == "protein" else "GTR+R4")
+    assert manifest["options"]["initial_model"] == expected
+    assert manifest["sequence_model"]["free_rate_estimated"]
+    assert manifest["sequence_model"]["prefit"]["starts"] == 2
+    provenance = (tmp_path / "recorded-provenance.txt").read_text().splitlines()
+    if expected is None:
+        assert not any(line.startswith("initial_model") for line in provenance)
+    else:
+        resolved = "iqtree" if source == "auto" else source
+        assert f"initial_model_source={resolved}" in provenance
+        assert f"initial_model={expected}" in provenance
+
+
+@pytest.mark.parametrize("options", [
+    dict(radte_initial_model="iqtree"),
+    dict(radte_initial_model="generax"),
+    dict(radte_initial_model="iqtree", iqtree_start_model="unusable", radte_model="GTR+G4"),
+    dict(radte_initial_model="unknown"),
+])
+def test_required_initial_model_rejects_missing_or_incompatible_estimates(tmp_path, options):
+    result = _fixture(tmp_path, "gy94", "lca", use_defaults=True, overrides=options)
+    assert result.returncode != 0 and "radte_initial_model" in result.stderr
+    assert not (tmp_path / "recorded-provenance.txt").exists()
+
+def test_protein_fixed_gamma_keeps_gamma_and_skips_freerate_start(tmp_path):
+    result = _fixture(
+        tmp_path, "gy94", "generax", use_defaults=True, bootstrap_probe=True,
+        overrides=dict(input_sequence_mode="protein", radte_gamma_shape="0.5",
+                       iqtree_start_model="LG+R4{0.1,0.5,0.2,0.9,0.3,1,0.4,1.5}"),
+    )
+    assert result.returncode == 27, result.stdout + result.stderr
+    assert {"--model=LG+G4", "--gamma-shape=0.5"}.issubset(result.stdout.splitlines())
+    assert "--initial-model" not in result.stdout
+
+
+@pytest.mark.parametrize("mode,model,source,start", [
+    ("cds", "GTR+R5", "auto", "GTR{1,2,1,1,3}+F+R5{1,0.2,1,0.5,1,1,1,1.3,1,2}"),
+    ("protein", "LG+R6", "generax", "LG+R6{1,0.2,1,0.5,1,0.8,1,1,1,1.5,1,2}"),
+    ("cds", "GTR+G4", "generax", "GTR{2,4,2,2,4,2}+F+G4{0.25}"),
+    ("protein", "LG+G5", "auto", "LG+G5{0.25}"),
+])
+def test_shared_model_reaches_native_dating(tmp_path, mode, model, source, start):
+    path = tmp_path / "gene.nhx.model"
+    path.write_text(start + "\n")
+    result = _fixture(
+        tmp_path, "gy94", "generax", use_defaults=True,
+        overrides=dict(input_sequence_mode=mode, gene_tree_model=model,
+                       radte_initial_model=source, iqtree_start_model=start if source == "auto" else "",
+                       generax_model_file=str(path), radte_uncertainty="none",
+                       radte_likelihood="exact", radte_maxiter="1000"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    prefix = tmp_path / "out/dated_tree_native/OG0000001_radte"
+    manifest = json.loads(Path(str(prefix) + ".manifest.json").read_text())
+    assert manifest["options"]["model"] == model
+    assert manifest["options"]["initial_model"] == start
+    fit = manifest["sequence_model"]
+    assert fit["rate_categories"] == int(model[-1])
+    if "+G" in model:
+        assert fit["gamma_shape"] != pytest.approx(0.25)
+        assert fit["prefit"]["starts"] == 1
+    else:
+        assert fit["free_rate_estimated"] and fit["prefit"]["starts"] == 2
+
+
+@pytest.mark.parametrize("tree,dating,alpha,expected", [
+    ("GTR+R6", "GTR+R5", "", "GTR+R5"),
+    ("GTR+G4", "GTR+R4", "", "GTR+R4"),
+    ("GTR+G5", "auto", "0.4", "GTR+G5"),
+    ("GTR+I+R5", "auto", "", "GTR+I+R5"),
+    ("LG+R6", "auto", "", "GTR+R4"),  # translated CDS tree
+])
+def test_auto_skips_incompatible_start(tmp_path, tree, dating, alpha, expected):
+    result = _fixture(
+        tmp_path, "gy94", "generax", use_defaults=True, bootstrap_probe=True,
+        overrides=dict(gene_tree_model=tree, radte_model=dating, radte_gamma_shape=alpha,
+                       iqtree_start_model="incompatible"),
+    )
+    assert result.returncode == 27, result.stdout + result.stderr
+    assert f"--model={expected}" in result.stdout.splitlines()
+    assert "--initial-model" not in result.stdout

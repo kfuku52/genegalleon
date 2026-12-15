@@ -211,12 +211,14 @@ cdskit_localize_include_features=0 # Include internal cdskit localize sequence f
 cdskit_localize_no_model_download=0 # Set 1 to require the localize model to already exist in the cdskit model cache.
 
 # Phylogeny reconstruction and reconciliation parameters
+iqtree_ufboot_reuse_model="${iqtree_ufboot_reuse_model:-1}" # Re-optimize initial IQ-TREE GTR or LG estimates with +Rk or +Gk in the GeneRax support search.
 iqtree_fast_mode_gt=2000 # Sequence-count threshold above which IQ-TREE runs with --fast and disables UFBOOT for large alignments.
 tree_rooting_method="${tree_rooting_method:-mad}" # mad|reconciliation|midpoint|md; reconciliation uses the pruned species tree with NWKIT, and md maps to NWKIT method "mv".
-generax_model="GTR+R4" # IQ-TREE gene tree and GeneRax. Protein mode uses LG+G4.
+gene_tree_model="${gene_tree_model:-auto}" # Shared by IQ-TREE, GeneRax and RADTE. auto selects GTR+R4 for CDS or LG+R4 for protein.
 generax_rec_model="UndatedDL" # "UndatedDTL" or "UndatedDL"; GeneRax reconciliation model, with DL modeling duplication/loss and DTL also allowing transfer events for HGT-oriented analyses.
 radte_max_age=1000 # Upper limit of estimated divergence time in MY.
-radte_model="${radte_model:-auto}" # Complete NWKIT -m model. auto selects GTR+R4 for CDS or LG+G4 for protein.
+radte_initial_model="${radte_initial_model:-auto}" # auto|none|iqtree|generax. Native GTR or LG starting estimates with +Rk or +Gk.
+radte_model="${radte_model:-auto}" # Optional dating override. auto follows the compatible gene_tree_model.
 radte_sequence_threads="${radte_sequence_threads:-auto}" # Threads per fit, auto or a positive integer capped by the task and bootstrap allocation.
 radte_sequence_engine="${radte_sequence_engine:-native}" # native|iqtree; NWKIT handles dates for both.
 radte_iqtree_interface="${radte_iqtree_interface:-auto}" # auto|cli|library; optional externally built library worker.
@@ -385,9 +387,9 @@ if [[ -n "${run_scm_intron+x}" || -n "${GG_GENE_EVOLUTION_RUN_SCM_INTRON+x}" ]];
   echo "run_scm_intron is retired; use run_asr_intron (GG_GENE_EVOLUTION_RUN_ASR_INTRON for environment overrides)." >&2
   exit 1
 fi
-# Forward config variables (including external overrides) into container environment.
-gg_apply_registered_env_overrides "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir"
-forward_config_vars_to_container_env "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir"
+# Forward the retired generax_model only for compatibility with existing overrides.
+gg_apply_registered_env_overrides "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir" "generax_model"
+forward_config_vars_to_container_env "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir" "generax_model"
 if ! gg_entrypoint_prepare_container_runtime 1; then
   exit 1
 fi

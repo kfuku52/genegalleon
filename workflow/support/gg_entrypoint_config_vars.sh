@@ -156,7 +156,7 @@ csubst_scan_tree_site_plot_max_sites
 csubst_scan_unit_mode
 exp_value_type
 fimo_qvalue
-generax_model
+gene_tree_model
 generax_rec_model
 gene_evolution_profile
 gene_evolution_plot_only
@@ -176,6 +176,7 @@ gene_family_final_zip_max_bytes
 input_sequence_mode
 representative_inputs
 intron_gain_rate
+iqtree_ufboot_reuse_model
 iqtree_fast_mode_gt
 jaspar_file
 max_num_gene_blast_hit_retrieval
@@ -208,6 +209,7 @@ query_blast_auto_evalue_maxlen_cutoffs
 query_blast_evalue
 query_blast_method
 radte_max_age
+radte_initial_model
 radte_model
 radte_sequence_threads
 radte_sequence_engine

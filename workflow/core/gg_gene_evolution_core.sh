@@ -81,7 +81,7 @@ query_blast_auto_evalue_maxlen_cutoffs="${query_blast_auto_evalue_maxlen_cutoffs
 
 
 # Native sequence dating; species ages remain fixed.
-radte_model="${radte_model:-auto}" # Complete NWKIT -m model. auto selects GTR+R4 for CDS or LG+G4 for protein.
+radte_model="${radte_model:-auto}" # Complete NWKIT -m model. auto follows the gene tree model for compatible alignments.
 radte_sequence_threads="${radte_sequence_threads:-auto}" # Threads per fit, auto or a positive integer capped by the task and bootstrap allocation.
 radte_sequence_engine="${radte_sequence_engine:-native}" # native|iqtree; NWKIT handles dates for both.
 radte_iqtree_interface="${radte_iqtree_interface:-auto}" # auto|cli|library; library worker is an optional external installation.
@@ -474,14 +474,44 @@ assert_gene_evolution_aa_model_for_protein_mode() {
   if [[ "${input_sequence_mode}" != "protein" ]]; then
     return 0
   fi
-  if ! gene_evolution_model_is_aa "${generax_model}"; then
-    echo "input_sequence_mode=protein requires an amino-acid substitution model for ${task_name}: ${generax_model}"
-    echo 'Set generax_model to an amino-acid model such as LG+G4.'
+  if ! gene_evolution_model_is_aa "${gene_tree_model}"; then
+    echo "input_sequence_mode=protein requires an amino-acid substitution model for ${task_name}: ${gene_tree_model}"
+    echo 'Set gene_tree_model to an amino-acid model such as LG+R4.'
     exit 1
   fi
 }
 
+resolve_gene_tree_model() {
+  gene_tree_model="${gene_tree_model:-auto}"
+  gene_tree_default=GTR+R4
+  if [[ "${input_sequence_mode}" == protein ]]; then gene_tree_default=LG+R4; fi
+  if [[ -n "${generax_model:-}" ]]; then
+    echo "Deprecation warning: generax_model is now gene_tree_model (GG_GENE_EVOLUTION_GENE_TREE_MODEL)." >&2
+    local legacy_model="${generax_model}"
+    # Older entrypoints unconditionally set a CDS default even in protein mode.
+    if [[ "${input_sequence_mode}" == protein && "${legacy_model}" =~ ^GTR\+[RG]4$ ]]; then
+      legacy_model=LG+R4
+    fi
+    if [[ "${gene_tree_model}" != auto && "${gene_tree_model^^}" != "${legacy_model^^}" ]]; then
+      echo "Conflicting gene_tree_model and deprecated generax_model. Set only gene_tree_model." >&2
+      exit 1
+    fi
+    gene_tree_model="${legacy_model}"
+  fi
+  if [[ "${gene_tree_model}" == auto ]]; then
+    gene_tree_model="${gene_tree_default}"
+  elif [[ "${gene_tree_model^^}" =~ ^(GTR(\+F)?|LG)\+[RG][0-9]*$ ]]; then
+    gene_tree_model="${gene_tree_model^^}"
+    if [[ "${gene_tree_model}" =~ \+[RG]$ ]]; then gene_tree_model+=4; fi
+  fi
+  tree_fit_model=""
+  if [[ "${input_sequence_mode}:${gene_tree_model}" =~ ^(cds:GTR(\+F)?|protein:LG)\+[RG]([2-9]|[1-9][0-9]+)$ ]]; then
+    tree_fit_model="${gene_tree_model}"
+  fi
+}
+
 apply_gene_evolution_input_sequence_mode() {
+  resolve_gene_tree_model
   if [[ "${input_sequence_mode}" != "protein" ]]; then
     return 0
   fi
@@ -491,12 +521,6 @@ apply_gene_evolution_input_sequence_mode() {
   if [[ "${mode_gene_evolution}" == "query2family" && "${query_blast_method}" != "diamond" ]]; then
     echo 'query2family protein mode requires query_blast_method=diamond and species_protein inputs.' >&2
     exit 1
-  fi
-
-  # Accept both the current and previous CDS defaults in protein mode.
-  if [[ "${generax_model}" == "GTR+R4" || "${generax_model}" == "GTR+G4" ]]; then
-    generax_model="LG+G4"
-    echo "input_sequence_mode=protein: generax_model=${generax_model}"
   fi
 
   disable_flag_with_reason "run_maxalign" "input_sequence_mode=protein: the current MaxAlign path expects codon alignments."
@@ -3628,13 +3652,31 @@ iqtree_provenance_args=(
   --workspace-root "${gg_workspace_dir}"
   --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
   --output "iqtree=${file_og_iqtree_tree}"
-  --parameter "model=${generax_model}"
+  --parameter "model=${gene_tree_model}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
   --parameter "generax_enabled=${run_generax}"
   --parameter "fast_mode_threshold=${iqtree_fast_mode_gt}"
   --parameter "tree_output=treefile"
 )
+iqtree_ufboot_reuse_model="${iqtree_ufboot_reuse_model:-1}"
+case "${iqtree_ufboot_reuse_model}" in
+  0|1) ;;
+  *) echo "iqtree_ufboot_reuse_model must be 0 or 1." >&2; exit 1 ;;
+esac
+iqtree_model_file=""
+iqtree_start_model=""
+iqtree_start_alignment="${file_og_trimmed_aln_analysis}"
+iqtree_model_needed=0
+if [[ ( ${run_generax} -eq 1 && "${iqtree_ufboot_reuse_model}" == 1 ) ||
+      ( ${run_tree_dating:-0} -eq 1 && "${radte_initial_model:-auto}" =~ ^(auto|iqtree)$ ) ]]; then
+  iqtree_model_needed=1
+fi
+if [[ -n "${tree_fit_model}" &&
+      ( ( ${run_iqtree} -eq 1 && ${iqtree_model_needed} -eq 1 ) || -s "${file_og_iqtree_tree}.model" ) ]]; then
+  iqtree_model_file="${file_og_iqtree_tree}.model"
+  iqtree_provenance_args+=(--output "fitted_model=${iqtree_model_file}")
+fi
 iqtree_legacy_policy=${artifact_legacy_policy:-adopt}
 # Untracked trees may have come from the bootstrap consensus, not the ML tree.
 if [[ "${iqtree_legacy_policy}" == "adopt" ]]; then iqtree_legacy_policy=rebuild; fi
@@ -3674,13 +3716,13 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
     assert_gene_evolution_aa_model_for_protein_mode "${task}"
     seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file iqtree_input.fa
   elif [[ ${run_generax} -eq 1 ]]; then
-    if gene_evolution_model_is_aa "${generax_model}"; then
-      echo "Specified substitution model was interpreted as an amino acid model (base model = ${generax_model%%+*})."
+    if gene_evolution_model_is_aa "${gene_tree_model}"; then
+      echo "Specified substitution model was interpreted as an amino acid model (base model = ${gene_tree_model%%+*})."
       seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" "${file_og_trimmed_aln_analysis}" |
         sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
           > iqtree_input.fa
     else
-      echo "Specified substitution model was interpreted as a nucleotide model (base model = ${generax_model%%+*})."
+      echo "Specified substitution model was interpreted as a nucleotide model (base model = ${gene_tree_model%%+*})."
       seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file iqtree_input.fa
     fi
   else
@@ -3690,7 +3732,7 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
 
   build_iqtree_mem_args
   iqtree_search_args=(
-    -m "${generax_model}" -T AUTO --threads-max "${GG_TASK_CPUS}"
+    -m "${gene_tree_model}" -T AUTO --threads-max "${GG_TASK_CPUS}"
     "${IQTREE_MEM_ARGS[@]}" --seed 12345 "${other_iqtree_params[@]}"
   )
 
@@ -3699,7 +3741,11 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
     # Task indices and node-local scratch may change on a retry. Index 0 is
     # reserved here so the existing family tmp retention applies by family ID.
     iqtree_checkpoint_dir="${dir_output_active}/tmp/0_${og_id}/iqtree"
-    python "${gg_support_dir}/resume_iqtree_search.py" \
+    iqtree_checkpoint_args=()
+    if [[ -n "${iqtree_model_file}" ]]; then
+      iqtree_checkpoint_args+=(--require-report)
+    fi
+    python "${gg_support_dir}/resume_iqtree_search.py" "${iqtree_checkpoint_args[@]}" \
       --state "${iqtree_checkpoint_dir}" --alignment iqtree_input.fa \
       -- "${iqtree_search_args[@]}" || exit $?
     file_tree="${iqtree_checkpoint_dir}/search.treefile"
@@ -3707,6 +3753,10 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
     iqtree -s iqtree_input.fa --prefix "${og_id}" --redo "${iqtree_search_args[@]}" || exit $?
   fi
 
+  if [[ -n "${iqtree_model_file}" ]]; then
+    python "${gg_support_dir}/sequence_model_start.py" --model "${tree_fit_model}" iqtree "${file_tree%.treefile}.iqtree" > iqtree-start.model || exit $?
+    cp_out iqtree-start.model "${iqtree_model_file}" || exit $?
+  fi
   cp_out "${file_tree}" "${file_og_iqtree_tree}" || exit $?
   gg_artifact_record "${iqtree_provenance_args[@]}" || exit $?
   if [[ -n "${iqtree_checkpoint_dir}" ]]; then
@@ -3715,6 +3765,10 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
   fi
 else
   gg_step_skip "${task}"
+fi
+
+if [[ ${run_iqtree} -eq 1 && -n "${iqtree_model_file}" && -s "${iqtree_model_file}" ]]; then
+  iqtree_start_model=$(<"${iqtree_model_file}")
 fi
 
 gene_nwkit_identity=$(python "${gg_support_dir}/python_source_identity.py" nwkit /opt/pg/logs/source_revisions.tsv) || exit $?
@@ -4138,13 +4192,21 @@ generax_provenance_args=(
   --output "generax_nwk=${file_og_generax_nwk}"
   --output "generax_xml=${file_og_generax_xml}"
   --output "generax_nhx=${file_og_generax_nhx}"
-  --parameter "model=${generax_model}"
+  --parameter "model=${gene_tree_model}"
   --parameter "reconciliation_model=${generax_rec_model}"
   --parameter "rooting_mode=${generax_rooting_mode}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
   --parameter "species_tree_format=plain_rooted_newick"
 )
+# Numeric parameters in the GeneRax family file would fix the model.
+# Export its own estimates only when requested as the RADTE starting point.
+generax_model_file=""
+if [[ -n "${tree_fit_model:-}" &&
+      ( "${radte_initial_model:-auto}" == generax || -s "${file_og_generax_nhx}.model" ) ]]; then
+  generax_model_file="${file_og_generax_nhx}.model"
+  generax_provenance_args+=(--output "fitted_model=${generax_model_file}")
+fi
 gg_artifact_prepare_stage generax_needs_update run_generax "${generax_provenance_args[@]}" || exit $?
 if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
   generax_input_fasta_type="codon"
@@ -4166,13 +4228,13 @@ if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
   if [[ "${input_sequence_mode}" == "protein" ]]; then
     assert_gene_evolution_aa_model_for_protein_mode "${task}"
     seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file generax_input_alignment.fas
-  elif gene_evolution_model_is_aa "${generax_model}"; then
-    echo "Specified substitution model was interpreted as an amino acid model (base model = ${generax_model%%+*})."
+  elif gene_evolution_model_is_aa "${gene_tree_model}"; then
+    echo "Specified substitution model was interpreted as an amino acid model (base model = ${gene_tree_model%%+*})."
     seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" "${file_og_trimmed_aln_analysis}" |
       sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
         > generax_input_alignment.fas
   else
-    echo "Specified substitution model was interpreted as a nucleotide model (base model = ${generax_model%%+*})."
+    echo "Specified substitution model was interpreted as a nucleotide model (base model = ${gene_tree_model%%+*})."
     seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file generax_input_alignment.fas
   fi
 
@@ -4194,13 +4256,16 @@ if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
   }
   generate_generax_mapfile generax_input_alignment.fas || exit $?
 
+  if [[ "${gene_tree_model}" == GTR+F+* ]]; then
+    echo "Warning: GeneRax 2.1.3 can abort on ${gene_tree_model}. Use gene_tree_model=${gene_tree_model/GTR+F+/GTR+} for its default frequency fit." >&2
+  fi
   printf '%s\n' \
     '[FAMILIES]' \
     '- family_1' \
     'starting_gene_tree = generax_input_gene_tree_bi.nwk' \
     'alignment = generax_input_alignment.fas' \
     'mapping = generax_map.txt' \
-    "subst_model = ${generax_model}" \
+    "subst_model = ${gene_tree_model}" \
     > generax_families.txt
 
   # GeneRax runs within one scheduler task; ignore host Grid Engine discovery and use local launch inside containers.
@@ -4273,12 +4338,20 @@ if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
     echo "GeneRax outfile was not found. Exiting."
     exit 1
   fi
+  if [[ -n "${generax_model_file}" ]]; then
+    python "${gg_support_dir}/sequence_model_start.py" --model "${tree_fit_model}" generax "generax_${og_id}" > generax-start.model || exit $?
+    cp_out generax-start.model "${generax_model_file}" || exit $?
+  fi
   gg_artifact_record "${generax_provenance_args[@]}"
 else
   gg_step_skip "${task}"
 fi
 
 task="Unconstrained IQ-TREE UFBOOT mapped onto GeneRax topology"
+# Orthogroup extraction can replace both the tree and its alignment.
+if [[ "${iqtree_start_alignment:-}" != "${file_og_trimmed_aln_analysis}" ]]; then
+  iqtree_start_model=""
+fi
 generax_ufboot_needs_update=0
 generax_ufboot_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.generax_ufboot.json"
@@ -4289,7 +4362,7 @@ generax_ufboot_provenance_args=(
   --input "generax_tree=${file_og_generax_nwk}"
   --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
   --output "ufboot_tree=${file_og_iqtree_generax_ufboot}"
-  --parameter "model=${generax_model}"
+  --parameter "model=${gene_tree_model}"
   --parameter "input_sequence_mode=${input_sequence_mode}"
   --parameter "genetic_code=${genetic_code}"
   --parameter "ufboot=1000"
@@ -4300,6 +4373,11 @@ generax_ufboot_provenance_args=(
   --parameter "support_mapping_target_rooting=unrooted"
   --parameter "seed=12345"
 )
+ufboot_model_args=(-m "${gene_tree_model}")
+if [[ "${iqtree_ufboot_reuse_model:-1}" == 1 && -n "${iqtree_start_model:-}" ]]; then
+  ufboot_model_args=(-m "${iqtree_start_model}" -optfromgiven)
+  generax_ufboot_provenance_args+=(--parameter "optfromgiven=${iqtree_start_model}")
+fi
 if [[ ${run_generax} -eq 1 ]]; then
   if [[ ! -s "${file_og_generax_nwk}" ]]; then
     echo "Skipped: ${task}. Missing GeneRax output tree: ${file_og_generax_nwk}"
@@ -4321,13 +4399,13 @@ if [[ ${run_generax} -eq 1 ]]; then
       if [[ "${input_sequence_mode}" == "protein" ]]; then
         assert_gene_evolution_aa_model_for_protein_mode "${task}"
         seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${og_id}.generax_ufboot.input.fa"
-      elif gene_evolution_model_is_aa "${generax_model}"; then
-        echo "Specified substitution model was interpreted as an amino acid model (base model = ${generax_model%%+*})."
+      elif gene_evolution_model_is_aa "${gene_tree_model}"; then
+        echo "Specified substitution model was interpreted as an amino acid model (base model = ${gene_tree_model%%+*})."
         seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" "${file_og_trimmed_aln_analysis}" |
           sed -e '/^1 1$/d' -e 's/_frame=1[[:space:]]*//' \
             > "${og_id}.generax_ufboot.input.fa"
       else
-        echo "Specified substitution model was interpreted as a nucleotide model (base model = ${generax_model%%+*})."
+        echo "Specified substitution model was interpreted as a nucleotide model (base model = ${gene_tree_model%%+*})."
         seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "${og_id}.generax_ufboot.input.fa"
       fi
 
@@ -4345,7 +4423,7 @@ if [[ ${run_generax} -eq 1 ]]; then
       build_iqtree_mem_args
       iqtree \
         -s "${og_id}.generax_ufboot.input.fa" \
-        -m "${generax_model}" \
+        "${ufboot_model_args[@]}" \
         -T AUTO \
         --threads-max "${GG_TASK_CPUS}" \
         --prefix "${og_id}.generax_ufboot.unconstrained" \
@@ -4559,15 +4637,46 @@ if [[ "${radte_model_interface}" == legacy ]]; then
     radte_model_resolved="${radte_default_base}"
   fi
 elif [[ "${radte_model_resolved}" == auto ]]; then
-  if [[ "${radte_default_base}" == lg ]]; then
-    radte_model_resolved="LG+G4"
-  elif [[ -n "${radte_kappa}${radte_omega}${radte_gamma_shape}" ]]; then
-    # Existing native runs can fix GY or gamma parameters without naming a model.
+  if [[ -n "${radte_kappa}${radte_omega}" && "${input_sequence_mode}" == cds ]]; then
     radte_model_resolved="GY+F3X4+G4"
+  elif [[ -n "${radte_gamma_shape}" && ! "${gene_tree_model}" =~ \+G[0-9]+$ ]]; then
+    # Preserve the old fixed-shape configuration with a FreeRate tree default.
+    radte_model_resolved="GY+F3X4+G4"
+    if [[ "${input_sequence_mode}" == protein ]]; then radte_model_resolved="LG+G4"; fi
+  elif [[ "${input_sequence_mode}:${gene_tree_model^^}" =~ ^(cds:(GTR|HKY|JC|JC69|F81)|protein:(LG|POISSON))(\+|$) ]]; then
+    radte_model_resolved="${gene_tree_model}"
   else
-    radte_model_resolved="GTR+R4"
+    # RADTE reads the original alignment, even when IQ-TREE translated CDS.
+    radte_model_resolved="${gene_tree_default}"
+    if [[ "${run_tree_dating}" -eq 1 ]]; then
+      echo "gene_tree_model=${gene_tree_model} is not shared for ${input_sequence_mode} dating. Using radte_model=${radte_model_resolved}." >&2
+    fi
   fi
 fi
+radte_start_model=""
+radte_start_source="${radte_initial_model:-auto}"
+radte_can_initialize=0
+radte_fit_model="${radte_model_resolved^^}"
+if [[ "${radte_sequence_engine}" == native && "${radte_model_interface}" == complete &&
+      -z "${radte_gamma_shape}" && -n "${tree_fit_model}" &&
+      "${radte_fit_model/GTR+F+/GTR+}" == "${tree_fit_model/GTR+F+/GTR+}" ]]; then
+  radte_can_initialize=1
+fi
+if [[ "${radte_start_source}" == auto ]]; then
+  radte_start_source=none
+  if [[ ${radte_can_initialize} -eq 1 && -n "${iqtree_start_model:-}" ]]; then
+    radte_start_source=iqtree
+  fi
+fi
+case "${radte_start_source}" in
+  none) ;;
+  iqtree) radte_start_model="${iqtree_start_model:-}" ;;
+  generax)
+    if [[ ${run_generax} -eq 1 && -s "${generax_model_file:-}" ]]; then
+      radte_start_model=$(<"${generax_model_file}")
+    fi ;;
+  *) echo "radte_initial_model must be auto, none, iqtree or generax." >&2; exit 1 ;;
+esac
 radte_nwkit_identity="unavailable"
 if command -v nwkit >/dev/null 2>&1; then
   radte_nwkit_identity=$(nwkit --version 2>&1) || exit $?
@@ -4614,6 +4723,9 @@ tree_dating_provenance_args=(
   --parameter "species_parser=${species_label_parser}"
   --parameter "species_regex=${species_label_regex}"
 )
+if [[ -n "${radte_start_model}" ]]; then
+  tree_dating_provenance_args+=(--parameter "initial_model_source=${radte_start_source}" --parameter "initial_model=${radte_start_model}")
+fi
 for radte_suffix in "${radte_bundle_suffixes[@]}"; do
   tree_dating_provenance_args+=(--output "native_${radte_suffix}=${file_og_radte_prefix}.${radte_suffix}")
 done
@@ -4640,6 +4752,10 @@ if [[ ${tree_dating_needs_update} -eq 1 && ${run_tree_dating} -eq 1 ]]; then
   gg_step_start "${task}"
   if [[ "${species_tree_basename}" != "dated_species_tree" ]]; then
     echo "Tree dating requires dated_species_tree.nwk with time branch lengths." >&2
+    exit 1
+  fi
+  if [[ "${radte_start_source}" != none && ( -z "${radte_start_model}" || ${radte_can_initialize} -ne 1 ) ]]; then
+    echo "radte_initial_model=${radte_start_source} requires a matching native GTR (CDS) or LG (protein) fit with estimated +Rk or +Gk on the current alignment." >&2
     exit 1
   fi
   radte_args=("--species-tree=${species_tree_pruned}")
@@ -4713,6 +4829,9 @@ PY
   fi
   if [[ "${radte_model_interface}" == complete ]]; then
     radte_args+=("--model=${radte_model_resolved}")
+    if [[ -n "${radte_start_model}" ]]; then
+      radte_args+=("--initial-model=${radte_start_model}")
+    fi
   else
     radte_args+=("--substitution-model=${radte_model_resolved}")
     if [[ -n "${radte_iqtree_model}" ]]; then

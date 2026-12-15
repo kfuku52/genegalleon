@@ -957,14 +957,39 @@ stages are enabled. Each program fits its own parameters.
 
 | Stage | CDS | Protein |
 | --- | --- | --- |
-| IQ-TREE gene tree, GeneRax and IQ-TREE support on the GeneRax tree (`generax_model`) | `GTR+R4` | `LG+G4` |
-| [NWKIT RADTE](gene-tree-dating.md) (`radte_model=auto`) | `GTR+R4` | `LG+G4` |
+| IQ-TREE gene tree, GeneRax and IQ-TREE support on the GeneRax tree (`gene_tree_model`) | `GTR+R4` | `LG+R4` |
+| [NWKIT RADTE](gene-tree-dating.md) (`radte_model=auto`) | `GTR+R4` | `LG+R4` |
 | IQ-TREE ancestral reconstruction for CSUBST, CSUBST search and scan | `ECMK07_GY0K+F+R4` for genetic code 1, `GY+F+R4` otherwise | Disabled |
 | IQ-TREE parameter estimation for mapdNdS | `GY+F3X4+G4` | Disabled |
 
-Set `GG_GENE_EVOLUTION_GENERAX_MODEL` and `GG_GENE_EVOLUTION_RADTE_MODEL`
-independently. CSUBST uses empirical codon frequencies (`+F`) for its own
-codon fit. Tree-model overrides do not change that fit.
+Use `gene_tree_model` once for all three programs. Leave it at `auto` for the
+defaults above. For example, set `GG_GENE_EVOLUTION_GENE_TREE_MODEL=GTR+R5` for CDS
+or `GG_GENE_EVOLUTION_GENE_TREE_MODEL=LG+G4` for proteins. Leave `radte_model=auto`
+to follow this choice. An explicit `radte_model` still allows codon dating on
+a CDS family with a nucleotide tree. CSUBST keeps its own codon model.
+
+The old `generax_model` and `GG_GENE_EVOLUTION_GENERAX_MODEL` are deprecated
+aliases for the shared setting. They emit a warning. Conflicting explicit
+values stop the run. The GeneRax reconciliation model (`generax_rec_model`)
+still controls duplication, loss and transfer.
+
+For CDS GTR and protein LG with `+Rk` or `+Gk`, `iqtree_ufboot_reuse_model=1`
+starts the unconstrained IQ-TREE support search from the initial IQ-TREE
+estimates on the same alignment. IQ-TREE re-estimates the parameters with
+`-optfromgiven` and computes 1,000 UFBoot replicates with BNNI. The search and
+support values may change. Set `GG_GENE_EVOLUTION_IQTREE_UFBOOT_REUSE_MODEL=0`
+to use the usual start.
+
+GeneRax fits its own exchangeabilities and site-rate parameters where applicable.
+Passing those estimates numerically in the family file would fix them.
+Use plain `GTR+Rk` or `GTR+Gk` with GeneRax. IQ-TREE and native RADTE
+use empirical nucleotide frequencies for GTR. GeneRax estimates its own
+frequencies. GeneRax 2.1.3 can abort on an explicit `+F` (observed with
+`GTR+F+R5`). The workflow warns and passes the shared model unchanged.
+
+[Native RADTE starting values](gene-tree-dating.md#starting-values-from-the-same-alignment)
+are controlled separately by `GG_GENE_EVOLUTION_RADTE_INITIAL_MODEL`
+(`auto`, `none`, `iqtree` or `generax`).
 
 ## Candidate limits in CSUBST sites
 

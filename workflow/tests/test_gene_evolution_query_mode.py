@@ -126,23 +126,61 @@ def test_protein_query_ids_bind_the_protein_inventory(tmp_path):
     assert "species_cds_index=" not in text
 
 
-@pytest.mark.parametrize("model,expected", [("GTR+R4", "LG+G4"), ("GTR+G4", "LG+G4"), ("WAG+G4", "WAG+G4")])
+@pytest.mark.parametrize("model,expected", [("GTR+R4", "LG+R4"), ("GTR+G4", "LG+R4"), ("LG+G4", "LG+G4"), ("WAG+G4", "WAG+G4")])
 def test_protein_query2family_accepts_diamond_and_rejects_tblastn(model, expected):
     source = CORE_PATH.read_text()
     function = re.search(r"^apply_gene_evolution_input_sequence_mode\(\) \{\n.*?^\}", source, re.M | re.S)
     assert function is not None
     script = "\n".join([
-        "set -eu", function.group(),
+        "set -eu", source[source.index("resolve_gene_tree_model() {"):function.start()], function.group(),
         f"input_sequence_mode=protein; mode_gene_evolution=query2family; generax_model={model}",
         'query_blast_method=$1',
         'disable_flag_with_reason() { printf -v "$1" 0; }',
         'apply_gene_evolution_input_sequence_mode',
-        f'[[ "$generax_model" == {expected} && "$run_csubst" == 0 ]]',
+        f'[[ "$gene_tree_model" == {expected} && "$run_csubst" == 0 ]]',
     ])
     for method in ("diamond", "tblastn"):
         completed = subprocess.run(["bash", "-s", "--", method], input=script, text=True, capture_output=True)
+        assert "Deprecation warning: generax_model" in completed.stderr
         if method == "diamond":
             assert completed.returncode == 0, completed.stdout + completed.stderr
         else:
             assert completed.returncode != 0
             assert "requires query_blast_method=diamond" in completed.stderr
+
+
+@pytest.mark.parametrize("current,legacy,expected", [
+    ("", "", "GTR+R4"),
+    ("gtr+r6", "", "GTR+R6"),
+    ("GTR+G", "", "GTR+G4"),
+    ("", "GTR+G5", "GTR+G5"),
+    ("GTR+R5", "GTR+R5", "GTR+R5"),
+    ("GTR+R6", "GTR+R5", None),
+])
+def test_shared_model_environment_overrides(current, legacy, expected):
+    workflow = CORE_PATH.parents[1]
+    entry = (workflow / "gg_gene_evolution_entrypoint.sh").read_text().splitlines()
+    source = CORE_PATH.read_text()
+    resolver = source[source.index("resolve_gene_tree_model() {"):source.index("apply_gene_evolution_input_sequence_mode() {")]
+    script = "\n".join([
+        "set -eu",
+        'source workflow/support/gg_util.sh',
+        'gg_entrypoint_name=gg_gene_evolution_entrypoint.sh',
+        'input_sequence_mode=cds',
+        'unset gene_tree_model generax_model GG_GENE_EVOLUTION_GENE_TREE_MODEL GG_GENE_EVOLUTION_GENERAX_MODEL',
+        'if [[ -n "$1" ]]; then GG_GENE_EVOLUTION_GENE_TREE_MODEL=$1; fi',
+        'if [[ -n "$2" ]]; then GG_GENE_EVOLUTION_GENERAX_MODEL=$2; fi',
+        *(line for line in entry if line.startswith(("gene_tree_model=", "gg_apply_registered_env_overrides ",
+                                                     "forward_config_vars_to_container_env "))),
+        'gene_tree_model="$SINGULARITYENV_gene_tree_model"',
+        'generax_model="${SINGULARITYENV_generax_model:-}"',
+        resolver, 'resolve_gene_tree_model', 'echo "$gene_tree_model"',
+    ])
+    result = subprocess.run(["bash", "-s", "--", current, legacy], input=script,
+                            text=True, cwd=workflow.parent, capture_output=True)
+    if expected is None:
+        assert result.returncode != 0 and "Conflicting gene_tree_model" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+    assert ("Deprecation warning: generax_model" in result.stderr) == bool(legacy)
