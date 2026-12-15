@@ -6890,8 +6890,7 @@ summary_input_files=(
   "${file_og_hyphy_relax}"
   "${file_og_hyphy_relax_reversed}"
   "${file_og_expression}"
-  "${file_og_mapdnds_dn}"
-  "${file_og_mapdnds_ds}"
+  "${file_og_mapdnds_table}"
   "${file_og_codeml_two_ratio}"
   "${file_og_gff_info}"
   "${file_og_fimo}"
@@ -7141,8 +7140,7 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     --hyphy_relax_reversed_json "${file_og_hyphy_relax_reversed}" \
     --native_ou_model "${file_og_native_ou_prefix}.model.json" \
     --expression "${file_og_expression}" \
-    --mapdnds_tree_dn "${file_og_mapdnds_dn}" \
-    --mapdnds_tree_ds "${file_og_mapdnds_ds}" \
+    --mapdnds_table "${file_og_mapdnds_table}" \
     --codeml_tsv "${file_og_codeml_two_ratio}" \
     --character_gff "${file_og_gff_info}" \
     --fimo "${file_og_fimo}" \

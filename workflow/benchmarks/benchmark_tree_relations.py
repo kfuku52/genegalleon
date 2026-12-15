@@ -29,13 +29,14 @@ ROOT = next(parent for parent in Path(__file__).resolve().parents
 
 def functions(path):
     import pandas
+    from nwkit.branch_features import get_node_label
     parsed = ast.parse(Path(path).read_text(), filename=str(path))
     main = next(n for n in parsed.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
     names = {'iter_ancestors', 'iter_descendants', 'iter_leaves', 'node_is_leaf'}
     nested = {'get_node_prop', 'set_node_prop', 'get_node_label', 'ensure_branch_ids', 'get_ancestor_and_descendant'}
     selected = [n for n in parsed.body if isinstance(n, ast.FunctionDef) and n.name in names]
     selected += [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in nested]
-    namespace = {'pandas': pandas}
+    namespace = {'pandas': pandas, '_get_node_label': get_node_label, 'get_node_label': get_node_label}
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), 'exec'), namespace)
     return namespace
 
@@ -131,6 +132,8 @@ def cli_worker(args):
 
 
 def worker(args):
+    from nwkit.branch_features import ensure_branch_ids
+
     if args.profile.startswith('cli_'):
         cli_worker(args)
         return
@@ -140,6 +143,10 @@ def worker(args):
     before = pickle.dumps(frame, protocol=5)
     start_cpu = time.process_time()
     start = time.perf_counter()
+    # Earlier versions assigned ranks inside the relation helper. The current
+    # CLI assigns them when annotating clades, before relation annotation.
+    if 'ensure_branch_ids' not in ns:
+        ensure_branch_ids(tree)
     result = ns['get_ancestor_and_descendant'](tree, frame)
     wall = time.perf_counter()-start
     cpu = time.process_time()-start_cpu

@@ -789,7 +789,10 @@ codons in the input before fitting.
 The two existing `mapdnds_dn_tree` and `mapdnds_ds_tree` paths now carry rates
 per nucleotide normalized using neutral opportunities at omega one.
 `mapdnds_branch/<family>_mapdNdS.tsv` also reports expected counts and status.
-Branch statistics retain `mapdnds_dn`, `mapdnds_ds` and `mapdnds_omega`.
+Branch statistics read `mapdnds_dn`, `mapdnds_ds` and `mapdnds_omega` directly
+from that table. The root and any collapsed single-child nodes have no
+mapped branch. The standalone summary helper takes `--mapdnds_table`
+and `--rooted_tree` in place of the two tree input options.
 A zero dS gives an undefined ratio. Branch ratios describe mapped changes
 under a shared model and do not supply a selection test.
 

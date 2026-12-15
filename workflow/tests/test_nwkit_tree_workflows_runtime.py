@@ -910,12 +910,13 @@ iqtree() {{ echo "unexpected external fit" >&2; exit 99; }}
     assert again.returncode == 0 and "skip mapdNdS main" in again.stdout, again.stdout + again.stderr
     assert calls.read_text() == before
     result = subprocess.run([sys.executable, str(SUPPORT / "orthogroup_statistics.py"),
-                             "--rooted_tree", str(tree), "--mapdnds_tree_dn", str(out / "mapdnds_dn_tree/OG_mapdNdS.dN.nwk"),
-                             "--mapdnds_tree_ds", str(out / "mapdnds_ds_tree/OG_mapdNdS.dS.nwk")], cwd=tmp_path, capture_output=True, text=True)
+                             "--rooted_tree", str(tree), "--mapdnds_table", str(out / "mapdnds_branch/OG_mapdNdS.tsv")],
+                            cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     stats = pd.read_csv(tmp_path / "orthogroup.branch.tsv", sep="\t").set_index("branch_id")
     table = pd.read_csv(out / "mapdnds_branch/OG_mapdNdS.tsv", sep="\t").set_index("branch_id")
-    assert len(table) == 6
+    assert len(table) == 6 and set(table.node_name) == {"Genus_a_one", "Genus_b_two", "Genus_c_three", "Genus_d_four", "AB", "CD"}
+    assert len(stats) == 7 and pd.isna(stats.loc[6, "mapdnds_omega"])
     for field in ("dn", "ds", "omega"):
         np.testing.assert_allclose(stats.loc[table.index, "mapdnds_" + field], table[field], rtol=1e-9)
     assert execute("1", "1", "different", "reuse").returncode != 0
