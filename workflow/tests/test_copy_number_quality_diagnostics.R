@@ -148,6 +148,41 @@ stopifnot(identical(by_source$cohorts$source_type, sources$source_type),
           all(is.na(by_source$results$pval[by_source$results$Orthogroup == "OG_constant"])))
 retained <- as.numeric(sub(".*effective_replicates=([0-9]+).*", "\\1", joint$optimizer_message))
 stopifnot(retained >= 2, retained < 399, abs(joint$pval * (retained + 1) - round(joint$pval * (retained + 1))) < 1e-8)
+# Genome-wide metadata affect just their matched comparison. Missing values
+# remove the same tips on both sides. Constant families stay in the denominator.
+genomes <- sources
+genomes$busco_complete_pct <- loaded$busco_complete_pct
+genomes$genome_size_mb <- c(100, NA, 70, 60, 310, 150, 430, 200)
+genomes$wgd_count <- c(0,0,1,0,1,1,2,1)
+write(genomes[8:1, ], file.path(tmp, "genomes.tsv"))
+meta <- quality_load_busco(file.path(tmp, "genomes.tsv"), "", species, tmp)
+comparison <- quality_sensitivity(copies, numeric_traits$values[, c("species", "binary")],
+  meta, tree, 4, 95, "binary=binomial", "conditional-ctmc-multiple", 199L, 13L, alpha = .1)
+valid <- subset(comparison$results, Orthogroup == "OG1")
+paired <- subset(valid, variant %in% c("genome_covariates_matched", "genome_covariates_adjusted"))
+direct <- subset(valid, variant == "source_busco_adjusted")
+stopifnot(sum(comparison$cohorts$genome_covariates_observed) == 7L, nrow(paired) == 2L,
+          all(paired$n_species == 7L), all(paired$status == "ok"),
+          all(paired$ctmc_planned == 2L), all(paired$ctmc_alpha == .1),
+          isTRUE(all.equal(paired$ctmc_raw_bh, paired$quality_qvalue)),
+          grepl("log_genome_size_mb,wgd_count", paired$optimizer_message[paired$variant == "genome_covariates_adjusted"]),
+          !grepl("log_genome_size_mb", paired$optimizer_message[paired$variant == "genome_covariates_matched"]),
+          direct$n_species == 8L, grepl("effective_replicates=199 ", direct$optimizer_message),
+          all(is.na(comparison$results$ctmc_minp[comparison$results$Orthogroup == "OG_constant"])))
+# Six species and four covariates leave no residual degrees of freedom.
+small <- data.frame(species = species[1:6], trait_value = traits$binary[1:6],
+                    busco_quality = meta$busco_complete_pct[1:6], source_indicator = rep(0:1, each = 3),
+                    wgd_count = meta$wgd_count[1:6], log_genome_size_mb = log(100:105))
+unavailable <- .quality_pgls$fit_binary_cohort(copies, small, tree, "binary", 4,
+  "conditional-ctmc-multiple", covariates = names(small)[3:6])
+stopifnot(unavailable$status[1] == "not_estimable", is.na(unavailable$ctmc_discrete_by[1]),
+          unavailable$skip_reason[1] == "rank_deficient_or_no_residual_df")
+for (field in c("wgd_count","genome_size_mb")) {
+  bad <- genomes
+  bad[[field]][1] <- if (field == "wgd_count") .5 else 0
+  write(bad, file.path(tmp, "invalid-genomes.tsv"))
+  expect_error(quality_load_busco(file.path(tmp, "invalid-genomes.tsv"), "", species, tmp), field)
+}
 sources$source_type[1] <- "unknown"
 write(sources, file.path(tmp, "invalid-source.tsv"))
 expect_error(quality_load_busco(file.path(tmp, "invalid-source.tsv"), "", species, tmp), "source_type")

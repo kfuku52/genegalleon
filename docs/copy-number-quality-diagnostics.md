@@ -145,7 +145,7 @@ covariate adjustment is not a causal or observation-error correction.
 
 ### Source and completeness in conditional CTMC
 
-For a binary trait with `orthogroup_copy_number_trait_binomial_inference="conditional-ctmc"`,
+For binary traits using `conditional-ctmc` or `conditional-ctmc-multiple`,
 `busco_adjusted` uses partial phylogenetic correlations with continuous
 completeness. It leaves regression coefficients and standard errors empty.
 The diagnostic stage can also use an explicit `copy_number_quality_busco_table`
@@ -173,13 +173,38 @@ simulated responses. They do not constrain simulated completeness distributions.
 Source matching further conditions the tree simulation on each source's
 positive count. The original tip and maximal positive clade counts still apply.
 
-The specified replicate count is a proposal budget. The `optimizer_message`
+With `conditional-ctmc`, the specified replicate count is a proposal budget. The `optimizer_message`
 field records the covariates, matching `effective_replicates`, and the size
 and positive count for stratum 1 (transcriptomes). The smallest attainable
 P-value is `1 / (effective_replicates + 1)`. Fewer than two matches
 give unavailable inference. Associations can remain confounded if detection
 depends on the trait within a source. Report sensitivity comparisons together
 and avoid selecting the smallest adjusted P-value across variants.
+
+With [`conditional-ctmc-multiple`](copy-number-trait-models.md#experimental-multiple-testing-comparisons),
+the sampler directly conditions on both source counts. All requested
+draws match. A fixed seed gives a different stream from rejection sampling.
+The extra comparisons cover the planned OGs within each trait and variant.
+The existing `quality_qvalue` still pools all planned traits per variant.
+
+### Genome size and duplication history
+
+In this multiple-testing mode the explicit BUSCO table can also supply
+`genome_size_mb` (positive megabases) or `wgd_count` (nonnegative integer
+number of whole-genome duplications over a consistent time window), or both.
+Use comparable, independently documented estimates. Leave unknown values
+missing. An observed zero WGD count has a different meaning from missing.
+These values cannot be inferred from CDS counts or BUSCO duplication scores.
+
+The `genome_covariates_matched` and `genome_covariates_adjusted` rows use
+the same species with complete trait, BUSCO, provided genome covariates and
+source if supplied. Both adjust for BUSCO and for source when both sources
+are present. The second adds natural log genome size and/or WGD count to
+both GLS projections. These continuous adjustments change only the test
+statistic. Check `genome_covariates_observed` in the cohort table, the
+covariates in `optimizer_message` and any rank or residual-degree failures.
+Genome-wide changes can mediate the biological association, so report both
+comparisons and the origin of the covariates.
 
 ## Standalone plotting or diagnostics
 

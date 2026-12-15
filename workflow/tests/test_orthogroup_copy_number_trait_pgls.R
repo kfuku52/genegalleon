@@ -315,6 +315,20 @@ stopifnot(identical(conditional$status, c("ok", "skipped")),
           conditional$fit_mode[1] == "nwkit_conditional_ctmc", conditional$link_function[1] == "none",
           conditional$evolution_model[1] == "two-state-ctmc",
           grepl("positive_tips=4 positive_clades=3", conditional$optimizer_message[1]))
+multiple <- run_binary("conditional-ctmc-multiple")
+stopifnot(identical(conditional$pval, multiple$pval),
+          !any(startsWith(names(conditional), "ctmc_")),
+          all(is.na(multiple$ctmc_minp[2])), multiple$ctmc_planned[1] == 2,
+          isTRUE(all.equal(multiple$ctmc_raw_bh, multiple$p.adj.by_trait)),
+          multiple$ctmc_calibrated_p[1] <= multiple$pval[1],
+          multiple$ctmc_discrete_by[1] <= multiple$ctmc_raw_by[1] + 1e-12,
+          multiple$ctmc_tarone_reject[1] == (multiple$pval[1] <= .05 / multiple$ctmc_tarone_k[1]))
+mixed_scan <- run_orthogroup_copy_number_trait_associations(
+  binary_copies, transform(binary_traits, size = 1:8), binary_tree, c("size", "habitat"),
+  response_families = "habitat=binomial", binomial_inference = "conditional-ctmc-multiple",
+  binomial_replicates = 99L, binomial_seed = 58L, alpha = .2)
+stopifnot(nrow(mixed_scan) == 4L, all(is.na(mixed_scan$ctmc_minp[mixed_scan$trait == "size"])),
+          identical(na.omit(mixed_scan$ctmc_alpha)[[1]], .2))
 reordered <- run_binary("conditional-ctmc", values = binary_traits[8:1, ], copies = binary_copies[8:1, 2:1])
 stopifnot(identical(reordered$pval, conditional$pval), identical(reordered$statistic, conditional$statistic))
 partial <- run_binary("conditional-ctmc", values = missing)

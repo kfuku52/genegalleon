@@ -53,6 +53,15 @@ quality_load_busco <- function(file_busco, busco_short_dir, species, work) {
       invalid <- !is.na(busco$source_type) & !busco$source_type %in% c("genome", "transcriptome")
       if (any(invalid)) stop("source_type must be genome, transcriptome or missing.")
     }
+    if ("genome_size_mb" %in% names(busco)) {
+      busco$genome_size_mb <- quality_numeric(busco$genome_size_mb, "genome_size_mb")
+      if (any(busco$genome_size_mb <= 0, na.rm = TRUE)) stop("genome_size_mb must be positive.")
+    }
+    if ("wgd_count" %in% names(busco)) {
+      wgd <- quality_numeric(busco$wgd_count, "wgd_count")
+      if (any(wgd < 0 | wgd != floor(wgd), na.rm = TRUE)) stop("wgd_count requires non-negative integers.")
+      busco$wgd_count <- wgd
+    }
     if ("reference_mean_log1p" %in% names(busco)) {
       if (!"source_type" %in% names(busco)) stop("reference_mean_log1p requires source_type.")
       busco$reference_mean_log1p <- quality_numeric(busco$reference_mean_log1p, "reference_mean_log1p")
@@ -190,7 +199,7 @@ quality_family_flags <- function(copy_matrix, busco, tree, min_species = 4L, alp
 }
 
 quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, high_threshold, response_families = "",
-    binomial_inference = "wald", binomial_replicates = 999L, binomial_seed = 1L) {
+    binomial_inference = "wald", binomial_replicates = 999L, binomial_seed = 1L, alpha = 0.05) {
   family_map <- .quality_pgls$resolve_response_families(response_families, setdiff(names(traits), c("species", "busco_complete_pct")))
   rows <- list()
   membership <- list()
@@ -207,13 +216,15 @@ quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, h
     cohort <- data.frame(species = species, trait = trait,
       baseline_all = complete, busco_observed = observed, high_completeness = masks$high_completeness)
     adjustments <- list(busco_adjusted = "busco_quality")
+    metadata <- busco[match(species, busco$species), , drop = FALSE]
+    binary_ctmc <- family_map[[trait]] == "binomial" &&
+      binomial_inference %in% c("conditional-ctmc", "conditional-ctmc-multiple")
     if ("source_type" %in% names(busco)) {
-      metadata <- busco[match(species, busco$species), , drop = FALSE]
       cohort$source_type <- metadata$source_type
       if ("reference_mean_log1p" %in% names(metadata)) {
         cohort$reference_observed <- is.finite(metadata$reference_mean_log1p)
       }
-      if (family_map[[trait]] == "binomial" && binomial_inference == "conditional-ctmc") {
+      if (binary_ctmc) {
         data$source_indicator <- as.integer(metadata$source_type == "transcriptome")
         sourced <- complete & !is.na(data$source_indicator)
         both <- sourced & observed
@@ -230,6 +241,34 @@ quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, h
         }
       }
     }
+    # Compare the same species before and after adding externally supplied
+    # genome-wide covariates. Never derive these from the tested OG counts.
+    fields <- intersect(c("genome_size_mb", "wgd_count"), names(metadata))
+    if (length(fields) && binomial_inference == "conditional-ctmc-multiple") {
+      available <- complete.cases(metadata[, fields, drop = FALSE])
+      cohort$genome_covariates_observed <- available
+      if (binary_ctmc) {
+        selected <- observed & available
+        base <- "busco_quality"
+        if ("source_indicator" %in% names(data)) {
+          selected <- selected & !is.na(data$source_indicator)
+          if (length(unique(data$source_indicator[selected])) > 1L) base <- c("source_indicator", base)
+        }
+        extra <- character()
+        if ("genome_size_mb" %in% fields) {
+          data$log_genome_size_mb <- log(metadata$genome_size_mb)
+          extra <- "log_genome_size_mb"
+        }
+        if ("wgd_count" %in% fields) {
+          data$wgd_count <- metadata$wgd_count
+          extra <- c(extra, "wgd_count")
+        }
+        masks$genome_covariates_matched <- selected
+        masks$genome_covariates_adjusted <- selected
+        adjustments$genome_covariates_matched <- base
+        adjustments$genome_covariates_adjusted <- c(base, extra)
+      }
+    }
     membership[[length(membership) + 1L]] <- cohort
     variants <- list()
     for (variant in names(masks)) {
@@ -243,7 +282,7 @@ quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, h
       } else if (family_map[[trait]] == "binomial" && sum(keep) <= 500L) {
         result <- .quality_pgls$fit_binary_cohort(copy_matrix, data[keep, , drop = FALSE],
           tree, trait, min_species, binomial_inference, binomial_replicates, binomial_seed,
-          covariates = as.character(covariates))
+          covariates = as.character(covariates), alpha = alpha)
       } else {
         if (family_map[[trait]] == "binomial" && binomial_inference != "wald") {
           stop("Binary scans above 500 tips require the sparse Wald path.")
@@ -254,6 +293,7 @@ quality_sensitivity <- function(copy_matrix, traits, busco, tree, min_species, h
           quality_fit(model, tree, family, trait, min_species, length(covariates) > 0L, family_map[[trait]])
         }))
       }
+      result <- .quality_pgls$add_ctmc_columns(result, binomial_inference)
       result$variant <- variant
       variants[[variant]] <- result
     }
@@ -353,7 +393,7 @@ run_copy_number_quality_diagnostics <- function(file_sptree, outdir, file_trait 
     write(flags, file.path(work, "family_busco_associations.tsv"))
     if (sensitivity) {
       sensitivities <- quality_sensitivity(copies, numeric_traits$values, busco, tree, min_species, high_threshold, response_families,
-        binomial_inference, binomial_replicates, binomial_seed)
+        binomial_inference, binomial_replicates, binomial_seed, alpha = alpha)
       match_flags <- match(sensitivities$results$Orthogroup, flags$Orthogroup)
       sensitivities$results$busco_quality_flag <- flags$quality_flag[match_flags]
       sensitivities$results$busco_quality_qvalue <- flags$quality_qvalue[match_flags]

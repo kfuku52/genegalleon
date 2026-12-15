@@ -79,6 +79,7 @@ independent transitions or variance estimates at a bound.
 | `score` | Squared slope score divided by efficient observed information, asymptotic chi-square |
 | `score-bootstrap` | Signed raw score with a two-sided empirical test using shared refitted nulls |
 | `conditional-ctmc` | Two phylogenetic correlations compared to simulated traits with matching positive tip and clade counts |
+| `conditional-ctmc-multiple` | Same correlations, direct source conditioning when requested, additional finite-pool comparisons |
 
 Score methods report the null fit and leave slope estimates empty. Only
 Wald tests report slope intervals. Bootstrap P-values have a minimum of
@@ -112,6 +113,55 @@ Use `planned` to count all selected tests, including skipped and unavailable
 ones, in each family of tests. Missing P-values and adjusted values stay
 missing. The significant table uses the global adjusted P-value cutoff.
 Quality sensitivity analyses always count the planned tests per variant.
+
+### Experimental multiple-testing comparisons
+
+To request all comparisons, set the existing binary method option.
+Choose the simulation count, family and alpha before viewing results.
+
+```bash
+orthogroup_copy_number_trait_response_families="carnivory=binomial"
+orthogroup_copy_number_trait_binomial_inference="conditional-ctmc-multiple"
+orthogroup_copy_number_trait_binomial_replicates=19999
+orthogroup_copy_number_trait_binomial_seed=17
+orthogroup_copy_number_trait_adjustment_scope="planned"
+```
+
+This requires NWKIT's `conditional_multiple.test_family`. The raw test
+remains in `pval`. The original global, per-trait and quality adjustments
+and the significant-file rule above continue to use that value.
+The extra `ctmc_` comparisons each cover one binary trait and one variant.
+They always count planned OGs, even when the primary adjustment scope is
+`estimable`. Their adjusted values must not be adjusted again. Missing
+estimates stay empty. No joint correction across variants is implied.
+
+| Suffix after `ctmc_` | Meaning |
+|---|---|
+| `planned`, `alpha` | Family size including unavailable tests, and comparison level |
+| `raw_bh`, `raw_by` | Ordinary BH and BY adjustments |
+| `calibrated_p`, `calibrated_bh` | Inclusive within-OG consensus rank divided by pool size, then exploratory BH |
+| `discrete_by` | BY step-up using the average conditional CDF at the raw P-value |
+| `minimum_p` | Smallest observed or simulated raw P-value in this pool |
+| `tarone_k`, `tarone_testable`, `tarone_reject` | Tarone divisor, number of attainable tests and 0/1 decision at P ≤ alpha/k |
+| `discrete_bonferroni`, `minp` | Capped sum of conditional CDFs and shared-row minimum-P adjustment |
+
+The observed trait and all draws form a single pool. Every row receives
+both component ranks, including ties. Repeated configurations retain their
+multiplicity. The first group of comparisons targets false discovery rate.
+Tarone and discrete Bonferroni target familywise error. Treat minP as a
+global-null comparison. The discrete BY bound allows dependent OGs given
+valid conditional null CDFs. Shared phenotypes, mixed alternatives and
+observation bias can violate that condition. Simulate those conditions
+before interpreting hits. The finite-pool minimum changes with simulation
+budget and seed. Never substitute the Tarone divisor into BH.
+
+Ranking uses up to four workers within `GG_TASK_CPUS`. The two response
+matrices alone require 16 × tips × (replicates + 1) bytes. Source-specific
+pruning can require substantial additional memory. NWKIT rejects a dense
+stratified root workspace above 512 MiB. See the NWKIT phylogenetic
+regression guide for the model, resource limits and conditional bound.
+
+### Result fields
 
 The result adds `response_family`, `link_function` and `coefficient_penalty`.
 `covariance_estimator` is Gaussian REML or Laplace ML as appropriate. The old

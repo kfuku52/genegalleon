@@ -513,7 +513,7 @@ fit_one_orthogroup_copy_number_trait <- function(model_df, tree, family_id, trai
 }
 
 validate_binomial_options <- function(method, replicates, seed) {
-  if (!method %in% c("wald", "likelihood-ratio", "score", "null-bootstrap", "score-bootstrap", "conditional-ctmc")) {
+  if (!method %in% c("wald", "likelihood-ratio", "score", "null-bootstrap", "score-bootstrap", "conditional-ctmc", "conditional-ctmc-multiple")) {
     stop("Invalid binomial inference method.")
   }
   valid_count <- function(x, minimum) {
@@ -523,10 +523,20 @@ validate_binomial_options <- function(method, replicates, seed) {
   if (!valid_count(replicates, 2L) || !valid_count(seed, 0L)) stop("Invalid bootstrap replicates or seed.")
 }
 
+# The supplemental comparisons are scoped to one trait and one complete cohort.
+# Keep these columns even for skipped rows and mixed response families.
+add_ctmc_columns <- function(out, method) {
+  if (method != "conditional-ctmc-multiple") return(out)
+  fields <- paste0("ctmc_", c("planned", "alpha", "raw_bh", "raw_by", "calibrated_p", "calibrated_bh",
+    "discrete_by", "minimum_p", "tarone_k", "tarone_testable", "tarone_reject", "discrete_bonferroni", "minp"))
+  for (field in setdiff(fields, names(out))) out[[field]] <- rep(NA_real_, nrow(out))
+  out
+}
+
 # Every family uses the same tips because the input count matrix is complete.
 # Send numeric column positions so family IDs cannot collide with metadata.
 fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_species,
-                              method = "wald", replicates = 999L, seed = 1L, covariates = character()) {
+                              method = "wald", replicates = 999L, seed = 1L, covariates = character(), alpha = 0.05) {
   if (any(!is.finite(copy_matrix) | copy_matrix < 0 | copy_matrix != floor(copy_matrix))) {
     stop("Predictor copy numbers must be finite non-negative integers.")
   }
@@ -544,7 +554,8 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
   out$link_function <- "logit"
   out$covariance_estimator <- "laplace-ML"
   out$inference_method <- method
-  conditional <- method == "conditional-ctmc"
+  out <- add_ctmc_columns(out, method)
+  conditional <- method %in% c("conditional-ctmc", "conditional-ctmc-multiple")
   if (conditional) {
     out$link_function <- "none"
     out$evolution_model <- "two-state-ctmc"
@@ -584,6 +595,9 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
   write_tsv_base(cohort, input)
   args <- c(file.path(support_dir, "copy_number_binary_scan.py"), path, input, output,
             method, as.character(as.integer(replicates)), as.character(as.integer(seed)))
+  if (method == "conditional-ctmc-multiple") {
+    args <- c(args, "--planned", as.character(length(ids)), "--alpha", sprintf("%.17g", alpha))
+  }
   log <- suppressWarnings(system2("python", shQuote(args), stdout = TRUE, stderr = TRUE))
   if (!is.null(attr(log, "status"))) stop(paste(c("NWKIT binary scan failed:", log), collapse = "\n"))
   fitted <- read_tsv_base(output, col_classes = "character")
@@ -593,7 +607,7 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
     if (is.numeric(out[[field]])) values <- as.numeric(values)
     out[[field]][eligible] <- values
   }
-  ok <- fitted$inference_status %in% c("ok", "null-bootstrap", "score-bootstrap", "conditional-ctmc") &
+  ok <- fitted$inference_status %in% c("ok", "null-bootstrap", "score-bootstrap", "conditional-ctmc", "conditional-ctmc-multiple") &
     is.finite(out$pval[eligible])
   failed <- fitted$inference_status == "fit-failed"
   out$status[eligible] <- ifelse(ok, "ok", ifelse(failed, "error", "not_estimable"))
@@ -614,7 +628,7 @@ fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_specie
 run_orthogroup_copy_number_trait_associations <- function(copy_matrix, trait, tree, trait_cols, min_species = 4L,
                                         p_adjust_method = "BH", verbose = FALSE, response_families = "",
                                         binomial_inference = "wald", binomial_replicates = 999L,
-                                        binomial_seed = 1L, adjustment_scope = "estimable") {
+                                        binomial_seed = 1L, adjustment_scope = "estimable", alpha = 0.05) {
   validate_binomial_options(binomial_inference, binomial_replicates, binomial_seed)
   if (!adjustment_scope %in% c("estimable", "planned")) stop("Invalid adjustment scope.")
   family_map <- resolve_response_families(response_families, trait_cols)
@@ -632,7 +646,7 @@ run_orthogroup_copy_number_trait_associations <- function(copy_matrix, trait, tr
       if (n_tips <= 500L) {
         idx <- idx + 1L
         rows[[idx]] <- fit_binary_cohort(copy_matrix, trait_df, tree, trait_col, min_species,
-                                         binomial_inference, binomial_replicates, binomial_seed)
+                                         binomial_inference, binomial_replicates, binomial_seed, alpha = alpha)
         next
       }
       if (binomial_inference != "wald") stop("Binary scans above 500 tips require the sparse Wald path.")
@@ -655,9 +669,9 @@ run_orthogroup_copy_number_trait_associations <- function(copy_matrix, trait, tr
     }
   }
   if (!length(rows)) {
-    return(empty_orthogroup_copy_number_trait_result())
+    return(add_ctmc_columns(empty_orthogroup_copy_number_trait_result(), binomial_inference))
   }
-  out <- do.call(rbind, rows)
+  out <- do.call(rbind, lapply(rows, add_ctmc_columns, method = binomial_inference))
   ok <- out$status == "ok" & is.finite(out$pval)
   if (any(ok)) {
     out$p.adj.global[ok] <- p.adjust(out$pval[ok], method = p_adjust_method,
@@ -773,7 +787,7 @@ run_orthogroup_copy_number_trait_pgls <- function(file_orthogroup_copy_number, f
     p_adjust_method = p_adjust_method,
     response_families = response_families,
     binomial_inference = binomial_inference, binomial_replicates = binomial_replicates,
-    binomial_seed = binomial_seed, adjustment_scope = adjustment_scope,
+    binomial_seed = binomial_seed, adjustment_scope = adjustment_scope, alpha = alpha,
     verbose = verbose
   )
   write_tsv_base(df_stat, file.path(work, "orthogroup_copy_number_trait_pgls.tsv"))
