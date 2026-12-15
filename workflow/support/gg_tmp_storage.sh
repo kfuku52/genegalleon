@@ -135,7 +135,7 @@ gg_private_runtime_tmp() {
   fi
   (umask 077; mkdir -p -- "${path}") || return 1
   [[ ! -L "${path}" && -d "${path}" && -O "${path}" ]] || return 1
-  chmod 700 -- "${path}" || return 1
+  chmod -- 700 "${path}" || return 1
   local child
   for child in tmp pycache; do
     if [[ -L "${path}/${child}" || ( -e "${path}/${child}" && ( ! -d "${path}/${child}" || ! -O "${path}/${child}" ) ) ]]; then
@@ -143,7 +143,7 @@ gg_private_runtime_tmp() {
       return 1
     fi
     (umask 077; mkdir -p -- "${path}/${child}") || return 1
-    chmod 700 -- "${path}/${child}" || return 1
+    chmod -- 700 "${path}/${child}" || return 1
   done
   printf '%s\n' "${path}"
 }

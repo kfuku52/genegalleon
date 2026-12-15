@@ -406,6 +406,19 @@ def test_auto_does_not_classify_arbitrary_m_hostname_as_nig(tmp_path):
     assert result.stdout.strip() == 'workspace'
 
 
+def test_private_runtime_restricts_reused_directories(tmp_path):
+    workspace = tmp_path / 'workspace'
+    private = workspace / f'.genegalleon-runtime-{os.getuid()}'
+    directories = [private, private / 'tmp', private / 'pycache']
+    for directory in directories:
+        directory.mkdir(parents=True)
+        directory.chmod(0o755)
+    result = shell('gg_private_runtime_tmp workspace', run_env(tmp_path, gg_workspace_dir=str(workspace)))
+    assert result.returncode == 0, result.stderr
+    for directory in directories:
+        assert directory.stat().st_mode & 0o777 == 0o700
+
+
 def test_workspace_runtime_tmp_symlink_is_rejected(tmp_path):
     workspace = tmp_path / 'workspace'
     workspace.mkdir()

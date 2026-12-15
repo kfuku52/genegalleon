@@ -75,7 +75,7 @@ def test_grampa_repeated_maps_keep_order_and_missing_tree_blanks(tmp_path, ncpu,
     assert [path.read_bytes() for path in (det, out, trees, names)] == original
 
 
-@pytest.mark.parametrize("file_name", ["gene_tree_1.nwk", "NA", "NULL", "nan", "001", ""])
+@pytest.mark.parametrize("file_name", ["gene_tree_1.nwk", "NA", "NULL", "nan", "001", "", "OG\u2028literal.nwk", "OG\vliteral.nwk"])
 def test_parse_grampa_writes_summary_with_species_gene_columns(tmp_path, file_name):
     grampa_det = tmp_path / "grampa.det.tsv"
     grampa_out = tmp_path / "grampa.out.tsv"

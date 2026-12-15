@@ -2366,9 +2366,20 @@ if [[ ${query_blast_needs_update} -eq 1 && ${run_query_blast} -eq 1 && "${mode_g
   ensure_dir "${dir_sp_blastdb}"
   cds_files=()
   mapfile -t cds_files < <(gg_find_fasta_files "${query_reference_dir}" 1)
+  declare -A query_species_fasta=()
   cds_spp=()
   for cds_file in "${cds_files[@]}"; do
-    cds_spp+=("$(gg_species_name_from_path "${cds_file}")")
+    gg_species_name_from_path "${cds_file}" sp
+    if [[ -z "${sp}" ]]; then
+      echo "No species label was found for query reference: ${cds_file}. Exiting." >&2
+      exit 1
+    fi
+    if [[ -n "${query_species_fasta[${sp}]+present}" ]]; then
+      echo "Multiple query reference files were found for species: ${sp}. Exiting." >&2
+      exit 1
+    fi
+    query_species_fasta["${sp}"]="${cds_file}"
+    cds_spp+=("${sp}")
   done
   mapfile -t cds_spp < <(printf "%s\n" "${cds_spp[@]}" | sort -u)
   db_build_jobs=${GG_TASK_CPUS}
@@ -2443,18 +2454,7 @@ PY
   for sp in "${cds_spp[@]}"; do
     wait_until_jobn_le "${db_build_jobs}"
     echo "sp: ${sp}"
-    sp_cds_candidates=()
-    for cds_file in "${cds_files[@]}"; do
-      if [[ "$(gg_species_name_from_path "${cds_file}")" == "${sp}" ]]; then
-        sp_cds_candidates+=("${cds_file}")
-      fi
-    done
-    if [[ ${#sp_cds_candidates[@]} -eq 0 ]]; then
-      echo "No CDS file was found for species: ${sp}. Skipping."
-      continue
-    fi
-    mapfile -t sp_cds_candidates < <(printf "%s\n" "${sp_cds_candidates[@]}" | sort)
-    sp_cds=${sp_cds_candidates[0]}
+    sp_cds=${query_species_fasta["${sp}"]}
     sp_cds_blastdb="${dir_sp_blastdb}/$(basename "${sp_cds}")"
     sp_cds_source_digest=$(awk -F '\t' -v species="${sp}" '$1 == species {print $2; exit}' "${species_cds_digest_table}")
     if [[ ! "${sp_cds_source_digest}" =~ ^[0-9a-f]{64}$ ]]; then

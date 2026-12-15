@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -184,3 +185,38 @@ def test_shared_model_environment_overrides(current, legacy, expected):
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == expected
     assert ("Deprecation warning: generax_model" in result.stderr) == bool(legacy)
+
+
+def test_query_references_resolve_each_file_once_in_species_order(tmp_path):
+    references = tmp_path / "reference data"
+    references.mkdir()
+    filenames = ["Genus_species_more.cds.fa", "Genus_species2.fasta.gz", "Genus_other.fna"]
+    for filename in filenames:
+        (references / filename).touch()
+    core = CORE_PATH.read_text()
+    start = core.index('  mapfile -t cds_files < <(gg_find_fasta_files "${query_reference_dir}"')
+    selection = core[start:core.index("  db_build_jobs=", start)]
+    lookup = core[core.index('  for sp in "${cds_spp[@]}"', start):core.index("    sp_cds_blastdb=", start)]
+    script = r"""
+set -eu
+source "$1"
+query_reference_dir=$2
+db_build_jobs=1
+wait_until_jobn_le() { :; }
+gg_species_name_from_path() {
+    printf '%s\n' "$1" >&2
+    gg_species_name_from_path_or_dot "$@"
+}
+""" + selection + lookup + r"""
+    printf '%s\n' "$sp_cds"
+done
+"""
+    util = CORE_PATH.parents[1] / "support" / "gg_util.sh"
+    run = subprocess.run(["bash", "-c", script, "lookup", str(util), str(references)],
+                         capture_output=True, text=True, check=True, env={**os.environ, "LC_ALL": "C"})
+    assert sorted(run.stderr.splitlines()) == sorted(str(references / name) for name in filenames)
+    assert run.stdout.splitlines() == [
+        "sp: Genus_other", str(references / filenames[2]),
+        "sp: Genus_species", str(references / filenames[0]),
+        "sp: Genus_species2", str(references / filenames[1]),
+    ]
