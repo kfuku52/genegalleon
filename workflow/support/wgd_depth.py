@@ -8,9 +8,9 @@ from collections import Counter, defaultdict
 from statistics import median
 
 try:
-    from wgd_cross_synteny import WINDOW_GENES, anchor_links, cross_synteny_inputs
+    from wgd_cross_synteny import WINDOW_GENES, cross_synteny_inputs, iter_anchor_links
 except ImportError:
-    from .wgd_cross_synteny import WINDOW_GENES, anchor_links, cross_synteny_inputs
+    from .wgd_cross_synteny import WINDOW_GENES, cross_synteny_inputs, iter_anchor_links
 
 
 MIN_OG = 4
@@ -36,6 +36,9 @@ def ordered_chain(points):
         groups[point[2]].append(point)
     representatives = []
     for group in groups.values():
+        if len(group) == 1:
+            representatives.append(group[0])
+            continue
         a = median(p[0] for p in group)
         b = median(p[1] for p in group)
         representatives.append(min(group, key=lambda p: (abs(p[0]-a) + abs(p[1]-b), p)))
@@ -54,19 +57,21 @@ def ordered_chain(points):
     return best
 
 
-def _tracks(row, beds, families):
+def tag_families(bed, cells, family_ids):
+    """Annotate the validated coordinate index once, including loci outside any OG."""
+    families = {g.strip(): family for cell, family in zip(cells, family_ids, strict=True)
+                if cell for g in cell.split(",")}
+    return {g: (c, i, families.get(g)) for g, (c, i) in bed.items()}
+
+
+def tracks(path, a, b):
     """Keep the longest track on each target contig, without looking at trees."""
-    ref, target = row["species_a"], row["species_b"]
-    a, b = beds[ref], beds[target]
-    links, _ = anchor_links(row["anchors"], a, b)
-    grouped = defaultdict(list)
-    for (x, y), blocks in links.items():
-        if x not in families or families[x] != families.get(y):
-            continue
-        ca, i = a[x]
-        cb, j = b[y]
-        for block in blocks:
-            grouped[ca, i // WINDOW_GENES, cb, block].append((i, j, families[x], x, y))
+    grouped = defaultdict(set)
+    for x, y, block in iter_anchor_links(path, a, b):
+        ca, i, og = a[x]
+        cb, j, other = b[y]
+        if og is not None and og == other:
+            grouped[ca, i // WINDOW_GENES, cb, block].add((i, j, og, x, y))
     selected = defaultdict(dict)
     for (ca, window, cb, block), points in sorted(grouped.items()):
         if len(points) < MIN_OG:
@@ -80,9 +85,27 @@ def _tracks(row, beds, families):
         tracks = selected[ca, window]
         if cb not in tracks or len(path) > len(tracks[cb][1]):
             tracks[cb] = block, path
-    for ca, size in sorted(Counter(c for c, _ in a.values()).items()):
-        for window in range(size // WINDOW_GENES):
-            yield ca, window, selected.get((ca, window), {})
+    return [(ca, window, selected.get((ca, window), {}))
+            for ca, size in sorted(Counter(c for c, _, _ in a.values()).items())
+            for window in range(size // WINDOW_GENES)]
+
+
+def observe_links(requests, gene_tree, membership, tested, support):
+    """Test a family against exact daughter species sets, once per distinct common ancestor."""
+    leaves = {leaf.name: leaf for leaf in gene_tree.leaves()}
+    splits = {}
+    for (x, y), (left, right) in requests.items():
+        if x not in leaves or y not in leaves:
+            continue
+        tested.add((x, y))
+        node = gene_tree.common_ancestor([leaves[x], leaves[y]])
+        if len(node.children) != 2:
+            continue
+        if node not in splits:
+            splits[node] = tuple({membership[g] for g in child.leaf_names()} for child in node.children)
+        a, b = splits[node]
+        if (a <= left and b <= right) or (a <= right and b <= left):
+            support.add((x, y))
 
 
 class DepthScan:
@@ -95,21 +118,20 @@ class DepthScan:
         self.tested = set()
         self.support = set()
         self.comparisons = []
-        beds, _ = cross_synteny_inputs(pairs)
-        families = {}
-        for row in members:
-            for sp in beds:
-                for raw in row[sp].split(","):
-                    gene = raw.strip()
-                    if gene in beds[sp]:
-                        families[gene] = row[family_key]
-        for row in pairs:
+        if pairs:
+            beds, _ = cross_synteny_inputs(pairs)
+            family_ids = [r[family_key] for r in members]
+            tagged = {sp: tag_families(bed, (r[sp] for r in members), family_ids) for sp, bed in beds.items()}
+            self.add_pairs(pairs, (tracks(p["anchors"], tagged[p["species_a"]], tagged[p["species_b"]])
+                                   for p in pairs))
+
+    def add_pairs(self, pairs, comparisons):
+        for row, windows in zip(pairs, comparisons, strict=True):
             ref, target = row["species_a"], row["species_b"]
-            split = tree.common_ancestor([self.tips[ref], self.tips[target]])
+            split = self.tree.common_ancestor([self.tips[ref], self.tips[target]])
             left, right = (frozenset(child.leaf_names()) for child in split.children)
             if ref in right:
                 left, right = right, left
-            windows = list(_tracks(row, beds, families))
             self.comparisons.append((ref, target, split, windows))
             for _, _, tracks in windows:
                 for _, path in tracks.values():
@@ -120,17 +142,7 @@ class DepthScan:
         requests = self.requests.pop(family, None)
         if not requests:
             return
-        leaves = {leaf.name: leaf for leaf in gene_tree.leaves()}
-        for (x, y), (left, right) in requests.items():
-            if x not in leaves or y not in leaves:
-                continue
-            self.tested.add((x, y))
-            node = gene_tree.common_ancestor([leaves[x], leaves[y]])
-            if len(node.children) != 2:
-                continue
-            a, b = ({membership[g] for g in child.leaf_names()} for child in node.children)
-            if (a <= left and b <= right) or (a <= right and b <= left):
-                self.support.add((x, y))
+        observe_links(requests, gene_tree, membership, self.tested, self.support)
 
     def _measure(self, ref, target, windows, window_rows, track_rows):
         by_contig = Counter()

@@ -388,8 +388,9 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
     headers = ["ID", "Tip or clade", "OGs/eligible", "Score", "Assessment", "Ks", "Complete", "Triples", "Block"]
     if weighted:
         headers[6], headers[7] = "Anchor", "Young-old"
+    consensus = any("weighted_status" in r for r in depths.values())
     if depths:
-        headers.extend(("Depth", "Replication"))
+        headers.extend(("Observed", "Weighted") if consensus else ("Depth", "Replication"))
     show_ks = any(values[5] != "NA" for values, _, _ in records.values())
     columns = [i for i in range(len(headers)) if i != 5 or show_ks]
     cells = {}
@@ -449,7 +450,9 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
         metric = ("Age-weighted score, anchored component, young and old endpoints, and block score in %." if weighted else
                   "Score, complete-case and block scores in %. Triples = three groups / triangles.")
         notes = [metric + (" Ks = agreeing / placed pairs." if show_ks else " No Ks pairs placed.")]
-        if depths:
+        if consensus:
+            notes.append("Weighted = depth (weight share, not probability). ? = one supporting reference. Split = targets disagree.")
+        elif depths:
             notes.append("Depth counts target contigs replicated across reference contigs. Mixed shows support for the upper value.")
         height = cursor + 10 * len(notes) + 12
         fig = plt.figure(figsize=(7.2, height / 72))
@@ -462,6 +465,8 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
 
         label(margin, 9, "Self-synteny and rooted gene duplications" + ("   /   Age-weighted" if weighted else ""))
         label(width - margin, 9, f"{len(y)} branches   /   Branching order only", align="right")
+        marks = [(width / 2, 9)]
+        label(width / 2 + 6, 9, "Supported WGD")
         ax.axhspan(16, 29, facecolor="#e6eef2", linewidth=0)
         for i, (pos, align) in positions.items():
             label(pos, 22.5, headers[i], align=align)
@@ -475,12 +480,17 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
                 ax.axhspan(y[node] - pitch/2, y[node] + pitch/2, xmin=(right+1)/width,
                            facecolor="#eaf6f2", linewidth=0)
             ax.plot([tx[node.up], tx[node]], [y[node]] * 2, lw=1.5 if highlight else .6, color=color)
-            ax.plot(tx[node], y[node], "o", ms=2.3, color=color, markeredgewidth=0)
+            if highlight:
+                marks.append(((tx[node.up] + tx[node]) / 2, y[node]))
+            else:
+                ax.plot(tx[node], y[node], "o", ms=2.3, color=color, markeredgewidth=0)
             ax.plot([tx[node]+1.6, right+1.6], [y[node]] * 2, lw=.4, color="#a6b8c3", ls=":")
             for i, lines in body[node].items():
                 pos, align = positions[i]
                 for k, line in enumerate(lines):
                     label(pos, y[node] + pitch * (k - (len(lines)-1)/2), line, color, align)
+        ax.plot(*zip(*marks, strict=True), marker="D", ls="none", ms=3.6, color="#89275e",
+                markeredgecolor="white", markeredgewidth=.45, zorder=4)
         ax.plot([margin, width-margin], [cursor+2] * 2, color="#97b1bd", lw=.55)
         for i, text in enumerate(notes):
             label(margin, cursor+10+10*i, text)
@@ -488,6 +498,22 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
             fig.savefig(path, format="pdf")
         finally:
             plt.close(fig)
+
+
+def _weighted_cells(row):
+    bins = row["repeated_depth_histogram"].split(",")
+    observed = "/".join(b.split(":")[0] for b in bins if b)
+    status = row["weighted_status"]
+    if status in ("replicated", "one_reference"):
+        flag = "?" if status == "one_reference" else ""
+        label = f"{row['leading_depth']}x{flag} ({float(row['leading_share']):.0%})"
+    elif status in ("not_supported", "no_unique_path"):
+        label = "-"
+    elif status == "target_conflict":
+        label = "split"
+    else:
+        label = status.replace("_", " ")
+    return (observed + "x" if observed else "-", label)
 
 
 def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
@@ -525,7 +551,10 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
     title = "Self-synteny and rooted duplication screen"
     if weighted:
         title += "   /   age-weighted score, endpoint assessment"
-    if depths:
+    consensus = any("weighted_status" in r for r in depths.values())
+    if consensus:
+        title += "   /   ? = one supporting reference, split = targets disagree"
+    elif depths:
         title += "   /   depth counts target contigs replicated across reference contigs"
     ax.text(0, len(nodes) + 1.1, title + "   /   branching order only", fontsize=13, weight="bold")
     headers = ((1.08, "Branch"), (1.27, "Tip or clade"), (2.1, "OGs / eligible"), (2.5, "Score"),
@@ -538,7 +567,9 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
     def percent(value):
         return "NA" if value == "NA" else f"{float(value):.2%}"
 
-    if depths:
+    if consensus:
+        headers += ((4.98, "Observed"), (5.27, "Weighted share"))
+    elif depths:
         headers += ((4.98, "Depth"), (5.24, "Replication"))
     for col, label in headers:
         ax.text(col, len(nodes), label, weight="bold", fontsize=9)
@@ -583,7 +614,9 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
             record = depths[row["species_event_id"]]
             estimate = record["repeated_depth"]
             evidence = record["depth_status"]
-            if evidence == "discordant":
+            if "weighted_status" in record:
+                values += _weighted_cells(record)
+            elif evidence == "discordant":
                 high = record["max_repeated_depth"]
                 values += (f"{record['min_repeated_depth']}-{high}x",
                            f"mixed ({record['pairs_at_max']}/{record['informative_pairs']} at {high}x)")

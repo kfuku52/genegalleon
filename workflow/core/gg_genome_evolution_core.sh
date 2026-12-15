@@ -64,6 +64,8 @@ wgd_duplication_root_audit="${wgd_duplication_root_audit:-0}"
 wgd_duplication_copy_split_audit="${wgd_duplication_copy_split_audit:-0}"
 wgd_duplication_family_panels="${wgd_duplication_family_panels:-0}"
 wgd_cross_synteny_file="${wgd_cross_synteny_file:-}"
+wgd_depth_reference_mode="${wgd_depth_reference_mode:-if_available}"
+wgd_depth_genomes_file="${wgd_depth_genomes_file:-}"
 wgd_depth_synteny_file="${wgd_depth_synteny_file:-}"
 wgd_cross_orientation_audit="${wgd_cross_orientation_audit:-0}"
 wgd_cross_two_region_holdout="${wgd_cross_two_region_holdout:-0}"
@@ -448,6 +450,7 @@ run_wgd_ssd_stage() (
     --duplication-root-audit "${wgd_duplication_root_audit}" \
     --duplication-copy-split-audit "${wgd_duplication_copy_split_audit}" \
     --duplication-family-panels "${wgd_duplication_family_panels}" \
+    --depth-reference-mode "${wgd_depth_reference_mode}" --depth-genomes "${wgd_depth_genomes_file}" \
     --depth-synteny "${wgd_depth_synteny_file}" \
     --cross-synteny "${wgd_cross_synteny_file}" --min-cross-windows "${wgd_min_cross_windows}" \
     --cross-orientation-audit "${wgd_cross_orientation_audit}" \

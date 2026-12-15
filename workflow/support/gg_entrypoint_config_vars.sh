@@ -484,6 +484,8 @@ wgd_duplication_coverage_audit
 wgd_duplication_root_audit
 wgd_duplication_copy_split_audit
 wgd_duplication_family_panels
+wgd_depth_reference_mode
+wgd_depth_genomes_file
 wgd_depth_synteny_file
 wgd_cross_synteny_file
 wgd_cross_orientation_audit

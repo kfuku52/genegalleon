@@ -165,7 +165,10 @@ Use `primary_branch_evidence` and `primary_branch_assessment` in
 `summary.json` to locate the table and decision column. Each non-root
 branch has one row, including tips. `num_primary_supported` counts
 the corresponding candidates. `wgd_self_tree.pdf` and `wgd_self_tree.png`
-show the primary result. The PDF uses a fixed 7.2-inch width, 8 pt
+show the primary result. In the PDF, a diamond marks each branch with
+a primary call of `supported`, independently of the estimated copy depth.
+The marker position along the branch does not indicate timing.
+The PDF uses a fixed 7.2-inch width, 8 pt
 Helvetica and 9.25 pt per single-line row. Score columns are percentages.
 The Ks column becomes a footnote when no pairs could be placed.
 The PNG retains its wider layout. Replotting verifies the saved table hashes.
@@ -259,14 +262,84 @@ branch. Neither screen uses Ks to accept or reject a pair.
 
 #### Outgroup synteny depth
 
-To investigate multiplicity on already supported paths, set
-`wgd_depth_synteny_file` (planner option `--depth-synteny`) alongside
-the rooted archive and a self screen. Leave it empty to omit this analysis.
-This diagnostic keeps WGD calls, Ks, gene origins and count model parameters
-unchanged. It reads precomputed comparisons and shares the gene-tree scan.
+GeneGalleon estimates retained synteny depth on supported paths by default
+when the rooted gene trees and self-screen genomes are available. The
+weighted estimate appears in `depth_consensus.tsv` and the self-tree plot.
+Depth leaves WGD calls, Ks, gene origins and count model parameters unchanged.
 
-Use a tab-separated manifest with the same five columns as the cross
-manifest. Each pair has a direction. Put the reference in `species_a`
+Set `wgd_depth_reference_mode` (planner option `--depth-reference-mode`)
+to control the inputs and cost.
+
+| Mode | Behavior |
+| --- | --- |
+| `if_available` (default) | Automatically select and weight references for native genomes with rooted trees or an explicit depth genome panel. A stand-alone depth anchor manifest keeps its supplied directions. Count-only runs and tree screens without usable inputs skip depth. |
+| `auto` | Require automatic selection. With native genomes, use this to treat a stand-alone depth anchor manifest as a cache. |
+| `manual` | Use only explicitly supplied directions. With no depth anchors, skip the depth analysis. |
+
+**Automatic selection.** Native self screens use their generated BED and
+protein files directly. For a precomputed self screen, supply
+`wgd_depth_genomes_file` (`--depth-genomes`), with one row per
+available genome. This explicit panel takes precedence over native sources.
+
+```tsv
+species	bed	protein	alignment_bed	risk
+Ref_one	ref.placed.bed	ref.pep	ref.bed	0
+Target_two	target.bed	target.pep		0
+```
+
+Use species-prefixed final locus IDs and plain protein FASTA. The optional
+`alignment_bed` is the full self-screen BED matching the proteins. It defaults
+to `bed`. Use `bed` to restrict depth to whole placed contigs from that BED.
+Optional `risk` is 0 by default. Use 1 to deprioritize a genome with an
+assembly warning such as suspected haplotigs. The selector does not diagnose
+haplotigs from protein sequences.
+
+1. Use the primary calls. For each supported event select one target per
+   available daughter, or the focal tip, with no further supported event.
+   Exclude references inside the clade, across a second supported event on
+   the target path, or with fewer than two contigs supplying full windows.
+2. `depth_genomes.tsv` records the fraction of alignment loci on retained
+   contigs with at least 100 genes, multiplied by the fraction of conserved
+   OGs represented in the BED. Conserved OGs have a single copy in a strict
+   majority of panel genomes. Each contributes at most once per genome.
+   With no such OGs use the contig fraction alone.
+3. Prefer targets with fewer warnings, higher quality and shorter paths.
+   Rank references by the number of intervening supported events plus
+   warnings on the reference path. Warnings include `age_sensitive`,
+   `tree_dominated` and the genome risk flag. Within a tier, prefer a new
+   species split, then minimize reference-to-split distance divided by
+   quality. Break ties by higher quality and species name. The input tree
+   provides branch lengths. `depth_selection.tsv` records eligibility,
+   ranks and exclusions before measuring any depth.
+4. Compare the first two references with each selected target. If any
+   comparison lacks a repeated depth, all show only depth one, or depths
+   disagree, add the pre-ranked third reference if available. Keep the
+   original comparisons. `depth_comparisons.tsv` records direction, round,
+   trigger, source and anchor hash. Several references can share ancestry.
+   A count of comparisons does not imply independent replicates.
+
+Automatic mode uses matching directions from `wgd_depth_synteny_file` when
+supplied. Unselected rows do not vote. Check that supplied anchors use
+the same final proteins and alignment parameters. The workflow validates
+BED agreement and hashes the inputs. For missing pairs it runs DIAMOND
+blastp in ultra-sensitive mode and JCVI ortholog on the full alignment
+set (cscore 0.7, minimum size 4, distance 20). It keeps direct anchors
+under `depth_anchors/` and revisits only requested families in the validated
+archive. Each round needs at most one comparison per reference and target.
+
+Automatic selection can launch additional full-proteome alignments.
+Within the allocated CPU budget (`GG_TASK_CPUS` or `run --cpus`), the depth
+stage uses at most one process per genome for validation, track finding
+and batched tree checks. Each phase runs separately. Missing alignments
+share the CPU budget across up to four concurrent DIAMOND/JCVI jobs,
+allowing at least eight threads per job when splitting. Each needs its
+own working memory and scratch space. Lower the CPU allocation to reduce
+concurrent memory use. Cached comparisons require no new alignments.
+
+**Manual selection.** Set `wgd_depth_synteny_file` (`--depth-synteny`)
+to supply directions. Manual analysis shares the primary gene-tree scan.
+Automatic and manual selection accept the same five
+columns as the cross manifest. Each pair has a direction. Put the reference in `species_a`
 and the target in `species_b`. Use separate species, one BED per species,
 one row per species pair, and direct unquotaed JCVI anchors in BED order
 (a then b, original `###` blocks, plain or gzip). BED coordinates and gene
@@ -309,9 +382,42 @@ chromosome can inflate depth and fusions can lower it.
   The self-tree plot shows repeated depths of at least two and indicates
   replication by reference or daughter lineage. Disagreement between
   informative pairs is flagged as `discordant` and leaves the point
-  estimate unset. The plot reports the range and the fraction of informative
-  comparisons at its upper end. `repeated_depth_histogram` gives all
-  depth:pair-count bins. Depth one is unresolved.
+  estimate unset. In manual mode the plot reports the range and the fraction
+  of informative comparisons at its upper end. `repeated_depth_histogram`
+  gives all depth:pair-count bins. Depth one is unresolved.
+
+#### Reliability weighting in automatic mode
+
+Automatic depth analysis uses the weighted consensus for reporting. This step runs
+after reserve selection and leaves all primary calls, paths, raw tables and
+the manual mode unchanged. No published multiplicity or species identity is
+used to set a weight.
+
+* `depth_weights.tsv` gives one row per selected reference and target.
+  The weight is `Q × C × (1 - 1/k) × S`. Q is the reference quality from
+  `depth_genomes.tsv`, which includes the loss of usable sequence to short
+  contigs. C is the fraction of reference windows with at least one target
+  track at the two-OG cutoff. k counts distinct reference contigs reaching
+  or exceeding the repeated depth. The bounded replication term discounts
+  support limited to few contigs. S is the fraction of the one-, two- and
+  three-OG cutoffs reproducing the two-OG repeated depth. A comparison
+  without a repeated depth gets zero weight. A repeated depth of one still
+  votes, so weak evidence can prevent a higher call.
+* `target_share` normalizes weights separately for each target. The
+  `weighted_distribution` in `depth_consensus.tsv` averages these shares
+  equally over sampled targets. The same depth must exceed half of the
+  weight in **each** target. An uninformative target, a tie or conflicting
+  majorities leaves the branch unresolved. A majority of at least two
+  copies needs support from two distinct references per sampled target
+  for `weighted_depth` to be reported. Inspect the raw `daughters` count
+  for internal events with only one sampled daughter.
+* The tree shows observed depths and the majority with its weight share.
+  `?` marks a leader supported by only one reference in at least one
+  target. `split` marks different target majorities. The share describes
+  agreement among the selected comparisons. Even 100% can come from
+  poorly covered or related references. It is neither a calibrated
+  probability nor a measure of assembly correctness. Older runs replot
+  with their original unweighted columns.
 
 A depth of five supports five retained homologous regions. It does not
 establish a single fivefold event. Successive events, biased fractionation,

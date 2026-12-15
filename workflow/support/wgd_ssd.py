@@ -24,6 +24,7 @@ try:
     import wgd_age_weight
     import wgd_busco_detection
     import wgd_depth
+    import wgd_depth_reference
     import wgd_joint_evidence
     import wgd_self_tree
     from content_digest_cache import cached_sha256_file
@@ -100,7 +101,7 @@ try:
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
 except ImportError:
-    from . import wgd_age_weight, wgd_busco_detection, wgd_depth, wgd_joint_evidence, wgd_self_tree
+    from . import wgd_age_weight, wgd_busco_detection, wgd_depth, wgd_depth_reference, wgd_joint_evidence, wgd_self_tree
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json
     from .pairwise_synteny_ds import DS_STATUSES, PAIR_COLUMNS, align_pair, ds_tool_identity, load_cds
@@ -285,7 +286,7 @@ def make_plan(args):
             inputs[str(path)] = digest(path)
             overlay_paths[key] = str(path)
 
-    def manifest_pairs(value):
+    def manifest_pairs(value, *, directed=False):
         if not value:
             return None
         if tree_archive is None:
@@ -297,12 +298,9 @@ def make_plan(args):
             if str(path) not in inputs:
                 inputs[str(path)] = digest(path)
 
-        return read_pairs(cross_path, lambda path: resolve(path, ""), set(names), hash_input)
+        return read_pairs(cross_path, lambda path: resolve(path, ""), set(names), hash_input, directed=directed)
 
     cross_pairs = manifest_pairs(getattr(args, "cross_synteny", ""))
-    depth_pairs = manifest_pairs(getattr(args, "depth_synteny", ""))
-    if depth_pairs and any(row["species_a"] == row["species_b"] for row in depth_pairs):
-        raise ValueError("Outgroup depth needs distinct reference and target species")
     support_archive = ""
     if getattr(args, "cross_tree_support", ""):
         if tree_archive is None:
@@ -318,7 +316,21 @@ def make_plan(args):
             raise ValueError("Invalid genome manifest columns")
     else:
         genomes = []
-    if depth_pairs and not (genomes or any(r["species_a"] == r["species_b"] for r in cross_pairs or ())):
+    depth_manifest = getattr(args, "depth_genomes", "")
+    # Preserve stand-alone directed manifests. An explicit auto request can use them as a cache.
+    depth_input = getattr(args, "depth_synteny", "")
+    depth_mode = getattr(args, "depth_reference_mode", "if_available")
+    available = bool(depth_manifest or (tree_archive and genomes and not depth_input))
+    auto_depth = depth_mode == "auto" or (depth_mode == "if_available" and available)
+    depth_pairs = manifest_pairs(depth_input, directed=auto_depth)
+    if depth_pairs and any(row["species_a"] == row["species_b"] for row in depth_pairs):
+        raise ValueError("Outgroup depth needs distinct reference and target species")
+    if depth_manifest and not auto_depth:
+        raise ValueError("--depth-genomes requires --depth-reference-mode auto")
+    if auto_depth and tree_archive is None:
+        raise ValueError("Automatic depth selection requires --gene-trees")
+    self_beds = {r["species_a"]: r["bed_a"] for r in cross_pairs or () if r["species_a"] == r["species_b"]}
+    if (depth_pairs or auto_depth) and not (genomes or self_beds):
         raise ValueError("Outgroup depth needs a self-synteny screen via --genomes or self rows in --cross-synteny")
     codes = {}
     code_file = workspace / "input/species_genetic_code/species_genetic_code.tsv"
@@ -365,6 +377,18 @@ def make_plan(args):
         "count_bootstrap", "ks_bootstrap", "seed", "max_pairs", "max_ks_families", "max_count_families",
         "diagonal_bound", "cscore", "self_hit_percent", "minimum_mapping_fraction", "alpha",
         "min_coverage", "min_blocks", "max_states", "max_iterations", "multiplicity")}
+    depth_inputs = {}
+    if auto_depth:
+        parameters["depth_reference_mode"] = "auto"
+        if depth_manifest:
+            path = resolve(depth_manifest, "")
+            inputs[str(path)] = digest(path)
+            depth_inputs = wgd_depth_reference.read_sources(read_table(path), seen | self_beds.keys(), resolve, inputs, digest)
+            for sp, source in depth_inputs.items():
+                if sp in self_beds and inputs[source.get("alignment_bed", source["bed"])] != inputs[self_beds[sp]]:
+                    raise ValueError(f"Depth alignment BED differs from self-synteny for {sp}")
+        elif not genomes:
+            raise ValueError("Automatic depth requires --depth-genomes for precomputed self rows")
     age_mode = getattr(args, "age_weighting", "auto")
     if age_mode == "required" and tree_archive is None:
         raise ValueError("Required age weighting needs --gene-trees")
@@ -557,6 +581,10 @@ def make_plan(args):
             or not 0 < args.min_coverage <= 1 or args.max_states < 16 or args.multiplicity < 2):
         raise ValueError("Invalid WGD analysis parameters")
     tools = owned_identity()
+    if auto_depth:
+        tools["depth_alignment"] = wgd_depth_reference.tool_identity()
+        path = Path(wgd_depth_reference.__file__).resolve()
+        inputs[str(path)] = digest(path)
     inputs.update(tools["source_hashes"])
     inputs.update(tools["ds"]["source_hashes"])
     if cross_ks_sources:
@@ -593,6 +621,7 @@ def make_plan(args):
     return {"schema_version": 1, "workspace": str(workspace), "species_tree": str(tree_path),
             "counts": str(counts), "members": str(members), "gene_trees": str(tree_archive) if tree_archive else "",
             **({"depth_pairs": depth_pairs} if depth_pairs else {}),
+            **({"depth_genomes": depth_inputs} if depth_inputs else {}),
             "cross_pairs": cross_pairs, "cross_ks_sources": cross_ks_sources, "cross_tree_support": support_archive,
             "alignment_identity": alignment, "reused_cross_ks_alignments": reused_alignments,
             **({"cross_ks_likelihood_identity": likelihood, "reused_cross_ks_likelihood": reused_reports} if likelihood else {}),
@@ -604,6 +633,8 @@ def make_plan(args):
 
 
 def verify(plan, file_digest=digest, *, check_likelihood_runtime=True):
+    if plan.get("parameters", {}).get("depth_reference_mode") == "auto" and plan["tools"]["depth_alignment"] != wgd_depth_reference.tool_identity():
+        raise ValueError("Depth alignment runtime changed during WGD analysis")
     identity = plan.get("alignment_identity")
     if identity is not None and alignment_identity(plan["tools"]["ds"])[0] != identity:
         raise ValueError("MAFFT or backtranslation identity changed during WGD analysis")
@@ -728,7 +759,7 @@ def contract(plan):
     for index, path in enumerate(sorted(plan["input_hashes"])):
         args += ["--input", f"source{index}={path}"]
     configuration = json.dumps(plan, sort_keys=True)
-    if plan.get("count_busco_detection"):
+    if plan.get("count_busco_detection") or plan.get("parameters", {}).get("depth_reference_mode") == "auto":
         # The full plan (including per-proteome audits) is saved in summary.json.
         # A single argv entry can exceed Linux's per-argument limit on real panels.
         return args + ["--parameter", "configuration_sha256=" + hashlib.sha256(configuration.encode()).hexdigest()]
@@ -1481,9 +1512,11 @@ def replot(args):
                     raise ValueError(f"Original count overlay input changed: {path}")
                 inputs[path] = expected
             overlay, overlay_alpha = load_count_overlay(tree, *original)
+    has_depth = bool(plan.get("depth_pairs")) or plan["parameters"].get("depth_reference_mode") == "auto"
     render = {
-        "self_tree_rows": rows("self_tree_branches.tsv", required=bool(plan.get("depth_pairs"))),
-        "depth_rows": rows("depth_branches.tsv", required=bool(plan.get("depth_pairs"))),
+        "self_tree_rows": rows("self_tree_branches.tsv", required=has_depth),
+        "depth_rows": wgd_depth_reference.with_consensus(
+            rows("depth_branches.tsv", required=has_depth), rows("depth_consensus.tsv")),
         "age_rows": rows("age_branches.tsv", required=summary.get("primary_branch_evidence") == "age_branches.tsv"),
         "region_rows": rows("cross_synteny_region_summary.tsv"),
         "matched_trios": rows("cross_ks_matched_trios.tsv"),
@@ -1496,7 +1529,7 @@ def replot(args):
     }
     modules = (Path(__file__), *(Path(__file__).with_name(name) for name in
                                 ("wgd_count_overlay.py", "wgd_count_plot.py", "wgd_cross_ks.py", "wgd_cross_phase.py",
-                                 "wgd_self_tree.py")))
+                                 "wgd_self_tree.py", "wgd_depth_reference.py")))
     implementation = {path: digest(path) for path in modules}
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".wgd-replot-", dir=output.parent) as scratch:
@@ -1685,9 +1718,10 @@ def run_analysis(plan, output, cpus):
             if terminal_limit:
                 terminal = TerminalKs(tree, members, family_key, age_sources, inputs, terminal_limit, p["seed"])
         has_self = bool(positions or (inputs and inputs[1]))
-        if plan.get("depth_pairs"):
-            if not has_self:
-                raise ValueError("Outgroup depth requires self-synteny evidence")
+        auto_depth = p.get("depth_reference_mode") == "auto"
+        if (plan.get("depth_pairs") or auto_depth) and not has_self:
+            raise ValueError("Outgroup depth requires self-synteny evidence")
+        if plan.get("depth_pairs") and not auto_depth:
             depth_scan = wgd_depth.DepthScan(tree, plan["depth_pairs"], members, family_key)
         check_members = cross is not None or has_self
         by_family = {row[family_key]: row for row in members} if check_members else {}
@@ -1769,7 +1803,8 @@ def run_analysis(plan, output, cpus):
             write_table(output / "duplication_family_panel_summary.tsv", summary, PANEL_SUMMARY_FIELDS)
         if support:
             write_table(output / "duplication_tree_support.tsv", support.rows(raw_candidates), DUPLICATION_SUPPORT_FIELDS)
-        del by_family
+        if not auto_depth:
+            del by_family
         if cross is not None:
             if reverse is None:
                 coverage_rows = list(cross.coverage_rows())
@@ -1923,11 +1958,20 @@ def run_analysis(plan, output, cpus):
         if calibration is not None:
             age_rows = write_age_results(output, self_scan, calibration, num_trees, p["min_duplication_score"],
                                          p["min_blocks"], strict=self_rows)
-        if depth_scan is not None:
-            for name, rows, fields in depth_scan.results(age_rows or self_rows):
+        if auto_depth or depth_scan is not None:
+            primary = age_rows or self_rows
+            if auto_depth:
+                tables = wgd_depth_reference.run(plan, output, cpus, tree, primary, by_family.values(), family_key,
+                                                 family_members, write_table)
+                del by_family
+            else:
+                tables = depth_scan.results(primary)
+            for name, rows, fields in tables:
                 write_table(output / f"{name}.tsv", rows, fields)
                 if name == "depth_branches":
                     depth_rows = rows
+                elif name == "depth_consensus":
+                    depth_rows = wgd_depth_reference.with_consensus(depth_rows, rows)
         write_table(output / "self_tree_blocks.tsv", block_rows, wgd_self_tree.BLOCK_FIELDS)
         write_table(output / "self_tree_branches.tsv", self_rows, list(self_rows[0]))
         write_table(output / "self_tree_pairs.tsv", self_scan.pairs(anchors), wgd_self_tree.PAIR_FIELDS)
@@ -2260,6 +2304,10 @@ def main():
         plan.add_argument("--" + field, default="")
     plan.add_argument("--cross-ks-reuse-summary", action="append", default=[], metavar="SUMMARY_JSON")
     plan.add_argument("--sequence-mode", choices=("cds", "protein"), default="cds")
+    plan.add_argument("--depth-reference-mode", choices=("if_available", "manual", "auto"), default="if_available",
+                      help="Use weighted automatic depth with rooted trees and native genomes or --depth-genomes. "
+                           "Use auto to require it, manual to restrict depth to supplied anchors.")
+    plan.add_argument("--depth-genomes", default="")
     plan.add_argument("--age-weighting", choices=("auto", "off", "required"), default="auto")
     plan.add_argument("--duplication-taxon-holdout", type=int, choices=(0, 1), default=0)
     plan.add_argument("--duplication-coverage-audit", type=int, choices=(0, 1), default=0)

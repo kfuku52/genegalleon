@@ -2,7 +2,7 @@
 
 import pytest
 
-from workflow.support.wgd_self_tree import SelfTreeScan, _components
+from workflow.support.wgd_self_tree import SelfTreeScan, _components, plot
 
 
 def tree(newick):
@@ -35,6 +35,37 @@ def observe(s, family, newick):
 
 def results(s, ages=(), minimum=1):
     return {r["descendant_taxa"]: r for r in s.rows(ages, .01, minimum)}
+
+
+@pytest.mark.parametrize("weighted, expected", [(False, "2 taxa"), (True, "A")])
+def test_pdf_marks_only_primary_supported_branches(tmp_path, monkeypatch, weighted, expected):
+    from matplotlib.figure import Figure
+
+    rows = results(scan())
+    rows["A,B"]["assessment"] = "supported"
+    ages = []
+    if weighted:
+        for name, row in rows.items():
+            status = {"A": "supported", "A,B": "age_sensitive"}.get(name, row["assessment"])
+            ages.append(dict(row, age_assessment=status, age_score="NA", density_only_score="NA"))
+
+    figures = []
+
+    def capture(fig, path, **kwargs):
+        if path.suffix == ".pdf":
+            figures.append(fig)
+
+    monkeypatch.setattr(Figure, "savefig", capture)
+    plot(tree("((A:1,B:1):1,C:2);"), list(rows.values()), tmp_path, age_rows=ages)
+    fig, = figures
+    ax, = fig.axes
+    labels = {t.get_text(): t.get_position()[1] for t in ax.texts}
+    marks = [(x, y) for line in ax.lines if line.get_marker() == "D" for x, y in line.get_xydata()]
+    assert sorted(y for _, y in marks) == sorted([labels["Supported WGD"], labels[expected]])
+    x, = [x for x, y in marks if y == labels[expected]]
+    edge, = [line for line in ax.lines if line.get_linestyle() == "-"
+             and list(line.get_ydata()) == [labels[expected]] * 2]
+    assert x == pytest.approx(sum(edge.get_xdata()) / 2)
 
 
 def test_same_node_required_for_both_daughters_even_in_one_og():
@@ -241,3 +272,13 @@ def test_strict_spread_recomputed_after_sparse_block_is_dropped():
     assert row["assessment"] == "supported" and row["block_assessment"] == "localized"
     assert row["block_review"] == "limited_spread"
     assert row["fewest_components"] == 2 and row["block_fewest_components"] == 1
+
+
+def test_weighted_plot_keeps_observed_bins_and_marks_unreplicated_leader():
+    from workflow.support.wgd_self_tree import _weighted_cells
+
+    row = dict(repeated_depth_histogram="2:2,4:1", weighted_status="one_reference",
+               leading_depth="4", leading_share="0.9")
+    assert _weighted_cells(row) == ("2/4x", "4x? (90%)")
+    row.update(weighted_status="target_conflict")
+    assert _weighted_cells(row) == ("2/4x", "split")
