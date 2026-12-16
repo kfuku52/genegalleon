@@ -403,6 +403,7 @@ def test_wide_accepts_only_observed_extensions(tmp_path, monkeypatch, data):
     from workflow.demo import wide
 
     folder = tmp_path / "run"
+    folder.mkdir()
     dataset.pack(data, tmp_path / "demo.tar.gz")
     dataset.unpack(tmp_path / "demo.tar.gz", folder / "workspace")
     config = runner.schema()

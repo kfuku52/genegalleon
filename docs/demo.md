@@ -22,7 +22,7 @@ The demo uses the installed image without updating it. Docker gets a pinned
 image ID, no pull, no network and a four-CPU limit by default. SIF relies on
 the site's network and resource policy. Use `--cpus N` to adjust the workflow
 CPU budget. The scheduler settings assume 4 GiB per CPU. With two or more
-CPUs the demo splits this budget between input generation and fractionation,
+CPUs the quick demo splits this budget between input generation and fractionation,
 then between RNA assembly and annotation. After each pair both checks must
 pass before the next stage can start. With one CPU the stages run sequentially
 and the assembly reserves 1 GiB, subject to the scheduler's minimum reserve.
@@ -101,6 +101,57 @@ analysis results live under `workspace/`. For example, inspect
 `workspace/output/query2family/mapdnds_branch/YABBY_mapdNdS.tsv`.
 A clean run is targeted at under five minutes on four CPUs. Provisioning
 and rebuilding a container are outside that measurement.
+
+## Wider offline validation
+
+```bash
+bash ./dev demo wide --cpus 8 --out /tmp/plant-wide
+# Or use a distributed archive in a second fresh workspace.
+bash ./dev demo wide --cpus 8 --data /tmp/plants.tar.gz --out /tmp/plant-archive
+```
+
+Use the default seven-species recipe for this test. It runs all eight
+entrypoints once or more and checks 116 of the 142 registered flags. This
+includes the 36 quick checks plus taxonomy and WGD, previously tested
+separately. No external reference cache or network download is needed.
+The command builds tiny profiles from the demo sequences inside the
+container. They exercise the data formats and cannot establish annotation
+accuracy, evolutionary history, selection or statistical power.
+
+| Entrypoint | Flags | What the additional runs check |
+| --- | ---: | --- |
+| Input generation | 7 | Local trait import, taxonomy, BUSCO copy counts and species summaries |
+| Transcriptome generation | 11 | Both BUSCO inputs and the assembly report |
+| Genome annotation | 9 | Genome and CDS BUSCO, protein matches, annotation merge and plots |
+| Fractionation bias | 1 | Compare two genomes and measure within-genome retention |
+| Genome evolution | 44 | BUSCO, DNA and protein trees, ASTRAL, dating and calibration diagnostics, duplicate-aware rooting and GRAMPA, copy-number models, WGD and synteny |
+| Gene evolution | 33 | Protein, domain and motif searches, GeneRax, reconciliation, ancestral reconstruction, dN/dS, CSUBST, dating, expression models and duplication origin |
+| Gene summary | 11 | Reconciliation, product database, HGT reports, CSUBST candidate export and taxonomy |
+| Progress summary | 0 | Check both family and transcriptome completion |
+
+The scheduler shares the CPU budget across up to three jobs. Input preparation,
+the WGD count panel and the chromosome comparisons can run independently.
+Then species-tree inference overlaps family analysis and quality checks.
+The tree workflow uses measured BUSCO hits. Family analysis uses the simulation's
+known tree and a separate count panel. Individual results live in the
+workspace named by each step in `report.json`. The family case fixes the
+initial and follow-up IQ-TREE searches at up to two threads each.
+A complete run requires convergence of the four dating chains and successful
+calibration diagnostics. Empty candidate sets are valid for this small dataset.
+
+Inspect the exact exclusions from a completed run with
+
+```bash
+awk -F '\t' 'NR>1 && $2!="" && $6!="passed" {print $1, $2, $6}' /tmp/plant-wide/coverage.tsv
+```
+
+The 26 remaining flags include model rescue and refinement, reference-dependent
+OMArk, localization and contamination tests, ploidy and genome-size analyses,
+transcript quantification from refined models, CAFE, GO enrichment,
+orthogroup GRAMPA and site convergence across orthogroups. These require
+different input contracts, additional software or databases, or more time.
+Use the extended cases below for reference-backed tests. The quick, wide
+and full commands have separate coverage reports.
 
 ## Extended validation
 
