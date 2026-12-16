@@ -853,18 +853,54 @@ def main():
         df_out["descendants"] = df_out["branch_id"].map(descendants_map).fillna("")
         return df_out
 
-    def flatten_dict(data, col_name_prefix=""):
-        flat_data = []
-        for key, value in data.items():
-            flat_record = {"id": key}  # or any other name for the key field
-            for sub_key, sub_value in value.items():
-                if isinstance(sub_value, dict):
-                    for sub_sub_key, sub_sub_value in sub_value.items():
-                        flat_record[f"{col_name_prefix}{sub_key}_{sub_sub_key}"] = sub_sub_value
-                else:
-                    flat_record[f"{col_name_prefix}{sub_key}"] = sub_value
-            flat_data.append(flat_record)
-        return flat_data
+    def hyphy_branch_attributes(report):
+        """Match original edge splits even after HyPhy contracts or unroots the tree."""
+        if rooted_tree is None:
+            raise ValueError("HyPhy branch statistics require --rooted_tree.")
+        attributes = report["branch attributes"]["0"]
+        tree = new_tree(report["input"]["trees"]["0"].rstrip(";") + ";")
+        names = {node: node.name for node in tree.traverse() if not node_is_root(node)}
+        if len(set(names.values())) != len(names) or set(names.values()) != set(attributes):
+            raise ValueError("HyPhy tree and branch attributes must identify the same unique branches.")
+        for leaf in iter_leaves(tree):
+            leaf.name = attributes[leaf.name].get("original name", leaf.name)
+        tips = _tree_tip_names(rooted_tree)
+        if _tree_tip_names(tree) != tips:
+            raise ValueError("HyPhy original tip names do not match the rooted tree.")
+        bits = {name: 1 << i for i, name in enumerate(sorted(tips))}
+        full = (1 << len(bits)) - 1
+
+        def edge_index(t):
+            masks = {}
+            edges = {}
+            for node in t.traverse(strategy="postorder"):
+                if node_is_root(node):
+                    continue
+                mask = bits[node.name] if node_is_leaf(node) else sum(masks.pop(c) for c in node.children)
+                masks[node] = mask
+                # Keep orientation to distinguish the two sides of a binary root.
+                edges.setdefault(min(mask, full ^ mask), []).append((mask, node))
+            return edges
+
+        targets = edge_index(rooted_tree)
+        records = []
+        for split, sources in edge_index(tree).items():
+            if split not in targets:
+                raise ValueError("HyPhy tree contains a split absent from the rooted tree.")
+            candidates = targets[split]
+            # A merged root edge or collapsed singleton has no unique allocation.
+            if len(sources) != len(candidates) or len(dict(candidates)) != len(candidates):
+                continue
+            for mask, node in sources:
+                target = candidates[0][1] if len(candidates) == 1 else dict(candidates)[mask]
+                row = {"branch_id": _get_node_label(target)}
+                for key, value in attributes[names[node]].items():
+                    if isinstance(value, dict):
+                        row.update({f"{key}_{k}": v for k, v in value.items()})
+                    elif key != "original name":
+                        row[key] = value
+                records.append(row)
+        return pandas.DataFrame(records).set_index("branch_id")
 
     def compute_min_expression_corr_by_node(gene_tree, exp_index_locs, corr_matrix):
         min_cor_by_label = {}
@@ -934,18 +970,9 @@ def main():
         trait, json_data = task
         if len(json_data) == 0:  # Empty if no foreground lineage is included in the gene tree.
             return trait, None
-        flat_dict = flatten_dict(data=json_data["branch attributes"]["0"])
-        df_tmp1 = pandas.DataFrame(flat_dict)
-        df_tmp1 = df_tmp1.drop(labels=["original name"], axis=1)
-        df_tmp1.columns = df_tmp1.columns.str.replace(" ", "_")
-        df_tmp1 = df_tmp1.add_prefix("hyphy_relax_")
-        df_tmp1 = df_tmp1.add_suffix("_" + trait)
-        tree_txt = json_data["input"]["trees"]["0"] + ";"
-        hyphy_tree = new_tree(tree_txt, format=1)
-        df_tmp = nwk2table(tree=hyphy_tree, attr="name")
-        df_tmp = pandas.merge(df_tmp, df_tmp1, left_on="name", right_on=f"hyphy_relax_id_{trait}", how="left")
-        df_tmp = df_tmp.drop(labels=["name", f"hyphy_relax_id_{trait}"], axis=1)
-        return trait, df_tmp
+        table = hyphy_branch_attributes(json_data)
+        table.columns = table.columns.str.replace(" ", "_")
+        return trait, table.add_prefix("hyphy_relax_").add_suffix("_" + trait).reset_index()
 
     def get_hyphy_relax_branch_tables(json_data_all_traits, ncpu):
         tasks = [(trait, json_data) for trait, json_data in sorted(json_data_all_traits.items())]
@@ -1017,6 +1044,7 @@ def main():
             return tree, leaf_labels
         return tree
 
+    rooted_tree = None
     hyphy_relax_json_data = None
     hyphy_relax_reversed_json_data = None
     numlabel_merge_tables = []
@@ -1163,26 +1191,14 @@ def main():
     if all([os.path.exists(params[key]) for key in ["hyphy_dnds_json"]]):
         with open(params["hyphy_dnds_json"], "r") as json_file:
             json_data = json.load(json_file)
-        flat_dict = flatten_dict(data=json_data["branch attributes"]["0"])
-        df_tmp1 = pandas.DataFrame(flat_dict)
-        df_tmp1 = df_tmp1.drop(
-            labels=[
-                "original name",
-            ],
-            axis=1,
-        )
+        df_tmp1 = hyphy_branch_attributes(json_data)
         df_tmp1.columns = df_tmp1.columns.str.replace(" ", "_")
         df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_LB", "omega_ci_lower_bound")
         df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_UB", "omega_ci_upper_bound")
         df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_MLE", "omega")
         df_tmp1.columns = df_tmp1.columns.str.replace("p-value", "pvalue").str.replace("P-value", "pvalue")
         df_tmp1.columns = "hyphy_dnds_" + df_tmp1.columns
-        tree_txt = json_data["input"]["trees"]["0"] + ";"
-        hyphy_tree = new_tree(tree_txt, format=1)
-        df_tmp = nwk2table(tree=hyphy_tree, attr="name")
-        df_tmp = pandas.merge(df_tmp, df_tmp1, left_on="name", right_on="hyphy_dnds_id", how="left")
-        df_tmp = df_tmp.drop(labels=["name", "hyphy_dnds_id"], axis=1)
-        numlabel_merge_tables.append(df_tmp)
+        numlabel_merge_tables.append(df_tmp1.reset_index())
     if all([os.path.exists(params[key]) for key in ["hyphy_relax_json"]]):
         with open(params["hyphy_relax_json"], "r") as json_file:
             hyphy_relax_json_data = json.load(json_file)
