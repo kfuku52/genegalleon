@@ -604,5 +604,24 @@ and mutually exclusive with `--false-negative`.
 
 Scores are conditional on the selected catalog. They measure prediction of
 recorded zeros. Real gene loss, incomplete detection and sampling bias can
-remain confounded. Check fixed-scale alternatives, particularly for a flat
-objective or a boundary estimate.
+remain confounded. Inspect the objective around the selected scale and
+report flat profiles or boundary estimates.
+
+### Primary trait analysis with estimated detection errors
+
+Fit the multiplier separately for each catalog, using the command above.
+Keep the resulting species-specific probabilities fixed when testing the
+discovered modules. For a primary analysis of this model alone, supply
+only its output directory to the branch test:
+
+```bash
+python workflow/support/copy_number_module_branches.py \
+  --run calibrated=calibrated --tree species.nwk \
+  --traits traits.tsv --trait status --quality quality.tsv \
+  --replicates 49999 --seed 986101 --outdir primary_branch
+```
+
+The maximum statistic then covers the tip, simultaneous and sustained
+tests for every presence and positive-dosage module from this one fit.
+The calibration grid and outer folds evaluate prediction and do not enter
+the trait-test family. Choose this scope before examining associations.
