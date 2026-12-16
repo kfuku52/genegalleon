@@ -12,12 +12,14 @@ from Bio.Data import CodonTable
 if __package__:
     from . import rescue_gene_models as rescue
     from .fasta_sequence_store import fasta_records, open_text
+    from .filesystem_io import text_writer
     from .gene_model_catalog import validate_candidate
     from .input_generation_array_state import FreshDigestBatch, digest
     from .rename_rnabloom_transcripts import cluster_transcripts, load_clusters
 else:
     import rescue_gene_models as rescue
     from fasta_sequence_store import fasta_records, open_text
+    from filesystem_io import text_writer
     from gene_model_catalog import validate_candidate
     from input_generation_array_state import FreshDigestBatch, digest
     from rename_rnabloom_transcripts import cluster_transcripts, load_clusters
@@ -61,7 +63,7 @@ def read_sources(path):
 
 def write_selected_transcripts(assembly, selected, output):
     remaining = set(selected)
-    with output.open('w') as stream:
+    with text_writer(output) as stream:
         for name, _, sequence in fasta_records(Path(assembly)):
             if name not in selected:
                 continue

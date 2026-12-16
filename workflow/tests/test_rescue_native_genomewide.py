@@ -1,5 +1,6 @@
 """Actual protein search, genomic QC and shared admission on synthetic loci."""
 import copy
+import gzip
 import importlib
 import json
 import random
@@ -339,7 +340,7 @@ def test_completed_extension_reuses_old_searches_and_publishes_new_native_rescue
     audit = json.loads((configured/'rescued'/target/'oriongeno_without_donor.json').read_text())
     assert audit['genes']['n0']['status'] == 'original_cds_overlap'
     assert audit['genes']['n8']['status'] == 'admitted'
-    gff = (configured/'augmented/species_gff'/f'{target}.rescue.gff3').read_text()
+    gff = gzip.decompress((configured/'augmented/species_gff'/f'{target}.rescue.gff3.gz').read_bytes()).decode()
     assert 'rescue_admission=oriongeno_without_donor;locus_independent_donor_species_count=0' in gff
     report = importlib.import_module('gene_model_refinement_busco')
     methods = Counter()
@@ -358,7 +359,7 @@ def test_completed_extension_reuses_old_searches_and_publishes_new_native_rescue
         admission.extend(old, overlay, 2)
         admission.extend(old, overlay, 2)
     assert list(store.iter_accepted_models(overlay/'rescued'/target)) == accepted
-    assert (overlay/'augmented/species_gff'/f'{target}.rescue.gff3').read_text() == gff
+    assert gzip.decompress((overlay/'augmented/species_gff'/f'{target}.rescue.gff3.gz').read_bytes()).decode() == gff
     original = (old/'rescued'/target/'receipt.json').read_bytes()
     new = directory / 'extension'
     extended = native.build_plan(old, new)

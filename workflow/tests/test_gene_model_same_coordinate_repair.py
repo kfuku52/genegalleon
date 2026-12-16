@@ -1,5 +1,6 @@
 """Same-coordinate source-DNA repairs retain ownership and independent support."""
 import copy
+import gzip
 import json
 import sqlite3
 import sys
@@ -408,13 +409,13 @@ class SameCoordinateRepair(unittest.TestCase):
                     patch.object(refine.rescue, "run", side_effect=AssertionError("No scientific dispatch")):
                 refine.finalize(root, value)
             self.assertEqual((tmp / "source_cds" / (SPECIES + ".fa")).read_bytes(), raw.read_bytes())
-            self.assertEqual((tmp / "source_annotation" / (SPECIES + ".gff3")).read_bytes(), gff.read_bytes())
-            self.assertEqual((tmp / "full_annotation" / (SPECIES + ".gff3")).read_text(), annotation)
-            self.assertEqual((tmp / "species_gff" / (SPECIES + ".gff3")).read_text().count("\tmRNA\t"), 1)
-            self.assertIn("ID=" + FIXTURE["candidate"]["source_transcript_id"], (tmp / "species_gff" / (SPECIES + ".gff3")).read_text())
-            self.assertEqual((tmp / "species_cds" / (SPECIES + ".fa")).read_text(),
+            self.assertEqual(gzip.decompress((tmp / "source_annotation" / (SPECIES + ".gff3.gz")).read_bytes()), gff.read_bytes())
+            self.assertEqual(gzip.decompress((tmp / "full_annotation" / (SPECIES + ".gff3.gz")).read_bytes()).decode(), annotation)
+            self.assertEqual(gzip.decompress((tmp / "species_gff" / (SPECIES + ".gff3.gz")).read_bytes()).decode().count("\tmRNA\t"), 1)
+            self.assertIn("ID=" + FIXTURE["candidate"]["source_transcript_id"], gzip.decompress((tmp / "species_gff" / (SPECIES + ".gff3.gz")).read_bytes()).decode())
+            self.assertEqual(gzip.decompress((tmp / "species_cds" / (SPECIES + ".fa.gz")).read_bytes()).decode(),
                              ">" + GENE + "\n" + FIXTURE["genomic_sequence"] + "\n")
-            self.assertEqual((tmp / "all_candidates" / (SPECIES + ".fa")).read_text().count(">"), 2)
+            self.assertEqual(gzip.decompress((tmp / "all_candidates" / (SPECIES + ".fa.gz")).read_bytes()).decode().count(">"), 2)
             self.assertEqual((tmp / "effective_exclusions.tsv").read_text().count("\n"), 1)
             summary = json.loads((tmp / "summary.json").read_text())
             self.assertEqual(summary["same_coordinate_sequence_repairs"], 1)
@@ -715,12 +716,12 @@ def test_same_coordinate_repair_import_selection_export_end_to_end(tmp_path, mon
         effective = refine.finalize(root, value)
         refine.verify_inputs(effective / "inputs.tsv")
     assert (effective / "source_cds" / (SPECIES + ".fa")).read_bytes() == Path(rows[0]["cds"]).read_bytes()
-    assert (effective / "source_annotation" / (SPECIES + ".gff3")).read_text() == annotation
-    assert (effective / "full_annotation" / (SPECIES + ".gff3")).read_text() == annotation
-    assert (effective / "species_cds" / (SPECIES + ".fa")).read_text() == ">" + GENE + "\n" + GENOMIC_SEQUENCE + "\n"
-    assert (effective / "analysis_cds" / (SPECIES + ".fa")).read_text() == ">" + GENE + "\n" + GENOMIC_SEQUENCE + "\n"
-    assert (effective / "species_protein" / (SPECIES + ".fa")).read_text() == ">" + GENE + "\n" + "M" + "K" * 194 + "\n"
-    selected_gff = (effective / "species_gff" / (SPECIES + ".gff3")).read_text()
+    assert gzip.decompress((effective / "source_annotation" / (SPECIES + ".gff3.gz")).read_bytes()).decode() == annotation
+    assert gzip.decompress((effective / "full_annotation" / (SPECIES + ".gff3.gz")).read_bytes()).decode() == annotation
+    assert gzip.decompress((effective / "species_cds" / (SPECIES + ".fa.gz")).read_bytes()).decode() == ">" + GENE + "\n" + GENOMIC_SEQUENCE + "\n"
+    assert gzip.decompress((effective / "analysis_cds" / (SPECIES + ".fa.gz")).read_bytes()).decode() == ">" + GENE + "\n" + GENOMIC_SEQUENCE + "\n"
+    assert gzip.decompress((effective / "species_protein" / (SPECIES + ".fa.gz")).read_bytes()).decode() == ">" + GENE + "\n" + "M" + "K" * 194 + "\n"
+    selected_gff = gzip.decompress((effective / "species_gff" / (SPECIES + ".gff3.gz")).read_bytes()).decode()
     assert selected_gff.count("\tmRNA\t") == 1
     features = [line.split("\t") for line in selected_gff.splitlines()
                 if line and not line.startswith("#")]
@@ -731,7 +732,7 @@ def test_same_coordinate_repair_import_selection_export_end_to_end(tmp_path, mon
     assert gene_ids == [("g1",)]
     assert transcript_ids == [("t1",)]
     assert "Parent=t1" in selected_gff
-    assert (effective / "all_candidates" / (SPECIES + ".fa")).read_text().count(">") == 2
+    assert gzip.decompress((effective / "all_candidates" / (SPECIES + ".fa.gz")).read_bytes()).decode().count(">") == 2
     changes = json.loads((effective / "changes.json").read_text())
     change = next(r for r in changes if r["species"] == SPECIES)
     assert change["status"] == "sequence_repaired"

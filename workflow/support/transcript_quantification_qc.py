@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import math
 import os
 import re
@@ -72,7 +73,13 @@ def collect_merge_qc(root, retained=None):
         if retained is not None and not retained.intersection(source):
             continue
         tpm = metadata.with_name(metadata.name.removesuffix("_metadata.tsv") + "_tpm.tsv")
-        with tpm.open(encoding="utf-8", newline="") as stream:
+        compressed = tpm.with_suffix(".tsv.gz")
+        if compressed.exists():
+            if tpm.exists():
+                raise ValueError(f"Ambiguous merge outputs: {tpm} and {compressed}")
+            tpm = compressed
+        opener = gzip.open if tpm.suffix == ".gz" else open
+        with opener(tpm, "rt", encoding="utf-8", newline="") as stream:
             header = next(csv.reader(stream, delimiter="\t"), [])
         if len(header) < 2 or header[0] != "target_id" or len(header) != len(set(header)):
             raise ValueError(f"{tpm}: expected target_id and unique RUN columns")

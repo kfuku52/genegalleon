@@ -84,12 +84,12 @@ def test_exported_short_model_agrees_with_protein_cds_gff_and_synteny(selected_v
     manifest = effective / "inputs.tsv"
     rows = load_effective_inputs(manifest)
     target = rows["Target_species"]
-    selected = refinement.read_table(effective / "representative_map.tsv")
+    selected = refinement.read_table(effective / "representative_map.tsv.gz")
     target_choice = next(row for row in selected if row["species"] == "Target_species")
     assert target_choice["source_transcript_id"] == "short"
     assert target_choice["status"] == "conserved"
-    assert Path(target["cds"]).read_text() == ">Target_species_g\n" + expected_cds + "\n"
-    assert Path(target["protein"]).read_text() == ">Target_species_g\n" + expected_protein + "\n"
+    assert gzip.decompress(Path(target["cds"]).read_bytes()).decode() == ">Target_species_g\n" + expected_cds + "\n"
+    assert gzip.decompress(Path(target["protein"]).read_bytes()).decode() == ">Target_species_g\n" + expected_protein + "\n"
     assert str(Seq(expected_cds).translate()).removesuffix("*") == expected_protein
     columns = ["sequence", "source", "feature", "start", "end", "score", "strand", "phase", "attributes"]
     output = ["gene_id", "feature_size", "num_intron", "intron_positions", "chromosome", "start", "end", "strand",
@@ -105,8 +105,8 @@ def test_exported_short_model_agrees_with_protein_cds_gff_and_synteny(selected_v
                   feature="", attribute="", genetic_code=1, representative_map=target["representative_map"])
     genes, _metadata = prepare_genome(source, tmp_path, "target", 1)
     assert genes[0].start == 105 and genes[0].end == row.end
-    assert (tmp_path / "target.pep").read_text() == Path(target["protein"]).read_text()
-    full = (effective / "full_annotation/Target_species.gff3").read_text()
+    assert (tmp_path / "target.pep").read_text() == gzip.decompress(Path(target["protein"]).read_bytes()).decode()
+    full = gzip.decompress((effective / "full_annotation/Target_species.gff3.gz").read_bytes()).decode()
     assert "ID=long;Parent=g" in full and "ID=short;Parent=g" in full
 
 
@@ -121,8 +121,8 @@ def test_percent_escaped_source_identities_remain_distinct_across_selected_reade
     selection = next(choice for choice in refinement.read_table(row['representative_map'])
                      if choice['species'] == 'Target_species')
     assert selection['source_transcript_id'] == expected_transcript
-    full = effective / 'full_annotation/Target_species.gff3'
-    assert 'ID=t%2C1;' in full.read_text() and 'ID=t%252C1;' in full.read_text()
+    full = effective / 'full_annotation/Target_species.gff3.gz'
+    assert 'ID=t%2C1;' in gzip.decompress(full.read_bytes()).decode() and 'ID=t%252C1;' in gzip.decompress(full.read_bytes()).decode()
     columns = ['sequence', 'source', 'feature', 'start', 'end', 'score', 'strand', 'phase', 'attributes']
     output = ['gene_id', 'feature_size', 'num_intron', 'chromosome', 'start', 'end', 'strand',
               'feature_blocks', 'feature_type', 'gff_transcript_id']
@@ -137,7 +137,7 @@ def test_percent_escaped_source_identities_remain_distinct_across_selected_reade
                   feature='', attribute='', genetic_code=1, representative_map=row['representative_map'])
     genes, _metadata = prepare_genome(source, tmp_path, 'target', 1)
     assert (genes[0].start, genes[0].end) == (expected_start - 1, trait.end)
-    assert (tmp_path / 'target.pep').read_text() == Path(row['protein']).read_text()
+    assert (tmp_path / 'target.pep').read_text() == gzip.decompress(Path(row['protein']).read_bytes()).decode()
     cache = ensure_species_gene_cache('Target_species', row['cds'], str(Path(row['gff']).parent),
                                      str(tmp_path / 'cache'), str(tmp_path / 'locks'),
                                      str(SUPPORT / 'gff2genestat.py'), 1,
@@ -170,14 +170,14 @@ def test_actual_core_input_routing_uses_verified_view(selected_view, tmp_path, c
         text = (ROOT / "workflow/core/gg_genome_annotation_core.sh").read_text()
         script = text[text.index('dir_sp_cds="'):text.index('dir_sp_dnaseq="')]
         result = 'printf "%s\\t%s\\t%s\\n" "$dir_sp_cds" "$dir_sp_gff" "$representative_map"\n'
-        expected = [str(effective / "analysis_cds"), str(effective / "analysis_gff"), str(effective / "representative_map.tsv")]
+        expected = [str(effective / "analysis_cds"), str(effective / "analysis_gff"), str(effective / "representative_map.tsv.gz")]
     elif consumer == "fractionation":
         text = (ROOT / "workflow/core/gg_fractionation_bias_core.sh").read_text()
         function = text[text.index("resolve_species_file() {"):text.index("\n}\n", text.index("resolve_species_file() {")) + 3]
         script = function + "\n" + text[text.index('dir_sp_cds="'):text.index('file_genes="')]
         result = 'printf "%s\\t%s\\t%s\\n" "$target_cds" "$target_gff" "$query_cds"\n'
-        expected = [str(effective / "species_cds/Target_species.fa"), None,
-                    str(effective / "species_cds/Donor_one.fa")]
+        expected = [str(effective / "species_cds/Target_species.fa.gz"), None,
+                    str(effective / "species_cds/Donor_one.fa.gz")]
     else:
         text = (ROOT / "workflow/core/gg_transcriptome_generation_core.sh").read_text()
         start = text.index('select_transcriptome_quant_reference() {')
@@ -188,7 +188,7 @@ def test_actual_core_input_routing_uses_verified_view(selected_view, tmp_path, c
         if consumer == "transcript_quantification":
             role = "species_transcript"
             environment.update(kallisto_reference="species_transcript", dir_tmp=str(tmp_path))
-        expected = [str(effective / role / "Target_species.fa")]
+        expected = [str(effective / role / "Target_species.fa.gz")]
     completed = subprocess.run(["bash", "-c", 'set -euo pipefail\nsource "$gg_support_dir/gg_util.sh"\n' + script + result],
                                 env=environment, text=True, capture_output=True, timeout=30)
     assert completed.returncode == 0, completed.stdout + completed.stderr
@@ -197,7 +197,7 @@ def test_actual_core_input_routing_uses_verified_view(selected_view, tmp_path, c
         reader = Path(actual[1])
         assert reader.name == 'reader.gff3' and reader.is_relative_to(tmp_path / 'raw/output/.gg_cache/representative')
         receipt = json.loads((reader.parent / 'receipt.json').read_text())
-        assert receipt['identity']['inputs']['gff']['path'] == str(effective / 'species_gff/Target_species.gff3')
+        assert receipt['identity']['inputs']['gff']['path'] == str(effective / 'species_gff/Target_species.gff3.gz')
         assert receipt['identity']['inputs']['cds']['path'] == expected[0]
         assert receipt['reader_feature'] == 'gene' and receipt['reader_attribute'] == 'ID'
         assert [(row['gene_id'], row['source_transcript_id']) for row in receipt['mapping']] == [('Target_species_g', 'short')]
@@ -212,8 +212,8 @@ def test_actual_core_input_routing_uses_verified_view(selected_view, tmp_path, c
         "annotation": "analysis_cds",
         "transcript_quantification": "species_transcript",
     }.get(consumer, "species_cds")
-    selected_fasta = effective / role / "Target_species.fa"
-    selected_fasta.write_text(selected_fasta.read_text() + "A\n")
+    selected_fasta = effective / role / "Target_species.fa.gz"
+    selected_fasta.write_bytes(selected_fasta.read_bytes() + b"A\n")
     failed = subprocess.run(["bash", "-c", 'set -euo pipefail\nsource "$gg_support_dir/gg_util.sh"\n' + script + result],
                             env=environment, text=True, capture_output=True, timeout=30)
     assert failed.returncode != 0
@@ -342,18 +342,18 @@ def test_effective_cds_pairwise_uses_admitted_partial_proteins_and_excludes_nega
                               formats='svg', karyotype_sort='both_length', representative_inputs=effective / 'inputs.tsv')
     plan = module.build_plan(args)
     source = plan['pairs'][0]['target']
-    assert source['admitted_protein'] == str(effective / 'species_protein/Target_species.fa')
+    assert source['admitted_protein'] == str(effective / 'species_protein/Target_species.fa.gz')
     result = tmp_path / 'comparison'
     result.mkdir()
     genes, metadata = prepare_genome(source, result, 'target', 1)
     assert {gene.gene_id for gene in genes} == {'Target_species_partial', 'Target_species_trailing'}
-    assert (result / 'target.pep').read_bytes() == Path(source['admitted_protein']).read_bytes()
+    assert (result / 'target.pep').read_bytes() == gzip.decompress(Path(source['admitted_protein']).read_bytes())
     assert metadata['admitted_protein_sha256'] == module.digest(source['admitted_protein'])
     admitted_input = 'pair.target.admitted_protein=' + source['admitted_protein']
     assert admitted_input in module.contract_args(plan, 'analysis')
     # Keep every biological source base and archive the excluded CDS paths.
     target_row = load_effective_inputs(effective / 'inputs.tsv')['Target_species']
-    raw = Path(target_row['cds']).read_text()
+    raw = gzip.decompress(Path(target_row['cds']).read_bytes()).decode()
     assert 'TATGAAATAA' in raw and '>Target_species_stop\nATGTGATAA' in raw
     id_map = refinement.read_table(result / 'target.id_map.tsv')
     if 'analysis_cds' in target_row:
@@ -493,7 +493,8 @@ def test_selected_query_and_native_search_share_admitted_mixed_code_proteins(tmp
     for species, row in rows.items():
         assert {key: sequence for key, _header, sequence in records(Path(row['protein']))} == {
             species + '_partial': protein}
-        assert 'pseudo' in Path(row['cds']).read_text() and 'stop' in Path(row['cds']).read_text()
+        sequence_text = gzip.decompress(Path(row['cds']).read_bytes()).decode()
+        assert 'pseudo' in sequence_text and 'stop' in sequence_text
 
     core = (ROOT / 'workflow/core/gg_gene_evolution_core.sh').read_text()
     stores = core[core.index('dir_sp_blastdb="'):core.index('file_species_genetic_code="')]
@@ -545,8 +546,12 @@ makeblastdb() {
     [[ "${previous}" != -out ]] || database="${value}"
     previous="${value}"
   done
-  cp -- "${reference}" "${database}.reference.fa"
-  command makeblastdb "$@"
+  if [[ -n "${reference}" ]]; then
+    cp -- "${reference}" "${database}.reference.fa"
+    command makeblastdb "$@"
+  else
+    tee "${database}.reference.fa" | command makeblastdb "$@"
+  fi
 }
 tblastn() {
   local database='' code='' threads='' dbsize='' previous='' value
@@ -582,7 +587,7 @@ cd "${dir_tmp}"
     assert (len(databases) == 2) if method == 'diamond' else (len(databases) >= 8)
     before = {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in databases}
     for species, row in rows.items():
-        database = db_root / (species + '.fa')
+        database = db_root / (species + '.fa.gz')
         reference = Path(str(database) + '.reference.fa')
         expected_source = Path(row['protein'] if method == 'diamond' else row['analysis_cds'])
         assert {key: sequence for key, _header, sequence in records(reference)} == {
@@ -594,7 +599,7 @@ cd "${dir_tmp}"
     if method == 'tblastn':
         total_nt = sum(len(sequence) for row in rows.values() for _key, _header, sequence in records(Path(row['analysis_cds'])))
         assert set((active / 'tblastn.calls.tsv').read_text().splitlines()) == {
-            f'Target_species.fa\t4\t1\t{total_nt}', f'Donor_one.fa\t1\t1\t{total_nt}'}
+            f'Target_species.fa.gz\t4\t1\t{total_nt}', f'Donor_one.fa.gz\t1\t1\t{total_nt}'}
         assert 'species_genetic_code=' in (active / 'provenance.txt').read_text()
         assert f'tblastn_database_size={total_nt}' in (active / 'provenance.txt').read_text()
     assert 'species_protein_index=' in (active / 'provenance.txt').read_text()
@@ -625,11 +630,11 @@ def test_verified_field_reads_only_the_requested_species_and_role(selected_view,
         return original(path)
 
     monkeypatch.setattr(state, 'digest', count)
-    target = effective / 'species_cds/Target_species.fa'
+    target = effective / 'species_cds/Target_species.fa.gz'
     assert refinement.verify_inputs(manifest, 'cds', species='Target_species') == str(target)
     assert sorted(reads) == sorted([manifest, effective / 'receipt.json', target])
-    other = effective / 'species_cds/Donor_one.fa'
-    other.write_text(other.read_text() + 'N\n')
+    other = effective / 'species_cds/Donor_one.fa.gz'
+    other.write_bytes(other.read_bytes() + b'N\n')
     assert refinement.verify_inputs(manifest, 'cds', species='Target_species') == str(target)
     with pytest.raises(ValueError, match='Effective input changed'):
         refinement.verify_inputs(manifest, 'cds')
@@ -656,7 +661,7 @@ def test_legacy_optional_directory_uses_its_receipt(selected_view):
     receipt['files']['inputs.tsv'] = refinement.digest(manifest)
     refinement.atomic_json(receipt_path, receipt)
     assert refinement.verify_inputs(manifest, 'transcript') == str(effective / 'species_transcript')
-    target = effective / 'species_transcript/Target_species.fa'
+    target = effective / 'species_transcript/Target_species.fa.gz'
     target.write_bytes(target.read_bytes() + b'N')
     with pytest.raises(ValueError, match='incomplete or corrupt'):
         refinement.verify_inputs(manifest, 'transcript')

@@ -187,7 +187,7 @@ ordination_basenames = paste0('multisp_', c('pca', 'tsne', 'mds'))
 unlink(c('expression.tsv', 'expression.imputed.tsv',
          paste0(ordination_basenames, '.pdf'), paste0(ordination_basenames, '.svg')))
 tpm_files = if (shared_busco_lineage) {
-    list.files(path=dir_amalgkit_merge, pattern="_tpm\\.tsv$", recursive=TRUE, full.names=TRUE)
+    list.files(path=dir_amalgkit_merge, pattern="_tpm\\.tsv(\\.gz)?$", recursive=TRUE, full.names=TRUE)
 } else character()
 if (!shared_busco_lineage) {
     cat('Skipping joint BUSCO-linked expression and dimensional reduction: BUSCO lineages differ.\n')

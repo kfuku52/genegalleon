@@ -42,6 +42,7 @@ try:
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
+    from filesystem_io import final_path, text_writer
     from gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from gff_attribute_syntax import validate_gff
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -104,6 +105,7 @@ except ImportError:
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from .cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
+    from .filesystem_io import final_path, text_writer
     from .gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from .gff_attribute_syntax import validate_gff
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -3094,10 +3096,10 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
             source = plan["request"]["sources"][name]
             models = list(iter_accepted_models(root / "rescued" / name, verification=source_proof))
             alternative_counts[name] = sum(len(m.get("alternative_coding_paths", [])) for m in models)
-            cds = tmp / "species_cds" / (name + ".rescue.cds.fa")
-            gff = tmp / "species_gff" / (name + ".rescue.gff3")
+            cds = final_path(tmp / "species_cds" / (name + ".rescue.cds.fa"))
+            gff = final_path(tmp / "species_gff" / (name + ".rescue.gff3"))
             existing_ids = set()
-            with cds.open("w") as out:
+            with text_writer(cds) as out:
                 for identifier, header, sequence in fasta_records(Path(source["fasta"])):
                     if identifier in existing_ids:
                         raise ValueError("Duplicate original CDS ID")
@@ -3108,7 +3110,7 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
                         raise ValueError("Rescued ID collides with original")
                     out.write(f">{model['model_id']}\n{model['sequence']}\n")
             mapping = json.loads((root / "prepared" / name / "mapping.json").read_text())
-            with open_text(Path(source["gff"])) as original, gff.open("w") as out:
+            with open_text(Path(source["gff"])) as original, text_writer(gff) as out:
                 gff_ids = set()
                 embedded_directive, last_line = "", ""
                 for line in original:

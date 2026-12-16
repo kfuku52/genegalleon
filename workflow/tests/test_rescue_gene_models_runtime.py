@@ -404,7 +404,7 @@ def test_compact_pipeline_preserves_every_legacy_model_and_export(hidden_models,
                 rescue.digest(b / rescue.INTERVAL_ARCHIVE))
         else:
             assert not (b / rescue.INTERVAL_ARCHIVE).exists()
-        for folder, suffix in (("species_cds", ".rescue.cds.fa"), ("species_gff", ".rescue.gff3")):
+        for folder, suffix in (("species_cds", ".rescue.cds.fa.gz"), ("species_gff", ".rescue.gff3.gz")):
             assert (legacy / "augmented" / folder / (name + suffix)).read_bytes() == (
                 compact / "augmented" / folder / (name + suffix)).read_bytes()
     target = names[0]
@@ -1061,9 +1061,9 @@ def test_rescue_exports_invalid_originals_and_audits_while_adding_intact_model(h
                        "expected_start": start, "expected_end": start + len(sequences[8])}])
     rescue.rescue(output, plan, name, 1)
     exported = rescue.finalize(output, plan, [name])
-    records = list(rescue.fasta_records(exported / "species_cds" / (name + ".rescue.cds.fa")))
+    records = list(rescue.fasta_records(exported / "species_cds" / (name + ".rescue.cds.fa.gz")))
     assert records[:len(original_records)] == original_records and len(records) == len(original_records) + 1
-    assert (exported / "species_gff" / (name + ".rescue.gff3")).read_bytes().startswith(original_gff)
+    assert gzip.decompress((exported / "species_gff" / (name + ".rescue.gff3.gz")).read_bytes()).startswith(original_gff)
     summary = json.loads((exported / "summary.json").read_text())
     assert summary["rescued_models"] == 1
     assert summary["anchor_admission"][name]["counts"] == {"unchanged": 16, "normalised": 1, "excluded": 1}
@@ -1164,11 +1164,11 @@ def test_compressed_inputs_and_literal_contigs_recover_and_export(hidden_models,
     assert models[0]["quality_evidence"]["translation_initiation"] == "not_established"
     assert models[0]["quality_evidence"]["native_terminal_completeness"] == "not_established"
     exported = rescue.finalize(output, plan, [names[0]])
-    gff = exported / "species_gff" / (names[0] + ".rescue.gff3")
-    assert all(line.split("\t")[0] == contig for line in gff.read_text().splitlines() if not line.startswith("#"))
+    gff = exported / "species_gff" / (names[0] + ".rescue.gff3.gz")
+    assert all(line.split("\t")[0] == contig for line in gzip.decompress(gff.read_bytes()).decode().splitlines() if not line.startswith("#"))
     assert not list((root / "genome").glob("*.fai"))
     originals = list(rescue.fasta_records(root / "cds" / (names[0] + ".cds.fa.gz")))
-    augmented = list(rescue.fasta_records(exported / "species_cds" / (names[0] + ".rescue.cds.fa")))
+    augmented = list(rescue.fasta_records(exported / "species_cds" / (names[0] + ".rescue.cds.fa.gz")))
     assert augmented[:len(originals)] == originals
 
 
@@ -1323,8 +1323,8 @@ def test_real_tools_recover_hidden_model_reject_disruptions_and_resume(hidden_mo
     rejected = [m for m in models if m["status"] == "unresolved"]
     assert any("internal_stop" in m["problems"] for m in rejected)
     assert any("frameshift" in m["problems"] for m in rejected)
-    assert len(list(rescue.fasta_records(output / "augmented" / "species_cds" / (species[0] + ".rescue.cds.fa")))) == 16
-    exported_gff = (output / "augmented" / "species_gff" / (species[0] + ".rescue.gff3")).read_text()
+    assert len(list(rescue.fasta_records(output / "augmented" / "species_cds" / (species[0] + ".rescue.cds.fa.gz")))) == 16
+    exported_gff = gzip.decompress((output / "augmented" / "species_gff" / (species[0] + ".rescue.gff3.gz")).read_bytes()).decode()
     assert exported_gff.startswith(original_annotation) and exported_gff.endswith(embedded)
     assert not list((hidden_models[0] / "genome").glob("*.fai"))
     benchmark = SCRIPT.parents[1] / "benchmarks/benchmark_rescue_search.py"
@@ -1996,7 +1996,7 @@ def test_real_spliced_rescue_exports_transcript_level_mapping(hidden_models, fea
     models = [m for m in json.loads((output / "rescued" / name / "models.json").read_text()) if m["status"] == "accepted"]
     assert len(models) == 1 and models[0]["sequence"] == cds[8] and models[0]["strand"] == "-"
     assert len(models[0]["cds"]) == 2
-    rows = [line.split("\t") for line in (output / "augmented" / "species_gff" / (name + ".rescue.gff3")).read_text().splitlines()
+    rows = [line.split("\t") for line in gzip.decompress((output / "augmented" / "species_gff" / (name + ".rescue.gff3.gz")).read_bytes()).decode().splitlines()
             if "genegalleon_rescue" in line]
     assert len(rows) == 4
     exons = [f for f in rows if f[2] == "CDS"]

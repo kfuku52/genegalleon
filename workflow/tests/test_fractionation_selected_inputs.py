@@ -123,7 +123,7 @@ def test_adapter_is_immutable_and_manifest_bound(tmp_path):
 
 def test_adapter_handles_a_real_published_refinement_view(tmp_path):
     effective, _, _ = selected_view.__wrapped__(tmp_path, SimpleNamespace(param={}))
-    before = digest(effective / "species_gff/Target_species.gff3")
+    before = digest(effective / "species_gff/Target_species.gff3.gz")
     rows = prepare_selected_inputs(effective / "inputs.tsv", ["Target_species", "Donor_one"], tmp_path / "reader_cache")
     for row in rows:
         prepared = prepare_genome(row["species"], row["cds"], row["gff"], tmp_path, feature="gene", attribute="ID")
@@ -131,7 +131,7 @@ def test_adapter_handles_a_real_published_refinement_view(tmp_path):
     target = prepare_genome("check", rows[0]["cds"], rows[0]["gff"], tmp_path, feature="gene", attribute="ID")
     assert target.mapping.genes[0].start == 105
     assert json.loads(Path(rows[0]["receipt"]).read_text())["mapping"][0]["source_transcript_id"] == "short"
-    assert digest(effective / "species_gff/Target_species.gff3") == before
+    assert digest(effective / "species_gff/Target_species.gff3.gz") == before
 
 
 @pytest.mark.parametrize("failure", ["missing_transcript", "length_mismatch"])

@@ -426,7 +426,7 @@ including when the two ends come from different donors.
 The representative bundle adds:
 
 - updated selected/full/analysis GFF views with consistent exon and UTR parents;
-- `species_transcript/SPECIES.fa`, spliced sequences keyed by selected transcript
+- `species_transcript/SPECIES.fa.gz` by default, spliced sequences keyed by transcript
   IDs, separate from unchanged CDS/protein FASTAs;
 - `utr_audit/SPECIES.json.gz`, per-side candidates, source identities, adjusted
   blocks/lengths, boundary shifts and newly inferred junctions;

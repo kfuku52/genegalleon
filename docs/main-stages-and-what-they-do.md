@@ -311,9 +311,12 @@ is mounted read-only. Paths below are under
 | --- | --- |
 | `amalgkit_quant/<species>/<run>/` | Per-run abundance and mapping statistics |
 | `amalgkit_quant/<species>/transcript_gene.tsv` | Quantification target IDs and their gene IDs |
-| `amalgkit_merge/<species>/` | `<species>_est_counts.tsv`, `<species>_tpm.tsv`, `<species>_eff_length.tsv` and `<species>_metadata.tsv` |
+| `amalgkit_merge/<species>/` | `<species>_est_counts.tsv.gz`, `<species>_tpm.tsv.gz`, `<species>_eff_length.tsv.gz` and `<species>_metadata.tsv` |
 | `amalgkit_getfastq/<species>/` | Read-acquisition receipt and diagnostics |
 | `artifact_provenance/` | Per-species read-acquisition, quantification and merge provenance |
+
+New matrices use [gzip by default](configuration-and-common-parameters.md#final-output-compression).
+Existing plain matrices remain readable. Keep only one format per matrix.
 
 Set `GG_TRANSCRIPTOME_AMALGKIT_QUANT_STORAGE=zip` to publish a ZIP per species
 at `amalgkit_quant/<species>.zip`, containing the same `<species>/` directory

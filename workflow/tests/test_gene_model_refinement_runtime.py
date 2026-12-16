@@ -66,10 +66,10 @@ def test_refinement_preserves_missing_models_from_completed_real_rescue(tmp_path
     assert all(refinement.inspect_stages(root, refinement.load(root)).values())
     assert (anchor_root / 'plan.json').read_bytes() == producer_plan
     records = {identifier: sequence for identifier, _header, sequence in
-               fasta_records(root / 'effective/species_cds' / (names[0] + '.fa'))}
+               fasta_records(root / 'effective/species_cds' / (names[0] + '.fa.gz'))}
     assert truth[8] in records.values()
     assert len(records) == 16  # Fifteen original annotations plus one missing model.
-    assert accepted[0]['model_id'] in (root / 'effective/full_annotation' / (names[0] + '.gff3')).read_text()
+    assert accepted[0]['model_id'] in gzip.decompress((root / 'effective/full_annotation' / (names[0] + '.gff3.gz')).read_bytes()).decode()
     assert all(path.read_bytes() == content for path, content in before.items())
     worker_file = worker / ('model_store/accepted.sqlite' if model_storage == 'compact' else 'models.json')
     changed = tmp_path / 'changed-worker'
@@ -86,8 +86,8 @@ def test_refinement_preserves_missing_models_from_completed_real_rescue(tmp_path
         with pytest.raises(ValueError, match='Stage dependency content changed'):
             refinement.plan(changed, rescue_output=anchor_root, mode='off', cpus=4)
     assert not (changed / 'plan.json').exists()
-    augmented = anchor_root / 'augmented/species_cds' / (names[0] + '.rescue.cds.fa')
-    augmented.write_text(augmented.read_text() + '\n')
+    augmented = anchor_root / 'augmented/species_cds' / (names[0] + '.rescue.cds.fa.gz')
+    augmented.write_bytes(augmented.read_bytes() + b'\n')
     with pytest.raises(ValueError, match='Frozen refinement input changed'):
         refinement.load(root)
     with pytest.raises(ValueError, match='Augmented rescue inputs incomplete or corrupt'):
@@ -146,7 +146,7 @@ def test_split_model_merge_from_real_rescue(tmp_path, fragment_count, route):
         assert evidence and all(row['original_cds'] == [[start, end, 0]] for row in evidence)
     identifier = review['candidate_id']
     original_ids = {target + '_' + gene for gene in source_genes}
-    augmented = anchor / 'augmented' / 'species_cds' / (target + '.rescue.cds.fa')
+    augmented = anchor / 'augmented' / 'species_cds' / (target + '.rescue.cds.fa.gz')
     assert original_ids <= {gene for gene, _, _ in fasta_records(augmented)}
     assert identifier not in {gene for gene, _, _ in fasta_records(augmented)}
     producer_receipt = (worker / 'receipt.json').read_bytes()
@@ -180,14 +180,14 @@ def test_split_model_merge_from_real_rescue(tmp_path, fragment_count, route):
         assert records[identifier] == (str(Seq(sequence).translate()).removesuffix('*') if role == 'protein' else sequence)
         assert not original_ids & records.keys()
     for role in ('gff', 'analysis_gff'):
-        text = Path(inputs[role]).read_text()
+        text = gzip.decompress(Path(inputs[role]).read_bytes()).decode()
         assert f'ID={identifier}.t1;Parent={identifier}' in text
         assert not any(f'ID={gene};' in text or f'ID={gene}.t1;' in text for gene in source_genes)
-    archive = (effective / 'full_annotation' / (target + '.gff3')).read_text()
+    archive = gzip.decompress((effective / 'full_annotation' / (target + '.gff3.gz')).read_bytes()).decode()
     assert all(f'ID={gene}.t1;Parent={gene}' in archive for gene in [*source_genes, identifier])
-    assert (effective / 'source_annotation' / (target + '.gff3')).read_bytes() == (
-        anchor / 'augmented' / 'species_gff' / (target + '.rescue.gff3')).read_bytes()
-    mapping = {row['gene_id']: row for row in refinement.read_table(effective / 'representative_map.tsv')
+    assert (effective / 'source_annotation' / (target + '.gff3.gz')).read_bytes() == (
+        anchor / 'augmented' / 'species_gff' / (target + '.rescue.gff3.gz')).read_bytes()
+    mapping = {row['gene_id']: row for row in refinement.read_table(effective / 'representative_map.tsv.gz')
                if row['species'] == target}
     assert mapping[identifier]['status'] == 'merged_split_model'
     assert not original_ids & mapping.keys()
@@ -380,7 +380,7 @@ def test_single_locus_repairs_from_real_rescue(tmp_path, case, monkeypatch):
             field = 'reciprocal_locus' if case == 'reciprocal' else 'syntenic_locus'
             assert len({hit['donor'] for hit in candidate['support'] if hit.get(field) == 'g8'}) >= 2
         approved.append({'species': target, 'candidate_id': candidate['candidate_id']})
-    augmented_cds = anchor / 'augmented' / 'species_cds' / (coding_target + '.rescue.cds.fa')
+    augmented_cds = anchor / 'augmented' / 'species_cds' / (coding_target + '.rescue.cds.fa.gz')
     assert {gene: seq for gene, _, seq in fasta_records(augmented_cds)}[coding_target + '_g8'] == source_cds
 
     output = tmp_path / 'refinement'
@@ -398,7 +398,7 @@ def test_single_locus_repairs_from_real_rescue(tmp_path, case, monkeypatch):
     cli('qc', '--output', output)
     effective = output / 'effective'
     inputs = {row['species']: row for row in refinement.verify_inputs(effective / 'inputs.tsv')}
-    mapping = {row['gene_id']: row for row in refinement.read_table(effective / 'representative_map.tsv')}
+    mapping = {row['gene_id']: row for row in refinement.read_table(effective / 'representative_map.tsv.gz')}
     for target, (i, _) in expected.items():
         for role in ('cds', 'analysis_cds', 'protein'):
             records = {gene: value for gene, _, value in fasta_records(Path(inputs[target][role]))}
@@ -409,11 +409,11 @@ def test_single_locus_repairs_from_real_rescue(tmp_path, case, monkeypatch):
         assert mapping[target + f'_g{i}']['status'] == status
     assert mapping[phase_target + '_g11']['source_transcript_id'] == 'g11.t1'
     def phases(path):
-        rows = (line.split('\t') for line in path.read_text().splitlines() if not line.startswith('#'))
+        rows = (line.split('\t') for line in gzip.decompress(path.read_bytes()).decode().splitlines() if not line.startswith('#'))
         return [row[7] for row in rows if row[2] == 'CDS' and 'Parent=g11.t1' in row[8]]
     assert phases(Path(inputs[phase_target]['gff'])) == ['0', '2']
-    assert phases(effective / 'full_annotation' / (phase_target + '.gff3')) == ['0', '2']
-    assert phases(effective / 'source_annotation' / (phase_target + '.gff3')) == ['0', '0']
+    assert phases(effective / 'full_annotation' / (phase_target + '.gff3.gz')) == ['0', '2']
+    assert phases(effective / 'source_annotation' / (phase_target + '.gff3.gz')) == ['0', '0']
     audit = json.loads((effective / 'model_repairs.json').read_text())
     expected_audit = {phase_target + '_g11'}
     if case != 'existing_transcript':
@@ -421,14 +421,14 @@ def test_single_locus_repairs_from_real_rescue(tmp_path, case, monkeypatch):
     assert {row['gene_id'] for row in audit} == expected_audit
     if case == 'existing_transcript':
         tid = mapping[coding_target + '_g8']['source_transcript_id']
-        full = (effective/'full_annotation'/(coding_target+'.gff3')).read_text()
+        full = gzip.decompress((effective/'full_annotation'/(coding_target+'.gff3.gz')).read_bytes()).decode()
         models = import_module('transcript_utrs').read_models(full, strict=False)
         assert {t for t,m in models.items() if m['gene'] == 'g8'} == {'g8.copy', 'g8.t1', tid}
     if case == 'transcript':
         record, = [x for x in audit if x['gene_id'] == coding_target + '_g8']
         assert record['derived_from_transcripts'] == ['g8.copy', 'g8.t1']
         assert record['representative']
-        full = (effective/'full_annotation'/(coding_target+'.gff3')).read_text()
+        full = gzip.decompress((effective/'full_annotation'/(coding_target+'.gff3.gz')).read_bytes()).decode()
         for tid in ('g8.copy', 'g8.t1', record['source_transcript_id']):
             assert 'ID=' + tid + ';Parent=g8;' in full or 'ID=' + tid + ';Parent=g8\n' in full
         assert 'derived_from_transcript=g8.copy,g8.t1' in full
@@ -576,7 +576,7 @@ def test_native_oriongeno_discovers_unpublished_split_models(tmp_path, replay_re
     assert all(hit['paired_coverage'] < .90 <= hit['coverage'] for hit in accepted['support'])
     assert {x['gene_id'] for x in accepted['owner_overlap']} == {'recover_a', 'recover_b'}
     assert sum(x['overlap_bases'] for x in accepted['owner_overlap']) < .75 * len(sequences['recover'])
-    emitted = effective / 'analysis_cds' / (names[0] + '.fa')
+    emitted = effective / 'analysis_cds' / (names[0] + '.fa.gz')
     sequences_by_gene = {gene: value for gene, _, value in fasta_records(emitted)}
     assert sequences_by_gene[accepted['gene_id']] == sequences['recover']
     assert {names[0] + '_' + locus for locus in ('only_one_fragment_a', 'only_one_fragment_b')} <= sequences_by_gene.keys()
@@ -748,11 +748,11 @@ def test_native_oriongeno_splits_fused_models_only_with_collinear_support(tmp_pa
 
     new_ids = {model['gene_id'] for row in published_splits for model in row['models']}
     for view in ('analysis_cds', 'species_cds'):
-        published = {gene: value for gene, _, value in fasta_records(effective / view / (target + '.fa'))}
+        published = {gene: value for gene, _, value in fasta_records(effective / view / (target + '.fa.gz'))}
         assert set(published) == new_ids | {target + '_' + locus for locus in set(cases) - by_source.keys()}
         for locus, split in by_source.items():
             assert tuple(published[model['gene_id']] for model in split['models']) == desired[locus]
-    gff = (effective / 'species_gff' / (target + '.gff3')).read_text()
+    gff = gzip.decompress((effective / 'species_gff' / (target + '.gff3.gz')).read_bytes()).decode()
     for model, native_label in zip(accepted['models'], ('first', 'second'), strict=True):
         gene = model['gene_id']
         transcript = gene + '.t1'
@@ -760,7 +760,7 @@ def test_native_oriongeno_splits_fused_models_only_with_collinear_support(tmp_pa
         assert f'oriongeno_native_transcripts=native_recover_{native_label}.t' in gff
         assert f'Parent={transcript};gene_id={gene}' in gff
     assert 'Parent=recover;' not in gff
-    archived = (effective / 'source_annotation' / (target + '.gff3')).read_text()
+    archived = gzip.decompress((effective / 'source_annotation' / (target + '.gff3.gz')).read_bytes()).decode()
     assert archived == sources[0]['gff'].read_text()
     review = import_module('plot_gene_model_refinement').collect(output)
     assert review['fused_model_splits'] == published_splits
@@ -843,7 +843,7 @@ def test_native_terminal_repairs_and_complete_fragment_merges_use_distinct_evide
     assert merge['basis'] == 'oriongeno_cross_fragment_homology_and_target_rna'
     assert merge['whole_cds_rna_witnesses'] == 2
     assert merge['replaced_gene_ids'] == [target + '_joined_with_rna_' + label for label in ('a', 'b')]
-    seqs = {name: sequence for name, _, sequence in fasta_records(effective / 'analysis_cds' / (target + '.fa'))}
+    seqs = {name: sequence for name, _, sequence in fasta_records(effective / 'analysis_cds' / (target + '.fa.gz'))}
     for locus in repairs:
         assert seqs[target + '_' + locus] == expected[locus]
     assert seqs[merge['gene_id']] == expected['joined_with_rna']
@@ -873,10 +873,10 @@ def test_annevo_exon_candidates_pass_real_refinement_finalization_and_source_fen
                  if r['status'] == 'accepted' and r['candidate'].get('support', {}).get('annevo')}
     assert {'repair', 'minus'} <= supported.keys()
     assert not {'intact', 'pseudogene', 'stop', 'gap'} & supported.keys()
-    selected = {i: s for i, _, s in fasta_records(root / 'effective/species_cds' / (target + '.fa'))}
+    selected = {i: s for i, _, s in fasta_records(root / 'effective/species_cds' / (target + '.fa.gz'))}
     for kind in ('repair', 'minus', 'intact'):
         assert selected[target + '_' + kind] == truth[target, kind]['cds']
-    derived_gff = (root / 'effective/species_gff' / (target + '.gff3')).read_text()
+    derived_gff = gzip.decompress((root / 'effective/species_gff' / (target + '.gff3.gz')).read_bytes()).decode()
     assert 'prediction_engine=ANNEVO' in derived_gff and 'annevo_native_transcripts=' in derived_gff
     assert all(Path(p).read_bytes() == data for p, data in original.items())
     cli('run', '--output', root, '--cpus', 2)  # Verified prediction/finalization reuse.
@@ -914,14 +914,14 @@ def test_annevo_missing_gene_candidates_survive_rescue_and_inherited_refinement(
     fixture.cli('run', '--output', root, '--cpus', 2)
     models = list(import_module('rescue_model_store').iter_accepted_models(root / 'rescued' / target))
     assert any(m['sequence'] == truth[8] and any(s.get('annevo') for s in m.get('support', [])) for m in models)
-    gff = (root / 'augmented/species_gff' / (target + '.rescue.gff3')).read_text()
+    gff = gzip.decompress((root / 'augmented/species_gff' / (target + '.rescue.gff3.gz')).read_bytes()).decode()
     assert 'prediction_engine=ANNEVO' in gff
     final = tmp_path / 'native_inherited'
     cli('plan', '--rescue-output', root, '--output', final, '--mode', 'off')
     assert refinement.load(final)['request']['annevo'] == rescue_frozen(root)
     cli('run', '--output', final, '--cpus', 2)
     cli('qc', '--output', final)
-    assert truth[8] in {sequence for _, _, sequence in fasta_records(final / 'effective/species_cds' / (target + '.fa'))}
+    assert truth[8] in {sequence for _, _, sequence in fasta_records(final / 'effective/species_cds' / (target + '.fa.gz'))}
     assert all(path.read_bytes() == raw for path, raw in original.items())
     genome.write_text(genome.read_text() + '>new_contig\nACGT\n')
     with pytest.raises(ValueError, match='ANNEVO candidate genome differs'):
@@ -963,16 +963,16 @@ def test_copy_ambiguous_homology_candidate_is_archived_without_active_gff_cds_pu
     candidates = {r['candidate']['candidate_id'] for r in predictions
                   if r['gene_id'] == 'Species_target_repair' and r['status'] == 'accepted'}
     assert candidates  # Candidate admission and publication remain separate.
-    full = (root / 'effective/full_annotation/Species_target.gff3').read_text()
-    paired = {name for name, _, _ in fasta_records(root / 'effective/all_candidates/Species_target.fa')}
+    full = gzip.decompress((root / 'effective/full_annotation/Species_target.gff3.gz').read_bytes()).decode()
+    paired = {name for name, _, _ in fasta_records(root / 'effective/all_candidates/Species_target.fa.gz')}
     audit = json.loads((root / 'effective/unpublished_candidates.json').read_text())
     assert candidates <= {r['candidate_id'] for r in audit if r['reason'] == 'unresolved_paralog_copy'}
     assert not candidates & paired
     assert all('ID=' + name + ';' not in full for name in candidates)
-    assert (root / 'effective/source_annotation/Species_target.gff3').read_bytes() == original
-    recatalog = refinement.build_catalog('Species_target', root / 'effective/all_candidates/Species_target.fa',
-                                         root / 'effective/full_annotation/Species_target.gff3',
-                                         root / 'effective/species_genome/Species_target.fa')
+    assert gzip.decompress((root / 'effective/source_annotation/Species_target.gff3.gz').read_bytes()) == original
+    recatalog = refinement.build_catalog('Species_target', root / 'effective/all_candidates/Species_target.fa.gz',
+                                         root / 'effective/full_annotation/Species_target.gff3.gz',
+                                         root / 'effective/species_genome/Species_target.fa.gz')
     assert not candidates & {c['source_transcript_id'] for g in recatalog['loci'] for c in g['candidates']}
 
 
@@ -1114,13 +1114,13 @@ def test_transcriptome_assembly_refinement_uses_protein_correspondence(tmp_path)
     assert {row['species'] for row in refinement.verify_inputs(effective / 'inputs.tsv')} == set(donors)
     sequence = effective / 'sequence'
     assert {row['species'] for row in refinement.read_table(sequence / 'inputs.tsv')} == {target, *donors}
-    choices = {row['gene_id']: row for row in refinement.read_table(sequence / 'representative_map.tsv') if row['species'] == target}
+    choices = {row['gene_id']: row for row in refinement.read_table(sequence / 'representative_map.tsv.gz') if row['species'] == target}
     assert (choices[gene_one]['source_transcript_id'], choices[gene_one]['baseline_transcript_id'], choices[gene_one]['status']) == (
         'TRINITY_DN1_c0_g1_i2', 'TRINITY_DN1_c0_g1_i1', 'conserved')
     assert (choices[gene_two]['source_transcript_id'], choices[gene_two]['reason']) == (
         'TRINITY_DN1_c0_g2_i1', 'unresolved_paralog_copy')
-    assert (sequence / 'species_cds' / (target + '.fa')).read_text() == f'>{gene_one}\n{matching}\n>{gene_two}\n{longest}\n'
-    assert not (effective / 'species_gff' / (target + '.gff3')).exists()
+    assert gzip.decompress((sequence / 'species_cds' / (target + '.fa.gz')).read_bytes()).decode() == f'>{gene_one}\n{matching}\n>{gene_two}\n{longest}\n'
+    assert not (effective / 'species_gff' / (target + '.gff3.gz')).exists()
     assert json.loads((root / 'predictions' / target / 'predictions.json').read_text()) == []
     assert json.loads((root / 'predictions' / donors[0] / 'predictions.json').read_text()) == []
     with (prepared / 'transcript_gene_map.tsv').open('a') as stream:
@@ -1170,7 +1170,7 @@ def test_discovered_assemblies_infer_edges_and_abstain_on_duplicate_copies(tmp_p
     edges = json.loads((output / 'correspondence' / 'edges.json').read_text())
     assert sum(target in (row['species_a'], row['species_b']) for row in edges) == 2
     assert all(row['gene_a'].endswith('_DN1-c0-g1') and row['gene_b'].endswith('_DN1-c0-g1') for row in edges)
-    choices = {row['gene_id']: row for row in refinement.read_table(output / 'effective/sequence/representative_map.tsv')}
+    choices = {row['gene_id']: row for row in refinement.read_table(output / 'effective/sequence/representative_map.tsv.gz')}
     assert choices[target + '_DN1-c0-g1']['source_transcript_id'] == 'TRINITY_DN1_c0_g1_i2'
     assert choices[target + '_DN1-c0-g2']['source_transcript_id'] == 'TRINITY_DN1_c0_g2_i1'
     if mixed:
@@ -1247,9 +1247,9 @@ def test_real_miniprot_repairs_heldout_exons_adds_paths_and_preserves_biological
     assert summary['candidate_count'] == candidates
     assert summary['accepted_prediction_count'] >= len(accepted)
     selected = {identifier: sequence for identifier, _header, sequence in
-                fasta_records(effective / "species_cds" / (target + ".fa"))}
+                fasta_records(effective / "species_cds" / (target + ".fa.gz"))}
     proteins = {identifier: sequence for identifier, _header, sequence in
-                fasta_records(effective / "species_protein" / (target + ".fa"))}
+                fasta_records(effective / "species_protein" / (target + ".fa.gz"))}
     assert not ({target + "_" + kind for kind in ("pseudogene", "stop", "gap")} & set(proteins))
     for kind in ("repair", "minus", "intact", "alternate"):
         assert target + "_" + kind in proteins
@@ -1259,12 +1259,12 @@ def test_real_miniprot_repairs_heldout_exons_adds_paths_and_preserves_biological
         assert selected[target + "_" + kind] == truth[target, kind]["cds"]
     if not rna:
         assert selected[target + "_alternate"] == truth[target, "alternate"]["cds"]
-    full = (effective / "full_annotation" / (target + ".gff3")).read_text()
+    full = gzip.decompress((effective / "full_annotation" / (target + ".gff3.gz")).read_bytes()).decode()
     assert all("ID=" + kind + ".long;" in full for kind in ("repair", "minus", "alternate"))
     assert ("ID=" + alternative["candidate"]["source_transcript_id"] + ";" in full) is bool(rna)
-    reimported = refinement.build_catalog(target, effective / "all_candidates" / (target + ".fa"),
-                                          effective / "full_annotation" / (target + ".gff3"),
-                                          effective / "species_genome" / (target + ".fa"))
+    reimported = refinement.build_catalog(target, effective / "all_candidates" / (target + ".fa.gz"),
+                                          effective / "full_annotation" / (target + ".gff3.gz"),
+                                          effective / "species_genome" / (target + ".fa.gz"))
     rebound = {candidate["source_transcript_id"]: (locus, candidate) for locus in reimported["loci"]
                for candidate in locus["candidates"]}
     for kind in ("repair", "minus", "alternate"):
@@ -1276,12 +1276,12 @@ def test_real_miniprot_repairs_heldout_exons_adds_paths_and_preserves_biological
             assert locus["gene_id"] == target + "_" + kind
             assert candidate["gene_token"] == kind
             assert candidate["source_gene_id"] == "provider_" + kind
-    assert (effective / "source_annotation" / (target + ".gff3")).read_bytes() == original[sources[0]["gff"]]
+    assert gzip.decompress((effective / "source_annotation" / (target + ".gff3.gz")).read_bytes()) == original[sources[0]["gff"]]
     # Downstream reader reports the very transcript/coordinates behind selected CDS.
-    choices = {row["gene_id"]: row for row in refinement.read_table(effective / "representative_map.tsv") if row["species"] == target}
-    traits = gff2genestat.process_single_gff(target + ".gff3", str(effective / "species_gff"),
+    choices = {row["gene_id"]: row for row in refinement.read_table(effective / "representative_map.tsv.gz") if row["species"] == target}
+    traits = gff2genestat.process_single_gff(target + ".gff3.gz", str(effective / "species_gff"),
                                            list(selected), "CDS", "longest", GFF_COLS, OUT_COLS,
-                                           representative_map=effective / "representative_map.tsv")
+                                           representative_map=effective / "representative_map.tsv.gz")
     for row in traits.itertuples(index=False):
         assert row.gff_transcript_id == choices[row.gene_id]["source_transcript_id"]
         assert row.feature_size == len(selected[row.gene_id])
@@ -1438,11 +1438,11 @@ def test_real_miniprot_repairs_source_cds_mismatch_without_changing_coordinates(
     assert chosen["candidate_id"] == repair["candidate"]["candidate_id"]
     effective = root / "effective"
     assert (effective / "source_cds" / (target + ".fa")).read_bytes() == original_source
-    assert (effective / "source_annotation" / (target + ".gff3")).read_bytes() == original_annotation
+    assert gzip.decompress((effective / "source_annotation" / (target + ".gff3.gz")).read_bytes()) == original_annotation
     proteins = {identifier: sequence for identifier, _header, sequence in
-                fasta_records(effective / "species_protein" / (target + ".fa"))}
+                fasta_records(effective / "species_protein" / (target + ".fa.gz"))}
     assert proteins[target + "_intact"] == str(Seq(expected).translate()).removesuffix("*")
-    selected = (effective / "species_gff" / (target + ".gff3")).read_text()
+    selected = gzip.decompress((effective / "species_gff" / (target + ".gff3.gz")).read_bytes()).decode()
     matching = [line for line in selected.splitlines() if "\tmRNA\t" in line and "ID=intact.long;" in line]
     assert len(matching) == 1
 
@@ -1493,8 +1493,8 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
     utr = tmp_path / 'genomic_utrs'
     cli('reproject-utrs', '--source-output', genome_output,
         '--source-receipt-sha256', refinement.digest(genome_output / 'effective/receipt.json'), '--output', utr)
-    assert {p.stem for p in (utr / 'effective/species_gff').glob('*.gff3')} == {target}
-    genomic_cds = genome_output / 'effective/species_cds' / (target + '.fa')
+    assert {p.name.removesuffix('.gff3.gz') for p in (utr / 'effective/species_gff').glob('*.gff3.gz')} == {target}
+    genomic_cds = genome_output / 'effective/species_cds' / (target + '.fa.gz')
     effective_cds = {sequence for _, _, sequence in fasta_records(genomic_cds)}
     assert truth[8] in effective_cds
     assert not effective_cds.intersection({truth[9], truth[10]})
@@ -1531,7 +1531,7 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
         assert json.loads((final / 'receipt.json').read_bytes())['key']['dependencies']['initial'] == refinement.digest(initial / 'receipt.json')
         sequence = output / 'effective/sequence'
         assert [r['species'] for r in refinement.read_table(sequence / 'inputs.tsv')] == [name]
-        decision, = refinement.read_table(sequence / 'representative_map.tsv')
+        decision, = refinement.read_table(sequence / 'representative_map.tsv.gz')
         assert decision['source_transcript_id'] == 'TRINITY_DN1_c0_g1_i2', decision
         assert not (output / 'effective/inputs.tsv').exists()
         assert set(p.name for p in (output / 'predictions').iterdir()) == {name}
@@ -1648,7 +1648,7 @@ def test_default_and_posthoc_omark_mixed_cohort_reuse_final_proteomes(tmp_path):
     proteins = workspace / "input/species_protein"
     proteins.mkdir(parents=True)
     for row in refinement.read_table(root / "effective/sequence/inputs.tsv"):
-        (proteins / (row["species"] + ".fa")).hardlink_to(root / "effective/sequence" / row["protein"])
+        (proteins / (row["species"] + ".fa.gz")).hardlink_to(root / "effective/sequence" / row["protein"])
     settings = {"run_species_omark": "1", "run_build_species_omark_summary": "1", "run_orthofinder": "0",
                 "input_sequence_mode": "protein", "omark_db_path": str(db), "artifact_stale_policy": "rebuild"}
     result = genome._run_core(tmp_path, settings)
@@ -1658,9 +1658,9 @@ def test_default_and_posthoc_omark_mixed_cohort_reuse_final_proteomes(tmp_path):
         downstream = workspace / "output/genome_evolution/omark" / name / (name + ".sum")
         assert downstream.samefile(rows[name, "refined"]["sum_file"])
 
-    changed = proteins / (assembly + ".fa")
+    changed = proteins / (assembly + ".fa.gz")
     changed.unlink()
-    changed.write_text(">Plant_assembly_g\nMTT\n")
+    changed.write_bytes(gzip.compress(b">Plant_assembly_g\nMTT\n"))
     result = genome._run_core(tmp_path, settings)
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(captured.read_text().splitlines()) == len(names) + 3
