@@ -110,34 +110,47 @@ bash ./dev demo wide --cpus 8 --out /tmp/plant-wide
 bash ./dev demo wide --cpus 8 --data /tmp/plants.tar.gz --out /tmp/plant-archive
 ```
 
-Use the default seven-species recipe for this test. It runs all eight
-entrypoints once or more and checks 116 of the 142 registered flags. This
-includes the 36 quick checks plus taxonomy and WGD, previously tested
-separately. No external reference cache or network download is needed.
-The command builds tiny profiles from the demo sequences inside the
-container. They exercise the data formats and cannot establish annotation
-accuracy, evolutionary history, selection or statistical power.
+Use the default seven-species recipe. This exercises all eight entrypoints
+and 138 of 142 registered flags, including the 36 quick checks. The runner
+builds its references inside the container and creates the larger diploid
+read library in the run directory. Both regenerate from the existing demo
+archive without external downloads. The synthetic labels, profiles and
+models test software behavior. They cannot establish biological accuracy.
 
 | Entrypoint | Flags | What the additional runs check |
 | --- | ---: | --- |
-| Input generation | 7 | Local trait import, taxonomy, BUSCO copy counts and species summaries |
-| Transcriptome generation | 11 | Both BUSCO inputs and the assembly report |
-| Genome annotation | 9 | Genome and CDS BUSCO, protein matches, annotation merge and plots |
+| Input generation | 10 | Traits, taxonomy, BUSCO, model rescue, protein support and refinement |
+| Transcriptome generation | 14 | Classification, removal of a known contaminant, BUSCO before and after filtering, assembly report |
+| Genome annotation | 19 | Protein matches, localization, genome and CDS filtering, scaffold composition, diploid fits, JCVI and refined transcript counts |
 | Fractionation bias | 1 | Compare two genomes and measure within-genome retention |
-| Genome evolution | 44 | BUSCO, DNA and protein trees, ASTRAL, dating and calibration diagnostics, duplicate-aware rooting and GRAMPA, copy-number models, WGD and synteny |
-| Gene evolution | 33 | Protein, domain and motif searches, GeneRax, reconciliation, ancestral reconstruction, dN/dS, CSUBST, dating, expression models and duplication origin |
-| Gene summary | 11 | Reconciliation, product database, HGT reports, CSUBST candidate export and taxonomy |
+| Genome evolution | 48 | BUSCO, OMArk summary, ASTRAL, dating, calibration diagnostics, reconciliation, copy-number models, CAFE, GO, WGD and synteny |
+| Gene evolution | 34 | Protein, domain and motif searches, localization, GeneRax, ancestral reconstruction, dN/dS, CSUBST, dating, expression and duplication origin |
+| Gene summary | 12 | Reconciliation, product database, HGT reports, CSUBST site summaries, candidate export and taxonomy |
 | Progress summary | 0 | Check both family and transcriptome completion |
 
-The scheduler shares the CPU budget across up to three jobs. Input preparation,
-the WGD count panel and the chromosome comparisons can run independently.
-Then species-tree inference overlaps family analysis and quality checks.
-The tree workflow uses measured BUSCO hits. Family analysis uses the simulation's
-known tree and a separate count panel. Individual results live in the
-workspace named by each step in `report.json`. The family case fixes the
-initial and follow-up IQ-TREE searches at up to two threads each.
-A complete run requires convergence of the four dating chains and successful
-calibration diagnostics. Empty candidate sets are valid for this small dataset.
+Up to four jobs share the requested CPUs. Tree inference starts after
+input generation publishes BUSCO hits. Quantification waits for both
+refinement and RNA metadata. The family analysis uses the simulated
+tree and a separate count panel. The report records each workspace,
+CPU allocation, elapsed time, observed stages and checked results.
+A shared flag passes only when every scheduled case for it passes.
+
+The offline controls include the following.
+
+- The MMseqs2 database assigns Amborella Marker02 to another family.
+  Each filtered FASTA must lose precisely that marker. Two BUSCO markers
+  remain complete. The simulated diploid library must yield an AB peak
+  and a successful diploid GenomeScope fit.
+- In a private three-species panel, Marker08 is hidden in the CDS and GFF.
+  The genome is unchanged. The recovered CDS and per-library read counts
+  must match the original simulation. The separate localization fixture
+  trains a tiny cdskit model with arbitrary labels.
+- JCVI must find 36 paired anchors on two synthetic chromosomes. GRAMPA
+  uses a simulated rooted Marker00 tree with membership checked against
+  OrthoFinder. The four dating chains must converge and pass calibration
+  diagnostics. The CAFE run uses two gamma categories and checks branch
+  changes and both simulated GO terms. Empty significant sets and the
+  CSUBST report of no analyzable combinations are expected.
 
 Inspect the exact exclusions from a completed run with
 
@@ -145,11 +158,11 @@ Inspect the exact exclusions from a completed run with
 awk -F '\t' 'NR>1 && $2!="" && $6!="passed" {print $1, $2, $6}' /tmp/plant-wide/coverage.tsv
 ```
 
-The 26 remaining flags include model rescue and refinement, reference-dependent
-OMArk, localization and contamination tests, ploidy and genome-size analyses,
-transcript quantification from refined models, CAFE, GO enrichment,
-orthogroup GRAMPA and site convergence across orthogroups. These require
-different input contracts, additional software or databases, or more time.
+Four flags remain outside this offline suite. The two `run_species_omark`
+cases require OMAmer, OMArk and a compatible database. The independent
+`run_build_species_omark_summary` case parses seven simulated `.sum` files.
+Genome annotation's `run_subphaser` and `run_wgd_ksd` require the respective
+external programs and matching inputs. All four remain `not_run`.
 Use the extended cases below for reference-backed tests. The quick, wide
 and full commands have separate coverage reports.
 
