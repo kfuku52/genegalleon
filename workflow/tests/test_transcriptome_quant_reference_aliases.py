@@ -1079,3 +1079,51 @@ require_amalgkit_supported_options getfastq "${required[@]}"
         text=True, capture_output=True, check=False,
     )
     assert result.returncode == expected, result.stderr
+
+
+@pytest.mark.parametrize("flag", ["", "0"])
+def test_publish_matrix_defaults_to_gzip_and_preserves_existing_layout(tmp_path, flag):
+    src, dest = tmp_path / "matrix.tsv", tmp_path / "final/Species_one_tpm.tsv"
+    payload = b"target_id\tSRR1\ngene\t1.0\n"
+    src.write_bytes(payload)
+    script = "\n".join([
+        'set -eu', 'source "$1/gg_util.sh"',
+        _function_script("amalgkit_matrix_path"),
+        _function_script("publish_amalgkit_matrix"),
+        'gzip_final_outputs=$4',
+        'path=$(amalgkit_matrix_path "$3")',
+        'publish_amalgkit_matrix "$2" "$path"',
+        'gzip_final_outputs=$5',
+        '[[ $(amalgkit_matrix_path "$3") == "$path" ]]',
+    ])
+    subprocess.run(["bash", "-c", script, "_", str(SUPPORT_DIR), str(src), str(dest),
+                    flag, "0" if not flag else "1"], check=True)
+    if flag:
+        assert dest.read_bytes() == payload
+        assert not dest.with_suffix(".tsv.gz").exists()
+    else:
+        assert not dest.exists()
+        assert gzip.decompress(dest.with_suffix(".tsv.gz").read_bytes()) == payload
+
+
+def test_matrix_publication_rejects_ambiguous_paths_and_preserves_old_data_on_failure(tmp_path):
+    src = tmp_path / "new.tsv"
+    src.write_bytes(b"target_id\tSRR1\ngene\t2.0\n")
+    dest = tmp_path / "Species_one_tpm.tsv"
+    compressed = dest.with_suffix(".tsv.gz")
+    previous = gzip.compress(b"target_id\tSRR1\ngene\t1.0\n")
+    compressed.write_bytes(previous)
+    dest.write_bytes(gzip.decompress(previous))
+    script = "\n".join([
+        'set -eu', 'source "$1/gg_util.sh"',
+        _function_script("amalgkit_matrix_path"),
+        _function_script("publish_amalgkit_matrix"),
+        'if amalgkit_matrix_path "$3"; then exit 2; fi',
+        'gzip() { printf "partial"; return 1; }',
+        'if publish_amalgkit_matrix "$2" "$3.gz"; then exit 3; fi',
+    ])
+    result = subprocess.run(["bash", "-c", script, "_", str(SUPPORT_DIR), str(src), str(dest)],
+                            check=True, capture_output=True, text=True)
+    assert "Ambiguous merge outputs" in result.stderr
+    assert compressed.read_bytes() == previous
+    assert not list(tmp_path.glob("*.tmp.*"))

@@ -983,6 +983,39 @@ with output_path.open("wt", encoding="utf-8", newline="") as handle:
 PY
 }
 
+# A completed merge keeps its on-disk format when a workspace is resumed.
+amalgkit_matrix_path() {
+  local plain=$1
+  case "${gzip_final_outputs:-1}" in
+    0|1) ;;
+    *) echo "gzip_final_outputs must be 0 or 1." >&2; return 1 ;;
+  esac
+  if [[ -e "${plain}" && -e "${plain}.gz" ]]; then
+    echo "Ambiguous merge outputs: ${plain} and ${plain}.gz" >&2
+    return 1
+  fi
+  if [[ -e "${plain}.gz" || ( ! -e "${plain}" && ${gzip_final_outputs:-1} == 1 ) ]]; then
+    printf '%s.gz\n' "${plain}"
+  else
+    printf '%s\n' "${plain}"
+  fi
+}
+
+publish_amalgkit_matrix() {
+  local src=$1 dest=$2 staged
+  [[ -s "${src}" ]] || { echo "Missing or empty merge matrix: ${src}" >&2; return 1; }
+  if [[ "${dest}" != *.gz ]]; then
+    mv_out "${src}" "${dest}"
+    return $?
+  fi
+  ensure_parent_dir "${dest}" || return 1
+  staged=$(mktemp "${dest}.tmp.XXXXXXXX") || return 1
+  if ! gzip -n -1 -c -- "${src}" > "${staged}" || ! mv_out "${staged}" "${dest}"; then
+    rm -f -- "${staged}"
+    return 1
+  fi
+}
+
 resolve_amalgkit_merge_output_prefix() {
   local metadata_file=$1
   local merge_dir=$2
@@ -4000,9 +4033,9 @@ file_busco_full_longest_cds="${dir_transcriptome_assembly_output}/busco_full_lon
 file_busco_short_longest_cds="${dir_transcriptome_assembly_output}/busco_short_longest_cds/${sp_ub}_busco.short.txt"
 file_busco_full_longest_cds_filtered="${dir_transcriptome_assembly_output}/busco_full_longest_cds_contamination_removal/${sp_ub}_busco.full.tsv"
 file_busco_short_longest_cds_filtered="${dir_transcriptome_assembly_output}/busco_short_longest_cds_contamination_removal/${sp_ub}_busco.short.txt"
-file_amalgkit_merge_efflen="${dir_transcriptome_assembly_output}/amalgkit_merge/${sp_ub}/${sp_ub}_eff_length.tsv"
-file_amalgkit_merge_count="${dir_transcriptome_assembly_output}/amalgkit_merge/${sp_ub}/${sp_ub}_est_counts.tsv"
-file_amalgkit_merge_tpm="${dir_transcriptome_assembly_output}/amalgkit_merge/${sp_ub}/${sp_ub}_tpm.tsv"
+file_amalgkit_merge_efflen=$(amalgkit_matrix_path "${dir_transcriptome_assembly_output}/amalgkit_merge/${sp_ub}/${sp_ub}_eff_length.tsv") || exit $?
+file_amalgkit_merge_count=$(amalgkit_matrix_path "${dir_transcriptome_assembly_output}/amalgkit_merge/${sp_ub}/${sp_ub}_est_counts.tsv") || exit $?
+file_amalgkit_merge_tpm=$(amalgkit_matrix_path "${dir_transcriptome_assembly_output}/amalgkit_merge/${sp_ub}/${sp_ub}_tpm.tsv") || exit $?
 file_amalgkit_merge_metadata="${dir_transcriptome_assembly_output}/amalgkit_merge/${sp_ub}/${sp_ub}_metadata.tsv"
 file_multispecies_summary="${dir_transcriptome_assembly_output}/annotation_summary/assembly_stat_summary.pdf"
 transcriptome_provenance_dir="${dir_transcriptome_assembly_output}/artifact_provenance"
@@ -5782,9 +5815,9 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
     "${gg_support_dir}"); then
     merge_output_dir="./merge/${merge_output_prefix}"
     echo "Copying amalgkit merge outputs from: ${merge_output_dir}"
-    mv_out "${merge_output_dir}/${merge_output_prefix}_eff_length.tsv" "${file_amalgkit_merge_efflen}"
-    mv_out "${merge_output_dir}/${merge_output_prefix}_est_counts.tsv" "${file_amalgkit_merge_count}"
-    mv_out "${merge_output_dir}/${merge_output_prefix}_tpm.tsv" "${file_amalgkit_merge_tpm}"
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_eff_length.tsv" "${file_amalgkit_merge_efflen}" || exit $?
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_est_counts.tsv" "${file_amalgkit_merge_count}" || exit $?
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_tpm.tsv" "${file_amalgkit_merge_tpm}" || exit $?
     mv_out "./merge/metadata.tsv" "${file_amalgkit_merge_metadata}"
     rm -rf -- "./merge"
     if [[ -L ./quant ]]; then
@@ -5904,7 +5937,7 @@ if [[ ${transcriptome_summary_finalizer_should_run} -eq 1 && ${run_multispecies_
     --ncpu="${GG_TASK_CPUS}"
 
   if [[ -d "${transcriptome_summary_merge_dir}" && -n $(find "${transcriptome_summary_merge_dir}" \
-    -mindepth 2 -maxdepth 2 -type f -name '*_tpm.tsv' -print -quit) ]]; then
+    -mindepth 2 -maxdepth 2 -type f \( -name '*_tpm.tsv' -o -name '*_tpm.tsv.gz' \) -print -quit) ]]; then
     python "${gg_support_dir}/transcript_quantification_qc.py" \
       --merge-dir "${transcriptome_summary_merge_dir}" \
       --write-summary transcript_quantification_qc.tsv --output transcript_quantification_qc.pdf

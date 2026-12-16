@@ -102,6 +102,7 @@ run_gene_model_refinement=0 # Opt-in all-isoform selection, existing-model revis
 gene_model_refinement_dir="" # Blank uses output/input_generation/gene_model_refinement.
 gene_model_refinement_policy="conserved" # longest|conserved; representative ranking policy.
 gene_model_refinement_isoform_adoption="rna_required" # rna_required|conservation_supported; additional isoform adoption gate.
+gzip_final_outputs="${GG_COMMON_GZIP_FINAL_OUTPUTS:-1}" # 1: gzip new final data files, 0: write plain files.
 gene_model_refinement_mode="conservative" # off|audit|conservative; audit publishes proposals without accepting predictions.
 gene_model_refinement_inputs="" # Optional raw CDS/GFF/genome TSV; requires an explicit frozen correspondence table.
 gene_model_refinement_assembly_dir="auto" # Discover standard transcriptome assembly outputs; blank disables discovery.

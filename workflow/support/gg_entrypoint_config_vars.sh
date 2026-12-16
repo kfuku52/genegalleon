@@ -430,6 +430,7 @@ run_cdskit_localize
 run_uniprot_annotation
 run_wgd_ksd
 uniprot_annotation_method
+gzip_final_outputs
 run_transcript_quantification
 EOF
       ;;
@@ -701,6 +702,7 @@ run_gene_model_refinement
 gene_model_refinement_dir
 gene_model_refinement_policy
 gene_model_refinement_isoform_adoption
+gzip_final_outputs
 gene_model_refinement_mode
 gene_model_refinement_inputs
 gene_model_refinement_assembly_dir
@@ -900,6 +902,7 @@ transcriptome_tmp_max_dirs
 transcriptome_tmp_max_files
 transcriptome_tmp_retention_days
 run_amalgkit_getfastq
+gzip_final_outputs
 run_amalgkit_merge
 run_amalgkit_metadata_or_integrate
 run_amalgkit_quant

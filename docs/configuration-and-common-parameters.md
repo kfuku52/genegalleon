@@ -193,6 +193,7 @@ species after ancient duplications or polyploidy.
 
 - `GG_COMMON_TMP_ROOT` (default `auto`, see [temporary storage](temporary-storage.md) for external scratch and SHIROKANE `age:N`)
 - `GG_COMMON_GENETIC_CODE` (default `1`)
+- `GG_COMMON_GZIP_FINAL_OUTPUTS` (default `1`, [final output compression](#final-output-compression))
 - `GG_COMMON_BUSCO_LINEAGE` (default `eukaryota_odb12`; set `auto` to infer a lineage from species names)
 - `GG_COMMON_REFERENCE_SPECIES` (default `auto`)
 - `GG_COMMON_INPUT_SEQUENCE_MODE` (default `cds`)
@@ -326,6 +327,19 @@ Typical examples:
 - one auto-resolved or explicit BUSCO lineage reused by transcriptome, annotation, and genome-evolution runs,
 - one genetic code reused by annotation and gene-family stages,
 - one annotation species reused by GO-enrichment and tree-visualization steps.
+
+## Final output compression
+
+New rescue and refinement FASTA and GFF files, representative maps and merged
+expression matrices use gzip by default. Set `GG_COMMON_GZIP_FINAL_OUTPUTS=0`
+to request the previous formats for new outputs. Stage overrides are
+`GG_INPUT_GZIP_FINAL_OUTPUTS`, `GG_TRANSCRIPTOME_GZIP_FINAL_OUTPUTS` and
+`GG_GENOME_ANNOTATION_GZIP_FINAL_OUTPUTS` for annotation-driven quantification.
+
+Read paths from `inputs.tsv` and publication receipts. Existing publications
+keep their original filenames and hashes on reuse. Manifests and merge
+metadata remain plain text. Exact source CDS copies and the separate
+per-run quantification archive setting retain their existing formats.
 
 ## Mixed genetic code datasets
 

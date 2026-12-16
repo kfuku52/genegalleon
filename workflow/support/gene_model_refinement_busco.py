@@ -20,6 +20,7 @@ from pathlib import Path
 
 from busco_quality_metadata import parse_short_summary
 from dated_tree_presentation import STATUS, STATUS_COLOURS, STATUS_LABELS
+from filesystem_io import receipted_compressed_member
 from gene_model_refinement import verified_input_rows
 from input_generation_array_state import FreshDigestBatch, atomic_json, digest
 from rescue_coding_paths import alignment_support
@@ -833,8 +834,9 @@ def collect_model_changes(root, pairs, rescue_output=None):
                            "accepted_repair_paths": None, "accepted_isoform_paths": None}
             continue
         source = request["sources"][name]
+        member = receipted_compressed_member(publication["files"], "species_cds/" + name + ".fa")
         if (Path(pair["before"]).resolve() != Path(source["fasta"]).resolve()
-                or Path(pair["after"]).resolve() != (root / "effective/species_cds" / (name + ".fa")).resolve()):
+                or Path(pair["after"]).resolve() != (effective / member).resolve()):
             raise ValueError("Model counts belong to different BUSCO inputs: " + name)
         metadata = verified_json(root / "catalog" / name, "catalog_metadata.json", plan_hash)
         models = verified_json(root / "predictions" / name, "predictions.json", plan_hash)
@@ -885,7 +887,8 @@ def collect_model_changes(root, pairs, rescue_output=None):
             if (receipt["key"]["plan"] != rescue_hash or receipt["key"]["species"] != name
                     or augmented["key"]["rescue_receipts"].get(name) != receipt_hash
                     or (expected is not None and expected != receipt_hash)
-                    or augmented["files"].get("species_gff/" + name + ".rescue.gff3") != source_hash):
+                    or augmented["files"].get(receipted_compressed_member(
+                        augmented["files"], "species_gff/" + name + ".rescue.gff3")) != source_hash):
                 raise ValueError("Rescue support publication differs from the source annotation: " + name)
             models_key = frozen_model_store_key(worker, kind="accepted")
             hashes = batch.read([worker / "receipt.json", *[worker / member for member in models_key["files"]]])

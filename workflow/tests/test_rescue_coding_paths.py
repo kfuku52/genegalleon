@@ -1,5 +1,6 @@
 """Strand/coding ownership, copy conflicts and one-locus alternative export."""
 import copy
+import gzip
 import json
 import sys
 import tracemalloc
@@ -832,10 +833,10 @@ def test_finalize_exports_alternatives_under_one_gene_and_keeps_original_ids(tmp
         return [], {'anchor_admission': {'checked': True}}
     monkeypatch.setattr(rescue, 'prepare_rescue_genome', admission)
     result = rescue.finalize(root, plan)
-    output_cds = result / 'species_cds' / (name + '.rescue.cds.fa')
-    output_gff = result / 'species_gff' / (name + '.rescue.gff3')
+    output_cds = result / 'species_cds' / (name + '.rescue.cds.fa.gz')
+    output_gff = result / 'species_gff' / (name + '.rescue.gff3.gz')
     assert {i for i, _, _ in rescue.fasta_records(output_cds)} == {'original', primary['model_id']}
-    text = output_gff.read_text()
+    text = gzip.decompress(output_gff.read_bytes()).decode()
     assert gff.read_text() in text
     rows = [line.split('\t') for line in text.splitlines() if '\tgenegalleon_rescue\t' in line]
     assert sum(row[2] == 'gene' for row in rows) == 1

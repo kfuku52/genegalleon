@@ -9,6 +9,7 @@ try:
     import annevo_gene_models as native
     import refinement_native_splits as splits
     import rescue_gene_models as rescue
+    from filesystem_io import receipted_compressed_member
     from gene_model_catalog import build_catalog, indexed_genome
     from gene_model_species_profiles import parameters_for
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest
@@ -16,6 +17,7 @@ except ImportError:
     from . import annevo_gene_models as native
     from . import refinement_native_splits as splits
     from . import rescue_gene_models as rescue
+    from .filesystem_io import receipted_compressed_member
     from .gene_model_catalog import build_catalog, indexed_genome
     from .gene_model_species_profiles import parameters_for
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest
@@ -44,6 +46,7 @@ def _read_receipt(directory, proof):
 
 
 def _member(directory, receipt, filename, proof):
+    filename = receipted_compressed_member(receipt['files'], filename)
     path = str(directory / filename)
     sha = receipt['files'].get(filename)
     if not sha:

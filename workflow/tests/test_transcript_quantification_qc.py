@@ -1,3 +1,4 @@
+import gzip
 import subprocess
 import sys
 from pathlib import Path
@@ -93,3 +94,12 @@ def test_tpm_column_order_and_missing_values(merge_dir):
     path.write_text("target_id\tSRR1\ntranscript\tNA\n", encoding="utf-8")
     with pytest.raises(ValueError, match="finite"):
         qc.mean_detected_tpm(path, ["SRR1"])
+
+def test_compressed_tpm_agrees_and_ambiguous_pair_fails(merge_dir):
+    before = qc.collect_merge_qc(merge_dir)
+    path = next(merge_dir.glob("*/*_tpm.tsv"))
+    path.with_suffix(".tsv.gz").write_bytes(gzip.compress(path.read_bytes()))
+    with pytest.raises(ValueError, match="Ambiguous"):
+        qc.collect_merge_qc(merge_dir)
+    path.unlink()
+    assert qc.collect_merge_qc(merge_dir) == before

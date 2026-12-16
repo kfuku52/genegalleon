@@ -110,8 +110,8 @@ def scientific_outputs(root):
     manifest = [{key: row[key] for key in ("species", "genetic_code", *(role + "_sha256" for role in roles))}
                 for row in table(effective / "inputs.tsv")]
     files = {str(path.relative_to(effective)): sha256(path) for path in sorted(effective.rglob("*"))
-             if path.is_file() and (path.suffix in {".fa", ".gff3"}
-                                   or path.name in {"representative_map.tsv", "species_genetic_code.tsv", "changes.json"})}
+             if path.is_file() and (path.name.removesuffix(".gz").endswith((".fa", ".gff3"))
+                                   or path.name.removesuffix(".gz") in {"representative_map.tsv", "species_genetic_code.tsv", "changes.json"})}
     predictions = {}
     for path in sorted((root / "predictions").glob("*/predictions.json")):
         predictions[path.parent.name] = json.loads(path.read_text())
@@ -124,12 +124,14 @@ def truth_counts(root, truth, original_records):
     sys.path.insert(0, str(SUPPORT))
     fasta_records = importlib.import_module("fasta_sequence_store").fasta_records
     target = "Species_target"
+    row, = [item for item in table(root / "effective/inputs.tsv") if item["species"] == target]
     selected = {identifier.removeprefix(target + "_"): sequence for identifier, _header, sequence in
-                fasta_records(root / "effective/species_cds" / (target + ".fa"))}
+                fasta_records(Path(row["cds"]))}
     predictions = json.loads((root / "predictions" / target / "predictions.json").read_text())
     accepted = [row for row in predictions if row["status"] == "accepted"]
     negatives = ("intact", "pseudogene", "stop", "gap")
-    choices = [row for row in table(root / "effective/representative_map.tsv") if row["species"] == target]
+    choices = [item for item in importlib.import_module("gene_model_refinement").read_table(row["representative_map"])
+               if item["species"] == target]
     predicted_ids = {row["candidate"]["candidate_id"] for row in accepted}
     exact_revisions = sum(row["change_type"] == "model_revision"
                           and row["candidate"]["cds"] == truth[target, row["gene_id"].removeprefix(target + "_")]["cds"]

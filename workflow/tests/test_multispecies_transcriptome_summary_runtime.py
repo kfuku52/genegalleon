@@ -1,4 +1,5 @@
 import csv
+import gzip
 import subprocess
 from pathlib import Path
 
@@ -8,7 +9,7 @@ SUPPORT = Path(__file__).resolve().parents[1] / "support"
 SPECIES = "Osmunda_regalis"
 
 
-def run_summary(tmp_path, busco_rows, *, file_prefix="", file_suffix=".fa.gz", with_filtered=False, mixed=False):
+def run_summary(tmp_path, busco_rows, *, file_prefix="", file_suffix=".fa.gz", with_filtered=False, mixed=False, compressed=False):
     inputs = {name: tmp_path / name for name in ("assembly", "metadata", "merge", "busco_isoform", "busco_cds")}
     for path in inputs.values():
         path.mkdir()
@@ -22,6 +23,10 @@ def run_summary(tmp_path, busco_rows, *, file_prefix="", file_suffix=".fa.gz", w
     (inputs["merge"] / f"{SPECIES}_tpm.tsv").write_text(
         "target_id\tERR2040894\n" + f"{SPECIES}_g2\t7.5\n{SPECIES}_g1\t2.5\n"
     )
+    if compressed:
+        tpm = inputs["merge"] / f"{SPECIES}_tpm.tsv"
+        tpm.with_suffix(".tsv.gz").write_bytes(gzip.compress(tpm.read_bytes()))
+        tpm.unlink()
     assembly = inputs["assembly"] / f"{SPECIES}_assembly_stat.tsv"
     assembly.write_text(
         "file\tformat\ttype\tnum_seqs\tsum_len\tN50\n"
@@ -92,6 +97,7 @@ def test_detected_busco_keeps_expression_values_and_busco_order(tmp_path, second
         tmp_path,
         f"88at2759\tComplete\t{SPECIES}_g1\t50\t100\n"
         f"844at2759\t{second_status}\t{SPECIES}_g2\t40\t90\n",
+        compressed=second_status == "Fragmented",
     )
     assert "no detected BUSCO genes" not in result.stdout
     with (output / "expression.tsv").open() as handle:

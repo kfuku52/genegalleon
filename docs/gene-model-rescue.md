@@ -732,6 +732,8 @@ completion, placement and donor support are evaluated independently.
 | `augmented/anchor_admission/SPECIES.json`, `.tsv` | Admission audits after full export validation |
 | `qc_report/before_after.tsv` | Initial/post-rescue BUSCO and changes, after the input-generation QC stage |
 
+New exports default to `SPECIES.rescue.cds.fa.gz` and `SPECIES.rescue.gff3.gz`.
+Use the paths in `augmented/inputs.tsv` for compressed and plain exports.
 Exported FASTA keeps all original IDs, headers and sequences. GFF keeps all
 original features, including any embedded FASTA. New transcript/gene IDs follow
 the source mapping granularity. Finalization checks full CDS-to-GFF mapping and

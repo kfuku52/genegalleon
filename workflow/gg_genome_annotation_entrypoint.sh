@@ -99,6 +99,7 @@ gg_entrypoint_name="gg_genome_annotation_entrypoint.sh"
 
 representative_inputs="${GG_COMMON_REPRESENTATIVE_INPUTS:-}" # Optional verified refinement effective/inputs.tsv.
 
+gzip_final_outputs="${GG_COMMON_GZIP_FINAL_OUTPUTS:-1}" # 1: gzip new final data files, 0: write plain files.
 run_transcript_quantification=0 # Set 1 for a CPU-only quantification job using verified refinement transcripts.
 
 # CDS workflow flags
@@ -192,6 +193,7 @@ source "${gg_support_dir}/gg_util.sh" # loading utility functions
 gg_apply_registered_env_overrides "${gg_entrypoint_name}" "delete_tmp_dir"
 case "${run_transcript_quantification:-0}" in
   1)
+    export GG_TRANSCRIPTOME_GZIP_FINAL_OUTPUTS="${GG_TRANSCRIPTOME_GZIP_FINAL_OUTPUTS:-${gzip_final_outputs:-1}}"
     export GG_TRANSCRIPTOME_REPRESENTATIVE_INPUTS="${representative_inputs}"
     exec bash "${gg_workflow_dir}/gg_transcriptome_generation_entrypoint.sh" --genome-annotation-quantification
     ;;

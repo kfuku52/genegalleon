@@ -46,7 +46,13 @@ try:
     import rescue_gene_models as rescue
     import rescue_split_replay
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
-    from filesystem_io import scratch_build_directory
+    from filesystem_io import (
+        copy_final_file,
+        final_path,
+        receipted_compressed_member,
+        scratch_build_directory,
+        text_writer,
+    )
     from format_species_annotation.common import parse_gff_attributes
     from gene_model_catalog import (
         SOURCE_RESCUE_LOCUS_ATTRIBUTES,
@@ -83,7 +89,13 @@ except ImportError:
     from . import refinement_transcript_repairs as transcript_repairs_module
     from . import rescue_gene_models as rescue
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
-    from .filesystem_io import scratch_build_directory
+    from .filesystem_io import (
+        copy_final_file,
+        final_path,
+        receipted_compressed_member,
+        scratch_build_directory,
+        text_writer,
+    )
     from .format_species_annotation.common import parse_gff_attributes
     from .gene_model_catalog import (
         SOURCE_RESCUE_LOCUS_ATTRIBUTES,
@@ -3915,6 +3927,11 @@ def apply_reviewed_phase_rows(graph, repairs):
                          + str(sorted(expected.keys() - seen)))
 
 
+def _normalized_gff_text(text):
+    """Match universal newlines from the former on-disk text round trip."""
+    return text.replace('\r\n', '\n').replace('\r', '\n') if '\r' in text else text
+
+
 def write_sequence_view(tmp, db, request, selected_by_species, retired_by_species, coding_audit):
     """Publish paired coding sequences for the complete mixed cohort."""
     output = tmp / 'sequence'
@@ -3925,8 +3942,8 @@ def write_sequence_view(tmp, db, request, selected_by_species, retired_by_specie
     inputs, decisions = [], []
     for name in sorted(selected_by_species):
         rows = selected_by_species[name]
-        cds_path, pep_path = (output / role / (name + '.fa') for role in ('species_cds', 'species_protein'))
-        transcript_path = output / 'species_transcript' / (name + '.fa')
+        cds_path, pep_path = (final_path(output / role / (name + '.fa')) for role in ('species_cds', 'species_protein'))
+        transcript_path = final_path(output / 'species_transcript' / (name + '.fa'))
         transcript_input = ''
         if name in request['sources']:
             code = request['sources'][name]['genetic_code']
@@ -3944,7 +3961,7 @@ def write_sequence_view(tmp, db, request, selected_by_species, retired_by_specie
             code = source['genetic_code']
             selected = {row['gene_id']: row for row in rows}
             transcript_ids = set()
-            with cds_path.open('w') as cds, pep_path.open('w') as protein:
+            with text_writer(cds_path) as cds, text_writer(pep_path) as protein:
                 for locus in iter_loci(db, name):
                     gene = locus['gene_id']
                     row = selected[gene]
@@ -3966,7 +3983,7 @@ def write_sequence_view(tmp, db, request, selected_by_species, retired_by_specie
     rescue.write_tsv(output / 'inputs.tsv', ('species', 'source_kind', 'cds', 'protein', 'genetic_code', 'transcript'), inputs)
     rescue.write_tsv(output / 'species_genetic_code.tsv', ('species', 'genetic_code'),
                      [(name, code) for name, _, _, _, code, _ in inputs])
-    rescue.write_tsv(output / 'representative_map.tsv', (*MAP_FIELDS, 'source_kind', 'baseline_transcript_id', 'sequence_admission'),
+    rescue.write_tsv(final_path(output / 'representative_map.tsv'), (*MAP_FIELDS, 'source_kind', 'baseline_transcript_id', 'sequence_admission'),
                      [[*(row.get(k, '') for k in MAP_FIELDS), kind, baseline, admission]
                       for row, kind, baseline, admission in decisions])
     assembly_rows = [row for row, kind, _, _ in decisions if kind == 'transcriptome_assembly']
@@ -4070,13 +4087,13 @@ def finalize(root, value, *, cpus=1):
                 fissions.extend(fission_audit)
         for role in ('species_cds', 'species_protein', 'species_gff', 'species_genome', 'analysis_cds', 'analysis_gff', 'full_annotation', 'source_annotation', 'source_cds', 'all_candidates', 'species_transcript', 'utr_audit'):
             (tmp / role).mkdir()
-        map_path = tmp / 'representative_map.tsv'
+        map_path = final_path(tmp / 'representative_map.tsv')
         if merges or repairs or fissions or request.get('transcriptome_sources') or 'target_species' in request:
             rescue.write_tsv(map_path, MAP_FIELDS, [[row.get(k, '') for k in MAP_FIELDS]
                              for name in sorted(targets & request['sources'].keys()) for row in selected_by_species[name]
                              if row['gene_id'] not in retired_by_species.get(name, ())])
         else:
-            shutil.copyfile(final / 'representative_map.tsv', map_path)
+            copy_final_file(final / 'representative_map.tsv', map_path)
         if merges:
             atomic_json(tmp / 'split_model_merges.json', merges)
         if repairs:
@@ -4098,19 +4115,17 @@ def finalize(root, value, *, cpus=1):
                      'gff': tmp / 'species_gff' / (name + '.gff3'), 'genome': tmp / 'species_genome' / (name + genome_suffix),
                      'analysis_cds': tmp / 'analysis_cds' / (name + '.fa'), 'analysis_gff': tmp / 'analysis_gff' / (name + '.gff3'),
                      'transcript': tmp / 'species_transcript' / (name + '.fa')}
+            paths = {key: final_path(path) for key, path in paths.items()}
             # Preserve the exact supplied CDS bytes independently of genomic reconstruction.
             cds_suffix = '.fa.gz' if Path(source['fasta']).name.lower().endswith('.gz') else '.fa'
             shutil.copyfile(source['fasta'], tmp / 'source_cds' / (name + cds_suffix))
             # Keep the effective view self-contained without expanding compressed inputs.
-            shutil.copyfile(source['genome'], paths['genome'])
-            full_path = tmp / 'full_annotation' / (name + '.gff3')
-            source_annotation = tmp / 'source_annotation' / (name + '.gff3')
-            if Path(source['gff']).name.lower().endswith('.gz'):
-                with gzip.open(source['gff'], 'rb') as handle, source_annotation.open('wb') as out:
-                    shutil.copyfileobj(handle, out)
-            else:
-                shutil.copyfile(source['gff'], source_annotation)
-            original = collapse_coge_export_copies(source_annotation.read_bytes().decode('utf-8'))
+            copy_final_file(source['genome'], paths['genome'])
+            full_path = final_path(tmp / 'full_annotation' / (name + '.gff3'))
+            source_annotation = final_path(tmp / 'source_annotation' / (name + '.gff3'))
+            copy_final_file(source['gff'], source_annotation)
+            with open_text(source_annotation, newline='') as handle:
+                original = collapse_coge_export_copies(handle.read())
             source_graph = _gff_source_graph(original, retain_attributes=False)
             retired = retired_by_species.get(name, set())
             new_genes = new_genes_by_species.get(name, [])
@@ -4135,9 +4150,9 @@ def finalize(root, value, *, cpus=1):
             sep, embedded = ('##FASTA', original[directive.start() + len('##FASTA'):]) if directive else ('', '')
             additions, predicted_rows, original_transcripts, expanded_bounds, analysis_candidates = [], [], set(), {}, []
             canonical_cds_phases = {}
-            with paths['cds'].open('w') as cds, paths['protein'].open('w') as pep, paths['gff'].open('w') as gff, \
-                    paths['analysis_cds'].open('w') as analysis_cds, \
-                    (tmp / 'all_candidates' / (name + '.fa')).open('w') as all_cds:
+            with text_writer(paths['cds']) as cds, text_writer(paths['protein']) as pep, \
+                    text_writer(paths['analysis_cds']) as analysis_cds, \
+                    text_writer(final_path(tmp / 'all_candidates' / (name + '.fa'))) as all_cds:
                 for gene in chain(catalog['loci'], new_genes):
                     chosen = selected[gene['gene_id']]
                     candidates = {c['candidate_id']: c for c in gene['candidates']}
@@ -4205,8 +4220,8 @@ def finalize(root, value, *, cpus=1):
                     else:
                         predicted_rows.append(candidate_gff(gene, candidate, name))
                     changes.append({**chosen, 'selected_origin': candidate['origin']})
-                gff.write(_selected_gff_source_rows(source_graph, original_transcripts,
-                                                    canonical_cds_phases=canonical_cds_phases) + ''.join(predicted_rows))
+            selected_gff = _selected_gff_source_rows(
+                source_graph, original_transcripts, canonical_cds_phases=canonical_cds_phases) + ''.join(predicted_rows)
             del original_transcripts, predicted_rows, canonical_cds_phases
             # Both annotation views now have their source rows. Release the
             # graph before building transcript sequences and the analysis GFF.
@@ -4219,10 +4234,11 @@ def finalize(root, value, *, cpus=1):
             native_models = transcript_utrs.load_models(native_prediction['gff']) if native_prediction else None
             with indexed_genome(source['genome']) as genome:
                 augmented, utr_audit, transcripts = transcript_utrs.complete(
-                    paths['gff'].read_text(), original, genome, name, native_models)
-            del original, native_models
-            paths['gff'].write_text(augmented)
-            with paths['transcript'].open('w') as stream:
+                    _normalized_gff_text(selected_gff), original, genome, name, native_models)
+            del original, native_models, selected_gff
+            with text_writer(paths['gff']) as stream:
+                stream.write(augmented)
+            with text_writer(paths['transcript']) as stream:
                 for tid, sequence in sorted(transcripts.items()):
                     stream.write('>' + quote(tid, safe='._-:') + ' utr_policy=projected_longest_per_side\n' + sequence + '\n')
             audited_transcripts = {r['transcript_id'] for r in utr_audit}
@@ -4236,11 +4252,10 @@ def finalize(root, value, *, cpus=1):
                                   sum(bool(r.get('utr3', {}).get('length')) for r in utr_audit),
                                   sum(bool(r.get('utr5', {}).get('length')) and bool(r.get('utr3', {}).get('length')) for r in utr_audit)))
             del transcripts
-            paths['analysis_gff'].write_text(analysis_gff_rows(augmented, analysis_candidates))
+            with text_writer(paths['analysis_gff']) as stream:
+                stream.write(analysis_gff_rows(augmented, analysis_candidates))
             del analysis_candidates
             gene_bounds_audit.extend(dict(species=name, **row) for row in bound_changes)
-            full_path.write_text(attach_refined_transcripts(derived_original, additions) + (sep + embedded if sep else ''))
-            del derived_original, additions, embedded
             updates = {}
             selected_models = transcript_utrs.read_models(augmented, strict=False)
             del augmented
@@ -4251,12 +4266,15 @@ def finalize(root, value, *, cpus=1):
                 updates[tid] = dict(model=selected_models[tid], exons=selected_models[tid]['exons'],
                                     choices={'5': record['utr5'], '3': record['utr3']})
             del selected_models, utr_audit
-            full_path.write_text(transcript_utrs.render(full_path.read_text(), updates))
-            del updates
-            map_hashes = representative_map_proof.read([tmp / 'representative_map.tsv'])
+            full_text = attach_refined_transcripts(derived_original, additions) + (sep + embedded if sep else '')
+            del derived_original, additions, embedded
+            with text_writer(full_path) as stream:
+                stream.write(transcript_utrs.render(_normalized_gff_text(full_text), updates))
+            del updates, full_text
+            map_hashes = representative_map_proof.read([map_path])
             row = {'species': name, **{k: str((root / 'effective' / p.relative_to(tmp)).resolve()) for k, p in paths.items()},
-                   'representative_map': str((root / 'effective' / 'representative_map.tsv').resolve()),
-                   'genetic_code': source['genetic_code'], 'representative_map_sha256': map_hashes[str(tmp / 'representative_map.tsv')]}
+                   'representative_map': str((root / 'effective' / map_path.name).resolve()),
+                   'genetic_code': source['genetic_code'], 'representative_map_sha256': map_hashes[str(map_path)]}
             for k, path in paths.items():
                 row[k + '_sha256'] = digest(path)
             rows.append(row)
@@ -4342,6 +4360,8 @@ def verified_input_rows(inputs, roles=None, *, species_names=None, view_names=()
     roles = GENOMIC_ROLES if full else roles
     # Older manifests can publish optional directories with receipt hashes
     # before gaining the per-row role columns. Preserve directory lookups.
+    view_names = tuple(receipted_compressed_member(files, name) if name == 'representative_map.tsv' else name
+                       for name in view_names)
     published_names = {name.split('/', 1)[0] for name in files}
     selected = {}
     for row in rows:
@@ -4358,7 +4378,7 @@ def verified_input_rows(inputs, roles=None, *, species_names=None, view_names=()
     else:
         members = {path: sha for path, sha in files.items()
                    if path.split('/', 1)[0] in view_names or str(root / path) in selected}
-        if any(name.endswith('.tsv') and name not in members for name in view_names):
+        if any(name.endswith(('.tsv', '.tsv.gz')) and name not in members for name in view_names):
             raise ValueError('Effective view is incomplete or corrupt')
     if any(not (root / path).is_file() for path in members):
         raise ValueError('Effective view is incomplete or corrupt')
@@ -4394,6 +4414,12 @@ def verify_inputs(inputs, field=None, *, species=None, verification=None):
     rows = verified_input_rows(inputs, roles, species_names=[species] if species is not None else None,
                                view_names=() if species is not None else names, verification=batch)
     root = Path(rows[0]['cds']).parent.parent
+    if 'representative_map.tsv' in names:
+        map_name = Path(rows[0]['representative_map']).name
+        if (map_name not in ('representative_map.tsv', 'representative_map.tsv.gz')
+                or any(Path(row['representative_map']) != root / map_name for row in rows)):
+            raise ValueError('Unexpected effective representative map path')
+        names = tuple(map_name if name == 'representative_map.tsv' else name for name in names)
     if layout:
         if any(not (root / name).exists() for name in names):
             raise ValueError('Published view lacks requested inputs; generate a new refinement output')
@@ -4401,7 +4427,11 @@ def verify_inputs(inputs, field=None, *, species=None, verification=None):
         if field == 'coding_layout':
             if any('analysis_cds' not in row for row in rows):
                 raise ValueError('Published view lacks per-species coding paths for a genetic code lookup')
-            codes = {int(row['genetic_code']) for row in rows if Path(row['analysis_cds']).stat().st_size}
+            codes = set()
+            for row in rows:
+                with open_text(Path(row['analysis_cds'])) as stream:
+                    if stream.read(1):
+                        codes.add(int(row['genetic_code']))
             if len(codes) != 1:
                 raise ValueError('CDS analysis requires one common genetic code; use input_sequence_mode=protein for mixed codes')
             result += '\t' + str(codes.pop())
@@ -4429,8 +4459,8 @@ def verify_quant_transcripts(inputs, species, output_map):
         if len(matches) != 1 or not matches[0].get('transcript'):
             raise ValueError(f'Expected one published transcript reference for {species}')
         row = matches[0]
-        reference = view / 'species_transcript' / (species + '.fa')
-        mapping = view / 'representative_map.tsv'
+        reference = root / receipted_compressed_member(members, 'sequence/species_transcript/' + species + '.fa')
+        mapping = root / receipted_compressed_member(members, 'sequence/representative_map.tsv')
         if reference != view / row['transcript']:
             raise ValueError('Unexpected transcript path in the effective sequence view')
         expected = {}
@@ -4451,7 +4481,7 @@ def verify_quant_transcripts(inputs, species, output_map):
         genomic = True
 
     genes = {}
-    with mapping.open(newline='') as stream:
+    with open_text(mapping, newline='') as stream:
         for row in csv.DictReader(stream, delimiter='\t'):
             if row['species'] != species:
                 continue
