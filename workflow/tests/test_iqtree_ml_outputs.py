@@ -201,6 +201,8 @@ def test_model_shared_by_iqtree_generax_and_support_mapping(tmp_path, mode):
         translated = tmp_path / "protein.fa"
         subprocess.run(["seqkit", "translate", str(fixture / "input.fa"), "-o", str(translated)], check=True)
         env["file_og_trimmed_aln_analysis"] = str(translated)
+    if mode == "default":
+        env["iqtree_followup_threads"] = "1"
     if mode == "disabled":
         env["iqtree_ufboot_reuse_model"] = "0"
     if mode == "subset":
@@ -246,6 +248,11 @@ gg_artifact_set_needs_update() { printf -v "$1" 1; }
     assert ("}+F+" + suffix + "{" in gene_start) == (not protein)
     log = (tmp_path / "OG0001.generax_ufboot.unconstrained.log").read_text()
     contract = (tmp_path / "contract.txt").read_text()
+    if mode == "default":
+        assert "-T 1" in log and "--threads-max" not in log
+        assert "followup_threads=1" in contract.splitlines()
+    else:
+        assert "-T AUTO --threads-max 1" in log and "followup_threads=" not in contract
     if mode not in ("disabled", "subset"):
         iq_start = iq_file.read_text().strip()
         assert iq_start.startswith("LG+" + suffix + "{" if protein else "GTR{")
@@ -448,3 +455,16 @@ def test_initial_search_rejects_invalid_or_over_budget_threads(tmp_path, threads
     result = subprocess.run(["bash", "-c", PRELUDE + stage_body("gene")], env=env,
                             cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode and "iqtree_search_threads must be" in result.stderr
+
+
+@pytest.mark.parametrize("threads", ["0", "-1", "two", "2"])
+def test_followup_rejects_invalid_or_over_budget_threads(threads):
+    core = (ROOT / "workflow/core/gg_gene_evolution_core.sh").read_text()
+    start = core.index("iqtree_followup_args=(-T AUTO")
+    end = core.index("generax_ufboot_needs_update=0", start)
+    result = subprocess.run(
+        ["bash", "-c", core[start:end]],
+        env=dict(os.environ, GG_TASK_CPUS="1", iqtree_followup_threads=threads),
+        capture_output=True, text=True,
+    )
+    assert result.returncode and "iqtree_followup_threads must be" in result.stderr

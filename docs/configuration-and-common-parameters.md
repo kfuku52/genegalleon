@@ -1003,6 +1003,11 @@ for small jobs, set `GG_GENE_EVOLUTION_IQTREE_SEARCH_THREADS` to a positive
 integer up to `GG_TASK_CPUS`. This setting leaves downstream support searches
 and dating unchanged. A fixed count is recorded in tree provenance.
 
+For the unconstrained GeneRax support search and codon reconstruction,
+`iqtree_followup_threads` accepts the same values. It defaults to `auto`.
+Set `GG_GENE_EVOLUTION_IQTREE_FOLLOWUP_THREADS` to select a fixed count
+and record it in both affected artifact contracts.
+
 The old `generax_model` and `GG_GENE_EVOLUTION_GENERAX_MODEL` are deprecated
 aliases for the shared setting. They emit a warning. Conflicting explicit
 values stop the run. The GeneRax reconciliation model (`generax_rec_model`)

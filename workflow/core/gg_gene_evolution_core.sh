@@ -3796,8 +3796,19 @@ task="Unconstrained IQ-TREE UFBOOT mapped onto GeneRax topology"
 if [[ "${iqtree_start_alignment:-}" != "${file_og_trimmed_aln_analysis}" ]]; then
   iqtree_start_model=""
 fi
+iqtree_followup_args=(-T AUTO --threads-max "${GG_TASK_CPUS}")
+iqtree_followup_contract=()
+if [[ "${iqtree_followup_threads:-auto}" != auto ]]; then
+  if [[ ! "${iqtree_followup_threads}" =~ ^[1-9][0-9]*$ || ${iqtree_followup_threads} -gt ${GG_TASK_CPUS} ]]; then
+    echo "iqtree_followup_threads must be auto or a positive integer up to GG_TASK_CPUS (${GG_TASK_CPUS})." >&2
+    exit 1
+  fi
+  iqtree_followup_args=(-T "${iqtree_followup_threads}")
+  iqtree_followup_contract=(--parameter "followup_threads=${iqtree_followup_threads}")
+fi
 generax_ufboot_needs_update=0
 generax_ufboot_provenance_args=(
+  "${iqtree_followup_contract[@]}"
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.generax_ufboot.json"
   --step "generax_ufboot"
   --family-id "${og_id}"
@@ -3857,8 +3868,7 @@ if [[ ${run_generax} -eq 1 ]]; then
       iqtree \
         -s generax_input_alignment.fas \
         "${ufboot_model_args[@]}" \
-        -T AUTO \
-        --threads-max "${GG_TASK_CPUS}" \
+        "${iqtree_followup_args[@]}" \
         --prefix "${og_id}.generax_ufboot.unconstrained" \
         "${IQTREE_MEM_ARGS[@]}" \
         --seed 12345 \
@@ -5664,6 +5674,7 @@ task="IQ-TREE ancestral codon sequence reconstruction for CSUBST"
 disable_if_no_input_file "run_iqtree_anc" "${file_og_trimmed_aln_analysis}" "${file_og_rooted_tree_analysis}"
 iqtree_anc_needs_update=0
 iqtree_anc_provenance_args=(
+  "${iqtree_followup_contract[@]}"
   --manifest "${file_og_iqtree_anc_provenance}"
   --step "iqtree_anc"
   --family-id "${og_id}"
@@ -5699,8 +5710,7 @@ if [[ ${iqtree_anc_needs_update} -eq 1 && ${run_iqtree_anc} -eq 1 ]]; then
     -s csubst.fasta \
     -te csubst.nwk \
     -m "${codon_model}" \
-    -T AUTO \
-    --threads-max "${GG_TASK_CPUS}" \
+    "${iqtree_followup_args[@]}" \
     --seqtype "CODON${genetic_code}" \
     --prefix csubst \
     --ancestral \
@@ -5717,7 +5727,7 @@ if [[ ${iqtree_anc_needs_update} -eq 1 && ${run_iqtree_anc} -eq 1 ]]; then
         --destination csubst.3di/csubst.fasta
       cp csubst.nwk csubst.3di/csubst.nwk
       iqtree -s csubst.3di/csubst.fasta -te csubst.3di/csubst.nwk \
-        -m "${codon_model}" -T AUTO --threads-max "${GG_TASK_CPUS}" \
+        -m "${codon_model}" "${iqtree_followup_args[@]}" \
         --seqtype "CODON${genetic_code}" --prefix csubst.3di/csubst \
         --ancestral --rate -v "${IQTREE_MEM_ARGS[@]}" --seed 12345 --redo
       (

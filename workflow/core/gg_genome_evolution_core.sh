@@ -1669,6 +1669,28 @@ astral_label_tree_rooting_is_deferred() {
   [[ "${species_tree_rooting_method}" == "mad" || "${species_tree_rooting_method}" == "mv" ]]
 }
 
+# ASTRAL often reports identical support trees across labels. The renderer
+# uses only the Newick content and these fixed options. Reuse a PDF only
+# when its source was rendered successfully in this same call.
+render_astral_labels() {
+  local tree previous matched
+  local -a rendered=()
+  for tree in "$@"; do
+    matched=0
+    for previous in "${rendered[@]}"; do
+      if cmp -s -- "${tree}" "${previous}"; then
+        cp -- "${previous%.nwk}.pdf" "${tree%.nwk}.pdf" || return $?
+        matched=1
+        break
+      fi
+    done
+    if [[ ${matched} -eq 0 ]]; then
+      Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="${tree}" || return $?
+      rendered+=("${tree}")
+    fi
+  done
+}
+
 transfer_deferred_astral_label_tree_roots() {
   local rooted_reference_tree=$1
   local tree_dir=$2
@@ -1676,7 +1698,7 @@ transfer_deferred_astral_label_tree_roots() {
   local tree_description=$4
   local label_tree=""
   local tmp_transfer_tree=""
-  local -a label_trees=()
+  local -a label_trees=() transferred=()
 
   if ! astral_label_tree_rooting_is_deferred; then
     return 0
@@ -1701,12 +1723,13 @@ transfer_deferred_astral_label_tree_roots() {
       --infile2 "${rooted_reference_tree}" \
       --outfile "${tmp_transfer_tree}"; then
       mv_out "${tmp_transfer_tree}" "${label_tree}"
-      Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="${label_tree}"
+      transferred+=("${label_tree}")
     else
       echo "Warning: Failed to transfer ${species_tree_rooting_method} root to ${label_tree}."
       rm -f -- "${tmp_transfer_tree}"
     fi
   done
+  render_astral_labels "${transferred[@]}"
 }
 
 normalize_iq2mc_constraint_tree() {
@@ -3978,6 +4001,7 @@ if [[ ${astral_pep_needs_update} -eq 1 && ${run_astral_pep} -eq 1 ]]; then
     for label in "${labels[@]}"; do
       astral_labels+=(--label "${label}" "tmp.astral.pep.${label}.tmp.nwk")
     done
+    astral_plots=()
     python -m nwkit.tool_trees astral --input tmp.astral.out.tree "${astral_labels[@]}"
     for i in "${!labels[@]}"; do
       tmp_label_tree="tmp.astral.pep.${labels[i]}.tmp.nwk"
@@ -3986,10 +4010,11 @@ if [[ ${astral_pep_needs_update} -eq 1 && ${run_astral_pep} -eq 1 ]]; then
         "single_copy.astral.pep.${labels[i]}.nwk" \
         "ASTRAL protein tree (${labels[i]})"
       if [[ -s "single_copy.astral.pep.${labels[i]}.nwk" ]] && ! astral_label_tree_rooting_is_deferred; then
-        Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="single_copy.astral.pep.${labels[i]}.nwk"
+        astral_plots+=("single_copy.astral.pep.${labels[i]}.nwk")
       fi
       rm -f -- "${tmp_label_tree}"
     done
+    render_astral_labels "${astral_plots[@]}" || exit $?
 
     if [[ -s "single_copy.astral.pep.q1.nwk" ]]; then
       shopt -s nullglob
@@ -4132,6 +4157,7 @@ if [[ ${astral_dna_needs_update} -eq 1 && ${run_astral_dna} -eq 1 ]]; then
     for label in "${labels[@]}"; do
       astral_labels+=(--label "${label}" "tmp.astral.dna.${label}.tmp.nwk")
     done
+    astral_plots=()
     python -m nwkit.tool_trees astral --input tmp.astral.out.tree "${astral_labels[@]}"
     for i in "${!labels[@]}"; do
       tmp_label_tree="tmp.astral.dna.${labels[i]}.tmp.nwk"
@@ -4140,10 +4166,11 @@ if [[ ${astral_dna_needs_update} -eq 1 && ${run_astral_dna} -eq 1 ]]; then
         "single_copy.astral.dna.${labels[i]}.nwk" \
         "ASTRAL DNA tree (${labels[i]})"
       if [[ -s "single_copy.astral.dna.${labels[i]}.nwk" ]] && ! astral_label_tree_rooting_is_deferred; then
-        Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="single_copy.astral.dna.${labels[i]}.nwk"
+        astral_plots+=("single_copy.astral.dna.${labels[i]}.nwk")
       fi
       rm -f -- "${tmp_label_tree}"
     done
+    render_astral_labels "${astral_plots[@]}" || exit $?
 
     if [[ -s "single_copy.astral.dna.q1.nwk" ]]; then
       shopt -s nullglob
