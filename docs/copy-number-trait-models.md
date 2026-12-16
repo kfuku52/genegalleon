@@ -564,3 +564,45 @@ Continuous BUSCO enters the statistics, not the sampling law.
 - `randomization.tsv` records settings, distinct simulated tip patterns
   and draws with the observed size histogram. Neither the histogram nor
   the edge probabilities identify the number of actual evolutionary gains.
+
+### Estimate the BUSCO Missing multiplier
+
+Pass an aligned TSV with columns `species` and `busco_missing_pct` to
+estimate a single alpha for this catalog. Use percentages (7.5 for 7.5%),
+computed as 100 times Missing markers divided by total markers searched.
+One minus completeness also includes fragmented markers. Require all tree
+tips exactly once, with at least one positive Missing percentage.
+Use a separate directory for each run so optional tables from earlier
+analyses cannot be mistaken for new results.
+
+```bash
+python workflow/support/orthogroup_copy_number_modules.py \
+  --tree species.nwk --copy-number counts.tsv --dosage-model hurdle \
+  --fit-busco-alpha missing.tsv --calibration-folds 5 --seed 986101 \
+  --minimum 5 --cut 0.72 --min-support 0.35 --outdir calibrated
+```
+
+NWKIT scores each candidate by holding out each tip's observed count
+before predicting detection from the other tips. The three rate weights
+exclude that count as well. The scale minimizes binary log loss, with no
+trait or annotation information. The default five outer OG folds evaluate
+scale selection on families outside the training set. Choose at least two
+folds and at most the number of selected families. Calibration is optional
+and mutually exclusive with `--false-negative`.
+
+- `alpha_profile.tsv` lists the full-catalog objective and selected scale.
+- `alpha_families.tsv` records each family's outer fold. `alpha_folds.tsv`
+  gives training-only scales and test losses. Weight by test_ogs to combine
+  unequal folds. Smaller log loss and Brier score are better.
+- `alpha_species.tsv` reports each tip's original percentage, full-fit alpha
+  and out-of-fold predictions and scores. Check the predicted and observed
+  zero rates, especially by source type.
+- `observation.tsv` records the fitted probabilities (alpha times the
+  percentage divided by 100). To reproduce the fit, supply this file with
+  `--false-negative` instead of re-estimating alpha. Source and stability
+  refits subset the same full-fit probabilities without retuning.
+
+Scores are conditional on the selected catalog. They measure prediction of
+recorded zeros. Real gene loss, incomplete detection and sampling bias can
+remain confounded. Check fixed-scale alternatives, particularly for a flat
+objective or a boundary estimate.

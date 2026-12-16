@@ -487,3 +487,50 @@ def test_frozen_branch_tests(inputs):
     result = subprocess.run(args, cwd=inputs, capture_output=True, text=True)
     assert result.returncode != 0 and "edge mismatch" in result.stderr
     assert path.read_bytes() == saved
+
+
+def test_calibrated_busco_missing_is_replayable(inputs):
+    counts = pd.read_table(inputs / "counts", keep_default_na=False)
+    counts.loc[5:9, "e"] = 0
+    counts.loc[:4, "c"] = 4
+    counts.to_csv(inputs / "counts", sep="\t", index=False)
+    frame = pd.DataFrame(dict(species=list("abcdefgh"), busco_missing_pct=[1, 9, 10, 4, 35, 0, 3, 4]))
+    frame.iloc[::-1].to_csv(inputs / "missing.tsv", sep="\t", index=False)
+    model = ("--dosage-model", "hurdle")
+    flags = ("--fit-busco-alpha", "missing.tsv", "--calibration-folds", "3")
+    opts = ("--stability-replicates", "2", "--audit-sources", "--quality", "quality")
+    invoke(inputs, *model, *flags, *opts)
+    out = inputs / "out"
+    profile = pd.read_table(out / "alpha_profile.tsv")
+    assert profile.selected.sum() == 1
+    alpha = profile[profile.selected].alpha.item()
+    assert alpha == profile.loc[profile.log_loss.idxmin(), "alpha"]
+    table = pd.read_table(out / "observation.tsv")
+    assert table.species.tolist() == frame.species.tolist()
+    np.testing.assert_allclose(table.false_negative, alpha * frame.busco_missing_pct / 100)
+    folds = pd.read_table(out / "alpha_folds.tsv")
+    families = pd.read_table(out / "alpha_families.tsv", keep_default_na=False)
+    assert families.Orthogroup.tolist() == counts.Orthogroup.tolist()
+    assert folds.test_ogs.tolist() == [4, 4, 3]
+    tips = pd.read_table(out / "alpha_species.tsv")
+    np.testing.assert_allclose(tips.log_loss.mean(), np.average(folds.log_loss, weights=folds.test_ogs))
+    saved = {k: pd.read_table(out / k) for k in ["membership.tsv", "edges.tsv", "stability.tsv", "source_modules.tsv"]}
+    (inputs / "fixed.tsv").write_bytes((out / "observation.tsv").read_bytes())
+    invoke(inputs, *model, "--false-negative", "fixed.tsv", *opts)
+    for k, before in saved.items():
+        pd.testing.assert_frame_equal(before, pd.read_table(out / k))
+
+
+def test_reject_invalid_alpha_inputs(inputs):
+    flags = ("--fit-busco-alpha", "missing.tsv")
+    assert "requires" in invoke(inputs, *flags, success=False)
+    assert "requires" in invoke(inputs, "--calibration-folds", "3", success=False)
+    model = ("--dosage-model", "hurdle")
+    assert "not allowed" in invoke(inputs, *model, *flags, "--false-negative", "errors", success=False)
+    frame = pd.DataFrame(dict(species=list("abcdefgh"), busco_missing_pct=[2.0] * 8))
+    frame.iloc[:-1].to_csv(inputs / "missing.tsv", sep="\t", index=False)
+    assert "busco_missing_pct" in invoke(inputs, *model, *flags, success=False)
+    frame.loc[0, "busco_missing_pct"] = 101
+    frame.to_csv(inputs / "missing.tsv", sep="\t", index=False)
+    assert "fractions" in invoke(inputs, *model, *flags, success=False)
+    assert not (inputs / "out").exists()

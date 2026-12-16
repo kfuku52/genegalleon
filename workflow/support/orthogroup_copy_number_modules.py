@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from nwkit.conditional_binary import ConditionalBinaryNull
+from nwkit.copy_calibration import calibrate_detection
 from nwkit.copy_evidence import module_evidence
 from nwkit.copy_modules import discover_modules
 from nwkit.file_paths import validate_outputs_do_not_replace_inputs
@@ -259,6 +260,44 @@ def associate(tree, scores, args, quality=None, y=None):
     )
 
 
+def fit_observation(tree, counts, path, folds, seed):
+    frame = load_species_table(path)
+    names = counts.columns.tolist()
+    if "busco_missing_pct" not in frame or set(frame.index) != set(names):
+        raise ValueError("Expected busco_missing_pct for each tree species exactly once.")
+    pct = frame.loc[names, "busco_missing_pct"].astype(float)
+    fit = calibrate_detection(
+        tree, names, counts.index.tolist(), counts.to_numpy(dtype=float), (pct / 100).to_dict(),
+        folds=folds, seed=seed,
+    )
+    sizes = fit.fold_sizes
+    profile = pd.DataFrame({
+        "alpha": fit.candidates,
+        "log_loss": fit.mean_loss(),
+        "brier": np.average(fit.brier.mean(axis=2), axis=1, weights=sizes),
+        "predicted_zero": np.average(fit.predicted_zero.mean(axis=2), axis=1, weights=sizes),
+        "selected": fit.candidates == fit.alpha,
+    })
+    by_fold = pd.DataFrame({
+        "fold": np.arange(1, folds + 1), "test_ogs": sizes, "train_alpha": fit.fold_alpha,
+        "log_loss": fit.cross_fitted(fit.log_loss).mean(axis=1),
+        "brier": fit.cross_fitted(fit.brier).mean(axis=1),
+    })
+    species = pd.DataFrame({
+        "species": names, "busco_missing_pct": pct.to_numpy(), "alpha": fit.alpha,
+        "observed_zero": (counts.to_numpy(dtype=float) == 0).mean(axis=0),
+        "predicted_zero": np.average(fit.cross_fitted(fit.predicted_zero), axis=0, weights=sizes),
+        "log_loss": np.average(fit.cross_fitted(fit.log_loss), axis=0, weights=sizes),
+        "brier": np.average(fit.cross_fitted(fit.brier), axis=0, weights=sizes),
+    })
+    return fit.false_negative, {
+        "alpha_profile.tsv": profile,
+        "alpha_folds.tsv": by_fold,
+        "alpha_species.tsv": species,
+        "alpha_families.tsv": pd.DataFrame({"Orthogroup": counts.index, "fold": fit.fold}),
+    }
+
+
 def run(args):
     inputs = [("counts", args.copy_number or args.annotated_counts), ("tree", args.tree)]
     if args.quality:
@@ -285,7 +324,14 @@ def run(args):
     if sorted(counts.columns) != sorted(leaf.name for leaf in tree.leaves()):
         raise ValueError("Names must match all tree tips exactly once.")
     missing = None
-    if args.false_negative:
+    calibration = {}
+    if args.fit_busco_alpha:
+        inputs.append(("busco_missing", args.fit_busco_alpha))
+        missing, calibration = fit_observation(
+            tree, counts, args.fit_busco_alpha, args.calibration_folds, args.seed
+        )
+        print(f"Estimated BUSCO alpha = {calibration['alpha_species.tsv'].alpha.iloc[0]:.8g}", flush=True)
+    elif args.false_negative:
         inputs.append(("false_negative", args.false_negative))
         frame = load_species_table(args.false_negative)
         if "false_negative" not in frame or set(frame.index) != set(counts.columns):
@@ -309,6 +355,7 @@ def run(args):
         tables["observation.tsv"] = pd.DataFrame(
             {"species": counts.columns, "false_negative": [(missing or {}).get(k, 0.0) for k in counts.columns]}
         )
+    tables.update(calibration)
     tables.update(selection)
     response = load_response(args, counts.columns) if args.trait else None
     tables["associations.tsv"] = associate(tree, tables["scores.tsv"], args, quality, response)
@@ -353,7 +400,12 @@ def main():
         default="ctmc",
         help="Use binned states (ctmc, default) continuous log1p (brownian), or joint occupancy and log dosage (hurdle).",
     )
-    parser.add_argument("--false-negative", help="Species and false_negative TSV for hurdle (default zero).")
+    error = parser.add_mutually_exclusive_group()
+    error.add_argument(
+        "--fit-busco-alpha", metavar="TSV", help="Fit hurdle detection errors from species and busco_missing_pct."
+    )
+    parser.add_argument("--calibration-folds", type=int, help="Outer OG folds for --fit-busco-alpha (default 5).")
+    error.add_argument("--false-negative", help="Species and false_negative TSV for hurdle (default zero).")
     parser.add_argument("--dosage-top", type=int, help="Start of last CTMC dosage bin (default 2048, legacy 16).")
     for name in ("tree", "outdir"):
         parser.add_argument("--" + name, required=True)
@@ -379,6 +431,15 @@ def main():
     parser.add_argument("--replicates", type=int, default=49999)
     parser.add_argument("--seed", type=int, default=986101)
     args = parser.parse_args()
+    if args.fit_busco_alpha:
+        if args.dosage_model != "hurdle":
+            parser.error("--fit-busco-alpha requires --dosage-model hurdle.")
+        if args.calibration_folds is None:
+            args.calibration_folds = 5
+        if args.calibration_folds < 2:
+            parser.error("Expected at least two calibration folds.")
+    elif args.calibration_folds is not None:
+        parser.error("--calibration-folds requires --fit-busco-alpha.")
     if args.false_negative and args.dosage_model != "hurdle":
         parser.error("--false-negative requires --dosage-model hurdle.")
     if args.dosage_model != "ctmc" and args.dosage_top is not None:
