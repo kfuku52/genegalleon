@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pandas
+import pytest
 from shell_static_helpers import read_text
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -84,7 +85,8 @@ def test_summary_uses_new_metadata_file_suffix(tmp_path: Path):
     assert int(df.loc["Homo_sapiens", "isoform"]) == 1
 
 
-def test_summary_detects_amalgkit_safely_removed_markers(tmp_path: Path):
+@pytest.mark.parametrize("run_dir", ["", "SRR000001"])
+def test_summary_detects_amalgkit_safely_removed_markers(tmp_path: Path, run_dir):
     workspace = tmp_path / "workspace"
     input_root = workspace / "input"
     output_dir = workspace / "output" / "transcriptome_assembly"
@@ -93,6 +95,7 @@ def test_summary_detects_amalgkit_safely_removed_markers(tmp_path: Path):
     query_dir.mkdir(parents=True)
     (query_dir / "Arabidopsis_thaliana.txt").write_text("SRR000001\n", encoding="utf-8")
     species_dir = output_dir / "amalgkit_getfastq" / "Arabidopsis_thaliana"
+    species_dir = species_dir / run_dir
     species_dir.mkdir(parents=True)
     (species_dir / "SRR000001.amalgkit.fastq.gz.safely_removed").write_text("", encoding="utf-8")
 

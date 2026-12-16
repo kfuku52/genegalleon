@@ -410,6 +410,7 @@ def test_core_stage_forwards_configuration_to_real_helper(args, core, mode):
     start = text.index("# Species taxonomy uses the current input set")
     snippet = text[start:text.index("\nfi", start) + 3]
     setup = '''set -euo pipefail
+source "$gg_support_dir/gg_util/07_execution_runtime.sh"
 ensure_ete_taxonomy_db() { export GG_TAXONOMY_DBFILE="$test_taxonomy_db"; }
 effective_species_input_source_dir_path() { echo "$species_cds_dir"; }
 '''

@@ -530,8 +530,8 @@ echo "Working directory: ${dir_sp_tmp}"
 
 file_orthogroup="${gg_workspace_output_dir}/orthofinder/Orthogroups/Orthogroups.tsv"
 file_sp_expression="$(resolve_species_file "${gg_workspace_input_dir}/species_expression" "${sp_ub}" "expression")"
-file_sp_gff="$(resolve_species_file "${dir_sp_gff}" "${sp_ub}" "gff")"
-file_sp_genome="$(resolve_species_file "${dir_sp_genome}" "${sp_ub}" "genome")"
+file_sp_gff="$(resolve_species_file "${dir_sp_gff}" "${sp_ub}" "gff" 0 gff)"
+file_sp_genome="$(resolve_species_file "${dir_sp_genome}" "${sp_ub}" "genome" 0 fasta)"
 if [[ "${genome_annotation_backend}" != "none" ]]; then
   file_sp_genome="${file_annotation_input}"
 fi
