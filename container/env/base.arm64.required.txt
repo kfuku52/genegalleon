@@ -34,6 +34,7 @@ generax
 jcvi
 kallisto
 mafft
+mcl
 meme
 minimap2
 miniprot

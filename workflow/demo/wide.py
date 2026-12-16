@@ -423,7 +423,12 @@ def run_wide(folder, config, rows, report, cpus):
             plot,
             "genome_annotation",
             n,
-            {**extended.flags(rows, "genome_annotation", 0), "run_genome_fx2tab": 1, "run_jcvi_dotplot": 1},
+            {
+                **extended.flags(rows, "genome_annotation", 0),
+                "run_genome_fx2tab": 1,
+                "run_jcvi_dotplot": 1,
+                "run_wgd_ksd": 1,
+            },
             blocks.check_dotplot,
             case="jcvi",
         )

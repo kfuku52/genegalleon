@@ -20,6 +20,7 @@ base	locuskit
 base	lastal
 base	lastdb
 base	mafft
+base	mcl
 base	makeblastdb
 base	minimap2
 base	miniprot

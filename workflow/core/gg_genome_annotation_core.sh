@@ -1083,12 +1083,15 @@ else
   gg_step_skip "${task}"
 fi
 
-task="wgd ksd"
+task="NWKIT paralog Ks distribution"
 disable_if_no_input_file "run_wgd_ksd" "${file_sp_cds}"
 wgd_ksd_needs_update=0
 gg_artifact_contract_init wgd_ksd_provenance_args "genome_annotation_wgd_ksd" "${sp_ub}" "${annotation_provenance_dir}/${sp_ub}.wgd_ksd.json"
 wgd_ksd_provenance_args+=(
   --input "cds=${file_sp_cds}"
+  --input "runner=${gg_support_dir}/paralog_ks.py"
+  --parameter "clustering=diamond_bitscore_1e-10_mcl_2.0"
+  --parameter "estimator=nwkit_gy94_f3x4"
   --output "ks_distribution=${file_sp_wgd_ksd}"
   --parameter "genetic_code=${genetic_code}"
   --parameter "aligner=mafft"
@@ -1099,23 +1102,11 @@ gg_artifact_prepare_stage wgd_ksd_needs_update run_wgd_ksd "${wgd_ksd_provenance
 if [[ ${wgd_ksd_needs_update} -eq 1 && ${run_wgd_ksd} -eq 1 && ${gg_debug_mode:-0} -eq 0 ]]; then
   gg_step_start "${task}"
 
-  seqkit seq --remove-gaps --upper-case --threads "${GG_TASK_CPUS}" "${file_sp_cds}" |
-    gg_prepare_cds_fasta_stream "${GG_TASK_CPUS}" "${genetic_code}" |
-    cdskit mask --codon_table "${genetic_code}" --stop_codon no --ambiguous_codon yes --mask_char 'N' \
-      > "tmp.${sp_ub}.nuc.fasta"
-
-  wgd dmd --ignorestop --nostrictcds "tmp.${sp_ub}.nuc.fasta"
-  wgd --verbosity debug ksd \
-    --aligner 'mafft' \
-    --wm 'alc' \
-    --n_threads "${GG_TASK_CPUS}" \
-    --max_pairwise 1000 \
-    "./wgd_dmd/tmp.${sp_ub}.nuc.fasta.mcl" \
-    "tmp.${sp_ub}.nuc.fasta"
-
-  if [[ -s "${file_sp_wgd_ksd}" ]]; then
-    gg_artifact_record "${wgd_ksd_provenance_args[@]}"
-  fi
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    python "${gg_support_dir}/paralog_ks.py" \
+    --cds "${file_sp_cds}" --outfile "${file_sp_wgd_ksd}" \
+    --genetic-code "${genetic_code}" --threads "${GG_TASK_CPUS}" --max-pairwise 1000 || exit $?
+  gg_artifact_record "${wgd_ksd_provenance_args[@]}"
 
 else
   gg_step_skip "${task}"

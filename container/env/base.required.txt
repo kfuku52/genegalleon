@@ -35,6 +35,7 @@ jcvi
 kallisto
 jellyfish
 mafft
+mcl
 meme
 minimap2
 miniprot

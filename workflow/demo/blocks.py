@@ -1,5 +1,6 @@
 """Additional analyses derived from the demo's eight pairs of duplicated blocks."""
 
+import math
 import shutil
 from zipfile import ZipFile
 
@@ -165,4 +166,15 @@ def check_dotplot(ws, _):
         anchors = archive.read(prefix + "anchors").decode().splitlines()
         pairs = {tuple(sorted(line.split()[:2])) for line in anchors if not line.startswith("#")}
         require(pairs == {(f"gene_0_{i}", f"gene_1_{i}") for i in range(36)}, "Incorrect syntenic pairs")
-        return {"anchors": len(pairs)}
+    rows = table(ws / "output/species_cds_wgd_ksd/Demo_plant_wgd_ksd.tsv")
+    observed = {(r["Paralog1"], r["Paralog2"]) for r in rows}
+    expected = {(f"Demo_plant_{a}", f"Demo_plant_{b}") for a, b in pairs}
+    require(len(rows) == len(expected) and observed == expected, "Incorrect paralog Ks pairs")
+    require(len({r["Family"] for r in rows}) == len(rows), "Incorrect Ks family membership")
+    for row in rows:
+        ks, ka = float(row["Ks"]), float(row["Ka"])
+        require(row["status"] == "ok" and int(row["codons"]) == 150, "Incomplete paralog Ks estimate")
+        require(0 < ks < math.inf and 0 < ka < math.inf, "Invalid paralog distances")
+        require(float(row["Weight"]) == 1 and float(row["Distance"]) == ks, "Incorrect Ks weighting")
+        require(math.isclose(float(row["Omega"]), ka / ks), "Inconsistent Ka/Ks")
+    return {"anchors": len(pairs), "ks_pairs": len(rows)}

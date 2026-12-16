@@ -415,6 +415,7 @@ Purpose:
 - UniProt annotation (`blastp` or `mmseqs2`),
 - `cdskit localize` targeting-peptide and peroxisome localization prediction (enabled by default),
 - optional MMseqs2 taxonomy and contamination removal,
+- optional [paralog Ks distribution](#paralog-ks-distribution),
 - optional genome analyses (SubPhaser, dotplot, [GenomeScope](genomescope.md) and [Smudgeplot](smudgeplot.md)).
 
 Main outputs:
@@ -447,6 +448,32 @@ Notable defaults:
 - `run_cdskit_localize=1` (set `0` to disable localization prediction),
 - `cdskit_localize_organism_group="auto"` infers plant/non-plant mode from `busco_lineage` where possible,
 - `run_multispecies_summary=1` by default.
+
+#### Paralog Ks distribution
+
+Enable `run_wgd_ksd=1` in genome annotation. The existing setting and path
+are retained. The stage uses CDSKIT and NWKIT without calling wgd or CODEML.
+Use a rebuilt container with `nwkit ksd`, DIAMOND, MCL and MAFFT.
+
+CDSKIT prepares and translates resolved CDS under the species genetic code,
+preserving the selected reading frame. It masks unresolved codons and
+internal stops and removes a terminal stop. A protein self-search with
+DIAMOND (E-value ≤ 1e-10) supplies bit scores to MCL (inflation 2).
+Singletons and families with more than 1,000 unordered pairs are excluded
+before alignment. The log reports oversized families. Families run in
+parallel within `GG_TASK_CPUS`. Distinct proteins are aligned with MAFFT,
+then CDSKIT projects the alignment onto codons. Identical protein sets
+already have an exact alignment and retain synonymous differences.
+
+The table at `workspace/output/species_cds_wgd_ksd/<species>_wgd_ksd.tsv`
+contains one row per unordered pair with its family, original CDS IDs,
+retained codon count, fit status, Ks, Ka, ω, κ and average-linkage weights.
+Use `Ks` with `Weight` to give each merge one unit of mass. Inspect `status`
+before filtering. A failed fit leaves distances empty and prevents weighting
+the entire family. If no families qualify, the table has only its header.
+See the [NWKIT model and fields](https://github.com/kfuku52/nwkit/blob/master/docs/guides/KSD.md)
+for details. This distribution alone cannot establish whole-genome duplication.
+The separate [WGD and SSD analysis](wgd-ssd.md) uses its own inputs.
 
 ### `gg_fractionation_bias_entrypoint.sh`
 

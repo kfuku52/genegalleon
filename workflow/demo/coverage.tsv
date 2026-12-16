@@ -44,7 +44,7 @@ genome_annotation	run_smudgeplot	extended	ploidy	Smudgeplot
 genome_annotation	run_subphaser	extended	ploidy	-
 genome_annotation	run_transcript_quantification	extended	annotation	amalgkit quant
 genome_annotation	run_uniprot_annotation	extended	annotation	UniProt annotation (mmseqs2)
-genome_annotation	run_wgd_ksd	extended	ploidy	-
+genome_annotation	run_wgd_ksd	extended	ploidy	NWKIT paralog Ks distribution
 fractionation_bias	run_kffractbias	demo	blocks	LOCUSKIT Target_species vs Query_species (1:2)
 genome_evolution	run_astral_dna	extended	markers	ASTRAL of individual single-copy DNA trees
 genome_evolution	run_astral_pep	extended	markers	ASTRAL of individual single-copy protein trees

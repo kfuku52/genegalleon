@@ -111,7 +111,7 @@ bash ./dev demo wide --cpus 8 --data /tmp/plants.tar.gz --out /tmp/plant-archive
 ```
 
 Use the default seven-species recipe. This exercises all eight entrypoints
-and 138 of 142 registered flags, including the 36 quick checks. The runner
+and 139 of 142 registered flags, including the 36 quick checks. The runner
 builds its references inside the container and creates the larger diploid
 read library in the run directory. Both regenerate from the existing demo
 archive without external downloads. The synthetic labels, profiles and
@@ -121,7 +121,7 @@ models test software behavior. They cannot establish biological accuracy.
 | --- | ---: | --- |
 | Input generation | 10 | Traits, taxonomy, BUSCO, model rescue, protein support and refinement |
 | Transcriptome generation | 14 | Classification, removal of a known contaminant, BUSCO before and after filtering, assembly report |
-| Genome annotation | 19 | Protein matches, localization, genome and CDS filtering, scaffold composition, diploid fits, JCVI and refined transcript counts |
+| Genome annotation | 20 | Protein matches, localization, genome and CDS filtering, scaffold composition, diploid fits, JCVI, paralog Ks and refined transcript counts |
 | Fractionation bias | 1 | Compare two genomes and measure within-genome retention |
 | Genome evolution | 48 | BUSCO, OMArk summary, ASTRAL, dating, calibration diagnostics, reconciliation, copy-number models, CAFE, GO, WGD and synteny |
 | Gene evolution | 34 | Protein, domain and motif searches, localization, GeneRax, ancestral reconstruction, dN/dS, CSUBST, dating, expression and duplication origin |
@@ -145,8 +145,13 @@ The offline controls include the following.
   The genome is unchanged. The recovered CDS and per-library read counts
   must match the original simulation. The separate localization fixture
   trains a tiny cdskit model with arbitrary labels.
-- JCVI must find 36 paired anchors on two synthetic chromosomes. GRAMPA
-  uses a simulated rooted Marker00 tree with membership checked against
+- JCVI must find 36 paired anchors on two synthetic chromosomes.
+  With `run_wgd_ksd=1`, DIAMOND and MCL independently recover those
+  same 36 families from CDS. The test verifies every ID pair, 150 retained
+  codons, finite positive Ks and Ka, their ratio and unit node weights.
+  The [paralog Ks stage](main-stages-and-what-they-do.md#paralog-ks-distribution)
+  runs from the original demo archive without additional downloads.
+- GRAMPA uses a simulated rooted Marker00 tree with membership checked against
   OrthoFinder. The four dating chains must converge and pass calibration
   diagnostics. The CAFE run uses two gamma categories and checks branch
   changes and both simulated GO terms. Empty significant sets and the
@@ -158,11 +163,11 @@ Inspect the exact exclusions from a completed run with
 awk -F '\t' 'NR>1 && $2!="" && $6!="passed" {print $1, $2, $6}' /tmp/plant-wide/coverage.tsv
 ```
 
-Four flags remain outside this offline suite. The two `run_species_omark`
+Three flags remain outside this offline suite. The two `run_species_omark`
 cases require OMAmer, OMArk and a compatible database. The independent
 `run_build_species_omark_summary` case parses seven simulated `.sum` files.
-Genome annotation's `run_subphaser` and `run_wgd_ksd` require the respective
-external programs and matching inputs. All four remain `not_run`.
+Genome annotation's `run_subphaser` requires SubPhaser and matching
+inputs. All three remain `not_run`.
 Use the extended cases below for reference-backed tests. The quick, wide
 and full commands have separate coverage reports.
 

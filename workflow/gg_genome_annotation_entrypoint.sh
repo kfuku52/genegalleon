@@ -113,7 +113,7 @@ run_scaffold_taxonomy=1 # Summarize host composition when raw CDS taxonomy and G
 scaffold_host_taxid="" # Explicit NCBI host TaxID for a single-species task when its name is ambiguous.
 run_cds_contamination_removal=0 # Remove CDS sequences assigned outside the expected lineage.
 run_annotation=0 # Combine GFF, UniProt, domain, taxonomy, and sequence-derived signals into per-gene annotation summaries.
-run_wgd_ksd=0 # WGD inference by dS distribution
+run_wgd_ksd=0 # Paralog Ks distribution with CDSKIT and NWKIT
 
 # Genome workflow flags
 genome_annotation_backend="oriongeno" # none|annevo|oriongeno; predict from species_genome without replacing curated inputs.
