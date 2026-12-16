@@ -5,6 +5,7 @@ from workflow.demo.dataset import require
 
 REFERENCE = "Arabidopsis_thaliana"
 BRANCH = REFERENCE + "<2>"
+GO_METHOD = "cafe_branch_flags_all_go"
 # The first simulated single-copy marker follows the two curated families.
 # Check that OrthoFinder actually recovered this group before awarding coverage.
 GROUP = "OG0000002"
@@ -50,7 +51,7 @@ def prepare(ws, species):
         target_branch_go=BRANCH,
         change_direction_go="decrease",
         go_category="BP",
-        go_enrichment_method="cafe_branch_flags_all_go",
+        go_enrichment_method=GO_METHOD,
         run_build_species_omark_summary=1,
     )
 
@@ -76,7 +77,8 @@ def check(ws, species):
     )
     cafe = out / "cafe"
     changes = checks.indexed(cafe / "cafe_output/Gamma_change.tab", "FamilyID")
-    flags = checks.indexed(cafe / "go_enrichment/family_branch_flags.tsv", "FamilyID")
+    go = cafe / "go_enrichment" / GO_METHOD
+    flags = checks.indexed(go / "family_branch_flags.tsv", "FamilyID")
     require(
         changes.keys() == flags.keys()
         and GROUP in changes
@@ -85,7 +87,7 @@ def check(ws, species):
         "CAFE target mismatch",
     )
     checks.pdf(cafe / "summary_plot/summary_all.pdf")
-    terms = dataset.table(cafe / f"go_enrichment/enrichment_significant_decrease_{BRANCH}_all_go.tsv")
+    terms = dataset.table(go / f"enrichment_significant_decrease_{BRANCH}_all_go.tsv")
     require(
         {r["go_ids"] for r in terms} == {"GO:0008150", "GO:0009987"}
         and all(0 <= float(r["p_value_adjusted"]) <= 1 for r in terms),

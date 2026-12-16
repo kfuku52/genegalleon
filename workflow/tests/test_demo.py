@@ -512,6 +512,44 @@ def test_taxonomy_control_requires_matching_filtered_fasta(tmp_path):
         quality.filtered(tmp_path, "cds", 2, "foreign")
 
 
+def test_comparative_checks_use_method_directory_and_match_target_branch(tmp_path):
+    from workflow.demo import comparative
+
+    output = tmp_path / "output"
+    base = output / "genome_evolution"
+    cafe = base / "cafe"
+    go = cafe / "go_enrichment/cafe_branch_flags_all_go"
+    group = "OG0000002"
+    dataset.write_table(
+        base / "omark_summary_table/omark_summary.tsv",
+        ["species", "single_count", "missing_count"],
+        [["Plant_one", 10, 0]],
+    )
+    dataset.write_table(
+        output / "orthofinder/Orthogroups_filtered/Orthogroups.selected.tsv",
+        ["Orthogroup", "Plant_one"],
+        [[group, "Plant_one_gene_Marker00"]],
+    )
+    dataset.write_table(
+        base / "grampa_orthogroup/grampa_summary.tsv",
+        ["file_name", "dups", "losses", "total_score"],
+        [[group + "_root.nwk", 1, 2, 3]],
+    )
+    dataset.write(cafe / "summary_plot/summary_all.pdf", "%PDF-1.5\n" + " " * 32 + "%%EOF\n")
+    dataset.write_table(cafe / "cafe_output/Gamma_change.tab", ["FamilyID", "Arabidopsis_thaliana<2>"], [[group, -1]])
+    dataset.write_table(
+        go / "enrichment_significant_decrease_Arabidopsis_thaliana<2>_all_go.tsv",
+        ["go_ids", "p_value_adjusted"],
+        [["GO:0008150", 1], ["GO:0009987", 1]],
+    )
+    flags = go / "family_branch_flags.tsv"
+    dataset.write_table(flags, ["FamilyID", "target_change"], [[group, -1]])
+    assert comparative.check(tmp_path, ["Plant_one"]) == {"omark_summaries": 1, "cafe_families": 1, "go_terms": 2}
+    dataset.write_table(flags, ["FamilyID", "target_change"], [[group, 1]])
+    with pytest.raises(ValueError, match="CAFE target mismatch"):
+        comparative.check(tmp_path, ["Plant_one"])
+
+
 def test_quantification_must_observe_actual_delegated_stage(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
