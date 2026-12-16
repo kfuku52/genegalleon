@@ -791,6 +791,8 @@ bash workflow/gg_gene_evolution_entrypoint.sh
 GeneGalleon uses `nwkit mapdnds` for both stages. A fresh run with both
 flags set fits GY+F3X4+G4 and maps the branches in one invocation. It reads
 the rooted tree and trimmed CDS FASTA (including `.fa.gz`) directly.
+NWKIT receives the task CPU allocation through `--threads`. During fitting
+and replay, each worker uses one BLAS/OpenMP thread to avoid oversubscription.
 NWKIT collapses single-child nodes and requires a bifurcating result. When
 a species genetic-code table is present, NWKIT resolves it against family
 tips with the configured species parser and uses the default code for

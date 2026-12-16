@@ -4693,6 +4693,8 @@ mapdnds_parameter_provenance_args=(
   --parameter "model=GY+F3X4+G4"
   "${mapdnds_contract[@]}"
 )
+# NWKIT parallelizes rate categories and subtrees. Avoid starting another
+# BLAS/OpenMP team per worker. Keep these limits local to the two invocations.
 mapdnds_args=(--alignment "${file_og_trimmed_aln_analysis}" --threads "${GG_TASK_CPUS}")
 mapdnds_outputs=(--dn-tree-out dn.nwk --ds-tree-out ds.nwk --outfile branches.tsv)
 mapdnds_fit_args=(
@@ -4731,7 +4733,7 @@ if [[ ${mapdnds_parameter_needs_update} -eq 1 && ${run_mapdnds_parameter_estimat
   (
     cd "${mapdnds_work}" || exit 1
     mkdir "${og_id}.mapdnds_parameter"
-    nwkit mapdnds "${mapdnds_args[@]}" "${mapdnds_fit_args[@]}"
+    OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 nwkit mapdnds "${mapdnds_args[@]}" "${mapdnds_fit_args[@]}"
     zip -q parameter.zip "${og_id}.mapdnds_parameter/model.json"
     python "${gg_support_dir}/atomic_zip_publish.py" \
       --source parameter.zip --destination "${file_og_mapdnds_parameter}" \
@@ -4767,7 +4769,7 @@ if [[ ${mapdnds_needs_update} -eq 1 && ${run_mapdnds} -eq 1 ]]; then
     (
       cd "${mapdnds_work}" || exit 1
       gg_extract_expected_zip_prefix "${file_og_mapdnds_parameter}" "${og_id}.mapdnds_parameter"
-      nwkit mapdnds "${mapdnds_args[@]}" --model-in "${og_id}.mapdnds_parameter/model.json" "${mapdnds_outputs[@]}"
+      OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 nwkit mapdnds "${mapdnds_args[@]}" --model-in "${og_id}.mapdnds_parameter/model.json" "${mapdnds_outputs[@]}"
     )
   fi
   mv_out_bundle "${mapdnds_work}/dn.nwk" "${file_og_mapdnds_dn}" \

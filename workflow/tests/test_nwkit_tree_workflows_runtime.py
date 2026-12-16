@@ -878,8 +878,10 @@ cd "${{dir_tmp}}"
 gg_step_start() {{ echo "run $1"; }}
 gg_step_skip() {{ echo "skip $1"; }}
 seqkit() {{ echo "unexpected FASTA preprocessing" >&2; exit 99; }}
+export OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_NUM_THREADS=2
 nwkit() {{
   [[ $1 == mapdnds ]] || exit 99
+  [[ "$OPENBLAS_NUM_THREADS,$MKL_NUM_THREADS,$OMP_NUM_THREADS" == 1,1,1 ]] || exit 98
   echo "$*" >> "$gg_workspace_dir/calls"
   command nwkit "$@"
 }}
