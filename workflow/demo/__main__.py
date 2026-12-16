@@ -14,7 +14,7 @@ from workflow.demo import dataset, runner
 
 def load(data, dest, recipe):
     if not data:
-        dataset.rebuild(dest, recipe)
+        return dataset.rebuild(dest, recipe)
     elif data.is_file():
         return dataset.unpack(data, dest)
     else:
@@ -26,10 +26,13 @@ def load(data, dest, recipe):
 
 
 def execute(args, config, rows):
-    if args.out and (args.out.is_symlink() or args.out.exists()):
-        raise ValueError(f"Choose a new output directory: {args.out}")
-    if args.out and args.data and args.out.resolve().is_relative_to(args.data.resolve()):
-        raise ValueError("Keep outputs outside the input dataset")
+    if args.out:
+        sources = [dataset.SOURCE]
+        if args.data:
+            sources.append(args.data)
+        if args.resources:
+            sources.append(args.resources)
+        dataset.check_destination(args.out, *sources)
     folder = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="gg-demo-")).resolve()
     if args.out:
         folder.mkdir(parents=True)
@@ -96,9 +99,8 @@ def main():
     if args.action == "rebuild":
         if not args.out or args.data:
             parser.error("rebuild requires --out and uses --recipe")
-        dataset.rebuild(args.out, args.recipe)
+        dataset.rebuild(args.out, args.recipe, archive=args.archive)
         if args.archive:
-            dataset.pack(args.out, args.archive)
             print(args.archive, args.archive.stat().st_size, "bytes", dataset.sha256(args.archive))
         print("Built", args.out)
     elif args.action == "verify":

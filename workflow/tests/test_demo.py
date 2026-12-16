@@ -56,6 +56,32 @@ def test_rebuild_protects_inputs_and_rejects_changed_seeds(data, tmp_path):
     assert not (tmp_path / "wrong").exists()
 
 
+def test_rebuild_rejects_conflicting_archive_before_creating_output(tmp_path):
+    dest = tmp_path / "dataset"
+    existing = tmp_path / "old.tar.gz"
+    existing.write_bytes(b"original")
+    for path in (existing, dest / "self.tar.gz", dataset.SOURCE / "bad.tar.gz"):
+        with pytest.raises(ValueError, match="new destination"):
+            dataset.rebuild(dest, archive=path)
+        assert not dest.exists()
+    assert existing.read_bytes() == b"original"
+
+
+def test_run_rejects_output_inside_source_even_via_symlink(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from workflow.demo.__main__ import execute
+
+    original = tmp_path / "source"
+    original.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(original)
+    monkeypatch.setattr(dataset, "SOURCE", original)
+    with pytest.raises(ValueError, match="new destination"):
+        execute(SimpleNamespace(out=alias / "demo", data=None, resources=None), {}, [])
+    assert not list(original.iterdir())
+
+
 def test_more_tissues_preserve_reference_sequences_and_read_pairs(data, tmp_path):
     recipe = dataset.verify(data)
     recipe["tissues"] += 1

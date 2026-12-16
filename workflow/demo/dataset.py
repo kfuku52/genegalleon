@@ -9,7 +9,9 @@ import re
 import shutil
 import tarfile
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+from io import BufferedWriter
 from pathlib import Path
 
 from workflow.support.build_minimal_test_dataset import open_text
@@ -150,24 +152,24 @@ def expression(root, recipe, species, records):
         r = rng(recipe, "fragments", sample)
         library = f"{species}_lib{n}"
         pairs = r.choices(genes, weights=[rates[k, sample] * len(records[k]) for k in genes], k=recipe["read_pairs"])
-        for k in genes:
-            truth.append([library, k, pairs.count(k)])
-        reads = [[], []]
-        for i, gene in enumerate(pairs):
-            seq = records[gene]
-            size = r.randint(220, 320)
-            first = r.randrange(len(seq) - size + 1)
-            part = seq[first : first + size]
-            for side, read in enumerate((part[:100], reverse(part[-100:]))):
-                reads[side].append(f"@{library}.{i}/{side + 1}\n{read}\n+\n{'I' * 100}\n")
-        for side, lines in enumerate(reads, 1):
-            path = root / f"input/species_rnaseq/{species}/{library}_{side}.fastq.gz"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with (
-                path.open("wb") as file,
-                gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=file, mtime=0) as stream,
-            ):
-                stream.write("".join(lines).encode())
+        frequencies = Counter(pairs)
+        truth.extend([library, k, frequencies[k]] for k in genes)
+        # Keep r.choices ahead of fragment sampling to preserve the seeded v1 data.
+        directory = root / f"input/species_rnaseq/{species}"
+        directory.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            writers = []
+            for side in (1, 2):
+                file = stack.enter_context((directory / f"{library}_{side}.fastq.gz").open("wb"))
+                stream = gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=file, mtime=0)
+                writers.append(stack.enter_context(BufferedWriter(stream, buffer_size=65536)))
+            for i, gene in enumerate(pairs):
+                seq = records[gene]
+                size = r.randint(220, 320)
+                first = r.randrange(len(seq) - size + 1)
+                part = seq[first : first + size]
+                for side, read in enumerate((part[:100], reverse(part[-100:]))):
+                    writers[side].write(f"@{library}.{i}/{side + 1}\n{read}\n+\n{'I' * 100}\n".encode())
     write_table(root / "truth/fragments.tsv", ["library", "gene", "pairs"], truth)
 
 
@@ -304,15 +306,25 @@ def verify(root):
     return recipe
 
 
-def rebuild(dest, recipe=RECIPE, source=SOURCE):
-    if dest.exists() or dest.is_symlink() or dest.resolve().is_relative_to(source.resolve()):
+def check_destination(dest, *sources):
+    if dest.exists() or dest.is_symlink() or any(dest.resolve().is_relative_to(src.resolve()) for src in sources):
         raise ValueError(f"Choose a new destination outside the source dataset: {dest}")
+
+
+def rebuild(dest, recipe=RECIPE, source=SOURCE, *, archive=None):
+    check_destination(dest, source)
+    if archive:
+        check_destination(archive, source, dest)
+        require(not dest.resolve().is_relative_to(archive.resolve()), "Archive cannot contain the dataset directory")
     dest.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as td:
         root = Path(td) / "data"
         generate(root, json.loads(recipe.read_text()), source)
-        verify(root)
+        verified = verify(root)
+        if archive:
+            _write_archive(root, archive)
         root.rename(dest)
+        return verified
 
 
 def table(path):
@@ -422,9 +434,13 @@ def check_inputs(root, recipe):
 
 
 def pack(root, dest):
+    check_destination(dest, root, SOURCE)
     verify(root)
-    if dest.resolve().is_relative_to(root.resolve()):
-        raise ValueError("Archive must be outside the dataset")
+    _write_archive(root, dest)
+
+
+def _write_archive(root, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
     with (
         dest.open("xb") as raw,
         gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as zipped,
