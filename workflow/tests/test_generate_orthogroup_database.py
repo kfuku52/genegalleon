@@ -756,7 +756,7 @@ def test_database_builder_fills_missing_optional_stat_columns_with_null(tmp_path
     stat_tree.mkdir()
     stat_branch.mkdir()
 
-    stat_tree_frame(hyphy_relax_pvalue_is_terrestrial=0.01).to_csv(
+    stat_tree_frame(optional_trait_pvalue=0.01).to_csv(
         stat_tree / "OG0001_stat.tree.tsv", sep="\t", index=False
     )
     stat_tree_frame().to_csv(
@@ -793,7 +793,7 @@ def test_database_builder_fills_missing_optional_stat_columns_with_null(tmp_path
     assert proc.returncode == 0, proc.stderr
     with sqlite3.connect(db_path) as conn:
         tree_rows = conn.execute(
-            "SELECT orthogroup, hyphy_relax_pvalue_is_terrestrial "
+            "SELECT orthogroup, optional_trait_pvalue "
             "FROM tree ORDER BY orthogroup"
         ).fetchall()
         branch_rows = conn.execute(

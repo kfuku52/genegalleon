@@ -235,7 +235,7 @@ select a nonrepresentative set of species. Study effort and genome/annotation
 quality may confound observed associations; simply adjusting for record count
 does not guarantee removal of that confounding.
 
-GBIF observations are not automatically thresholded into codeml/HyPhy/CSUBST
+GBIF observations are not automatically thresholded into codeml or CSUBST
 foregrounds. Those stages use ordinary foreground traits, excluding GBIF
 observations/quality; supplying only GBIF fields does not define a usable
 foreground. When ordinary traits are binarized, missing/unrecognized values remain missing instead of becoming background 0. A biologically justified foreground definition is a separate

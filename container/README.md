@@ -298,7 +298,6 @@ elif [[ -f /opt/conda/etc/profile.d/conda.sh ]]; then
   source /opt/conda/etc/profile.d/conda.sh
 fi
 conda activate base
-hyphy --version
 iqtree --version
 nwkit mapdnds --help
 ```

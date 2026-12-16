@@ -485,37 +485,3 @@ def test_mapdnds_rejects_incompatible_branch_table(tmp_path, last_row, reason):
     table.write_text("branch_id\tnode_name\tdn\tds\tomega\n0\tA\t1\t1\t1\n" + row)
     with pytest.raises(ValueError, match=reason):
         module.load_mapdnds_branch_table(table, tree)
-
-
-def test_hyphy_matches_original_tips_and_splits_after_contraction(tmp_path, monkeypatch):
-    import json
-
-    import pandas as pd
-
-    module = load_module()
-    monkeypatch.chdir(tmp_path)
-    a, b, c, d, e, f = [f"Genus_species_{x}" for x in ("a.1", "b", "c", "d", "e", "f")]
-    renamed = a.replace(".", "_")
-    Path("root.nwk").write_text(f"((({a},{b})AB,({c},{d})CD)Left,({e},{f})Right)Root;")
-    # AB was contracted. The two root edges are distinct in FitMG94 and
-    # have become a single unallocatable edge in the unrooted RELAX tree.
-    attrs = {name: {"original name": original, "dN": i}
-             for i, (name, original) in enumerate(zip([renamed, b, c, d, e, f], [a, b, c, d, e, f], strict=True))}
-    attrs.update({"Node1": {"dN": 11}, "Node2": {"dN": 12}, "Node3": {"dN": 13}})
-    fit = {"branch attributes": {"0": attrs},
-           "input": {"trees": {"0": f"(({e},{f})Node3,({b},{renamed},({c},{d})Node1)Node2)"}}}
-    Path("fit.json").write_text(json.dumps(fit))
-    del attrs["Node2"]
-    fit["input"]["trees"]["0"] = f"(({e},{f})Node3,{b},{renamed},({c},{d})Node1)"
-    fit["test results"] = {"p-value": 0.125}
-    Path("relax.json").write_text(json.dumps({"trait": fit, "empty": {}}))
-    Path("reverse.json").write_text(json.dumps({"trait_reversed": fit}))
-    monkeypatch.setattr(sys, "argv", [str(MODULE_PATH), "--rooted_tree", "root.nwk",
-                        "--hyphy_dnds_json", "fit.json", "--hyphy_relax_json", "relax.json",
-                        "--hyphy_relax_reversed_json", "reverse.json", "--ncpu", "2"])
-    module.main()
-    table = pd.read_csv("orthogroup.branch.tsv", sep="\t").set_index("node_name")
-    expected = {a: 0, b: 1, c: 2, d: 3, e: 4, f: 5, "CD": 11}
-    assert table["hyphy_dnds_dN"].dropna().to_dict() == dict(expected, Left=12, Right=13)
-    for suffix in ("", "_reversed"):
-        assert table["hyphy_relax_dN_trait" + suffix].dropna().to_dict() == expected

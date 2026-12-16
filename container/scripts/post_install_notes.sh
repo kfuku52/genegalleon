@@ -18,7 +18,7 @@ Expected manual post-build steps:
 - Populate /usr/local/db/Pfam_LE
 - Populate /usr/local/db/uniprot_sprot.pep (and DIAMOND DB if required)
 - Populate /usr/local/db/jaspar
-- Validate key runtime commands (hyphy, iqtree, nwkit mapdnds) in each architecture image
+- Validate key runtime commands (iqtree, nwkit mapdnds) in each architecture image
 
 Optional package installation logs:
 - /opt/pg/logs/failed_optional_base.txt

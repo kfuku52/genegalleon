@@ -8,7 +8,6 @@ import math
 import os
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import ete4
@@ -26,7 +25,6 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from detect_ou_shift_native import branch_summary as native_ou_branch_summary
-from parallel_io import bounded_results
 from reconciled_speciation_contrast import summarize_for_stat_tree as summarize_rsc_for_stat_tree
 from species_labeling import extract_species_label, strip_species_label
 from species_labeling import scientific_name_from_label as scientific_name_from_label
@@ -314,20 +312,6 @@ def build_arg_parser():
     parser.add_argument("--mapdnds_table", metavar="PATH", default="",
                         help="Normalized NWKIT mapdnds branch TSV for the rooted analysis tree.")
     parser.add_argument("--codeml_tsv", metavar="PATH", default="", type=str, help="Path used by --codeml_tsv.")
-    parser.add_argument(
-        "--hyphy_dnds_json", metavar="PATH", default="", type=str, help="Path used by --hyphy_dnds_json."
-    )
-    parser.add_argument(
-        "--hyphy_relax_json", metavar="PATH", default="", type=str, help="Path used by --hyphy_relax_json."
-    )
-    parser.add_argument(
-        "--hyphy_relax_reversed_json",
-        metavar="PATH",
-        default="",
-        type=str,
-        help="Path used by --hyphy_relax_reversed_json.",
-    )
-
     parser.add_argument("--character_gff", metavar="PATH", default="", type=str, help="Path used by --character_gff.")
     parser.add_argument("--asr_intron", metavar="PATH", default="", type=str, help="NWKIT intron ASR summary table.")
     parser.add_argument("--fimo", metavar="PATH", default="", type=str, help="Path used by --fimo.")
@@ -357,7 +341,6 @@ def build_arg_parser():
     parser.add_argument(
         "--clade_ortholog_prefix", metavar="STR", default="", type=str, help="Value used by --clade_ortholog_prefix."
     )
-    parser.add_argument("--ncpu", metavar="INT", default=1, type=int, help="Number of worker threads.")
     return parser
 
 
@@ -737,7 +720,6 @@ def merge_asr_intron_traits(branches, asr):
 def main():
     parser = build_arg_parser()
     args = parser.parse_args()
-    args.ncpu = max(1, int(args.ncpu))
     params = vars(args).copy()
 
     print("Command: {}".format(" ".join(sys.argv)), flush=True)
@@ -853,55 +835,6 @@ def main():
         df_out["descendants"] = df_out["branch_id"].map(descendants_map).fillna("")
         return df_out
 
-    def hyphy_branch_attributes(report):
-        """Match original edge splits even after HyPhy contracts or unroots the tree."""
-        if rooted_tree is None:
-            raise ValueError("HyPhy branch statistics require --rooted_tree.")
-        attributes = report["branch attributes"]["0"]
-        tree = new_tree(report["input"]["trees"]["0"].rstrip(";") + ";")
-        names = {node: node.name for node in tree.traverse() if not node_is_root(node)}
-        if len(set(names.values())) != len(names) or set(names.values()) != set(attributes):
-            raise ValueError("HyPhy tree and branch attributes must identify the same unique branches.")
-        for leaf in iter_leaves(tree):
-            leaf.name = attributes[leaf.name].get("original name", leaf.name)
-        tips = _tree_tip_names(rooted_tree)
-        if _tree_tip_names(tree) != tips:
-            raise ValueError("HyPhy original tip names do not match the rooted tree.")
-        bits = {name: 1 << i for i, name in enumerate(sorted(tips))}
-        full = (1 << len(bits)) - 1
-
-        def edge_index(t):
-            masks = {}
-            edges = {}
-            for node in t.traverse(strategy="postorder"):
-                if node_is_root(node):
-                    continue
-                mask = bits[node.name] if node_is_leaf(node) else sum(masks.pop(c) for c in node.children)
-                masks[node] = mask
-                # Keep orientation to distinguish the two sides of a binary root.
-                edges.setdefault(min(mask, full ^ mask), []).append((mask, node))
-            return edges
-
-        targets = edge_index(rooted_tree)
-        records = []
-        for split, sources in edge_index(tree).items():
-            if split not in targets:
-                raise ValueError("HyPhy tree contains a split absent from the rooted tree.")
-            candidates = targets[split]
-            # A merged root edge or collapsed singleton has no unique allocation.
-            if len(sources) != len(candidates) or len(dict(candidates)) != len(candidates):
-                continue
-            for mask, node in sources:
-                target = candidates[0][1] if len(candidates) == 1 else dict(candidates)[mask]
-                row = {"branch_id": _get_node_label(target)}
-                for key, value in attributes[names[node]].items():
-                    if isinstance(value, dict):
-                        row.update({f"{key}_{k}": v for k, v in value.items()})
-                    elif key != "original name":
-                        row[key] = value
-                records.append(row)
-        return pandas.DataFrame(records).set_index("branch_id")
-
     def compute_min_expression_corr_by_node(gene_tree, exp_index_locs, corr_matrix):
         min_cor_by_label = {}
         exp_leaf_locs = {}
@@ -966,44 +899,6 @@ def main():
                 reusable_minima[nlabel] = minimum if children_reusable else None
         return min_cor_by_label
 
-    def build_hyphy_relax_branch_table(task):
-        trait, json_data = task
-        if len(json_data) == 0:  # Empty if no foreground lineage is included in the gene tree.
-            return trait, None
-        table = hyphy_branch_attributes(json_data)
-        table.columns = table.columns.str.replace(" ", "_")
-        return trait, table.add_prefix("hyphy_relax_").add_suffix("_" + trait).reset_index()
-
-    def get_hyphy_relax_branch_tables(json_data_all_traits, ncpu):
-        tasks = [(trait, json_data) for trait, json_data in sorted(json_data_all_traits.items())]
-        if len(tasks) == 0:
-            return []
-        if ncpu > 1 and len(tasks) > 1:
-            max_workers = min(ncpu, len(tasks))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                results = dict(bounded_results(
-                    executor, build_hyphy_relax_branch_table, ((task,) for task in tasks),
-                    max_pending=2 * max_workers,
-                ))
-                return [(trait, results[trait]) for trait, _ in tasks]
-        return [build_hyphy_relax_branch_table(task) for task in tasks]
-
-    def extract_hyphy_relax_tree_metrics(json_data_all_traits):
-        out = {}
-        for trait, json_data in json_data_all_traits.items():
-            if len(json_data) == 0:  # Empty if no foreground lineage is included in the gene tree.
-                continue
-            for key in json_data["test results"].keys():
-                key_new = key.replace(" ", "_").replace("p-value", "pvalue")
-                out[f"hyphy_relax_{key_new}_{trait}"] = json_data["test results"][key]
-        return out
-
-    def merge_hyphy_relax_tables(relax_tables):
-        tables = [df_tmp.set_index("branch_id") for _, df_tmp in relax_tables if df_tmp is not None]
-        if len(tables) == 0:
-            return None
-        return pandas.concat(tables, axis=1, join="outer").reset_index()
-
     def concat_tables_on_key(tables, key):
         prepared = []
         for table in tables:
@@ -1044,9 +939,6 @@ def main():
             return tree, leaf_labels
         return tree
 
-    rooted_tree = None
-    hyphy_relax_json_data = None
-    hyphy_relax_reversed_json_data = None
     numlabel_merge_tables = []
     node_left_merge_tables = []
     rooted_has_spnode_coverage = False
@@ -1188,31 +1080,6 @@ def main():
         if not os.path.exists(params["rooted_tree"]):
             raise ValueError("NWKIT mapdnds statistics require --rooted_tree.")
         numlabel_merge_tables.append(load_mapdnds_branch_table(params["mapdnds_table"], rooted_tree))
-    if all([os.path.exists(params[key]) for key in ["hyphy_dnds_json"]]):
-        with open(params["hyphy_dnds_json"], "r") as json_file:
-            json_data = json.load(json_file)
-        df_tmp1 = hyphy_branch_attributes(json_data)
-        df_tmp1.columns = df_tmp1.columns.str.replace(" ", "_")
-        df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_LB", "omega_ci_lower_bound")
-        df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_UB", "omega_ci_upper_bound")
-        df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_MLE", "omega")
-        df_tmp1.columns = df_tmp1.columns.str.replace("p-value", "pvalue").str.replace("P-value", "pvalue")
-        df_tmp1.columns = "hyphy_dnds_" + df_tmp1.columns
-        numlabel_merge_tables.append(df_tmp1.reset_index())
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_json"]]):
-        with open(params["hyphy_relax_json"], "r") as json_file:
-            hyphy_relax_json_data = json.load(json_file)
-        relax_tables = get_hyphy_relax_branch_tables(hyphy_relax_json_data, params["ncpu"])
-        relax_merged = merge_hyphy_relax_tables(relax_tables)
-        if relax_merged is not None:
-            numlabel_merge_tables.append(relax_merged)
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_reversed_json"]]):
-        with open(params["hyphy_relax_reversed_json"], "r") as json_file:
-            hyphy_relax_reversed_json_data = json.load(json_file)
-        relax_tables = get_hyphy_relax_branch_tables(hyphy_relax_reversed_json_data, params["ncpu"])
-        relax_merged = merge_hyphy_relax_tables(relax_tables)
-        if relax_merged is not None:
-            numlabel_merge_tables.append(relax_merged)
     if all([os.path.exists(params[key]) for key in ["character_gff"]]):
         df_tmp = load_gff_gene_traits(params["character_gff"])
         df_branch = pandas.merge(df_branch, df_tmp, on="node_name", how="left", validate="many_to_one")
@@ -1446,16 +1313,6 @@ def main():
         tree_info.update(summarize_rsc_for_stat_tree(params["rsc_regression"], params["rsc_status"]))
     if os.path.exists(params["pgls_method_status"]) or os.path.exists(params["pgls_comparison"]):
         tree_info.update(summarize_species_pgls_for_stat_tree(params["pgls_comparison"], params["pgls_method_status"]))
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_json"]]):
-        if hyphy_relax_json_data is None:
-            with open(params["hyphy_relax_json"], "r") as json_file:
-                hyphy_relax_json_data = json.load(json_file)
-        tree_info.update(extract_hyphy_relax_tree_metrics(hyphy_relax_json_data))
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_reversed_json"]]):
-        if hyphy_relax_reversed_json_data is None:
-            with open(params["hyphy_relax_reversed_json"], "r") as json_file:
-                hyphy_relax_reversed_json_data = json.load(json_file)
-        tree_info.update(extract_hyphy_relax_tree_metrics(hyphy_relax_reversed_json_data))
 
     df_tree = pandas.DataFrame(
         tree_info,

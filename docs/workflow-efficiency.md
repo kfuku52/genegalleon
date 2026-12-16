@@ -39,9 +39,7 @@ CodeML receives plain FASTA and an explicit PAML tree count, including
 when the alignment is compressed and no names need shortening. Long names
 use one mapping for both files. Foreground marks stay on the corresponding
 internal or terminal branches. The two-ratio fit omits unused ancestral
-reconstruction. HyPhy RELAX writes each report to a known path. A single
-Python process reads the reports and publishes one JSON object per direction.
-The workflow passes the allocated CPU count through HyPhy's global CPU option.
+reconstruction.
 
 For expression analyses, the species-tree PGLS adapter accepts current
 NWKIT `leaf` rows and older `tip` rows. The comparison table preserves the

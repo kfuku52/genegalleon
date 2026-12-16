@@ -46,7 +46,6 @@ base	stats.sh
 base	hmmsearch
 base	metaeuk
 base	prodigal
-base	hyphy
 base	python
 base	pytest
 base	Rscript

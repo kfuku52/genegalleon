@@ -522,8 +522,6 @@ def test_gene_summary_entrypoint_uses_stage_scoped_config_names():
 def test_gene_evolution_entrypoint_allows_debug_runner_mode_overrides():
     text = _read_text(WORKFLOW_DIR / "gg_gene_evolution_entrypoint.sh")
     assert 'mode_gene_evolution="${mode_gene_evolution:-query2family}"' in text
-    assert 'run_hyphy_relax="${run_hyphy_relax:-0}"' in text
-    assert 'run_hyphy_relax_reversed="${run_hyphy_relax_reversed:-0}"' in text
     assert "mode_orthogroup=0 # Analyze OrthoFinder orthogroups" not in text
     assert "mode_query2family=1 # Analyze all homologs of input genelist" not in text
 
@@ -1435,7 +1433,7 @@ def test_gene_evolution_summary_freshness_tracks_summary_tables_and_analysis_inp
     assert '--output "stat_branch=${file_og_stat_branch}"' in text
     assert '--output "stat_tree=${file_og_stat_tree}"' in text
     for analysis_input in (
-        '"${file_og_hyphy_relax}"',
+        '"${file_og_mapdnds_table}"',
         '"${file_og_csubst_b}"',
         '"${file_og_rpsblast}"',
     ):

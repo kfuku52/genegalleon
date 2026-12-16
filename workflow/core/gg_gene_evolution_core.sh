@@ -483,9 +483,6 @@ apply_gene_evolution_input_sequence_mode() {
   disable_flag_with_reason "run_mapdnds_parameter_estimation" "input_sequence_mode=protein: mapdNdS parameter estimation requires codon alignments."
   disable_flag_with_reason "run_mapdnds" "input_sequence_mode=protein: mapdNdS requires codon alignments."
   disable_flag_with_reason "run_codeml_two_ratio" "input_sequence_mode=protein: codeml two-ratio requires codon alignments."
-  disable_flag_with_reason "run_hyphy_dnds" "input_sequence_mode=protein: HyPhy dN/dS requires codon alignments."
-  disable_flag_with_reason "run_hyphy_relax" "input_sequence_mode=protein: HyPhy RELAX requires codon alignments."
-  disable_flag_with_reason "run_hyphy_relax_reversed" "input_sequence_mode=protein: reversed HyPhy RELAX requires codon alignments."
   disable_flag_with_reason "run_iqtree_anc" "input_sequence_mode=protein: ancestral reconstruction for CSUBST runs in codon mode."
   disable_flag_with_reason "run_csubst" "input_sequence_mode=protein: CSUBST currently depends on codon-mode ancestral reconstruction."
   disable_flag_with_reason "run_csubst_scan" "input_sequence_mode=protein: CSUBST scan currently depends on codon-mode ancestral reconstruction."
@@ -924,123 +921,6 @@ finalize_gene_family_run_success() {
   gene_family_run_succeeded=1
 }
 
-run_hyphy_relax_for_all_traits() {
-  local foreground="$1"
-  local out_json="$2"
-  local relax_multiple_hits_value=""
-
-  relax_multiple_hits_value="$(detect_hyphy_relax_multiple_hits_off_value)"
-  if [[ -n "${relax_multiple_hits_value}" ]]; then
-    echo "HyPhy RELAX multiple-hits mode (default-off): ${relax_multiple_hits_value}"
-  else
-    echo "HyPhy RELAX multiple-hits mode could not be detected. Running without --multiple-hits."
-  fi
-
-  binarize_species_trait "${file_sp_trait}" species_trait_binary.tsv
-  write_species_trait_foreground_regex_table species_trait_binary.tsv foreground.tsv
-  IFS=$'\t' read -r -a colname_array < foreground.tsv
-
-  local reversed_mark=""
-  if [[ "${foreground}" == "1" ]]; then
-    echo "Running HyPhy RELAX for foreground=1"
-  elif [[ "${foreground}" == "0" ]]; then
-    echo "Running HyPhy RELAX for foreground=0 (reversed)"
-    reversed_mark="_reversed"
-  else
-    echo "Error: foreground must be 1 or 0"
-    echo "Exiting."
-    exit 1
-  fi
-
-  for ((i = 1; i < ${#colname_array[@]}; i++)); do
-    trait="${colname_array[$i]}"
-    hyphy_tree_file="hyphy_input_${trait}${reversed_mark}.nwk"
-    echo "Processing trait: ${trait}"
-    awk -F'\t' -v trait_col="$((i + 1))" -v foreground="${foreground}" 'NR>1 && $trait_col == foreground { print $1 }' foreground.tsv > "foreground_${trait}${reversed_mark}.txt"
-
-    fg_regex=$(paste -sd'|' "foreground_${trait}${reversed_mark}.txt")
-    echo "Foreground node search pattern: ${fg_regex}"
-    nwkit mark --infile "${file_og_rooted_tree_analysis}" --clear-internal yes --remove-singleton yes \
-      --pattern "${fg_regex}" --target clade --target-only-clade yes --insert-text "{Foreground}" \
-      --outformat 1 > "${hyphy_tree_file}"
-
-    if grep -q "{Foreground}" "${hyphy_tree_file}"; then
-      seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "hyphy_input_${trait}${reversed_mark}.fasta"
-      hyphy_genetic_code=$(get_hyphy_genetic_code "${genetic_code}")
-      relax_multiple_hits_args=()
-      if [[ -n "${relax_multiple_hits_value}" ]]; then
-        relax_multiple_hits_args=(--multiple-hits "${relax_multiple_hits_value}")
-      fi
-      hyphy_relax_common_args=(
-        --alignment "hyphy_input_${trait}${reversed_mark}.fasta"
-        --output "hyphy_input_${trait}${reversed_mark}.fasta.RELAX.json"
-        --tree "${hyphy_tree_file}"
-        --code "${hyphy_genetic_code}"
-        --mode "Classic mode"
-        --test "Foreground"
-        --models "Minimal"
-        --srv "No"
-        --rooted "Yes"
-      )
-      if ! hyphy CPU="${GG_TASK_CPUS}" relax "${hyphy_relax_common_args[@]}" "${relax_multiple_hits_args[@]}"; then
-        if [[ ${#relax_multiple_hits_args[@]} -gt 0 ]]; then
-          echo "HyPhy RELAX failed with --multiple-hits=${relax_multiple_hits_value}. Retrying without --multiple-hits."
-          hyphy CPU="${GG_TASK_CPUS}" relax "${hyphy_relax_common_args[@]}"
-        else
-          echo "HyPhy RELAX failed. Exiting."
-          exit 1
-        fi
-      fi
-    else
-      echo "No foreground lineage is included in this gene tree. Generating an empty JSON file."
-      echo "{}" > "hyphy_input_${trait}${reversed_mark}.fasta.RELAX.json"
-    fi
-  done
-
-  # Serialize each trait once. Publish the bundle only after every input parses.
-  local combined="combined_relax_output${reversed_mark}.json"
-  python - "${combined}" "${reversed_mark}" "${colname_array[@]:1}" <<'PY' || return 1
-import json
-import sys
-
-output, suffix, *traits = sys.argv[1:]
-with open(output, "w", encoding="utf-8") as bundle:
-    bundle.write("{")
-    for i, trait in enumerate(traits):
-        key = trait + suffix
-        with open(f"hyphy_input_{key}.fasta.RELAX.json", encoding="utf-8") as stream:
-            report = json.load(stream)
-        if i:
-            bundle.write(",")
-        bundle.write(json.dumps(key) + ":")
-        json.dump(report, bundle, allow_nan=False)
-    bundle.write("}\n")
-PY
-  mv_out "${combined}" "${out_json}"
-}
-
-detect_hyphy_relax_multiple_hits_off_value() {
-  local help_text
-  help_text="$(hyphy relax --help 2>&1 || true)"
-  if [[ "${help_text}" == *"default value: None"* ]]; then
-    echo "None"
-    return 0
-  fi
-  if [[ "${help_text}" == *"default value: No"* ]]; then
-    echo "No"
-    return 0
-  fi
-  if [[ "${help_text}" == *"Double+Triple"* ]]; then
-    echo "None"
-    return 0
-  fi
-  if [[ "${help_text}" == *"multiple-hits"* ]]; then
-    echo "None"
-    return 0
-  fi
-  echo ""
-}
-
 rsc_validate_choice() {
   local variable_name=$1
   local value=$2
@@ -1120,10 +1000,6 @@ if [[ ${gg_debug_mode:-0} -eq 1 ]]; then
   #run_orthogroup_extraction=0; echo "gg debug mode: run_orthogroup_extraction=${run_orthogroup_extraction}"
   run_codeml_two_ratio=0
   echo "gg debug mode: run_codeml_two_ratio=${run_codeml_two_ratio}"
-  run_hyphy_relax=0
-  echo "gg debug mode: run_hyphy_relax=${run_hyphy_relax}"
-  run_hyphy_relax_reversed=0
-  echo "gg debug mode: run_hyphy_relax_reversed=${run_hyphy_relax_reversed}"
   run_expression_trait_pgls=0
   echo "gg debug mode: run_expression_trait_pgls=${run_expression_trait_pgls}"
   csubst_cutoff_stat="OCNany2spe,0|omegaCany2spe,1"
@@ -1819,9 +1695,6 @@ file_og_mapdnds_parameter="${dir_output_active}/mapdnds_parameter/${og_id}_param
 file_og_mapdnds_dn="${dir_output_active}/mapdnds_dn_tree/${og_id}_mapdNdS.dN.nwk"
 file_og_mapdnds_ds="${dir_output_active}/mapdnds_ds_tree/${og_id}_mapdNdS.dS.nwk"
 file_og_codeml_two_ratio="${dir_output_active}/codeml_two_ratio/${og_id}_codeml.two_ratio.tsv"
-file_og_hyphy_dnds="${dir_output_active}/hyphy_dnds/${og_id}_hyphy.dnds.json"
-file_og_hyphy_relax="${dir_output_active}/hyphy_relax/${og_id}_hyphy.relax.json"
-file_og_hyphy_relax_reversed="${dir_output_active}/hyphy_relax_reversed/${og_id}_hyphy.relax.reversed.json"
 file_og_expression="${dir_output_active}/character_expression/${og_id}_expression.tsv"
 file_og_gff_info="${dir_output_active}/character_gff_info/${og_id}_gff.tsv"
 file_og_asr_intron_summary="${dir_output_active}/asr_intron_summary/${og_id}_asr.intron.tsv"
@@ -4699,7 +4572,6 @@ if [[ ${check_pruned} -eq 1 ]]; then
     "${file_og_mapdnds_dn}"
     "${file_og_mapdnds_ds}"
     "${file_og_mapdnds_table}"
-    "${file_og_hyphy_dnds}"
     "${file_og_gff_info}"
     "${file_og_asr_intron_summary}"
     "${file_og_asr_intron_plot}"
@@ -5034,133 +4906,6 @@ if [[ ${codeml_two_ratio_needs_update} -eq 1 && ${run_codeml_two_ratio} -eq 1 ]]
     fi
   fi
   gg_artifact_record "${codeml_two_ratio_provenance_args[@]}"
-else
-  gg_step_skip "${task}"
-fi
-
-task="HyPhy dN-dS estimation"
-disable_if_no_input_file "run_hyphy_dnds" "${file_og_rooted_tree_analysis}" "${file_og_trimmed_aln_analysis}"
-hyphy_dnds_needs_update=0
-hyphy_dnds_provenance_args=(
-  --manifest "${dir_output_active}/artifact_provenance/${og_id}.hyphy_dnds.json"
-  --step "hyphy_dnds"
-  --family-id "${og_id}"
-  --logical-root "${dir_output_active}"
-  --workspace-root "${gg_workspace_dir}"
-  --input "rooted_tree=${file_og_rooted_tree_analysis}"
-  --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
-  --output "hyphy_dnds=${file_og_hyphy_dnds}"
-  --parameter "genetic_code=${genetic_code}"
-  --parameter "frequencies=CF3x4"
-  --parameter "type=local"
-)
-gg_artifact_prepare_stage hyphy_dnds_needs_update run_hyphy_dnds "${hyphy_dnds_provenance_args[@]}" || exit $?
-if [[ ${hyphy_dnds_needs_update} -eq 1 && ${run_hyphy_dnds} -eq 1 ]]; then
-  gg_step_start "${task}"
-
-  nwkit sanitize --clear-internal yes --remove-singleton yes --resolve-polytomy no \
-    --infile "${file_og_rooted_tree_analysis}" > "hyphy_input.nwk"
-
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_trimmed_aln_analysis}" --out-file "hyphy_input.fasta"
-
-  hyphy_genetic_code=$(get_hyphy_genetic_code "${genetic_code}")
-
-  hyphy CPU="${GG_TASK_CPUS}" "${gg_support_dir}/hyphy/FitMG94.bf" \
-    --alignment "hyphy_input.fasta" \
-    --tree "hyphy_input.nwk" \
-    --code "${hyphy_genetic_code}" \
-    --frequencies "CF3x4" \
-    --type "local" \
-    --lrt "No" \
-    --rooted "Yes"
-
-  # --lrt "Yes" took too long time for some genes. 20 sec vs 10 min in a small tree.
-
-  hyphy_dnds_json=""
-  if [[ -s "hyphy_input.fasta.FITTER.json" ]]; then
-    hyphy_dnds_json="hyphy_input.fasta.FITTER.json"
-  else
-    hyphy_dnds_candidates=()
-    mapfile -t hyphy_dnds_candidates < <(find "." -maxdepth 1 -type f -name "hyphy_input.fasta*.json" | sort)
-    if [[ ${#hyphy_dnds_candidates[@]} -gt 0 ]]; then
-      hyphy_dnds_json="${hyphy_dnds_candidates[0]}"
-    fi
-  fi
-  if [[ -z "${hyphy_dnds_json}" ]]; then
-    echo "HyPhy FitMG94 output JSON was not detected. Exiting."
-    exit 1
-  fi
-  mv_out "${hyphy_dnds_json}" "${file_og_hyphy_dnds}"
-  gg_artifact_record "${hyphy_dnds_provenance_args[@]}"
-else
-  gg_step_skip "${task}"
-fi
-
-# HyPhy RELAX
-
-
-task="HyPhy RELAX"
-disable_if_no_input_file "run_hyphy_relax" "${file_og_rooted_tree_analysis}" "${file_og_trimmed_aln_analysis}" "${file_sp_trait}"
-hyphy_relax_needs_update=0
-hyphy_relax_provenance_args=(
-  --manifest "${dir_output_active}/artifact_provenance/${og_id}.hyphy_relax.json"
-  --step "hyphy_relax"
-  --family-id "${og_id}"
-  --logical-root "${dir_output_active}"
-  --workspace-root "${gg_workspace_dir}"
-  --input "rooted_tree=${file_og_rooted_tree_analysis}"
-  --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
-  --input "foreground_trait=${file_sp_trait}"
-  --output "hyphy_relax=${file_og_hyphy_relax}"
-  --parameter "genetic_code=${genetic_code}"
-  --parameter "foreground=1"
-  --parameter "mode=classic_minimal"
-)
-gg_artifact_add_input_if_present hyphy_relax_provenance_args "species_trait_metadata" "${file_sp_trait}.metadata.json"
-hyphy_relax_provenance_args+=(--input "species_trait_contract=${gg_support_dir}/species_trait_contract.py" --input "gbif_contract=${gg_support_dir}/gbif_observations.py")
-gg_artifact_prepare_stage hyphy_relax_needs_update run_hyphy_relax "${hyphy_relax_provenance_args[@]}" || exit $?
-if [[ ${hyphy_relax_needs_update} -eq 1 && ${run_hyphy_relax} -eq 1 ]]; then
-  gg_step_start "${task}"
-  run_hyphy_relax_for_all_traits 1 "${file_og_hyphy_relax}"
-  if [[ -s "${file_og_hyphy_relax}" ]]; then
-    echo "The task has completed successfully: ${task}"
-  else
-    echo "The task has failed: ${task}"
-  fi
-  gg_artifact_record "${hyphy_relax_provenance_args[@]}"
-else
-  gg_step_skip "${task}"
-fi
-
-task="HyPhy RELAX with reversed foreground/background"
-disable_if_no_input_file "run_hyphy_relax_reversed" "${file_og_rooted_tree_analysis}" "${file_og_trimmed_aln_analysis}" "${file_sp_trait}"
-hyphy_relax_reversed_needs_update=0
-hyphy_relax_reversed_provenance_args=(
-  --manifest "${dir_output_active}/artifact_provenance/${og_id}.hyphy_relax_reversed.json"
-  --step "hyphy_relax_reversed"
-  --family-id "${og_id}"
-  --logical-root "${dir_output_active}"
-  --workspace-root "${gg_workspace_dir}"
-  --input "rooted_tree=${file_og_rooted_tree_analysis}"
-  --input "trimmed_alignment=${file_og_trimmed_aln_analysis}"
-  --input "foreground_trait=${file_sp_trait}"
-  --output "hyphy_relax_reversed=${file_og_hyphy_relax_reversed}"
-  --parameter "genetic_code=${genetic_code}"
-  --parameter "foreground=0"
-  --parameter "mode=classic_minimal"
-)
-gg_artifact_add_input_if_present hyphy_relax_reversed_provenance_args "species_trait_metadata" "${file_sp_trait}.metadata.json"
-hyphy_relax_reversed_provenance_args+=(--input "species_trait_contract=${gg_support_dir}/species_trait_contract.py" --input "gbif_contract=${gg_support_dir}/gbif_observations.py")
-gg_artifact_prepare_stage hyphy_relax_reversed_needs_update run_hyphy_relax_reversed "${hyphy_relax_reversed_provenance_args[@]}" || exit $?
-if [[ ${hyphy_relax_reversed_needs_update} -eq 1 && ${run_hyphy_relax_reversed} -eq 1 ]]; then
-  gg_step_start "${task}"
-  run_hyphy_relax_for_all_traits 0 "${file_og_hyphy_relax_reversed}"
-  if [[ -s "${file_og_hyphy_relax_reversed}" ]]; then
-    echo "The task has completed successfully: ${task}"
-  else
-    echo "The task has failed: ${task}"
-  fi
-  gg_artifact_record "${hyphy_relax_reversed_provenance_args[@]}"
 else
   gg_step_skip "${task}"
 fi
@@ -6383,9 +6128,6 @@ summary_input_files=(
   "${file_og_dated_tree_analysis}"
   "${file_og_dated_tree_log}"
   "${file_og_generax_nhx}"
-  "${file_og_hyphy_dnds}"
-  "${file_og_hyphy_relax}"
-  "${file_og_hyphy_relax_reversed}"
   "${file_og_expression}"
   "${file_og_mapdnds_table}"
   "${file_og_codeml_two_ratio}"
@@ -6625,9 +6367,6 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     --dated_tree "${file_og_dated_tree_analysis}" \
     --dated_log "${file_og_dated_tree_log}" \
     --generax_nhx "${generax2orthogroup_statistics}" \
-    --hyphy_dnds_json "${file_og_hyphy_dnds}" \
-    --hyphy_relax_json "${file_og_hyphy_relax}" \
-    --hyphy_relax_reversed_json "${file_og_hyphy_relax_reversed}" \
     --native_ou_model "${file_og_native_ou_prefix}.model.json" \
     --expression "${file_og_expression}" \
     --mapdnds_table "${file_og_mapdnds_table}" \
@@ -6646,7 +6385,6 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     --uniprot "${file_og_uniprot_annotation}" \
     --cdskit_localize "${file_og_cdskit_localize}" \
     --synteny "${file_og_synteny}" \
-    --ncpu "${GG_TASK_CPUS}" \
     --clade_ortholog_prefix "${treevis_clade_ortholog_prefix}"
 
   #--csubst_cb_stats ${file_og_csubst_cb_stats} \ # Does not support --arity 3 or larger

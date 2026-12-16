@@ -292,9 +292,6 @@ run_extract_primary_fasta
 run_collect_gff_info
 run_extract_promoter_fasta
 run_extract_query_fasta
-run_hyphy_dnds
-run_hyphy_relax
-run_hyphy_relax_reversed
 run_iqtree
 run_iqtree_anc
 run_mafft

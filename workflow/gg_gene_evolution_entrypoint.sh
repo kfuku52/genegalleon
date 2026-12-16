@@ -172,9 +172,6 @@ gene_evolution_statistics_only=0 # Reuse existing gene trees; regenerate LCA rec
 run_mapdnds_parameter_estimation=0 # Fit the NWKIT codon model and save a reusable checkpoint.
 run_mapdnds=0 # Map branch dN/dS with NWKIT. Enable both flags for a joint fit and map.
 run_codeml_two_ratio=0 # Run codeml two-ratio model for dN/dS.
-run_hyphy_dnds=0 # ML dN/dS estimation by HyPhy FitMG94.bf.
-run_hyphy_relax="${run_hyphy_relax:-0}" # Run HyPhy RELAX.
-run_hyphy_relax_reversed="${run_hyphy_relax_reversed:-0}" # Run HyPhy RELAX with reversed foreground/background.
 
 # Comparative-analysis workflow flags
 run_asr_intron=0 # NWKIT ancestral-state probabilities of intron presence/absence.
