@@ -347,21 +347,25 @@ def test_whole_cohort_finalization_preserves_cds_and_binds_utrs(tmp_path, explic
     root = tmp_path/'with-utrs'
     result = refinement.finalize(root, refinement.plan(root, inputs=inputs, edges=edges, mode='off', oriongeno_inputs=table))
     assert len(refinement.verify_inputs(result/'inputs.tsv')) == len(rows)
-    assert (result/'representative_map.tsv').read_bytes() == (baseline/'representative_map.tsv').read_bytes()
+
+    def content(directory, relative):
+        return gzip.decompress((directory / (relative + '.gz')).read_bytes())
+
+    assert content(result, 'representative_map.tsv') == content(baseline, 'representative_map.tsv')
     for row in rows:
         name = row['species']
         assert Path(row['gff']).read_text() == originals[name]
         assert Path(row['cds']).read_bytes() == before[name]
         for role in ('species_cds', 'species_protein', 'analysis_cds'):
-            assert (result/role/(name+'.fa')).read_bytes() == (baseline/role/(name+'.fa')).read_bytes()
+            assert content(result, f'{role}/{name}.fa') == content(baseline, f'{role}/{name}.fa')
         audit = json.loads(gzip.decompress((result/'utr_audit'/(name+'.json.gz')).read_bytes()))[0]
         assert audit['utr5']['source'] == 'existing' and audit['utr5']['length'] == 10
         assert audit['utr3']['source'] == 'oriongeno' and audit['utr3']['length'] == 13
-        assert utrs.load_models(result/'species_gff'/(name+'.gff3'))['t']['exons'] == [[0, 35]]
-        assert utrs.load_models(result/'full_annotation'/(name+'.gff3'))['t']['exons'] == [[0, 35]]
+        assert utrs.load_models(result/'species_gff'/(name+'.gff3.gz'))['t']['exons'] == [[0, 35]]
+        assert utrs.load_models(result/'full_annotation'/(name+'.gff3.gz'))['t']['exons'] == [[0, 35]]
     assert len((result/'utr_summary.tsv').read_text().splitlines()) == len(rows)+1
-    fasta = result/'species_transcript'/(rows[0]['species']+'.fa')
-    fasta.write_text(fasta.read_text()+'A')
+    fasta = result/'species_transcript'/(rows[0]['species']+'.fa.gz')
+    fasta.write_bytes(gzip.compress(gzip.decompress(fasta.read_bytes()) + b'A'))
     with pytest.raises(ValueError, match='corrupt'):
         refinement.verify_inputs(result/'inputs.tsv')
 
