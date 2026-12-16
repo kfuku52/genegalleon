@@ -318,8 +318,8 @@ def test_self_tree_all_branches_and_replot(tmp_path, use_manifest):
     assert (redraw.output / "wgd_self_tree.png").read_bytes() == (root / "wgd_self_tree.png").read_bytes()
 
 
-@pytest.mark.parametrize("with_depth", [False, True])
-def test_default_age_weighting_with_self_manifest(tmp_path, with_depth):
+@pytest.mark.parametrize("with_depth,hierarchy", [(False, "auto"), (True, "auto"), (False, "0")])
+def test_default_age_weighting_with_self_manifest(tmp_path, with_depth, hierarchy):
     from zipfile import ZipFile
 
     workspace = tmp_path / "workspace"
@@ -347,7 +347,7 @@ def test_default_age_weighting_with_self_manifest(tmp_path, with_depth):
     (og / "Orthogroups.GeneCount.tsv").write_text("\n".join(counts))
     with ZipFile(workspace / "trees.zip", "w") as f:
         f.writestr("event_root.nwk", "(((Alpha_one_x,Beta_two_x),(Alpha_one_y,Beta_two_y)),(Gamma_three_x,Delta_four_y));")
-    extra = {}
+    extra = {} if hierarchy == "auto" else {"wgd_block_hierarchy": hierarchy}
     if with_depth:
         extra["wgd_depth_synteny_file"] = "depth.tsv"
         (workspace / "depth.tsv").write_text(
@@ -367,20 +367,37 @@ def test_default_age_weighting_with_self_manifest(tmp_path, with_depth):
         assert not list(root.glob("depth_*.tsv"))
     assert summary["plan"]["parameters"]["age_weighting"] == "auto"
     assert summary["age_weighting"]["status"] == "applied"
-    assert summary["primary_branch_evidence"] == "age_branches.tsv"
-    assert summary["primary_branch_assessment"] == "age_assessment"
+    if hierarchy == "auto":
+        assert summary["primary_branch_evidence"] == "hierarchy_branches.tsv"
+        assert summary["primary_branch_assessment"] == "primary_assessment"
+        assert summary["block_calibration"]["draws"] == 0
+        assert summary["block_hierarchy"]["quality_included"] is False
+        assert not (root / "hierarchy_folds.tsv").exists() and not (root / "block_branches.tsv").exists()
+        assert {"hierarchy_quality.tsv", "hierarchy_genomes.tsv", "hierarchy_fit.json",
+                "hierarchy_branches.tsv"} <= summary["output_hashes"].keys()
+        assert any(p.endswith("wgd_block_hierarchy.py") for p in summary["plan"]["input_hashes"])
+        if with_depth:
+            assert [r["assessment"] for r in read_table(root / "depth_branches.tsv")] == [
+                r["primary_assessment"] for r in read_table(root / "hierarchy_branches.tsv")]
+    else:
+        assert summary["primary_branch_evidence"] == "age_branches.tsv"
+        assert summary["primary_branch_assessment"] == "age_assessment"
+        assert not list(root.glob("hierarchy_*"))
     check_compact_tree_pdf(root / "wgd_self_tree.pdf", 6)
     assert {"age_fit.json", "age_branches.tsv", "age_pairs.tsv", "age_tree_only.tsv",
             "self_tree_branches.tsv"} <= summary["output_hashes"].keys()
     data = read_table(root / "age_branches.tsv")
     assert len(data) == 6 and len(read_table(root / "age_pairs.tsv")) == 6
-    assert summary["num_primary_supported"] == sum(r["age_assessment"] == "supported" for r in data)
+    primary = read_table(root / summary["primary_branch_evidence"])
+    assert len(primary) == 6
+    assert summary["num_primary_supported"] == sum(r[summary["primary_branch_assessment"]] == "supported"
+                                                    for r in primary)
     redraw = SimpleNamespace(evidence=root, output=tmp_path / "redraw",
                              count_overlay_table=None, count_overlay_model=None)
     replot_with_custom_style(redraw)
     assert (redraw.output / "wgd_self_tree.png").read_bytes() == (root / "wgd_self_tree.png").read_bytes()
     check_compact_tree_pdf(redraw.output / "wgd_self_tree.pdf", 6)
-    changed = "depth_branches.tsv" if with_depth else "age_branches.tsv"
+    changed = "depth_branches.tsv" if with_depth else summary["primary_branch_evidence"]
     (root / changed).write_text("changed")
     redraw.output = tmp_path / "tampered"
     with pytest.raises(ValueError, match=changed):
@@ -1075,3 +1092,56 @@ def test_auto_depth_native_self_inputs_without_supported_events(tmp_path, mode):
     assert not (root / "depth_anchors").exists()
     assert [row["depth_status"] for row in read_table(root / "depth_branches.tsv")] == ["not_supported"] * 4
     check_compact_tree_pdf(root / "wgd_self_tree.pdf", 4)
+
+
+def test_wgd_stage_block_permutations_are_opt_in(tmp_path):
+    from zipfile import ZipFile
+
+    workspace = tmp_path / "workspace"
+    fixture(workspace, genomes=False)
+    bad = run_core(workspace, wgd_block_permutations="99")
+    assert bad.returncode and "Block permutations require" in bad.stderr
+    bad = run_core(workspace, wgd_block_hierarchy="1")
+    assert bad.returncode and "Block hierarchy requires" in bad.stderr
+    species = ("Alpha_one", "Beta_two", "Gamma_three", "Delta_four")
+    (workspace / "tree.nwk").write_text("((Alpha_one:1,Beta_two:1):3,(Gamma_three:1,Delta_four:1):3);")
+    tables = workspace / "output/orthofinder/Orthogroups"
+    header = "Orthogroup\t" + "\t".join(species)
+    members, counts = [header], [header]
+    for i in range(120):
+        members.append(f"OG{i}\t" + "\t".join(f"{s}_{i}" for s in species))
+        counts.append(f"OG{i}\t1\t1\t1\t1")
+    members.append("event\tAlpha_one_x, Alpha_one_y\tBeta_two_x, Beta_two_y\tGamma_three_x\tDelta_four_y")
+    counts.append("event\t2\t2\t1\t1")
+    (tables / "Orthogroups.tsv").write_text("\n".join(members))
+    (tables / "Orthogroups.GeneCount.tsv").write_text("\n".join(counts))
+    manifest = ["species_a\tspecies_b\tbed_a\tbed_b\tanchors"]
+    for s in species:
+        ranks = sorted(range(120), key=lambda i: i if s in species[:2] else (i % 10, i))
+        lines = [f"{j//10}\t{10*j}\t{10*j+4}\t{s}_{i}\n" for j, i in enumerate(ranks)]
+        (workspace / f"{s}.bed").write_text("".join(lines) + f"x\t0\t5\t{s}_x\ny\t0\t5\t{s}_y\n")
+        (workspace / f"{s}.self").write_text(f"###\n{s}_x\t{s}_y\n")
+        manifest.append(f"{s}\t{s}\t{s}.bed\t{s}.bed\t{s}.self")
+    (workspace / "self.tsv").write_text("\n".join(manifest))
+    with ZipFile(workspace / "trees.zip", "w") as archive:
+        archive.writestr("trees/event_root.nwk",
+                         "(((Alpha_one_x,Beta_two_x),(Alpha_one_y,Beta_two_y)),(Gamma_three_x,Delta_four_y));")
+    result = run_core(workspace, wgd_gene_trees_file="trees.zip", wgd_cross_synteny_file="self.tsv",
+                      wgd_species_tree="tree.nwk", wgd_block_permutations="99", wgd_block_hierarchy="1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = workspace / "output/genome_evolution/wgd_ssd"
+    summary = json.loads((root / "summary.json").read_text())
+    assert summary["plan"]["parameters"]["block_permutations"] == 99
+    assert summary["block_calibration"]["draws"] == 99
+    assert summary["primary_branch_evidence"] == "hierarchy_branches.tsv"
+    assert any(p.endswith("wgd_block_calibration.py") for p in summary["plan"]["input_hashes"])
+    assert len(read_table(root / "block_branches.tsv")) == 6
+    assert len(read_table(root / "block_folds.tsv")) == 12
+    assert len(read_table(root / "block_weights.tsv")) == 2
+    assert "block_test_weights.tsv" in summary["output_hashes"]
+    assert summary["block_calibration"]["hierarchy"]["enriched"] == 0
+    assert any(k.endswith("wgd_block_hierarchy.py") for k in summary["plan"]["input_hashes"])
+    assert len(read_table(root / "hierarchy_quality.tsv")) == 4
+    assert len(read_table(root / "hierarchy_folds.tsv")) == 12
+    assert len(read_table(root / "hierarchy_branches.tsv")) == 6
+    assert "hierarchy_fit.json" in summary["output_hashes"]

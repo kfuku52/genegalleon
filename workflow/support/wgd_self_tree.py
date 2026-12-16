@@ -378,7 +378,7 @@ class SelfTreeScan:
         return result
 
 
-def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
+def _tree_pdf(path, tree, order, x, records, *, weighted, depths, genome_screen=False):
     """Fit the same branch data to the journal width using native Helvetica point metrics."""
     from matplotlib import pyplot as plt
     from matplotlib.backends.backend_pdf import RendererPdf
@@ -386,7 +386,10 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
 
     width, margin, pitch = 7.2 * 72, 7, 9.25
     headers = ["ID", "Tip or clade", "OGs/eligible", "Score", "Assessment", "Ks", "Complete", "Triples", "Block"]
-    if weighted:
+    if genome_screen:
+        headers[2:4] = ["Clean/eligible", "Adj. P"]
+        headers[6:] = ["Regions", "Age %", "Age call"]
+    elif weighted:
         headers[6], headers[7] = "Anchor", "Young-old"
     consensus = any("weighted_status" in r for r in depths.values())
     if depths:
@@ -447,7 +450,8 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
             advance = max(map(len, body[node].values())) * pitch
             y[node] = cursor + advance / 2
             cursor += advance
-        metric = ("Age-weighted score, anchored component, young and old endpoints, and block score in %." if weighted else
+        metric = ("Genome tests use BY adjustment over branches. Age score and call are for comparison." if genome_screen else
+                  "Age-weighted score, anchored component, young and old endpoints, and block score in %." if weighted else
                   "Score, complete-case and block scores in %. Triples = three groups / triangles.")
         notes = [metric + (" Ks = agreeing / placed pairs." if show_ks else " No Ks pairs placed.")]
         if consensus:
@@ -463,7 +467,8 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths):
         def label(pos, top, text, color=ink, align="left"):
             ax.text(pos, top, text, ha=align, va="center", fontproperties=font, color=color, parse_math=False)
 
-        label(margin, 9, "Self-synteny and rooted gene duplications" + ("   /   Age-weighted" if weighted else ""))
+        label(margin, 9, "Genome-level self-synteny and rooted gene duplications" if genome_screen else
+              "Self-synteny and rooted gene duplications" + ("   /   Age-weighted" if weighted else ""))
         label(width - margin, 9, f"{len(y)} branches   /   Branching order only", align="right")
         marks = [(width / 2, 9)]
         label(width / 2 + 6, 9, "Supported WGD")
@@ -516,7 +521,7 @@ def _weighted_cells(row):
     return (observed + "x" if observed else "-", label)
 
 
-def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
+def plot(tree, rows, output, *, age_rows=(), genome_rows=(), depth_rows=()):
     """Draw one labelled row per non-root branch, even for zero-length edges."""
     from matplotlib import pyplot as plt
     from nwkit.clade_index import CladeIndex
@@ -525,6 +530,9 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
     weighted = {r["species_event_id"]: r for r in age_rows}
     if age_rows and (weighted.keys() != by_clade.keys() or len(weighted) != len(age_rows)):
         raise ValueError("Age and self-synteny branches must match")
+    genomes = {r["species_event_id"]: r for r in genome_rows}
+    if genome_rows and (not weighted or genomes.keys() != by_clade.keys() or len(genomes) != len(genome_rows)):
+        raise ValueError("Genome, age and self-synteny branches must match")
     depths = {r["species_event_id"]: r for r in depth_rows}
     if depth_rows and (depths.keys() != by_clade.keys() or len(depths) != len(depth_rows)):
         raise ValueError("Depth and self-synteny branches must match")
@@ -549,7 +557,9 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
     ax.set(xlim=(-.04, 5.86 if depths else 5.04), ylim=(-.8, len(nodes) + 1.9))
     ax.axis("off")
     title = "Self-synteny and rooted duplication screen"
-    if weighted:
+    if genomes:
+        title += "   /   genome tests with BY adjustment"
+    elif weighted:
         title += "   /   age-weighted score, endpoint assessment"
     consensus = any("weighted_status" in r for r in depths.values())
     if consensus:
@@ -560,7 +570,10 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
     headers = ((1.08, "Branch"), (1.27, "Tip or clade"), (2.1, "OGs / eligible"), (2.5, "Score"),
                (2.72, "Assessment"), (3.26, "Ks agree / placed"), (3.73, "Complete"),
                (4.02, "3 groups / triangles"), (4.55, "Block score"))
-    if weighted:
+    if genomes:
+        headers = (*headers[:2], (2.1, "Clean / eligible"), (2.5, "Adj. P"), *headers[4:6],
+                   (3.73, "Regions"), (4.02, "Age score"), (4.42, "Age call"))
+    elif weighted:
         headers = (*headers[:2], (2.1, "Basic / eligible"), (2.5, "Age score"), *headers[4:6],
                    (3.73, "Anchored"), (4.02, "Young to old"), (4.55, "Block score"))
 
@@ -581,7 +594,8 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
             continue
         row = by_clade[index.clade_id_for_node(node)]
         age = weighted.get(row["species_event_id"])
-        status = age["age_assessment"] if age else row["assessment"]
+        genome = genomes.get(row["species_event_id"])
+        status = genome["primary_assessment"] if genome else age["age_assessment"] if age else row["assessment"]
         color = {"supported": "#00735a", "localized": "#a04a00", "below_threshold": "#43576a",
                  "age_sensitive": "#ac541f", "tree_dominated": "#ac541f"}.get(status, "#81858c")
         bold = status == "supported"
@@ -610,6 +624,11 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
                   f"{same} / {placed}" if placed else "NA",
                   percent(age["density_only_score"] if age else row.get("complete_case_score", "NA")),
                   detail, percent(block_score))
+        if genome:
+            q = genome["q"]
+            adjusted = "NA" if q == "NA" else "<1e-300" if float(q) < 1e-300 else f"{float(q):.2g}"
+            values = (*values[:2], f"{genome['clean_families']} / {genome['eligible']}", adjusted, *values[4:6],
+                      genome["components"], percent(age["age_score"]), age["age_assessment"].replace("_", " "))
         if depths:
             record = depths[row["species_event_id"]]
             estimate = record["repeated_depth"]
@@ -629,5 +648,5 @@ def plot(tree, rows, output, *, age_rows=(), depth_rows=()):
     fig.subplots_adjust(left=.02, right=.96, bottom=.02, top=.98)
     fig.savefig(output / names[1], dpi=160, bbox_inches="tight")
     plt.close(fig)
-    _tree_pdf(output / names[0], tree, order, x, records, weighted=weighted, depths=depths)
+    _tree_pdf(output / names[0], tree, order, x, records, weighted=weighted, depths=depths, genome_screen=bool(genomes))
     return names

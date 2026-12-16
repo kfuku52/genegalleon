@@ -156,9 +156,13 @@ vote; the strata describe sensitivity, not independent trees or P-values.
 
 Set `wgd_gene_trees_file` and provide genome inputs or existing self
 comparisons in `wgd_cross_synteny_file` (the format below accepts self
-rows alone). The default `wgd_age_weighting="auto"` selects the
-[age-weighted screen](#age-weighting) when a dated tree and sufficient
-single-copy markers are available. The input archive still selects
+rows alone). With a dated species tree and sufficient marker evidence,
+the default [genome-level screen](#hierarchical-age-and-genome-calibration)
+tests each genome separately and requires enrichment in each daughter
+lineage. The model learns the decline in gene-order conservation with
+age and partially pools genome effects. Genome quality is reported
+separately. Set `wgd_block_hierarchy=0` to restore the previous
+[age-weighted score](#age-weighting) as the primary screen. The input archive still selects
 rooted-tree mode. Omitting it keeps gene-count mode.
 
 Use `primary_branch_evidence` and `primary_branch_assessment` in
@@ -169,7 +173,10 @@ show the primary result. In the PDF, a diamond marks each branch with
 a primary call of `supported`, independently of the estimated copy depth.
 The marker position along the branch does not indicate timing.
 The PDF uses a fixed 7.2-inch width, 8 pt
-Helvetica and 9.25 pt per single-line row. Score columns are percentages.
+Helvetica and 9.25 pt per single-line row. The genome screen reports
+clean OGs, the eligible count, the adjusted P value, the fewest block
+components across daughters and the old age-based result. Score
+columns are percentages. Adjusted P values are on the 0 to 1 scale.
 The Ks column becomes a footnote when no pairs could be placed.
 The PNG retains its wider layout. Replotting verifies the saved table hashes.
 The basic `self_tree_branches.tsv` and `num_self_tree_supported` remain
@@ -207,7 +214,7 @@ the prior score). Both are unavailable if there are no complete OGs.
 The basic score remains estimable when only partial OGs are eligible.
 Complete OGs may be enriched in conserved or copy-rich families.
 
-`self_tree_score` is supporting OGs divided by eligible OGs. The exploratory
+`self_tree_score` is supporting OGs divided by eligible OGs. The basic
 screen requires a score of at least `wgd_min_duplication_score` (default
 0.01). The `wgd_min_blocks` setting (default 3) sets the minimum number
 of supporting OGs and the minimum number of block components in each
@@ -247,7 +254,7 @@ branch. Neither screen uses Ks to accept or reject a pair.
   retain pairs from every daughter at the same gene-tree duplication.
   The main denominator stays fixed. The surviving links determine
   `block_fewest_components`. `block_score` and `block_assessment` use
-  the same score and spread cutoffs as the primary screen.
+  the same score and spread cutoffs as the basic screen.
 - A basic candidate failing this sensitivity check has
   `block_sensitive=1` and appears in orange in the basic plot. `block_review`
   distinguishes failure of the OG count or score under the density rule
@@ -430,10 +437,11 @@ interpreting depth as ancestral multiplicity.
 The genome-evolution entrypoint forwards `wgd_age_weighting` as
 `--age-weighting` to the WGD planner.
 
-- `auto` uses `age_assessment` in `age_branches.tsv` when calibration
-  succeeds. Only `supported` passes. A branch crossing the threshold
+- `auto` writes `age_assessment` in `age_branches.tsv` when calibration
+  succeeds. This is the primary assessment when the genome screen is
+  disabled or its age trend is unavailable. Only `supported` passes. A branch crossing the threshold
   within its age interval is `age_sensitive` even when the mean passes.
-  Both this and `tree_dominated` appear in orange. The plot reports the
+  In the age-only plot, both this and `tree_dominated` appear in orange. It reports the
   weighted score, its anchored portion, and the two endpoint scores.
 - If the tree is undated or calibration is unavailable, `auto` reports
   the reason on stderr and in `summary.json` under `age_weighting`.
@@ -523,6 +531,185 @@ vary the neighbourhood radius and review tree rooting and coverage before
 interpreting candidates. The scores are screening statistics. A high
 score cannot establish ploidy, and the anchor floor can miss events with
 extreme erosion. Missing genomes remain unassessed where required.
+
+#### Continuous block scores and conditional association
+
+Set `wgd_block_permutations=9999` in the genome-evolution entrypoint
+(or pass `--block-permutations 9999` to `wgd_ssd.py plan`) for an
+experimental analysis alongside the age screen. Zero disables it.
+It requires rooted gene trees, positioned self-synteny evidence and a
+successful dated-tree calibration. The primary WGD screen, depth panel
+selection, plots and gene classification stay unchanged. The additional
+analysis reuses the same rooted-tree pass and writes four tables.
+
+**Full score.** In `block_weights.tsv`, each row represents one genome,
+self block and focal branch with supporting OGs. The length measure
+`pairs` counts distinct syntelog pairs after coordinate filtering.
+`rank` is the fraction of that genome's blocks with fewer pairs plus
+half the fraction tied. For each block, `n` counts distinct rooted OGs
+containing a self pair whose taxon set permits projection to that branch.
+`k` counts distinct supporting OGs after the ancestral competition filter
+and replication at the same split across daughters. Within a genome
+and branch the background p is (sum of k + 0.5) / (sum of n + 1),
+including blocks with zero hits.
+
+Compare a binomial likelihood at p with the likelihood averaged over
+p + (1 - p) × e for e uniform on [0, 1]. Multiply this likelihood ratio
+by rank / (1 - rank) and convert the odds to a weight u. The final
+weight is 1 - w × (1 - u), where w is mean context survival from the
+age fit. This is a working model. The rank prior and the context proxy
+are assumptions, and the weight has no calibrated WGD probability
+interpretation. There is no minimum supporting OG count in this score.
+
+For each OG, take the best eligible block within each daughter, then
+the minimum across daughters at that split, then the maximum across
+compatible splits. Each OG contributes at most one vote. Add the
+existing age-weighted replicated tree-only votes and divide by the
+original eligible OG count. `block_branches.tsv` reports both `score`
+and `refit_score`. These descriptive scores have no decision cutoff.
+
+**Separate association test.** Searching for the best supported match
+can inflate apparent agreement. The test chooses one pair per daughter
+before examining the split. It prefers the largest self block with a
+pair in the OG and breaks ties by species, gene IDs and block ID.
+Where self pairs are absent it samples a reproducible control pair from
+positioned copies in the selected species. An OG needs an opportunity
+in every daughter. A hit requires the selected pairs to straddle the
+same binary duplication node projecting to the focal branch. This
+test can miss older duplications obscured by later events. Its P and
+adjusted P values test association in this restricted set. They do
+not test the full score or distinguish a WGD from assembly artifacts.
+
+Partition OG IDs into two folds by seeded hash. Filter competing ancestral
+OGs within each fold. Within the fold and branch, condition on each tuple
+of selected species and their exact positioned copy counts. Permute the
+hit labels across OGs within each such group, keeping the same assignment
+across daughters. The null assumes exchangeability within these groups.
+Correlated gene-tree errors or biased genome coverage can violate it.
+Only OGs with a selected block on every side contribute to the statistic.
+`block_test_weights.tsv` uses their block counts and the mean of their
+group-specific smoothed hit rates, including controls in the rates.
+For each daughter sum k times the block weight and remove the strongest
+component of blocks linked by shared loci. Take the minimum across daughters.
+Repeat this calculation for every draw. One isolated region cannot suffice.
+
+**One held-out update.** In the opposite OG fold, select branches with
+disjoint descendant species and initial permutation P at most alpha
+divided by the number of branches. Pool their anchored hits H, count M
+and expected hits E under the conditional permutations. With H > E,
+replace the uniform alternative by e = (H - E) / (M - E + 0.5). The
+half count avoids a probability of one. Otherwise retain the initial
+model. Do this once in both directions. Neither the focal clade nor the
+test OGs supply donor outcomes. The age calibration and block catalogue
+are shared. `block_folds.tsv` records the training branches, e, statistics
+and P values. The two full-score weight columns use the fit for each
+OG's held-out fold.
+
+Each permutation P equals (1 + exceedances including ties) / (1 + draws).
+Use twice the smaller fold P capped at one, then Benjamini–Yekutieli
+adjustment across all branches, separately before and after refitting.
+Unavailable branches enter the correction at one and display NA.
+`assessment` and `refit_assessment` in `block_branches.tsv` flag
+`enriched` at the configured alpha. Examine both analyses and preselect
+the one for inference. Combining their discoveries has no joint FDR
+guarantee. The minimum attainable branch P is 2 / (draws + 1).
+Use more draws for large trees or marginal results. Settings and counts
+are recorded under `block_calibration` in `summary.json`.
+
+#### Hierarchical age and genome calibration
+
+The default `wgd_block_hierarchy="auto"` (`--block-hierarchy auto`)
+runs the genome-level association tests after age calibration. In
+`hierarchy_branches.tsv`, `primary_assessment` is `supported` for
+enrichment at the configured `wgd_alpha` (default 0.05). This column
+drives the tree, the summary count and outgroup depth estimation.
+No duplication score cutoff is used in this test. A branch without
+enough information stays unassessed even if its age score is high.
+
+- `auto` uses the age score if the genome model cannot estimate an age
+  contrast or its fitted trend does not decline. The reason is recorded
+  in `summary.json` under `block_hierarchy` and on stderr. If initial age
+  calibration is unavailable the [age weighting](#age-weighting) settings
+  govern whether to stop or use the basic screen.
+- `0` disables the genome screen. `1` requires the genome model and
+  successful age calibration. `quality` also requests a fixed quality
+  effect, omitted if collinear. The two explicit fit modes require
+  rooted trees, self-synteny and age weighting.
+- The default uses exact conditional tests without permutations.
+  Set `wgd_block_permutations=9999` to add the continuous scores,
+  restricted permutation tests and held-out update for comparison.
+  Saved plans without a hierarchy setting keep their original screen.
+
+**Genome context.** `hierarchy_quality.tsv` reports the fraction of
+marker OGs with a positioned copy times the fraction of flanking gene
+ranks observable on the same sequence within the calibration radius.
+A marker is single-copy in a strict majority of genomes with positions.
+Count each marker once even if duplicated. If there are no markers, the
+table reports zero markers and quality uses flanks alone. This proxy
+can reflect biological loss or rearrangement as well as assembly and
+annotation quality.
+
+For the same eligible genome pairs as the age fit, regress
+log((conserved + 0.5) / (shared - conserved + 0.5)) on divergence age
+with an intercept, one Gaussian random intercept per genome and
+independent pair error. Only the opt-in quality model adds the sum
+of the two centered qualities as a predictor.
+Estimate the variance components by restricted maximum likelihood.
+`hierarchy_fit.json` records the slopes, quality center, variances,
+and partially pooled genome effects. Collinear quality is flagged and
+omitted. Missing genome effects use the population mean of zero.
+To predict context for two copies in
+one genome, use that genome for both terms and average the inverse
+logit over the branch interval. This extrapolation from interspecies
+conservation is a working assumption.
+
+**Optional held-out update.** The same disjoint donor selection and OG folds
+as above give log odds offsets for donors with H > E. Subtract the
+logit of the donor's mean predicted context from
+log((H - E + 0.5) / (M - H + 0.5)). Use the sum of reciprocal corrected
+counts as an approximate variance. Pool offsets with inverse variance
+weights including DerSimonian–Laird between-donor variance. Add this
+offset to the logit of each target context to predict e. With no usable
+donor retain the integrated alternative. `hierarchy_folds.tsv` records
+the selected donors and fitted shifts. `hierarchy_branches.tsv` reports
+the descriptive full scores before and after the update in
+`context_score` and `score`. The replicated tree-only contribution is
+unchanged. Neither score determines significance.
+
+**Association tests.** With permutations enabled, the `restricted_`
+columns repeat the original one-pair-per-daughter permutation test
+with hierarchical weights. The default exact tests keep a
+prespecified pair per genome per OG using
+the same block preference and seeded controls. Each daughter needs
+at least one species with two positioned copies. A hit requires that
+the selected pair spans a binary split projecting to the branch and
+that both halves share a positioned species in each daughter.
+For each genome condition on exact positioned copy count, the number
+of OGs, anchored pairs and hits. Convolve the hypergeometric laws to
+test the total number of hits on anchored pairs. A single connected
+block component cannot establish enrichment. `hierarchy_genomes.tsv`
+reports counts, expectations, contexts, and one-sided P values.
+
+Within each daughter take the smallest P divided by the genome's
+normalized predicted context among genomes with anchored opportunities
+(weighted Bonferroni). The `equal_` comparison uses equal weights.
+Require support in every daughter by taking the largest daughter P,
+capped at one. Also require at least two clean OGs and two components
+in the replicated same-split screen. Genome tests can obtain support
+from different OGs. The unprefixed `p`, `q`, and `assessment` columns
+refer to this context-weighted test. Only the restricted permutation
+test and full scores use the donor update. Apply Benjamini–Yekutieli
+correction over all branches separately for each comparison. A
+missing genome, no testable OGs or no anchored opportunities in a
+daughter yields NA and contributes one to correction.
+
+These are association diagnostics conditional on exchangeability
+of OG hit labels within copy-count strata and fixed marker weights.
+Linked OGs, tree errors, unmodeled species coverage and assembly
+artifacts can violate these assumptions. The tests do not infer
+multiplicity. The genome-level screen was developed using the TP24
+dataset. Evaluate performance on independent data before interpreting
+its adjusted P values as confirmation of a historical event.
 
 #### Optional haplotig review
 
