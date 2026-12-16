@@ -331,3 +331,59 @@ channels for this trait, counting non-estimable results as one in the
 adjustment and reporting them as NA. `associations.tsv` has only the header
 when no trait or no modules are available. Check sensitivity to sampling
 and data quality before interpreting repeated evolutionary changes.
+
+### Broader discovery and resampling
+
+Append `--cut 0.72 --min-support 0.35` for an exploratory wider cut with
+iterative pruning. At each step NWKIT compares each unit branch profile
+with the sum of the others by cosine similarity and subtracts its largest
+positive edge contribution. The weakest member is removed until all pass
+or too few remain. The default `--min-support 0` disables pruning.
+`support.tsv` contains final leave-one-out scores, with NA outside modules.
+
+Use `--stability-replicates 10` to rerun **all** discovery steps on ten
+90% species subsamples without replacement. `--seed` controls the draws.
+`stability.tsv` records each full module's largest Jaccard index against
+any refitted module of the same channel, using zero for no overlap. No
+refits run by default. The scores describe sensitivity to taxon sampling.
+Small clusters can also arise under independent histories. Neither a high
+score nor cross-channel overlap establishes convergent evolution.
+
+### Functional annotation after discovery
+
+```bash
+python workflow/support/annotate_copy_number_modules.py \
+  --membership copy_modules/membership.tsv \
+  --copy-number Orthogroups.GeneCount.selected.tsv \
+  --uniprot reviewed.tsv.gz --outdir copy_modules/functions
+```
+
+Supply the complete annotated catalog for the same OG IDs, including
+unassigned groups. The helper reads all `besthit_*` fields. The reference
+is a plain or gzipped [UniProtKB TSV export](https://www.uniprot.org/help/return_fields)
+of reviewed proteins with fields `accession,id,go_p,go_f,go_c,xref_pfam`.
+It matches `sp|accession|name` by primary accession and plain entry names
+by exact identifier. It does not query external services.
+
+- `catalog.tsv` and `member_annotations.tsv` include original hits,
+  distinct accessions, unmatched identifiers, the union of Pfam IDs
+  and consensus GO labels. A label needs support from at least half of
+  the distinct proteins annotated in that GO aspect for the OG.
+- `functions.tsv` gives coverage, example hits and up to three shared
+  terms per aspect. These descriptions can include nonsignificant terms.
+  `n_both_bh05` counts terms passing BH 5% in both counting schemes.
+- `enrichment.tsv` reports one-sided hypergeometric tests for explicitly
+  listed GO terms of background frequency at least three. No ancestor
+  propagation is performed. For each channel and aspect the background
+  uses all variable OGs with an annotated hit in that aspect. The OG test
+  counts each such group once with its consensus terms. The protein test
+  counts each distinct accession once in the background and once in a
+  module containing it, using its own GO labels. BH covers both channels,
+  all aspects, both units and all eligible module–term combinations in
+  this run. Zero-overlap rows are omitted and counted as P equal to one.
+  Use `both_units` for agreement across counting schemes.
+
+Best hits provide tentative functional assignments. Shared paralogs,
+database coverage and annotation dependence can bias enrichment. The
+two counting schemes use the same evidence. Test trait associations
+separately on the full prespecified module family.

@@ -25,21 +25,57 @@ from species_trait_contract import metadata_path, select_analysis_traits
 from species_trait_schema import schema_path
 
 
-def discover(tree, counts, minimum, cut):
+def best_overlap(original, refit):
+    """Maximum Jaccard per original module, ignoring unassigned families."""
+    matches = (original > 0) & (refit > 0)
+    width = int(refit.max()) + 1
+    pairs, common = np.unique(original[matches] * width + refit[matches], return_counts=True)
+    left, right = divmod(pairs, width)
+    union = np.bincount(original)[left] + np.bincount(refit)[right] - common
+    best = np.zeros(original.max() + 1)
+    np.maximum.at(best, left, common / union)
+    return best[1:]
+
+
+def refit_stability(tree, counts, labels, repeats, seed, options):
+    """Delete a tenth of the tips and refit the full channel on every draw."""
+    rng = np.random.default_rng(seed)
+    names = sorted(counts.columns)
+    retained = min(len(names) - 1, round(0.9 * len(names)))
+    if retained < 2:
+        raise ValueError("Stability analysis needs at least three tips.")
+    for _ in range(repeats):
+        keep = sorted(rng.choice(names, size=retained, replace=False).tolist())
+        sub = tree.copy("deepcopy")
+        # Preserve unary paths to keep the original stem and branch lengths.
+        original = set(sub.leaves())
+        for node in list(sub.traverse("postorder")):
+            if node.is_leaf and (node not in original or node.name not in keep):
+                node.detach()
+        new = discover_modules(sub, keep, counts.index.tolist(), counts[keep].to_numpy(dtype=float), **options)
+        yield best_overlap(labels, new.labels)
+        del new
+
+
+def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0):
     """Keep responses, annotations and quality data out of module discovery."""
     membership, modules, edges = [], [], []
     scores = {}
+    support = []
+    stability = []
     names = counts.columns.tolist()
     ids = counts.index.tolist()
     values = counts.to_numpy(dtype=float)
     for channel in ("presence", "dosage"):
-        fit = discover_modules(tree, names, ids, values, channel=channel, minimum=minimum, cut=cut)
+        options = dict(channel=channel, minimum=minimum, cut=cut, min_support=min_support)
+        fit = discover_modules(tree, names, ids, values, **options)
         keys = [""] + [f"{channel}_{i:04d}" for i in range(1, len(fit.scores) + 1)]
         membership.append(
             pd.DataFrame(
                 dict(Orthogroup=ids, channel=channel, variable=fit.variable, module=np.asarray(keys)[fit.labels])
             )
         )
+        support.append(pd.DataFrame(dict(Orthogroup=ids, channel=channel, support=fit.support)))
         tips = [json.dumps(v, separators=(",", ":")) for v in fit.edges]
         for i, key in enumerate(keys[1:], 1):
             members = fit.labels == i
@@ -49,9 +85,15 @@ def discover(tree, counts, minimum, cut):
             down = fit.decrease[members].mean(axis=0)
             for j, (descendants, inc, dec) in enumerate(zip(tips, up, down, strict=True), 1):
                 edges.append((key, j, descendants, inc, dec))
+        labels = fit.labels
         del fit
+        if repeats and len(keys) > 1:
+            for iteration, values_j in enumerate(refit_stability(tree, counts, labels, repeats, seed, options), 1):
+                stability.extend((key, iteration, j) for key, j in zip(keys[1:], values_j, strict=True))
     return {
         "membership.tsv": pd.concat(membership, ignore_index=True),
+        "stability.tsv": pd.DataFrame(stability, columns=["module", "repeat", "best_jaccard"]),
+        "support.tsv": pd.concat(support, ignore_index=True),
         "modules.tsv": pd.DataFrame(modules, columns=["module", "channel", "n_og", "edge_concentration"]),
         "scores.tsv": pd.DataFrame(scores, index=names).rename_axis("species").reset_index(),
         "edges.tsv": pd.DataFrame(
@@ -119,10 +161,20 @@ def run(args):
         raise ValueError("Missing Orthogroup column.")
     counts = frame.set_index("Orthogroup").drop(columns=["besthit_0.95"], errors="ignore")
     counts.columns = counts.columns.str.replace(" ", "_", regex=False)
-    tables = discover(tree, counts, args.minimum, args.cut)
+    tables = discover(tree, counts, args.minimum, args.cut, args.min_support, args.stability_replicates, args.seed)
     tables["associations.tsv"] = associate(tree, tables["scores.tsv"], args)
     tables["settings.tsv"] = pd.DataFrame(
-        [dict(minimum=args.minimum, cut=args.cut, trait=args.trait, replicates=args.replicates, seed=args.seed)]
+        [
+            dict(
+                minimum=args.minimum,
+                cut=args.cut,
+                trait=args.trait,
+                replicates=args.replicates,
+                seed=args.seed,
+                min_support=args.min_support,
+                stability_replicates=args.stability_replicates,
+            )
+        ]
     )
     targets = [Path(args.outdir) / name for name in tables]
     validate_outputs_do_not_replace_inputs(inputs, [(target.name, str(target)) for target in targets])
@@ -139,12 +191,23 @@ def main():
         parser.add_argument("--" + name)
     parser.add_argument("--minimum", type=int, default=5)
     parser.add_argument("--cut", type=float, default=0.35)
+    parser.add_argument(
+        "--min-support",
+        type=float,
+        default=0.0,
+        help="Minimum agreement after discounting the strongest edge (0 disables pruning).",
+    )
+    parser.add_argument(
+        "--stability-replicates", type=int, default=0, help="Number of 90%% tip subsamples for refitting (default 0)."
+    )
     parser.add_argument("--replicates", type=int, default=49999)
     parser.add_argument("--seed", type=int, default=986101)
     args = parser.parse_args()
     options = [args.traits, args.trait, args.quality]
     if any(v is not None for v in options) and not all(options):
         parser.error("Supply --traits, --trait and --quality together.")
+    if args.stability_replicates < 0:
+        parser.error("Expected nonnegative stability replicates.")
     if args.replicates < 2 or args.seed < 0:
         parser.error("Expected at least two replicates and a nonnegative seed.")
     run(args)

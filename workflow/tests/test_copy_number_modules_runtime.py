@@ -119,3 +119,113 @@ def test_incomplete_options_and_overlapping_paths(inputs):
     original = dest.read_bytes()
     invoke(inputs, success=False)
     assert dest.read_bytes() == original
+
+
+def test_minimum_cross_edge_support(inputs):
+    invoke(inputs, "--cut", "0.72", "--min-support", "1")
+    root = inputs / "out"
+    support = pd.read_table(root / "support.tsv", keep_default_na=False)
+    assert len(support) == 22 and support.support.eq("NA").all()
+    assert pd.read_table(root / "modules.tsv").empty
+    settings = pd.read_table(root / "settings.tsv")
+    assert settings.min_support.iloc[0] == 1
+    assert "min_support" in invoke(inputs, "--min-support", "1.01", success=False)
+
+
+@pytest.fixture
+def annotations(tmp_path):
+    import gzip
+
+    groups = [f"OG{i}" for i in range(12)]
+    pd.DataFrame(
+        dict(Orthogroup=groups, channel="presence", variable=[True] * 11 + [False], module=["m"] * 4 + [""] * 8)
+    ).to_csv(tmp_path / "membership", index=False, sep="\t")
+    ids = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    pd.DataFrame(
+        {
+            "Orthogroup": groups,
+            "besthit_0.05": [f"sp|P{i}|A{i}_REF hit" for i in ids],
+            "besthit_0.95": [f"A{i}_REF annotation" for i in ids[:-2]] + ["OLD_REF gene", "A10_REF"],
+        }
+    ).to_csv(tmp_path / "hits", index=False, sep="\t")
+    with gzip.open(tmp_path / "ref.gz", "wt") as f:
+        f.write(
+            "Entry\tEntry Name\tGene Ontology (biological process)\tGene Ontology (molecular function)\tGene Ontology (cellular component)\tPfam\n"
+        )
+        for i in range(11):
+            term = "target [GO:0000001]" if i < 3 or i == 10 else "background [GO:0000002]"
+            f.write(f"P{i}\tA{i}_REF\t{term}\t\t\tPF00001;\n")
+    return tmp_path
+
+
+def annotate_cmd(path, success=True):
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT.with_name("annotate_copy_number_modules.py")),
+            "--copy-number",
+            "hits",
+            "--uniprot",
+            "ref.gz",
+            "--membership",
+            "membership",
+            "--outdir",
+            "report",
+        ],
+        cwd=path,
+        text=True,
+        capture_output=True,
+    )
+    if success:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+    return result.stderr
+
+
+def test_annotate_with_one_vote_per_accession_and_all_terms_in_bh(annotations):
+    from scipy.stats import hypergeom
+
+    annotate_cmd(annotations)
+    root = annotations / "report"
+    stat = pd.read_table(root / "enrichment.tsv").set_index("unit")
+    assert stat.tests.tolist() == [4, 4]  # two units, two eligible terms, zero hits omitted
+    assert set(stat.GO) == {"GO:0000001"}
+    assert stat.at["OG", "hits"] == 4 and stat.at["protein", "hits"] == 3
+    assert stat.at["OG", "universe"] == 11 and stat.at["protein", "universe"] == 10
+    p = [hypergeom.sf(3, 11, 4, 4), hypergeom.sf(2, 10, 3, 3), 1.0, 1.0]
+    np.testing.assert_allclose(stat.loc[["OG", "protein"], "bh"], false_discovery_control(p)[:2])
+    assert stat.both_units.all()
+    summary = pd.read_table(root / "functions.tsv")
+    assert summary.n_both_bh05.tolist() == [1]
+    catalog = pd.read_table(root / "catalog.tsv")
+    assert catalog.unmapped.dropna().tolist() == ["OLD_REF"]
+    assert catalog.accessions.iloc[0] == "P0" and catalog.pfam_ids.iloc[0] == "PF00001"
+
+
+def test_annotation_rejects_missing_background_and_does_not_publish(annotations):
+    f = annotations / "membership"
+    f.write_text("\n".join(f.read_text().splitlines()[:-1]) + "\n")
+    assert "full annotated catalog" in annotate_cmd(annotations, False)
+    assert not (annotations / "report").exists()
+
+
+def test_annotate_no_modules(annotations):
+    f = annotations / "membership"
+    f.write_text(f.read_text().replace("\tm\n", "\t\n"))
+    annotate_cmd(annotations)
+    for name in ["functions", "member_annotations", "enrichment"]:
+        assert pd.read_table(annotations / f"report/{name}.tsv").empty
+
+
+def test_refit_stability_does_not_change_full_membership(inputs):
+    root = inputs / "out"
+    invoke(inputs)
+    baseline = (root / "membership.tsv").read_bytes()
+    assert pd.read_table(root / "stability.tsv").empty
+    invoke(inputs, "--stability-replicates", "3", "--seed", "9")
+    assert (root / "membership.tsv").read_bytes() == baseline
+    d = pd.read_table(root / "stability.tsv")
+    assert d["repeat"].tolist() == [1, 1, 2, 2, 3, 3]
+    assert d.best_jaccard.eq(1.0).all()
+    assert "nonnegative stability" in invoke(inputs, "--stability-replicates", "-1", success=False)
