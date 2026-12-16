@@ -137,6 +137,15 @@ def calibrate(tree, members, positions, inputs, *, radius=10, min_shared=100):
     ))
 
 
+@dataclass
+class FamilyTopology:
+    """Family-local indices shared by the age and block screens."""
+    leaves: dict
+    projected: dict
+    observed: dict
+    replicated: dict
+
+
 class AgeScan(SelfTreeScan):
     """Collect unanchored splits on exactly the same family and branch projection."""
 
@@ -145,10 +154,8 @@ class AgeScan(SelfTreeScan):
         self.duplicates = defaultdict(set)
 
     def observe(self, family, gene_tree, membership):
-        super().observe(family, gene_tree, membership)
-        full = frozenset(membership[g] for g in gene_tree.leaf_names())
-        projected = self._project(full)
-        observed, placed = {}, {}
+        leaves, projected = super().observe(family, gene_tree, membership)
+        observed, placed, replicated = {}, {}, {}
         for gene in gene_tree.traverse("postorder"):
             if gene.is_leaf:
                 observed[gene] = frozenset((membership[gene.name],))
@@ -163,6 +170,8 @@ class AgeScan(SelfTreeScan):
             shared = placed[left] & placed[right]
             if all(shared & group for group in self.groups[node]):
                 self.duplicates[node].add(family)
+                replicated[gene] = node
+        return FamilyTopology(leaves, projected, observed, replicated)
 
     def unanchored(self, node):
         # Exclude even partial placements and ancestor-conflicted hits at this event.

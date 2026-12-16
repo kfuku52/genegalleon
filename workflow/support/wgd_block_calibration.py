@@ -71,9 +71,9 @@ class BlockScan:
                 self.rank[species, n] = (below + count / 2) / total
                 below += count
 
-    def observe(self, family, tree, membership):
+    def observe(self, family, tree, topology):
         scan = self.scan
-        leaves = {leaf.name: leaf for leaf in tree.leaves()}
+        leaves = topology.leaves
         genes = defaultdict(list)
         for gene in sorted(leaves):
             if gene in scan.genes:
@@ -99,12 +99,12 @@ class BlockScan:
             pairs[sp] = choice
         if not pairs:
             return
-        full = frozenset(membership[g] for g in leaves)
         ancestors = {}
-        taxa = {}
-        projected = scan._project(full)
+        projected = topology.projected
         if self.hierarchy is not None:
-            self.hierarchy.observe(self, tree, projected, pairs, genes, leaves, membership, ancestors, taxa)
+            for sp, (_, a, b, _) in pairs.items():
+                ancestors[sp] = tree.common_ancestor([leaves[a], leaves[b]])
+            self.hierarchy.observe(self, topology, pairs, genes, ancestors)
         if not self.permutations:
             return
         for represented, node in projected.items():
@@ -123,13 +123,12 @@ class BlockScan:
                     _, a, b, block = pairs[sp]
                     if sp not in ancestors:
                         ancestors[sp] = tree.common_ancestor([leaves[a], leaves[b]])
-                        taxa[sp] = frozenset(membership[g] for g in ancestors[sp].leaf_names())
                     splits.append(ancestors[sp])
                     if block is not None:
                         blocks.append((sp, block))
                 # A selected pair straddles the split in every represented daughter.
                 hit = (len(splits[0].children) == 2 and all(s is splits[0] for s in splits)
-                       and taxa[chosen[0]] == represented)
+                       and topology.observed[splits[0]] == represented)
                 stratum = tuple((s, len(genes[s])) for s in chosen)
                 self.rows[node].append(Opportunity(family, stratum, tuple(blocks), hit))
 

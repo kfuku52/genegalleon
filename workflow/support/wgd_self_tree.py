@@ -226,6 +226,7 @@ class SelfTreeScan:
             self.matches[node].extend((family, a, b, replicated, complete, split) for a, b in hits)
             if replicated:
                 self._observe_copies(node, family, ancestor, pairs, membership)
+        return leaves, projected
 
     @staticmethod
     def _ages(anchors):

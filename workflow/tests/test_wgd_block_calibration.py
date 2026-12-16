@@ -55,8 +55,8 @@ def test_conditional_permutations_and_single_region_exclusion():
 def observe(scan, data, name, text):
     family = tree(text)
     membership = {gene: gene[0] for gene in family.leaf_names()}
-    scan.observe(name, family, membership)
-    data.observe(name, family, membership)
+    topology = scan.observe(name, family, membership)
+    data.observe(name, family, topology)
 
 
 def example(species_tree, n, species, anchors):
@@ -178,3 +178,18 @@ def test_per_genome_opportunity_recovers_an_obscured_ancestral_split(tmp_path, d
             assert not data.rows and not data.available and "restricted_q" not in abc
         assert abc["primary_assessment"] == "supported"
         assert abc["assessment"] == abc["equal_assessment"] == "enriched"
+
+
+def test_shared_topology_keeps_observed_and_positioned_copies_separate():
+    species = tree("((A:1,B:1):1,C:2);")
+    scan, data = example(species, 1, "AB", lambda i, sp: [('x', 'y', 1)])
+    # The two positioned B genes are on the same side. The other B tip
+    # affects the observed clade but cannot replicate the positioned split.
+    for right, expected in (("B_missing", False), ("B0z", True)):
+        family = tree(f"(((A0x,(B0x,B0y)),(A0y,{right})),C0x);")
+        membership = {gene: gene[0] for gene in family.leaf_names()}
+        topology = scan.observe(right, family, membership)
+        split = family.common_ancestor([topology.leaves["A0x"], topology.leaves["A0y"]])
+        assert topology.observed[split] == frozenset("AB")
+        assert (split in topology.replicated) is expected
+        data.observe(right, family, topology)

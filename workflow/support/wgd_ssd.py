@@ -1790,9 +1790,9 @@ def run_analysis(plan, output, cpus):
             if terminal is not None:
                 terminal.observe(family, gene_tree, membership)
             if self_scan is not None:
-                self_scan.observe(family, gene_tree, membership)
-            if block_scan is not None:
-                block_scan.observe(family, gene_tree, membership)
+                topology = self_scan.observe(family, gene_tree, membership)
+                if block_scan is not None:
+                    block_scan.observe(family, gene_tree, topology)
 
         def family_members(family):
             row = by_family.get(family)

@@ -185,36 +185,26 @@ class Hierarchy:
         self.rows, self.folds, self.genomes = [], [], []
         self.context = {}
 
-    def observe(self, data, tree, projected, pairs, genes, leaves, membership, ancestors, taxa):
-        """Keep each genome's prespecified pair even when another species has a longer block."""
+    def observe(self, data, topology, pairs, genes, ancestors):
+        """Use the same positioned, replicated splits as the age screen."""
         scan = data.scan
-        # A duplicated split cannot be replicated without two positioned
-        # copies of at least one species in each daughter. Exclude such
-        # structural zeros from both anchored and control opportunities.
-        eligible = [node for node in projected.values()
-                    if all(not group.isdisjoint(pairs.keys()) for group in scan.groups[node])]
-        for sp, (_, a, b, block) in pairs.items():
-            if sp not in ancestors:
-                ancestors[sp] = tree.common_ancestor([leaves[a], leaves[b]])
-                taxa[sp] = frozenset(membership[g] for g in ancestors[sp].leaf_names())
-            node = projected.get(taxa[sp])
-            split = ancestors[sp]
-            if node is not None and len(split.children) == 2:
-                sides = [{membership[g] for g in child.leaf_names() if g in scan.genes} for child in split.children]
-                if not all(group & sides[0] & sides[1] for group in scan.groups[node]):
-                    node = None
-            else:
-                node = None
-            paired = block is not None
-            for candidate in eligible:
-                if sp in scan.taxa[candidate]:
-                    cell = self.counts[candidate][sp][len(genes[sp])]
-                    cell[0] += 1
-                    cell[1] += paired
-                    cell[2] += node is candidate
-                    cell[3] += paired and node is candidate
-            if node is not None and paired:
-                self.components[node, sp].add(data.component[sp, block])
+        # Count controls only if both daughters could replicate a duplication.
+        # Iterate the represented species of each branch, not all pairs x branches.
+        for represented, candidate in topology.projected.items():
+            if any(group.isdisjoint(pairs) for group in scan.groups[candidate]):
+                continue
+            counts = self.counts[candidate]
+            for sp in represented.intersection(pairs):
+                block = pairs[sp][3]
+                linked = block is not None
+                hit = topology.replicated.get(ancestors[sp]) is candidate
+                cell = counts[sp][len(genes[sp])]
+                cell[0] += 1
+                cell[1] += linked
+                cell[2] += hit
+                cell[3] += linked and hit
+                if linked and hit:
+                    self.components[candidate, sp].add(data.component[sp, block])
 
     def prepare(self, scan, rows):
         self.rows.clear()
