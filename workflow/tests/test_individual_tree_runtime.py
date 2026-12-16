@@ -120,7 +120,8 @@ species_tree_check_directory() { :; }
 
 
 @pytest.mark.parametrize("mode,strict,cpus", [("protein", 0, 4), ("protein", 1, 1), ("cds", 0, 3), ("cds", 1, 2)])
-def test_single_copy_concatenation_keeps_sorted_sequences_and_thread_budget(tmp_path, mode, strict, cpus):
+@pytest.mark.parametrize("count", [1, 2])
+def test_single_copy_concatenation_keeps_sorted_sequences_and_thread_budget(tmp_path, mode, strict, cpus, count):
     core = CORE_PATH.read_text()
     start = core.index("  concat_threads=$(")
     block = core[start:core.index('  gg_artifact_record "${concat_alignment_provenance_args', start)]
@@ -132,21 +133,23 @@ input_sequence_mode=$1
 strictly_single_copy_only=$2
 GG_TASK_CPUS=$3
 genetic_code=1
-trimal_files=(0.gz 1.gz)
+trimal_files=(0.gz)
+if [[ $4 == 2 ]]; then trimal_files+=(1.gz); fi
 file_concat_cds=cds.fa.gz
 file_concat_pep=pep.fa.gz
 mv_out() { mv -- "$1" "$2"; }
 ''' + block + '\nprintf "%s %s\\n" "$concat_threads" "$sort_threads"\n'
-    proc = subprocess.run([BASH_FOR_TESTS, "-c", script, "concat", mode, str(strict), str(cpus)],
+    proc = subprocess.run([BASH_FOR_TESTS, "-c", script, "concat", mode, str(strict), str(cpus), str(count)],
                           cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stdout.strip().splitlines()[-1] == f"{(cpus + 1) // 2} {max(1, cpus // 2)}"
-    expected = "GCTGGT" if mode == "protein" else "AG"
+    dna = "GCTGGT"[:3 * count]
+    expected = dna if mode == "protein" else "AG"[:count]
     with gzip.open(tmp_path / "pep.fa.gz", "rt") as stream:
         assert stream.read() == f">a\n{expected}\n>b\n{expected}\n"
     if mode == "cds":
         with gzip.open(tmp_path / "cds.fa.gz", "rt") as stream:
-            assert stream.read() == ">a\nGCTGGT\n>b\nGCTGGT\n"
+            assert stream.read() == f">a\n{dna}\n>b\n{dna}\n"
 
 
 def test_individual_tree_inventory_rejects_changed_inputs_and_collisions(tmp_path):

@@ -3577,8 +3577,14 @@ if [[ ${concat_alignment_needs_update} -eq 1 && ${run_concat_alignment} -eq 1 ]]
   else
     concat_tmp="tmp.concat.cds.fa.gz"
   fi
-  seqkit concat "${concat_options[@]}" --threads "${concat_threads}" "${trimal_files[@]}" |
-    seqkit sort --threads "${sort_threads}" --out-file "${concat_tmp}"
+  # A single complete marker is already the joint alignment. seqkit
+  # concat requires at least two input files. Keep the same tip ordering.
+  if [[ ${#trimal_files[@]} -eq 1 ]]; then
+    seqkit sort --threads "${GG_TASK_CPUS}" --out-file "${concat_tmp}" "${trimal_files[0]}"
+  else
+    seqkit concat "${concat_options[@]}" --threads "${concat_threads}" "${trimal_files[@]}" |
+      seqkit sort --threads "${sort_threads}" --out-file "${concat_tmp}"
+  fi
   if [[ "${input_sequence_mode}" == "protein" ]]; then
     mv_out "${concat_tmp}" "${file_concat_pep}"
   else
