@@ -1,0 +1,164 @@
+# Reproducible plant demo
+
+With Bash 4+, Python 3.10+ and a [prebuilt GeneGalleon container](container-build-and-runtime.md),
+run the following from the checkout. The host-side generator uses only the Python standard library.
+
+```bash
+bash ./dev demo verify
+bash ./dev demo --out /tmp/my-plant-run
+```
+
+Omit `--out` for a new temporary directory. Keep the printed path to inspect the
+outputs. Paths must be new. The command never runs an entrypoint in your project
+workspace. It reads the original seven-species inputs from this checkout, with the
+[existing example](test-dataset.md) left intact.
+
+`GG_TEST_RUNTIME=auto` prefers a local `GENEGALLEON_SIF` (default
+`genegalleon.sif`) with Apptainer or Singularity, then the local Docker image
+`GG_CONTAINER_DOCKER_IMAGE` (default `local/genegalleon:dev`). Set
+`GG_TEST_RUNTIME=docker` or `sif` to require a specific backend. Use the
+[development checks](development-and-tests.md) to verify runtime freshness.
+The demo uses the installed image without updating it. Docker gets a pinned
+image ID, no pull, no network and a four-CPU limit by default. SIF relies on
+the site's network and resource policy. Use `--cpus N` to adjust the workflow
+CPU budget. The scheduler settings assume 4 GiB per CPU.
+
+## Distribute the inputs
+
+```bash
+bash ./dev demo rebuild --recipe workflow/demo/recipe.json \
+  --out /tmp/plant-inputs --archive /tmp/plants.tar.gz
+bash ./dev demo verify --data /tmp/plants.tar.gz
+bash ./dev demo --data /tmp/plants.tar.gz
+```
+
+Pass the archive or a pristine extracted directory to `--data`. Share the
+archive together with the checkout revision and the SHA-256 printed by
+`rebuild`. Use trusted inputs. Checksums detect accidental corruption.
+The archive contains the recipe, source IDs, SHA-256 inventory, local inputs,
+expected values and [data notes](../workflow/demo/DATA.md). It excludes the
+container, external databases, analysis outputs and credentials. The runtime
+job in CI uploads this archive and the machine-readable results.
+
+The default seed gives 98 CDS. It selects two real YABBY loci and one AHA per
+species, ten artificial single-copy families and a family with a known loss
+and duplication. It also builds an independent one-to-two synteny example.
+Expression counts include tissue, species, transcript length and replicate
+effects. The expression tables contain linear TPM. Two libraries each sample
+3,000 read pairs from the simulated markers of one species.
+
+To extend the dataset, copy the recipe and change the seed, marker count,
+tissues, replicates, read depth, flanks or explicit transcript selections.
+The species names, tree, reference species, lineage fixture and trait data
+must agree. The extended WGD and orthogroup cases target the default seven
+species and copy counts. Changing sample sizes can invalidate a test expectation.
+Regenerate to a new location, inspect `truth/`, and run `verify` followed by
+the workflow. Generation checks the exact original input digests. Update
+source IDs, hashes and provenance together for any intentional source change.
+Do not replace the curated inputs. Compressed bytes can vary between zlib
+versions. Reproducibility tests compare two clean builds in the same runtime.
+
+## What runs
+
+The wrapper calls are sequential. Independent fractionation inputs have a
+separate workspace. Output manifests and resource records make disabled or
+skipped required steps visible. A zero wrapper exit alone cannot pass the demo.
+
+| Entrypoint | Flags | Evidence |
+| --- | ---: | --- |
+| input generation | 3 | Format and validate 7 species, compare every CDS sequence and length |
+| transcriptome generation | 8 | Integrate paired reads, assemble with rnaSPAdes, select by length, quantify and merge. Match contigs to markers and check counts, TPM and mapping rates |
+| genome annotation | 3 | Read the first species' existing models and check sequence lengths and GFF bounds |
+| fractionation bias | 1 | Infer 16 known synteny links and check retention and plot integrity |
+| genome evolution | 2 | Translate CDS and recover the 11 expected synthetic groups using OrthoFinder |
+| gene evolution | 16 | Search YABBY, align, trim, infer and root a tree, map dN/dS with NWKIT, compare tips, branch IDs, TPM and artifact hashes |
+| gene summary | 3 | Check presence, copies, tree and branch records, SQLite integrity and joins |
+| progress summary | 0 | Check actual completion indicators for both libraries' species and the query family |
+
+The supplied dated species tree is installed after the genome workflow.
+No species-tree inference is credited in this quick case. The small taxonomy
+cache is generated privately from the existing test lineage fixture. The
+RNA assembly uses length-based ORF selection. The downstream family test
+uses simulated multi-species expression independently of the assembly.
+No annotations or biological predictions should be inferred from these
+artificial examples. Small-sample or boundary warnings are expected in some
+extended models.
+
+Inspect `report.json` for settings, actual stages, elapsed seconds, peak
+individual-process RSS and results. RSS is not aggregate container memory.
+`coverage.tsv` distinguishes each entrypoint's flags. Per-stage logs and
+analysis results live under `workspace/`. For example, inspect
+`workspace/output/query2family/tree_plot/YABBY_tree_plot.pdf` and
+`workspace/output/query2family/mapdnds_branch/YABBY_mapdNdS.tsv`.
+A clean run is targeted at under five minutes on four CPUs. Provisioning
+and rebuilding a container are outside that measurement.
+
+## Extended validation
+
+```bash
+bash ./dev demo full --data /tmp/plants.tar.gz --resources /path/to/downloads
+```
+
+This command runs the quick demo first. It then uses new workspaces for
+taxonomy, a separate twelve-family WGD count scan and optional reference-backed
+analyses. WGD data serve as evidence for the classification stage only.
+The count scan uses no bootstrap calibration. The family case enables all
+34 gene evolution flags, including GeneRax, FIMO, PGLS, CSUBST and WGD
+classification. It also checks the CSUBST summary. This case requires local
+`cdskit_models` (targeting5-v1), `jaspar`, `pfam` and `uniprot_sprot`
+subdirectories. When the localization model and Swiss-Prot caches are available,
+the annotation case checks predicted classes, Swiss-Prot matches and the
+scaffold histogram. The orthogroup case uses Swiss-Prot to annotate the
+OrthoFinder catalog, selects the expanded group with at least eight genes,
+then analyzes and summarizes that entire selected catalog. Copies of caches
+can require several GiB of temporary space.
+
+With a prepared `busco_downloads/lineages/embryophyta_odb12` cache, the
+marker case separately checks the larger original CDS collection from this
+checkout, the seven BUSCO tables and the merged summary. It keeps only markers with
+one copy in every species. The reference dataset tested here produced one
+such marker. The case checks alignment, trimming, concatenation, individual
+and concatenated IQ-TREE analyses, ASTRAL, tip sets and plots. Amborella
+serves as the outgroup. A species tree based on one marker is useful only
+for testing the workflow. The original CDS digests must match the recipe.
+This optional scan alone can take more than ten minutes. Neither the lineage
+cache nor that larger CDS collection is part of the portable archive.
+
+**The bundled cases cover a subset of the 142 flags.** A full run exits
+nonzero with `incomplete` if any remain unverified. It never credits an
+unexecuted option. Additional data and execution environments are needed for
+the other scenarios including prediction backends, several species-tree
+and population analyses and external services. Continue to use the dedicated
+[validation lanes](development-and-tests.md) for provider connections,
+GPU qualification, multi-task arrays, recovery, failure and numerical tests.
+
+For site-specific cases pass `--cases /path/to/cases.json` to `full`. The
+file is a JSON array. Each entry names a trusted workspace relative to the
+JSON file. It must contain all inputs and prerequisite caches. The runner
+copies each workspace and enables the flags in `expect`. Use exact editable
+parameter names for non-flag `settings`. Each flag needs a fresh nonempty
+output and either a recorded stage name or new producer JSON with a matching
+output digest. Optional `rows` and `sha256` add exact checks.
+
+```json
+[
+  {
+    "entrypoint": "genome_annotation",
+    "workspace": "prepared-annotation",
+    "settings": {"genome_annotation_backend": "none"},
+    "expect": {
+      "run_collect_gff_info": {
+        "stage": "Gene trait extraction from gff files",
+        "output": "output/species_gff_info/Amborella_trichopoda_gff_info.tsv",
+        "rows": 13
+      }
+    }
+  }
+]
+```
+
+The bundled [coverage registry](../workflow/demo/coverage.tsv) is checked
+against `bash ./dev config-schema json`. Register new flags with their
+entrypoint, scenario, suite and evidence. Update the relevant output checker
+and tests when changing demo behavior. Registry membership alone does not
+count as a successful run.

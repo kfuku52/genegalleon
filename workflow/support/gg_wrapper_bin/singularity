@@ -71,6 +71,12 @@ run_container_command() {
 		--label "io.github.kfuku52.project=genegalleon"
 		--user "$(id -u):$(id -g)"
 	)
+	if [[ "${GG_DOCKER_OFFLINE:-0}" == 1 ]]; then
+		docker_args+=(--network none --pull never)
+		if [[ -n "${GG_TASK_CPUS:-}" ]]; then
+			docker_args+=(--cpus "${GG_TASK_CPUS}")
+		fi
+	fi
 	if [[ ${gpu_requested} -eq 1 ]]; then
 		gpu_devices="${GG_CONTAINER_DOCKER_GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-}}"
 		if [[ -z "${gpu_devices}" || "${gpu_devices}" == ,* || "${gpu_devices}" == *, || "${gpu_devices}" == *,,* ]]; then

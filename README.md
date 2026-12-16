@@ -26,6 +26,9 @@ For repository development, `bash ./dev check fast` selects an authoritative
 GeneGalleon SIF or Docker runtime automatically. See
 [Development and Tests](docs/development-and-tests.md).
 
+With a local container, run `bash ./dev demo` to exercise all eight entrypoints
+in a fresh workspace. See the [reproducible plant demo](docs/demo.md).
+
 ## Quick Start
 
 Clone the repository and run commands from its root:

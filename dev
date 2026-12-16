@@ -9,6 +9,7 @@ usage() {
 Usage: bash ./dev <command> [args...]
 
 Commands:
+  demo [rebuild|verify|full] [args]     Build or run the small plant example.
   check smoke|fast|static|runtime       Run one focused test lane.
   check integration-download           Run provider/download integration tests.
   check integration-workflow           Run workflow integration tests.
@@ -41,6 +42,10 @@ fi
 shift
 
 case "${command_name}" in
+  demo)
+    export PYTHONPATH="${repo_root}${PYTHONPATH:+:${PYTHONPATH}}"
+    exec python3 -B -m workflow.demo "$@"
+    ;;
   check)
     suite="${1:-fast}"
     if [[ $# -gt 0 ]]; then shift; fi
