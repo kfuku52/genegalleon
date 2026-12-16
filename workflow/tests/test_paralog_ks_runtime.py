@@ -31,9 +31,27 @@ def test_preparation_and_code():
     assert ks.prepare_cds("gene", "au-g.gctTGA", 1) == ("ATGGCT", "MA")
     assert ks.prepare_cds("gene", "ATGGCTTGA", 2) == ("ATGGCTTGA", "MAW")
     assert ks.prepare_cds("gene", "ATGTAGXXXGCTTAA", 1) == ("ATGNNNNNNGCT", "MXXA")
+    assert ks.prepare_cds("gene", "ATGTAGTGA", 1) == ("ATGNNN", "MX")
     assert ks.prepare_cds("gene", "ATGGCTT", 1) == ("ATGGCTNNN", "MAX")
     with pytest.raises(ValueError, match="Invalid CDS"):
         ks.prepare_cds("gene", "ATG!AA", 1)
+
+
+def test_untranslated_records_still_participate_in_duplicate_detection(tmp_path):
+    cds = tmp_path / "cds.fa"
+    cds.write_text(">a\nNNN\n>b\nATGTAA\n")
+    assert ks.load_genes(cds, 1) == {"b": ("ATG", "M")}
+    cds.write_text(">a\nNNN\n>a\nATG\n")
+    with pytest.raises(ValueError, match="Duplicate"):
+        ks.load_genes(cds, 1)
+
+
+def test_mixed_family_queue_stays_within_the_gene_budget():
+    groups = [range(20)] + [range(2)] * 100
+    pending = ks._pending_families(groups, 2)
+    assert pending > 6
+    assert sum(map(len, groups[:pending])) <= 120 < sum(map(len, groups[: pending + 1]))
+    assert ks._pending_families([range(2)] * 40, 2) == 6
 
 
 def test_real_families_weighting_cap_and_parallel_repeatability(tmp_path, capsys):
@@ -42,7 +60,8 @@ def test_real_families_weighting_cap_and_parallel_repeatability(tmp_path, capsys
         for i in range(3):
             seq = dataset.simulated({"seed": 52}, i)[:450]
             handle.write(f">a|{i} description\n{seq}TAA\n")
-            handle.write(f">b|{i}\n{seq[:60]}GCAGCCGCTGCGGCTGCA{seq[78:]}TAA\n")
+            tail = seq[78:240] + seq[249:] if i == 1 else seq[78:]
+            handle.write(f">b|{i}\n{seq[:60]}GCAGCCGCTGCGGCTGCA{tail}TAA\n")
             if not i:
                 handle.write(f">c|{i}\n{seq}TAA\n")
     one, two = tmp_path / "one.tsv", tmp_path / "two.tsv"
@@ -54,9 +73,13 @@ def test_real_families_weighting_cap_and_parallel_repeatability(tmp_path, capsys
     assert [r["Paralog1"] for r in rows] == ["a|0", "a|0", "b|0", "a|1", "a|2"]
     assert [float(r["Weight"]) for r in rows] == [0.5, 1, 0.5, 1, 1]
     assert rows[1]["status"] == "identical"
-    ks.run(cds, two, 1, 1, 2)
+    # Removing the triple switches to the pair-only thread pool. Compare
+    # both the gapped and ungapped estimates to the serial fit.
+    ks.run(cds, two, 1, 2, 2)
     assert "Excluded 1 families" in capsys.readouterr().err
-    assert [r["Paralog1"] for r in dataset.table(two)] == ["a|1", "a|2"]
+    pairs = dataset.table(two)
+    assert [r["codons"] for r in pairs] == ["147", "150"]
+    assert [r | {"Family": ""} for r in pairs] == [r | {"Family": ""} for r in rows[3:]]
 
 
 def test_no_pairs_and_invalid_input_do_not_publish_partial_results(tmp_path, monkeypatch):

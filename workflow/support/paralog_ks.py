@@ -5,7 +5,7 @@ import csv
 import io
 import subprocess
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,28 +35,38 @@ def prepare_cds(name, sequence, code):
     # phase. Never run the minimum-stop frame search again.
     if len(seq) % 3:
         seq = process_record_padding(name, seq, code, "N", mode="preserve-frame", include_report=False)["new_seq"]
-    seq = mask_sequence_string(seq, code, "NNN", True, True, preserve_terminal_stop=True)
     protein = translate_sequence_string(seq, code, False)
     if protein.endswith("*"):
         seq, protein = seq[:-3], protein[:-1]
+    # CDSKIT masks exactly the X and internal stop positions. Avoid a second
+    # translation pass over clean sequences.
+    if "X" in protein or "*" in protein:
+        seq = mask_sequence_string(seq, code, "NNN", True, True)
+        protein = protein.replace("*", "X")
     return seq, protein
 
 
 def load_genes(cds, code):
     alphabet(code)
     genes = {}
+    excluded = []
     for name, _, sequence in fasta_records(Path(cds)):
         if name in genes:
             raise ValueError(f"Duplicate CDS identifier: {name}")
-        genes[name] = prepare_cds(name, sequence, code)
+        seq, protein = prepare_cds(name, sequence, code)
+        genes[name] = seq, protein
+        if not protein.strip("X"):
+            excluded.append(name)
     if not genes:
         raise ValueError("No CDS records")
-    usable = {k: v for k, v in genes.items() if v[1].strip("X")}
-    if len(genes) != len(usable):
-        print(f"Excluded {len(genes) - len(usable)} CDS without translated residues", file=sys.stderr)
-    if not usable:
+    # Retain every ID until duplicate detection is complete.
+    if excluded:
+        for name in excluded:
+            del genes[name]
+        print(f"Excluded {len(excluded)} CDS without translated residues", file=sys.stderr)
+    if not genes:
         raise ValueError("No translated residues")
-    return usable
+    return genes
 
 
 def families(genes, work, threads, limit):
@@ -139,8 +149,21 @@ def fit_family(records, code, limit):
         peptide = aligned[f"p{i}"]
         if peptide.replace("-", "") != protein:
             raise ValueError(f"MAFFT changed translated residues for {name}")
-        alignment[name] = backalign_sequence_strings(seq, peptide, code, name, False)
+        # With no inserted gaps the verified CDS is already codon-aligned.
+        alignment[name] = seq if peptide == protein else backalign_sequence_strings(seq, peptide, code, name, False)
     return estimate_family(alignment, code, limit)
+
+
+def _pending_families(groups, workers):
+    # Groups are largest first. Bound the queue by the number of genes in
+    # three full-size jobs per worker. When sizes fall sharply, smaller jobs
+    # can finish while ordered output waits for the first large family.
+    budget = 3 * workers * len(groups[0])
+    for i, group in enumerate(groups):
+        budget -= len(group)
+        if budget < 0:
+            return i
+    return len(groups)
 
 
 def estimates(genes, groups, code, threads, limit):
@@ -149,9 +172,17 @@ def estimates(genes, groups, code, threads, limit):
     if workers <= 1:
         for task in tasks:
             yield fit_family(*task)
-    else:
-        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
-            yield from ordered_bounded_results(pool, fit_family, tasks, max_pending=workers * 3)
+        return
+
+    # Pair-only jobs mostly wait for single-threaded MAFFT. Share imports
+    # and sequences there. Use processes for families with many likelihood fits.
+    pool = (
+        ThreadPoolExecutor(max_workers=workers)
+        if len(groups[0]) == 2
+        else ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
+    )
+    with pool:
+        yield from ordered_bounded_results(pool, fit_family, tasks, max_pending=_pending_families(groups, workers))
 
 
 def run(cds, outfile, code, threads, limit):
