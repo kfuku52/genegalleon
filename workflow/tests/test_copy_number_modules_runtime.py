@@ -34,9 +34,10 @@ def inputs(tmp_path):
     return tmp_path
 
 
-def invoke(path, *options, success=True):
+def invoke(path, *options, success=True, catalog=False):
+    source = "--annotated-counts" if catalog else "--copy-number"
     result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--copy-number", "counts", "--tree", "tree", "--outdir", "out", *options],
+        [sys.executable, str(SCRIPT), source, "counts", "--tree", "tree", "--outdir", "out", *options],
         cwd=path,
         text=True,
         capture_output=True,
@@ -335,3 +336,63 @@ def test_source_audit_separates_sampling_gap_from_shared_dosage(tmp_path):
     frame.iloc[:-1].to_csv(tmp_path / "counts", sep="\t", index=False)
     invoke(tmp_path, *AUDIT)
     assert pd.read_table(root / "source_strata.tsv").positive_r.isna().all()
+
+
+@pytest.fixture
+def catalog(inputs):
+    # Species i and j are outside the tree. They still count towards the coverage threshold.
+    rows = [
+        ["000", 996, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1000, "", "X"],
+        ["NA", 16, 16, 16, 16, 1000, 16, 16, 16, 0, 0, 1112, "Y", ""],
+        ["extra", 1, 1, 1, 0, 0, 0, 0, 0, 1, 1000, 1004, "Z", ""],
+        ["sparse", 1000, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1003, "X", ""],
+        ["unknown", 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 10, "", ""],
+        ["small", 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 3, "X", ""],
+    ]
+    columns = ["Orthogroup", *"abcdefghij", "Total", "besthit_0.05", "besthit_0.95"]
+    pd.DataFrame(rows, columns=columns).to_csv(inputs / "counts", sep="\t", index=False)
+    return inputs
+
+
+def test_full_catalog_uncapped_and_legacy_limits(catalog):
+    invoke(catalog, catalog=True)
+    root = catalog / "out"
+    table = pd.read_table(root / "module_catalog.tsv", dtype=str, keep_default_na=False)
+    assert table.Orthogroup.tolist() == ["000", "NA", "extra"]
+    assert set(table) == {"Orthogroup", *"abcdefgh", "besthit_0.05", "besthit_0.95"}
+    assert table["besthit_0.05"].tolist() == ["", "Y", "Z"]
+    assert table.loc[1, "e"] == "1000"
+    assert pd.read_table(root / "selection.tsv").max_genes.isna().all()
+    assert pd.read_table(root / "settings.tsv").dosage_top.item() == 2048
+    members = pd.read_table(root / "membership.tsv", keep_default_na=False)
+    assert members.loc[members.Orthogroup == "NA", "variable"].tolist() == [False, True]
+    invoke(catalog, "--dosage-top", "16", "--min-percent-species-coverage", "30", catalog=True)
+    members = pd.read_table(root / "membership.tsv", keep_default_na=False)
+    assert not members.loc[members.Orthogroup == "NA", "variable"].any()
+    assert set(members.Orthogroup) == {"000", "NA", "extra", "sparse"}
+    invoke(catalog, "--max-genes", "1000", catalog=True)
+    assert pd.read_table(root / "module_catalog.tsv", dtype=str).Orthogroup.tolist() == ["000"]
+
+
+@pytest.mark.parametrize(
+    "old,new,message",
+    [
+        ("1112", "1111", "Total does not match"),
+        ("unknown", "000", "unique non-empty Orthogroup"),
+        ("\ta\t", "\tk\t", "cover every tree species"),
+        ("\ti\tj\t", "\tx y\tx_y\t", "unique non-empty catalog species"),
+        ("\t996\t", "\t-1\t", "nonnegative integer"),
+        ("\t996\t", "\t", "Wrong number"),
+        ("besthit_", "geneid_", "besthit_"),
+    ],
+)
+def test_invalid_catalog_before_publication(catalog, old, new, message):
+    path = catalog / "counts"
+    path.write_text(path.read_text().replace(old, new))
+    assert message in invoke(catalog, catalog=True, success=False)
+    assert not (catalog / "out").exists()
+
+
+def test_reject_irreversible_filters_on_prepared_matrix(inputs):
+    assert "require --annotated-counts" in invoke(inputs, "--max-genes", "1000", success=False)
+    assert "dosage_top" in invoke(inputs, "--dosage-top", "17", success=False)

@@ -2,6 +2,7 @@
 """Discover co-changing orthogroups, optionally testing one complete binary trait."""
 
 import argparse
+import csv
 import json
 import sys
 from pathlib import Path
@@ -24,6 +25,63 @@ from copy_number_module_sources import audit_sources, refit_subset
 from orthogroup_copy_number_trait_selection import load_species_table, read_table
 from species_trait_contract import metadata_path, select_analysis_traits
 from species_trait_schema import schema_path
+
+
+def select_catalog(args, names):
+    """Apply the original catalog-wide filters before restricting counts to the tree."""
+    rows, seen = [], set()
+    with open(args.annotated_counts, encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle, delimiter="\t", strict=True)
+        header = next(reader, [])
+        if header[:1] != ["Orthogroup"] or "Total" not in header or len(set(header)) != len(header):
+            raise ValueError("Expected unique catalog headers starting with Orthogroup and including Total.")
+        end = header.index("Total")
+        species = [key.replace(" ", "_") for key in header[1:end]]
+        if len(set(species)) != len(species) or not all(key.strip() for key in header[1:end]):
+            raise ValueError("Expected unique non-empty catalog species.")
+        if len(set(names)) != len(names) or not set(names) <= set(species):
+            raise ValueError("Catalog must cover every tree species exactly once.")
+        columns = [species.index(key) for key in names]
+        hits = [i for i in range(end + 1, len(header)) if header[i].startswith("besthit_")]
+        if not hits or any(not key.startswith(("geneid_", "besthit_")) for key in header[end + 1 :]):
+            raise ValueError("Expected representative annotations including besthit_ columns after Total.")
+        for line, row in enumerate(reader, 2):
+            if len(row) != len(header):
+                raise ValueError(f"Wrong number of catalog fields at row {line}.")
+            if not row[0].strip() or row[0] in seen:
+                raise ValueError(f"Expected unique non-empty Orthogroup at row {line}.")
+            seen.add(row[0])
+            if not all(map(str.isdecimal, row[1 : end + 1])):
+                raise ValueError(f"Expected nonnegative integer counts at row {line}.")
+            values = list(map(int, row[1:end]))
+            total = int(row[end])
+            if sum(values) != total:
+                raise ValueError(f"Total does not match species counts at row {line}.")
+            if total < args.min_genes or (args.max_genes is not None and total > args.max_genes):
+                continue
+            present = len(species) - values.count(0)
+            if present < args.min_species or 100 * present < args.min_percent_species_coverage * len(species):
+                continue
+            if not any(row[i].strip() not in ("", "-", "NA") for i in hits):
+                continue
+            rows.append([row[0], *(values[i] for i in columns), *(row[i] for i in hits)])
+    if not rows:
+        raise ValueError("No orthogroups passed catalog selection.")
+    catalog = pd.DataFrame(rows, columns=["Orthogroup", *names, *(header[i] for i in hits)])
+    summary = dict(
+        catalog_species=len(species),
+        tree_species=len(names),
+        catalog_ogs=len(seen),
+        selected_ogs=len(rows),
+        min_genes=args.min_genes,
+        max_genes=args.max_genes,
+        min_species=args.min_species,
+        min_percent_species_coverage=args.min_percent_species_coverage,
+    )
+    return catalog.set_index("Orthogroup")[names], {
+        "module_catalog.tsv": catalog,
+        "selection.tsv": pd.DataFrame([summary]),
+    }
 
 
 def best_overlap(original, refit):
@@ -52,7 +110,7 @@ def refit_stability(tree, counts, labels, repeats, seed, options):
         del new
 
 
-def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0):
+def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dosage_top=2048):
     """Keep responses, annotations and quality data out of module discovery."""
     membership, modules, edges = [], [], []
     scores = {}
@@ -62,7 +120,7 @@ def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0):
     ids = counts.index.tolist()
     values = counts.to_numpy(dtype=float)
     for channel in ("presence", "dosage"):
-        options = dict(channel=channel, minimum=minimum, cut=cut, min_support=min_support)
+        options = dict(channel=channel, minimum=minimum, cut=cut, min_support=min_support, dosage_top=dosage_top)
         fit = discover_modules(tree, names, ids, values, **options)
         keys = [""] + [f"{channel}_{i:04d}" for i in range(1, len(fit.scores) + 1)]
         membership.append(
@@ -157,7 +215,7 @@ def associate(tree, scores, args, quality=None, y=None):
 
 
 def run(args):
-    inputs = [("copy_number", args.copy_number), ("tree", args.tree)]
+    inputs = [("counts", args.copy_number or args.annotated_counts), ("tree", args.tree)]
     if args.quality:
         inputs.append(("quality", args.quality))
     if args.traits:
@@ -169,17 +227,23 @@ def run(args):
     require_rooted(tree, "Copy-number modules require a rooted species tree.")
     for leaf in tree.leaves():
         leaf.name = leaf.name.replace(" ", "_")
-    frame = read_table(args.copy_number)
-    if "Orthogroup" not in frame:
-        raise ValueError("Missing Orthogroup column.")
-    counts = frame.set_index("Orthogroup").drop(columns=["besthit_0.95"], errors="ignore")
-    counts.columns = counts.columns.str.replace(" ", "_", regex=False)
-    tables = discover(tree, counts, args.minimum, args.cut, args.min_support, args.stability_replicates, args.seed)
+    selection = {}
+    if args.annotated_counts:
+        names = [leaf.name for leaf in tree.leaves()]
+        counts, selection = select_catalog(args, names)
+    else:
+        frame = read_table(args.copy_number)
+        if "Orthogroup" not in frame:
+            raise ValueError("Missing Orthogroup column.")
+        counts = frame.set_index("Orthogroup").drop(columns=["besthit_0.95"], errors="ignore")
+        counts.columns = counts.columns.str.replace(" ", "_", regex=False)
+    options = dict(minimum=args.minimum, cut=args.cut, min_support=args.min_support, dosage_top=args.dosage_top)
+    tables = discover(tree, counts, repeats=args.stability_replicates, seed=args.seed, **options)
+    tables.update(selection)
     quality = load_quality(args.quality, counts.columns) if args.quality else None
     response = load_response(args, counts.columns) if args.trait else None
     tables["associations.tsv"] = associate(tree, tables["scores.tsv"], args, quality, response)
     if args.audit_sources:
-        options = dict(minimum=args.minimum, cut=args.cut, min_support=args.min_support)
         tables.update(audit_sources(tree, counts, tables, quality, options, args.replicates, args.seed, response))
     tables["settings.tsv"] = pd.DataFrame(
         [
@@ -191,6 +255,8 @@ def run(args):
                 seed=args.seed,
                 min_support=args.min_support,
                 stability_replicates=args.stability_replicates,
+                dosage_top=args.dosage_top,
+                input_mode="annotated" if args.annotated_counts else "matrix",
             )
         ]
     )
@@ -203,7 +269,18 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("copy-number", "tree", "outdir"):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--copy-number", help="Prepared matrix with one column per tree species.")
+    source.add_argument("--annotated-counts", help="Full Orthogroups.GeneCount.annotated.tsv before selection.")
+    selection = parser.add_argument_group("Annotated catalog selection (requires at least one representative hit)")
+    selection.add_argument("--min-genes", type=int, help="Minimum total genes (default 4).")
+    selection.add_argument("--max-genes", type=int, help="Inclusive maximum total genes (default unlimited).")
+    selection.add_argument("--min-species", type=int, help="Minimum occupied species (default 2).")
+    selection.add_argument("--min-percent-species-coverage", type=float, help="Minimum catalog coverage (default 50).")
+    parser.add_argument(
+        "--dosage-top", type=int, default=2048, help="Start of last dosage bin (default 2048, legacy 16)."
+    )
+    for name in ("tree", "outdir"):
         parser.add_argument("--" + name, required=True)
     for name in ("traits", "trait", "quality"):
         parser.add_argument("--" + name)
@@ -226,6 +303,21 @@ def main():
     parser.add_argument("--replicates", type=int, default=49999)
     parser.add_argument("--seed", type=int, default=986101)
     args = parser.parse_args()
+    if args.annotated_counts:
+        if args.min_genes is None:
+            args.min_genes = 4
+        if args.min_species is None:
+            args.min_species = 2
+        if args.min_percent_species_coverage is None:
+            args.min_percent_species_coverage = 50
+        if args.min_genes < 1 or (args.max_genes is not None and args.max_genes < args.min_genes):
+            parser.error("Expected positive ordered gene limits.")
+        if args.min_species < 1 or not 0 <= args.min_percent_species_coverage <= 100:
+            parser.error("Expected positive minimum species and coverage in [0, 100].")
+    elif any(
+        x is not None for x in (args.min_genes, args.max_genes, args.min_species, args.min_percent_species_coverage)
+    ):
+        parser.error("Catalog selection options require --annotated-counts.")
     if args.audit_sources and not args.quality:
         parser.error("--audit-sources requires --quality.")
     if (args.traits or args.trait or (args.quality and not args.audit_sources)) and not all(

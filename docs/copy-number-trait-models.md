@@ -286,23 +286,49 @@ acquisition rules; these associations concern retained records, not true ranges.
 
 ## Unsupervised discovery of co-changing orthogroups
 
-Use this standalone analysis after producing the copy-number matrix with
-a GeneGalleon runtime that includes NWKIT's `copy_modules` API.
+For discovery without an upper limit on family size, start from the
+**full** annotated count table and a rooted bifurcating tree with branch
+lengths. Use a GeneGalleon runtime with NWKIT's extended `copy_modules` API.
 
 ```bash
 python workflow/support/orthogroup_copy_number_modules.py \
-  --copy-number orthogroup_copy_number.tsv --tree dated_species_tree.nwk \
-  --outdir copy_modules
+  --annotated-counts Orthogroups.GeneCount.annotated.tsv \
+  --tree dated_species_tree.nwk --outdir copy_modules
 ```
 
-Supply a rooted bifurcating tree with branch lengths and an `Orthogroup`
-column plus one nonnegative integer count per tree tip. The optional
-`besthit_0.95` column is ignored. Missing counts must be resolved upstream.
-A zero records non-detection, which can reflect sequencing or assembly quality.
+Use the original column order (`Orthogroup`, species counts, `Total`, then
+representative `geneid_*` and `besthit_*` fields). The helper checks every
+total and requires a hit in at least one representative (empty, `-` and
+`NA` are missing). It applies `--min-genes 4`, `--min-species 2` and
+`--min-percent-species-coverage 50` across the full catalog **before**
+retaining the tree species. Set these to match the original analysis,
+for example `--min-percent-species-coverage 25`. All tree species must
+be present. The optional `--max-genes 1000` retains totals up to and
+including 1,000. These options affect only this standalone analysis.
+Selection by hit availability can bias the families under study.
+
+- `selection.tsv` records input and retained sizes plus the selection
+  settings. A missing upper bound means unlimited.
+- `module_catalog.tsv` contains the selected IDs, counts for the tree
+  species and all hit columns for functional annotation. Use a separate
+  output directory for each run.
+
+Alternatively, pass `--copy-number orthogroup_copy_number.tsv` for an
+already prepared matrix with `Orthogroup` and one nonnegative integer
+count per tree tip. The optional `besthit_0.95` column is ignored. This
+mode cannot recover families previously removed from a selected table.
+Resolve missing counts upstream. A zero records non-detection, which
+can reflect sequencing or assembly quality.
 
 NWKIT estimates the probability of an increase or decrease between branch
 endpoints in two separate analyses. Presence distinguishes zero from a
-positive count. Dosage uses bins 0, 1, 2–3, 4–7, 8–15 and 16+. Discovery
+positive count. Dosage uses bins 0, 1, 2–3, 4–7, 8–15, 16–31 and
+successive doubling intervals ending in 1024–2047 and 2048+. The last
+bin starts at `--dosage-top` (a power of two from 16 to `2**52`). Counts
+above it are retained. All refits share this same boundary. Set
+`--dosage-top 16` to reproduce the previous six-state model. Extending
+the state space changes the root prior and endpoint transition rates,
+so even families with low counts may change module membership. Discovery
 removes the mean branch pattern across variable groups and uses average
 linkage on cosine distances between signed residual profiles. Choose the
 cut and minimum size before examining traits (defaults `--cut 0.35` and
@@ -407,12 +433,13 @@ affect these diagnostics. They cannot identify the mechanism.
 ```bash
 python workflow/support/annotate_copy_number_modules.py \
   --membership copy_modules/membership.tsv \
-  --copy-number Orthogroups.GeneCount.selected.tsv \
+  --copy-number copy_modules/module_catalog.tsv \
   --uniprot reviewed.tsv.gz --outdir copy_modules/functions
 ```
 
 Supply the complete annotated catalog for the same OG IDs, including
-unassigned groups. The helper reads all `besthit_*` fields. The reference
+unassigned groups. For prepared matrices, use the corresponding annotated
+table (for example `Orthogroups.GeneCount.selected.tsv`). The helper reads all `besthit_*` fields. The reference
 is a plain or gzipped [UniProtKB TSV export](https://www.uniprot.org/help/return_fields)
 of reviewed proteins with fields `accession,id,go_p,go_f,go_c,xref_pfam`.
 It matches `sp|accession|name` by primary accession and plain entry names
