@@ -1,9 +1,10 @@
 """Additional analyses derived from the demo's eight pairs of duplicated blocks."""
 
 import shutil
+from zipfile import ZipFile
 
 from workflow.demo import checks
-from workflow.demo.dataset import read_records, require, table, write, write_table
+from workflow.demo.dataset import read_records, require, simulated, table, write, write_table
 
 
 def synteny(src, ws):
@@ -128,3 +129,40 @@ def check_self(ws, species):
     )
     checks.pdf(root / "self_fractionation_bias_summary.pdf")
     return {"pairs": 8}
+
+
+def jcvi(ws, recipe):
+    genome = []
+    cds = []
+    gff = ["##gff-version 3\n"]
+    sp = "Demo_plant"
+    for j in range(2):
+        seq = ""
+        for i in range(36):
+            gene = f"gene_{j}_{i}"
+            coding = simulated(recipe, f"pair{i}")[:450] + "TAA"
+            if j:
+                coding = coding[:60] + "GCAGCCGCTGCGGCTGCA" + coding[78:]
+            start = len(seq) + 1
+            seq += coding + "N" * 47
+            cds.append(f">{sp}_{gene}\n{coding}\n")
+            for typ, ann, phase in [
+                ("gene", f"ID={gene}", "."),
+                ("mRNA", f"ID={gene}.t;Parent={gene}", "."),
+                ("CDS", f"Parent={gene}.t", "0"),
+            ]:
+                gff.append(f"chr{j}\tsynthetic\t{typ}\t{start}\t{start + len(coding) - 1}\t.\t+\t{phase}\t{ann}\n")
+        genome.append(f">chr{j}\n{seq}\n")
+    for name, lines, ext in [("genome", genome, "genome.fa"), ("cds", cds, "cds.fa"), ("gff", gff, "gff3")]:
+        write(ws / f"input/species_{name}/{sp}.{ext}", "".join(lines))
+
+
+def check_dotplot(ws, _):
+    with ZipFile(ws / "output/species_jcvi_dotplot/Demo_plant_jcvi_dotplot.zip") as archive:
+        prefix = "Demo_plant.jcvi_dotplot/Demo_plant."
+        for suffix in ("pdf", "karyotype.pdf"):
+            require(archive.read(prefix + suffix).startswith(b"%PDF"), "Missing JCVI plot")
+        anchors = archive.read(prefix + "anchors").decode().splitlines()
+        pairs = {tuple(sorted(line.split()[:2])) for line in anchors if not line.startswith("#")}
+        require(pairs == {(f"gene_0_{i}", f"gene_1_{i}") for i in range(36)}, "Incorrect syntenic pairs")
+        return {"anchors": len(pairs)}

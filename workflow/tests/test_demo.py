@@ -350,7 +350,7 @@ def test_wide_parallel_budgets_and_failure_propagation(cpus):
 
     from workflow.demo import wide
 
-    start = Barrier(min(cpus, 3), timeout=5)
+    start = Barrier(min(cpus, 4), timeout=5)
     seen = {}
 
     def job(i):
@@ -361,15 +361,16 @@ def test_wide_parallel_budgets_and_failure_propagation(cpus):
 
         return run
 
-    wide.batch(cpus, *(job(i) for i in range(3)))
-    assert set(seen) == {0, 1, 2}
+    wide.batch(cpus, *((i, job(i)) for i in range(4)))
+    assert set(seen) == {0, 1, 2, 3}
     assert min(seen.values()) >= 1 and sum(seen[i] for i in range(start.parties)) == cpus
 
     def fail(budget):
         raise ValueError("failed job")
 
     with pytest.raises(ValueError, match="failed job"):
-        wide.batch(cpus, lambda n: None, fail)
+        wide.batch(cpus, (0, lambda n: None), (1, fail), (0, job(5), fail))
+    assert 5 not in seen
 
 
 def test_wide_rejects_incomplete_or_duplicated_hits(tmp_path):
@@ -424,6 +425,128 @@ def test_wide_accepts_only_observed_extensions(tmp_path, monkeypatch, data):
     assert by_key["genome_evolution", "run_species_busco"] == "not_run"
     assert by_key["input_generation", "run_species_omark"] == "not_run"
     assert not any(result == "passed" for result in by_key.values())
+
+
+def test_wide_does_not_wait_for_unrelated_lane():
+    from threading import Event
+
+    from workflow.demo import wide
+
+    ready = Event()
+    finished = []
+
+    def slow(n):
+        assert ready.wait(timeout=5)
+        finished.append("other")
+
+    def consume(n):
+        assert finished == ["inputs"]
+        ready.set()
+
+    def inputs(n):
+        finished.append("inputs")
+
+    wide.batch(3, (0, inputs), (1, slow), (2, consume, inputs))
+    assert finished == ["inputs", "other"]
+
+
+def test_rescue_hides_one_model_in_private_panel(data, tmp_path):
+    from workflow.demo import rescue
+
+    src = tmp_path / "source"
+    dataset.pack(data, tmp_path / "demo.tar.gz")
+    dataset.unpack(tmp_path / "demo.tar.gz", src)
+    for sub in ("uniprot_sprot", "busco_downloads"):
+        (src / "downloads" / sub).mkdir(parents=True)
+    ws = tmp_path / "panel"
+    rescue.prepare(src, ws)
+    assert {r["species_key"] for r in dataset.table(ws / "input/input_generation/local.tsv")} == rescue.PANEL
+    for sp in rescue.PANEL:
+        orig, test = (root / f"assets/{sp}.cds.fa" for root in (src, ws))
+        expected = dataset.read_records(orig)
+        if sp == rescue.HOST:
+            hidden = expected.pop(rescue.HIDDEN)
+            assert hidden[1] == dataset.read_records(ws / "hidden.fa")[rescue.HIDDEN][1]
+            assert rescue.HIDDEN not in (ws / f"assets/{sp}.gff3").read_text()
+        assert dataset.read_records(test) == expected
+        genome = f"assets/{sp}.genome.fa"
+        assert (ws / genome).read_bytes() == (src / genome).read_bytes()
+    assert dataset.inventory(src) == dataset.inventory(data)
+
+
+def test_wide_checks_recovered_fragment_counts(tmp_path):
+    from workflow.demo import rescue
+
+    dataset.write_table(
+        tmp_path / "output/input_generation/gene_model_rescue.swissprot/loci.tsv",
+        ["species", "gene_id", "support_accessions"],
+        [[rescue.HOST, "recovered", "DEMO1"]],
+    )
+    dataset.write_table(tmp_path / "truth/fragments.tsv", ["library", "gene", "pairs"], [["lib", rescue.HIDDEN, 13]])
+    prefix = tmp_path / f"output/transcriptome_quantification/amalgkit_merge/{rescue.HOST}/{rescue.HOST}"
+    dataset.write_table(Path(str(prefix) + "_metadata.tsv"), ["run"], [["lib"]])
+    for n in (13, 12):
+        dataset.write_table(Path(str(prefix) + "_est_counts.tsv"), ["target_id", "lib"], [["recovered.t1", n]])
+        if n == 13:
+            assert rescue.check_quantification(tmp_path, [])["restored_pairs"] == {"lib": 13}
+        else:
+            with pytest.raises(ValueError, match="abundance"):
+                rescue.check_quantification(tmp_path, [])
+
+
+def test_taxonomy_control_requires_matching_filtered_fasta(tmp_path):
+    from workflow.demo import quality
+
+    path = tmp_path / "cds_contamination_removal_tsv/demo.tsv"
+    dataset.write_table(
+        path, ["query", "lca_taxid", "is_compatible_lineage"], [["plant", 13333, True], ["foreign", 3702, False]]
+    )
+    fasta = tmp_path / "cds_contamination_removal_fasta/demo.fa.gz"
+    fasta.parent.mkdir()
+    fasta.write_bytes(gzip.compress(b">plant\nATG\n"))
+    assert quality.filtered(tmp_path, "cds", 2, "foreign") == {"kept": 1, "excluded": "foreign"}
+    with pytest.raises(ValueError, match="Wrong sequence"):
+        quality.filtered(tmp_path, "cds", 2, "plant")
+    fasta.write_bytes(gzip.compress(b">foreign\nATG\n"))
+    with pytest.raises(ValueError, match="Clean FASTA"):
+        quality.filtered(tmp_path, "cds", 2, "foreign")
+
+
+def test_quantification_must_observe_actual_delegated_stage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from workflow.demo import extended
+
+    config = runner.schema()
+    rows = runner.coverage(config)
+    stage = "genome_annotation"
+    options = dict(extended.flags(rows, stage, 0), run_transcript_quantification=1)
+    metrics = tmp_path / "output/resource_metrics"
+    metrics.mkdir(parents=True)
+    attempt = dict(
+        workflow="gg_transcriptome_generation",
+        execution_accepted=True,
+        exit_code=0,
+        peak_process_rss_gb=0.1,
+        stage_boundaries=[{"stage": "amalgkit quant"}],
+        skipped_stages=[],
+    )
+
+    def invoke(*args, stdout, **kwargs):
+        stdout.write("demo: Ending\n")
+        dataset.write(metrics / f"attempt-{len(list(metrics.iterdir()))}.json", json.dumps(attempt))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", invoke)
+    info = {}
+    runner.run_step(tmp_path, stage, config, rows, {}, info, 2, options)
+    assert info["executed"] == ["amalgkit quant"]
+    attempt["skipped_stages"] = ["amalgkit quant"]
+    with pytest.raises(ValueError, match="Missing stages"):
+        runner.run_step(tmp_path, stage, config, rows, {}, {}, 2, options)
+    attempt.update(workflow="gg_genome_annotation", skipped_stages=[])
+    with pytest.raises(ValueError, match="Expected one accepted"):
+        runner.run_step(tmp_path, stage, config, rows, {}, {}, 2, options)
 
 
 def test_astral_plots_reuse_only_identical_trees_in_one_call(tmp_path):

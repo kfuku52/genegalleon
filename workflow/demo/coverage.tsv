@@ -16,40 +16,40 @@ transcriptome_generation	run_amalgkit_metadata_or_integrate	demo	reads	amalgkit 
 transcriptome_generation	run_amalgkit_quant	demo	reads	amalgkit quant
 transcriptome_generation	run_assembly	demo	reads	De novo transcriptome assembly
 transcriptome_generation	run_assembly_stat	demo	reads	Assembly statistics
-transcriptome_generation	run_busco_contamination_removed_longest_cds	extended	transcript-qc	-
+transcriptome_generation	run_busco_contamination_removed_longest_cds	extended	transcript-qc	BUSCO for contamination-removed longest CDS
 transcriptome_generation	run_busco_isoforms	extended	transcript-qc	BUSCO for cDNA isoforms (isoform.fasta)
 transcriptome_generation	run_busco_longest_cds	extended	transcript-qc	BUSCO for longest CDS
 transcriptome_generation	run_longestcds	demo	reads	Longest CDS extraction
-transcriptome_generation	run_longestcds_contamination_removal	extended	transcript-qc	-
+transcriptome_generation	run_longestcds_contamination_removal	extended	transcript-qc	Contaminated sequence removal from the CDS sequences
 transcriptome_generation	run_longestcds_fx2tab	demo	reads	seqkit fx2tab for the longest CDS sequences
-transcriptome_generation	run_longestcds_mmseqs2taxonomy	extended	transcript-qc	-
+transcriptome_generation	run_longestcds_mmseqs2taxonomy	extended	transcript-qc	MMseqs2 Taxonomy of the CDS sequences
 transcriptome_generation	run_multispecies_summary	extended	transcript-qc	Multispecies summary
 genome_annotation	run_annotation	extended	annotation	Merge annotations
 genome_annotation	run_busco_cds	extended	genome-qc	BUSCO of species_cds
 genome_annotation	run_busco_genome	extended	genome-qc	BUSCO of species_genome
-genome_annotation	run_cds_contamination_removal	extended	contamination	-
+genome_annotation	run_cds_contamination_removal	extended	contamination	Contaminated sequence removal from the CDS sequences
 genome_annotation	run_cds_fx2tab	demo	models	seqkit fx2tab for the CDS sequences
-genome_annotation	run_cds_mmseqs2taxonomy	extended	contamination	-
+genome_annotation	run_cds_mmseqs2taxonomy	extended	contamination	MMseqs2 Taxonomy of the CDS sequences
 genome_annotation	run_cdskit_localize	extended	annotation	cdskit localize
 genome_annotation	run_collect_gff_info	demo	models	Gene trait extraction from gff files
-genome_annotation	run_genome_contamination_removal	extended	contamination	-
+genome_annotation	run_genome_contamination_removal	extended	contamination	Contaminated sequence removal from the reference genome
 genome_annotation	run_genome_fx2tab	demo	models	seqkit fx2tab for the reference genome
-genome_annotation	run_genome_mmseqs2taxonomy	extended	contamination	-
-genome_annotation	run_genomescope	extended	ploidy	-
-genome_annotation	run_jcvi_dotplot	extended	ploidy	-
+genome_annotation	run_genome_mmseqs2taxonomy	extended	contamination	MMseqs2 Taxonomy of the reference genome
+genome_annotation	run_genomescope	extended	ploidy	GenomeScope
+genome_annotation	run_jcvi_dotplot	extended	ploidy	JCVI synteny dotplot
 genome_annotation	run_multispecies_summary	extended	annotation	Multispecies annotation summary
 genome_annotation	run_scaffold_histogram	extended	annotation	scaffold size histogram
-genome_annotation	run_scaffold_taxonomy	extended	contamination	-
-genome_annotation	run_smudgeplot	extended	ploidy	-
+genome_annotation	run_scaffold_taxonomy	extended	contamination	Host scaffold taxonomy composition
+genome_annotation	run_smudgeplot	extended	ploidy	Smudgeplot
 genome_annotation	run_subphaser	extended	ploidy	-
-genome_annotation	run_transcript_quantification	extended	annotation	-
+genome_annotation	run_transcript_quantification	extended	annotation	amalgkit quant
 genome_annotation	run_uniprot_annotation	extended	annotation	UniProt annotation (mmseqs2)
 genome_annotation	run_wgd_ksd	extended	ploidy	-
 fractionation_bias	run_kffractbias	demo	blocks	LOCUSKIT Target_species vs Query_species (1:2)
 genome_evolution	run_astral_dna	extended	markers	ASTRAL of individual single-copy DNA trees
 genome_evolution	run_astral_pep	extended	markers	ASTRAL of individual single-copy protein trees
 genome_evolution	run_build_species_busco_summary	extended	markers	Collecting IDs of common BUSCO genes
-genome_evolution	run_build_species_omark_summary	extended	omark	-
+genome_evolution	run_build_species_omark_summary	extended	omark	Summarizing OMArk species quality results
 genome_evolution	run_busco_dupaware_extract_fasta	extended	multicopy	Generating FASTA files for duplicate-aware BUSCO genes
 genome_evolution	run_busco_dupaware_grampa_dna	extended	multicopy	BUSCO-based Grampa analysis for the polyploidization history with BUSCO DNA trees
 genome_evolution	run_busco_dupaware_grampa_pep	extended	multicopy	BUSCO-based Grampa analysis for the polyploidization history with BUSCO protein trees
@@ -70,7 +70,7 @@ genome_evolution	run_constrained_tree	extended	dating	Time-constrained tree prep
 genome_evolution	run_convert_tree_format	extended	dating	Convert tree format
 genome_evolution	run_copy_number_quality_diagnostics	extended	copy-number	Copy-number BUSCO quality diagnostics and trait correlations
 genome_evolution	run_extract_species_tree_fasta	extended	markers	Generating FASTA files for species-tree BUSCO genes
-genome_evolution	run_go_enrichment	extended	copy-number	-
+genome_evolution	run_go_enrichment	extended	copy-number	GO enrichment analysis
 genome_evolution	run_individual_iqtree_dna	extended	markers	IQ-TREE for individual single-copy DNA trees
 genome_evolution	run_individual_iqtree_pep	extended	markers	IQ-TREE for individual single-copy protein trees
 genome_evolution	run_individual_mafft	extended	markers	MAFFT alignment
@@ -82,7 +82,7 @@ genome_evolution	run_og_selection	extended	orthogroups	Selecting orthogroups bas
 genome_evolution	run_orthofinder	demo	orthofinder	OrthoFinder
 genome_evolution	run_orthogroup_copy_number_trait_pgls	extended	copy-number	Orthogroup copy-number trait PGLS
 genome_evolution	run_orthogroup_copy_number_trait_selection	extended	copy-number	Orthogroup copy-number trait selection
-genome_evolution	run_orthogroup_grampa	extended	multicopy	-
+genome_evolution	run_orthogroup_grampa	extended	multicopy	Orthogroup-based Grampa analysis for polyploidization history
 genome_evolution	run_orthogroup_method_comparison	extended	orthogroups	Orthogroup method comparison
 genome_evolution	run_pairwise_synteny	extended	synteny	-
 genome_evolution	run_plot_constrained_tree	extended	dating	Constrained range plotting
@@ -131,7 +131,7 @@ gene_evolution	run_uniprot_annotation	extended	reference	UniProt annotation (mms
 gene_evolution	run_wgd_ssd_classification	extended	duplication	Duplication-origin evidence
 gene_summary	run_csubst_scan_aa_change_summary	extended	convergence-summary	CSUBST scan summary
 gene_summary	run_csubst_scan_candidate_sites	extended	convergence-summary	CSUBST candidate packaging
-gene_summary	run_csubst_site_convergence_summary	extended	convergence-summary	-
+gene_summary	run_csubst_site_convergence_summary	extended	convergence-summary	Convergent site summary
 gene_summary	run_family_completion_summary	demo	summary	Query family completion
 gene_summary	run_gene_annotation_database	extended	taxonomy-summary	Gene annotation database
 gene_summary	run_gene_family_database_build	demo	summary	Audited family database

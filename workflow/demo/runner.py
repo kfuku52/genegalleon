@@ -198,7 +198,11 @@ def run_step(folder, stage, config, rows, container, report, cpus=4, options=Non
     attempts = [json.loads(p.read_text()) for p in set(metrics.glob("attempt-*.json")) - previous]
     # A completed gene workflow deliberately returns 8 to its wrapper.
     # resource_metrics owns that contract, including the completeness check.
-    matching = [m for m in attempts if m["workflow"] == "gg_" + stage and m["execution_accepted"]]
+    # Genome annotation execs the transcriptome wrapper for a quantification-only job.
+    workflow = "gg_" + stage
+    if stage == "genome_annotation" and settings.get("run_transcript_quantification"):
+        workflow = "gg_transcriptome_generation"
+    matching = [m for m in attempts if m["workflow"] == workflow and m["execution_accepted"]]
     require(len(matching) == 1, f"Expected one accepted {stage} run")
     record = matching[0]
     executed = {m["stage"] for m in record["stage_boundaries"]} - set(record["skipped_stages"])

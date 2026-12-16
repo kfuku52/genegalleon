@@ -8,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from zipfile import ZipFile
 
-from workflow.demo import blocks, checks, dataset, extended, runner
+from workflow.demo import blocks, checks, comparative, dataset, extended, rescue, runner
+from workflow.demo import quality as controls
 from workflow.demo.dataset import require
 
 
@@ -78,12 +79,13 @@ def tree_options(ws, species, rows):
         for r in rows
         if r["entrypoint"] == "genome_evolution"
         and r["scenario"] in ("markers", "multicopy")
-        and r["run_flag"] not in {"run_orthogroup_grampa", "run_species_busco"}
+        and r["run_flag"] != "run_species_busco"
     }
     dataset.write_table(
         ws / "input/folds.tsv", ["leaf_name", "fold"], [(sp, str(i + 1)) for i, sp in enumerate(species)]
     )
     options.update(
+        **comparative.prepare(ws, species),
         run_species_taxonomy=1,
         run_orthogroup_method_comparison=1,
         run_single_copy_ortholog_decay_plot=1,
@@ -149,8 +151,15 @@ def summary_options(ws, species):
         )
         sources.append(dict(species=sp, path=path.name, sha256=dataset.sha256(path), product_column="demo_product"))
     dataset.write(demo / "products.json", json.dumps(dict(base, schema="gene_annotation_database_v1", sources=sources)))
+    dataset.write_table(
+        ws / "output/orthofinder/Orthogroups_filtered/Orthogroups.GeneCount.annotated.tsv",
+        ["Orthogroup", "besthit_demo"],
+        [["YABBY", "Simulated family"]],
+    )
     return dict(
         run_species_taxonomy=1,
+        run_csubst_site_convergence_summary=1,
+        csubst_site_trait="is_carnivorous",
         run_csubst_scan_aa_change_summary=1,
         run_csubst_scan_candidate_sites=1,
         run_hgt_candidate_summary=1,
@@ -167,16 +176,26 @@ def summary_options(ws, species):
 
 
 def batch(cpus, *jobs):
-    # Fixed lanes guarantee a hard sum of per-wrapper CPU allocations even on
-    # machines with fewer cores than independent jobs.
-    lanes = min(len(jobs), cpus)
+    """Run ordered CPU lanes. Additional dependencies must precede their consumers."""
+    lanes = min(cpus, 1 + max(lane for lane, *_ in jobs))
+    tails = [None] * lanes
+    futures = {}
 
-    def lane(i):
-        for job in jobs[i::lanes]:
-            job(cpus // lanes + int(i < cpus % lanes))
+    def run(job, budget, previous, dependencies):
+        if previous is not None:
+            previous.result()
+        for dependency in dependencies:
+            dependency.result()
+        job(budget)
 
     with ThreadPoolExecutor(max_workers=lanes) as pool:
-        list(pool.map(lane, range(lanes)))
+        for lane, job, *needs in jobs:
+            i = lane % lanes
+            budget = cpus // lanes + int(i < cpus % lanes)
+            deps = [futures[producer] for producer in needs]
+            tails[i] = futures[job] = pool.submit(run, job, budget, tails[i], deps)
+        for future in futures.values():
+            future.result()
 
 
 def run_wide(folder, config, rows, report, cpus):
@@ -186,10 +205,12 @@ def run_wide(folder, config, rows, report, cpus):
     require(
         len(species) == 7
         and {"Amborella_trichopoda", "Arabidopsis_thaliana", "Oryza_sativa", "Spinacia_oleracea"} <= set(species)
-        and recipe["marker_families"] >= 2,
-        "Wide uses the seven-species plant panel and at least two marker families",
+        and recipe["marker_families"] >= 9
+        and recipe["read_species"] == "Amborella_trichopoda",
+        "Wide uses the seven-species plant panel with Amborella reads and at least nine marker families",
     )
     build_references(src, report["runtime"])
+    attempts = {}
     # No flag is green until its own run, required events and output checks pass.
     for row in rows:
         row["result"] = "not_run"
@@ -207,14 +228,12 @@ def run_wide(folder, config, rows, report, cpus):
             and (not r["run_flag"] or options.get(r["run_flag"], r["planned_suite"] == "demo"))
         ]
         for row in selected:
-            row["result"] = "failed"
+            attempts.setdefault((stage, row["run_flag"]), []).append(result)
         runner.run_step(ws, stage, config, rows, runtime, result, budget, options)
         values = {} if case else getattr(checks, stage)(ws, recipe)
         if verify:
             values.update(verify(ws, species) or {})
         result.update(results=values, status="passed")
-        for row in selected:
-            row["result"] = "passed"
 
     def inputs(n):
         step(src, "input_generation", n, input_options(src), check_inputs, lineage="demo_odb12")
@@ -246,54 +265,88 @@ def run_wide(folder, config, rows, report, cpus):
         step(src, "fractionation_bias", n, {})
         extra("synteny", n, blocks.synteny(src, folder / "synteny"), blocks.check_synteny)
 
-    batch(cpus, inputs, counts, regions)
-    # Separate the known simulation tree and synthetic WGD panel from the
-    # species tree estimated from actual BUSCO hits and OrthoFinder results.
-    for ws in (family, ann):
-        extended.prepare_case(src, ws)
-        for name in ("assets", "downloads/uniprot_sprot", "downloads/busco_downloads"):
-            shutil.copytree(src / name, ws / name)
-    for name in ("jaspar", "pfam"):
-        shutil.copytree(src / "downloads" / name, family / "downloads" / name)
-    trees_ws = folder / "trees"
-    for name in ("input", "truth", "downloads/uniprot_sprot"):
-        shutil.copytree(src / name, trees_ws / name)
-    shutil.copyfile(src / "recipe.json", trees_ws / "recipe.json")
-    runner.prepare_taxonomy(trees_ws)
-    (trees_ws / "input/species_trait").mkdir(exist_ok=True)
-    shutil.copyfile(src / "truth/species_trait.tsv", trees_ws / "input/species_trait/species_trait.tsv")
-    for kind in ("full", "short"):
-        name = "species_cds_busco_" + kind
-        shutil.copytree(
-            src / "output/input_generation" / name,
-            trees_ws / "output" / name,
-            ignore=shutil.ignore_patterns("single_copy"),
+    repaired = folder / "rescue"
+
+    def recover(n):
+        step(
+            repaired,
+            "input_generation",
+            n,
+            {**extended.flags(rows, "input_generation", 0), **rescue.prepare(src, repaired)},
+            rescue.check,
+            case="rescue",
+            lineage="reads_odb12",
         )
 
+    def prepare_family(_):
+        # Separate the known simulation tree and synthetic WGD panel from the
+        # species tree estimated from actual BUSCO hits and OrthoFinder results.
+        for ws in (family, ann):
+            extended.prepare_case(src, ws)
+            for name in (
+                "assets",
+                "downloads/uniprot_sprot",
+                "downloads/busco_downloads",
+                "downloads/mmseqs2",
+                "downloads/cdskit_models",
+            ):
+                shutil.copytree(src / name, ws / name)
+        for name in ("jaspar", "pfam"):
+            shutil.copytree(src / "downloads" / name, family / "downloads" / name)
+
     def trees(n):
+        trees_ws = folder / "trees"
+        for name in ("input", "truth", "downloads/uniprot_sprot"):
+            shutil.copytree(src / name, trees_ws / name)
+        shutil.copyfile(src / "recipe.json", trees_ws / "recipe.json")
+        runner.prepare_taxonomy(trees_ws)
+        (trees_ws / "input/species_trait").mkdir(exist_ok=True)
+        shutil.copyfile(src / "truth/species_trait.tsv", trees_ws / "input/species_trait/species_trait.tsv")
+        for kind in ("full", "short"):
+            name = "species_cds_busco_" + kind
+            shutil.copytree(
+                src / "output/input_generation" / name,
+                trees_ws / "output" / name,
+                ignore=shutil.ignore_patterns("single_copy"),
+            )
         step(trees_ws, "genome_evolution", n, tree_options(trees_ws, species, rows), check_trees, lineage="demo_odb12")
+
+    localization = dict(
+        run_cdskit_localize=1,
+        cdskit_localize_model="/workspace/downloads/cdskit_models/demo.json",
+        cdskit_localize_no_model_download=1,
+        cdskit_localize_organism_group="plant",
+    )
 
     def genes(n):
         options = dict(
-            extended.FAMILY, iqtree_search_threads=min(2, n), iqtree_followup_threads=min(2, n), jaspar_file="demo.txt"
+            extended.FAMILY,
+            **localization,
+            iqtree_search_threads=min(2, n),
+            iqtree_followup_threads=min(2, n),
+            jaspar_file="demo.txt",
         )
-        options.update(
-            {
-                r["run_flag"]: 1
-                for r in rows
-                if r["entrypoint"] == "gene_evolution" and r["run_flag"] != "run_cdskit_localize"
-            }
-        )
+        options.update({r["run_flag"]: 1 for r in rows if r["entrypoint"] == "gene_evolution"})
         step(family, "gene_evolution", n, options, lambda ws, _: check_family(ws, options))
         step(family, "gene_summary", n, summary_options(family, species), check_summary)
 
     def quality(n):
+        controls.reads(ann / "input/species_dnaseq" / recipe["read_species"])
         step(
             ann,
             "genome_annotation",
             n,
             dict(
                 run_multispecies_summary=1,
+                **localization,
+                contamination_removal_rank="family",
+                run_genome_mmseqs2taxonomy=1,
+                run_cds_mmseqs2taxonomy=1,
+                run_cds_contamination_removal=1,
+                run_genome_contamination_removal=1,
+                run_scaffold_taxonomy=1,
+                run_smudgeplot=1,
+                run_genomescope=1,
                 run_annotation=1,
                 run_scaffold_histogram=1,
                 run_busco_cds=1,
@@ -307,11 +360,31 @@ def run_wide(folder, config, rows, report, cpus):
             family,
             "transcriptome_generation",
             n,
-            dict(run_multispecies_summary=1, run_busco_isoforms=1, run_busco_longest_cds=1),
+            dict(
+                contamination_removal_rank="family",
+                run_longestcds_mmseqs2taxonomy=1,
+                run_longestcds_contamination_removal=1,
+                run_busco_contamination_removed_longest_cds=1,
+                run_multispecies_summary=1,
+                run_busco_isoforms=1,
+                run_busco_longest_cds=1,
+            ),
             check_transcripts,
             lineage="reads_odb12",
         )
 
+    def quantify(n):
+        step(
+            repaired,
+            "genome_annotation",
+            n,
+            {**extended.flags(rows, "genome_annotation", 0), **rescue.quantification(repaired, family)},
+            rescue.check_quantification,
+            case="quantification",
+            lineage="reads_odb12",
+        )
+
+    def additional(n):
         # Run the independent self comparison with its own event contract.
         root = folder / "self"
         ws = root / "fractionation"
@@ -344,8 +417,43 @@ def run_wide(folder, config, rows, report, cpus):
             shutil.copyfile(src / f"input/species_cds/{sp}_cds.fa.gz", dest / f"{sp}_cds.fa.gz")
         extra("cds", n, dict(genome_evolution_mode="species_tree", run_species_busco=1), check_cds, "reads_odb12")
 
-    batch(cpus, genes, trees, quality)
-    step(family, "progress_summary", cpus, {})
+        plot = folder / "jcvi"
+        blocks.jcvi(plot, recipe)
+        step(
+            plot,
+            "genome_annotation",
+            n,
+            {**extended.flags(rows, "genome_annotation", 0), "run_genome_fx2tab": 1, "run_jcvi_dotplot": 1},
+            blocks.check_dotplot,
+            case="jcvi",
+        )
+
+    def progress(n):
+        step(family, "progress_summary", n, {})
+
+    # Start tree inference as soon as measured BUSCO hits are available.
+    # Only quantification consumes both the refined reference and RNA metadata.
+    try:
+        batch(
+            cpus,
+            (0, inputs),
+            (1, counts),
+            (2, regions),
+            (3, recover),
+            (0, trees),
+            (1, prepare_family, inputs),
+            (1, genes),
+            (2, quality, prepare_family),
+            (3, additional, inputs),
+            (2, quantify, recover),
+            (1, progress, quality),
+        )
+    finally:
+        # The same flag may participate in multiple independent scenarios.
+        for row in rows:
+            observed = attempts.get((row["entrypoint"], row["run_flag"]))
+            if observed:
+                row["result"] = "passed" if all(r["status"] == "passed" for r in observed) else "failed"
 
 
 def check_inputs(ws, species):
@@ -386,30 +494,44 @@ def check_cds(ws, species):
 
 
 def check_annotation(ws, species):
+    extended.check_annotation(ws)
     sp = species[0]
     out = ws / "output"
     for kind in ("cds", "genome"):
         check_hits(out / f"species_{kind}_busco_full/{sp}_busco.full.tsv")
-    checks.pdf(out / f"species_genome_scaffold_histogram/{sp}_scaffold_histogram.pdf")
     row = checks.indexed(out / "annotation_summary/annotation_raw_counts.tsv", "label")[sp.replace("_", " ")]
     require(
         int(row["num_sprot"]) == int(row["num_gene"]) == len(checks.expected_cds(ws, sp)) and row["num_busco"] == "2",
         "Incorrect merged annotation counts",
     )
+    return controls.annotation(ws, sp, int(row["num_gene"]))
 
 
 def check_transcripts(ws, species):
     out = ws / "output/transcriptome_assembly"
-    sp = json.loads((ws / "recipe.json").read_text())["read_species"]
+    recipe = json.loads((ws / "recipe.json").read_text())
+    sp = recipe["read_species"]
     for kind in ("cdna_isoforms", "longest_cds"):
         check_hits(out / f"busco_full_{kind}/{sp}_busco.full.tsv")
     checks.pdf(out / "annotation_summary/assembly_stat_summary.pdf")
     require(len(dataset.table(out / "annotation_summary/busco_table.tsv")) == 2, "Missing transcript markers")
+    check_hits(out / f"busco_full_longest_cds_contamination_removal/{sp}_busco.full.tsv")
+    count = recipe["marker_families"]
+    removed = controls.filtered(out, "longest_cds", count)
+    reference = dataset.read_records(ws / f"assets/{sp}.cds.fa")["Marker02"][1]
+    transcripts = dataset.read_records(out / f"longest_cds_transcript/{sp}_longestCDS.transcript.fa.gz")
+    middle = reference[len(reference) // 2 - 40 : len(reference) // 2 + 40]
+    observed = {
+        k.split("-i")[0] for k, (_, seq) in transcripts.items() if middle in seq or dataset.reverse(middle) in seq
+    }
+    require(observed == {removed["excluded"]}, "Wrong transcript removed")
+    return dict(longest_cds=removed, complete_after_removal=2)
 
 
 def check_trees(ws, species):
     extended.check_taxonomy(ws)
     results = extended.check_species_trees(ws, species)
+    results.update(comparative.check(ws, species))
     root = ws / "output/species_tree"
     status = json.loads((root / "species_tree_summary/dated_species_tree.nwk.convergence.json").read_text())
     require(status["state"] == "passed" and status["completed_chains"] == 4, "Dated tree did not converge")
@@ -447,6 +569,12 @@ def check_family(ws, options):
     require(any(r["sprot_best"].startswith("DEMO") for r in matches), "Missing simulated protein hit")
     with (out / "fimo/YABBY_fimo.tsv").open() as stream:
         require(any(line.startswith("demo01\t") for line in stream), "Missing simulated promoter hit")
+    predictions = checks.indexed(out / "cdskit_localize/YABBY_cdskit_localize.tsv", "seq_id")
+    require(
+        predictions.keys() == set(checks.queries(ws)) and all(r["predicted_class"] for r in predictions.values()),
+        "Family localization predictions do not match queries",
+    )
+    results["localizations"] = len(predictions)
     results["profile_hits"] = len(profile)
     return results
 
@@ -465,3 +593,9 @@ def check_summary(ws, species):
     require((hgt / "hgt_gene_candidates.tsv").stat().st_size > 0, "Missing transfer candidate table")
     with ZipFile(hgt / "trait_focus.zip") as archive:
         require(archive.read("trait_focus/trait_selection.tsv"), "Missing trait focus")
+    (path,) = (ws / "output/query2family_csubst_site").glob("csubst_site_is_carnivorous_*.zip")
+    with ZipFile(path) as archive:
+        require(
+            archive.read(path.stem + ".txt").strip() == b"No analyzable branch combinations.",
+            "Unexpected CSUBST site summary",
+        )
