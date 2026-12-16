@@ -12,6 +12,7 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
+from workflow.support.build_minimal_test_dataset import open_text
 from workflow.support.extend_real_test_dataset import (
     GeneCatalog,
     attributes,
@@ -315,7 +316,7 @@ def rebuild(dest, recipe=RECIPE, source=SOURCE):
 
 
 def table(path):
-    with path.open(encoding="utf-8") as stream:
+    with open_text(path) as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     if not rows:
         raise ValueError(f"Empty table: {path}")

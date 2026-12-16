@@ -112,7 +112,12 @@ def transcriptome_generation(root, recipe):
 
 
 def fpath(prefix, suffix):
-    return prefix.with_name(prefix.name + "_" + suffix + ".tsv")
+    plain = prefix.with_name(prefix.name + "_" + suffix + ".tsv")
+    compressed = plain.with_suffix(".tsv.gz")
+    if compressed.is_file():
+        require(not plain.exists(), f"Ambiguous table: {plain}")
+        return compressed
+    return plain
 
 
 def genome_annotation(root, recipe):

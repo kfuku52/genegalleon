@@ -1,5 +1,6 @@
 """Portable checks for the distributable dataset and the deployment entrypoint."""
 
+import gzip
 import io
 import json
 import os
@@ -118,6 +119,24 @@ def test_registry_covers_current_configuration_and_rejects_drift():
     entry["editable_parameters"] = [*entry["editable_parameters"], "run_example"]
     with pytest.raises(ValueError, match="run_example"):
         runner.coverage(config)
+
+
+def test_merge_matrix_accepts_either_format_but_not_both(tmp_path):
+    prefix = tmp_path / "A_b"
+    plain = tmp_path / "A_b_est_counts.tsv"
+    compressed = tmp_path / "A_b_est_counts.tsv.gz"
+    payload = "target_id\tlib1\nmarker1\t3\n"
+
+    def count():
+        return checks.indexed(checks.fpath(prefix, "est_counts"), "target_id")["marker1"]["lib1"]
+
+    plain.write_text(payload)
+    assert count() == "3"
+    compressed.write_bytes(gzip.compress(payload.encode()))
+    with pytest.raises(ValueError, match="Ambiguous table"):
+        count()
+    plain.unlink()
+    assert count() == "3"
 
 
 def test_progress_rejects_partial_completion(tmp_path):
