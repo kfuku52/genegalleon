@@ -22,7 +22,7 @@ def build_arg_parser():
 
 
 def get_matplotlib():
-    import matplotlib
+    import matplotlib.pyplot
 
     matplotlib.rcParams["font.size"] = 8
     matplotlib.rcParams["font.family"] = "Helvetica"

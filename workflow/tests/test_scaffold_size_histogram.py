@@ -49,3 +49,19 @@ def test_scaffold_plot_preserves_size_partition_jitter_and_coordinates(
         scaffold_size_histogram.run(SimpleNamespace(fx2tab=path, min_scaffold_size=100))
     plt.close("all")
     assert observed == ["svg", "pdf"]
+
+
+def test_standalone_cli_loads_the_plot_backend(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    stats = tmp_path / "genome.tsv"
+    stats.write_text("#id\tlength\tGC\tGC-Skew\nwindow\t890\t47\t0.01\n")
+    subprocess.run(
+        [sys.executable, scaffold_size_histogram.__file__, "--fx2tab", stats],
+        cwd=tmp_path, env={**os.environ, "MPLBACKEND": "Agg", "MPLCONFIGDIR": str(tmp_path)},
+        check=True, capture_output=True, text=True,
+    )
+    assert (tmp_path / "scaffold_size_histogram.pdf").read_bytes().startswith(b"%PDF")
+    assert "<svg" in (tmp_path / "scaffold_size_histogram.svg").read_text()
