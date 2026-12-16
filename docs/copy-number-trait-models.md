@@ -343,6 +343,32 @@ cut and minimum size before examining traits (defaults `--cut 0.35` and
 - `scores.tsv` averages member-wise standardized detections or log1p
   counts by species. `settings.tsv` records the analysis options.
 
+### Comparing continuous and binned dosage
+
+Repeat the same command in a separate output directory with
+`--dosage-model brownian`. The default is `--dosage-model ctmc` (13 dosage
+states). Both take raw integer counts. Omit `--dosage-top` with Brownian
+motion. The chosen model applies to dosage during discovery, species
+subsampling and source-specific refits. Presence retains the binary CTMC.
+Check `settings.tsv` for `dosage_model` and the applicable bin limit.
+
+The continuous fit models log(1 + count) on the supplied tree. NWKIT
+integrates Gaussian branch increments over an unknown root and a separate
+diffusion rate per variable OG. Its edge values are probabilities of a
+positive or negative continuous change, summing to one. They cannot be
+interpreted as probabilities of a discrete duplication or loss. Zero
+counts are observations and the Gaussian model does not model detection
+errors or constrain ancestral values to be nonnegative. Dosage scores
+still average standardized log(1 + count) over members in both models.
+
+Keep the same input catalog, tree, discovery thresholds and seeds when
+comparing models. Match sets of OGs within each channel by Jaccard
+similarity. Module numbers can change. Identical thresholds need not yield
+the same number of groups or error rates. If selecting associations across
+both runs, adjust across both dosage sets and the shared presence set.
+
+### Optional association
+
 For exploratory association append `--traits species_trait.tsv --trait present
 --quality quality.tsv`. Both tables use species keys in their first column.
 Supply one complete binary trait (0/1), `source_type` (genome or transcriptome)

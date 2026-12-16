@@ -110,7 +110,7 @@ def refit_stability(tree, counts, labels, repeats, seed, options):
         del new
 
 
-def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dosage_top=2048):
+def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dosage_top=None, dosage_model="ctmc"):
     """Keep responses, annotations and quality data out of module discovery."""
     membership, modules, edges = [], [], []
     scores = {}
@@ -120,7 +120,14 @@ def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dos
     ids = counts.index.tolist()
     values = counts.to_numpy(dtype=float)
     for channel in ("presence", "dosage"):
-        options = dict(channel=channel, minimum=minimum, cut=cut, min_support=min_support, dosage_top=dosage_top)
+        options = dict(
+            channel=channel,
+            minimum=minimum,
+            cut=cut,
+            min_support=min_support,
+            dosage_top=dosage_top,
+            dosage_model=dosage_model,
+        )
         fit = discover_modules(tree, names, ids, values, **options)
         keys = [""] + [f"{channel}_{i:04d}" for i in range(1, len(fit.scores) + 1)]
         membership.append(
@@ -237,7 +244,13 @@ def run(args):
             raise ValueError("Missing Orthogroup column.")
         counts = frame.set_index("Orthogroup").drop(columns=["besthit_0.95"], errors="ignore")
         counts.columns = counts.columns.str.replace(" ", "_", regex=False)
-    options = dict(minimum=args.minimum, cut=args.cut, min_support=args.min_support, dosage_top=args.dosage_top)
+    options = dict(
+        minimum=args.minimum,
+        cut=args.cut,
+        min_support=args.min_support,
+        dosage_top=args.dosage_top,
+        dosage_model=args.dosage_model,
+    )
     tables = discover(tree, counts, repeats=args.stability_replicates, seed=args.seed, **options)
     tables.update(selection)
     quality = load_quality(args.quality, counts.columns) if args.quality else None
@@ -257,6 +270,7 @@ def run(args):
                 stability_replicates=args.stability_replicates,
                 dosage_top=args.dosage_top,
                 input_mode="annotated" if args.annotated_counts else "matrix",
+                dosage_model=args.dosage_model,
             )
         ]
     )
@@ -278,8 +292,12 @@ def main():
     selection.add_argument("--min-species", type=int, help="Minimum occupied species (default 2).")
     selection.add_argument("--min-percent-species-coverage", type=float, help="Minimum catalog coverage (default 50).")
     parser.add_argument(
-        "--dosage-top", type=int, default=2048, help="Start of last dosage bin (default 2048, legacy 16)."
+        "--dosage-model",
+        choices=("ctmc", "brownian"),
+        default="ctmc",
+        help="Use binned states (ctmc, default) or continuous log1p counts (brownian) for dosage.",
     )
+    parser.add_argument("--dosage-top", type=int, help="Start of last CTMC dosage bin (default 2048, legacy 16).")
     for name in ("tree", "outdir"):
         parser.add_argument("--" + name, required=True)
     for name in ("traits", "trait", "quality"):
@@ -303,6 +321,10 @@ def main():
     parser.add_argument("--replicates", type=int, default=49999)
     parser.add_argument("--seed", type=int, default=986101)
     args = parser.parse_args()
+    if args.dosage_model == "brownian" and args.dosage_top is not None:
+        parser.error("--dosage-top applies only to --dosage-model ctmc.")
+    if args.dosage_model == "ctmc" and args.dosage_top is None:
+        args.dosage_top = 2048
     if args.annotated_counts:
         if args.min_genes is None:
             args.min_genes = 4

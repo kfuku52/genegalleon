@@ -396,3 +396,41 @@ def test_invalid_catalog_before_publication(catalog, old, new, message):
 def test_reject_irreversible_filters_on_prepared_matrix(inputs):
     assert "require --annotated-counts" in invoke(inputs, "--max-genes", "1000", success=False)
     assert "dosage_top" in invoke(inputs, "--dosage-top", "17", success=False)
+
+
+def test_continuous_dosage_model_is_used_in_all_refits(tmp_path):
+    # Both source types have two opposite profiles entirely inside the 16-31 bin.
+    names = [f"s{i:02d}" for i in range(24)]
+    groups = [f"({a}:1,{b}:1)" for a, b in zip(names[::2], names[1::2], strict=True)]
+    while len(groups) > 1:
+        last = groups.pop() if len(groups) % 2 else None
+        groups = [f"({a}:1,{b}:1)" for a, b in zip(groups[::2], groups[1::2], strict=True)]
+        if last:
+            groups.append(last)
+    (tmp_path / "tree").write_text(groups[0] + ";\n")
+    quality = pd.DataFrame(dict(species=names, source_type=["genome", "transcriptome"] * 12, busco_complete_pct=95))
+    quality.to_csv(tmp_path / "quality", sep="\t", index=False)
+    profile = [16, 16, 31, 31] * 6
+    frame = pd.DataFrame([profile] * 5 + [profile[::-1]] * 5 + [[21] * 24], columns=names)
+    frame.insert(0, "Orthogroup", [f"og{i}" for i in range(len(frame))])
+    frame.to_csv(tmp_path / "counts", sep="\t", index=False)
+    root = tmp_path / "out"
+    invoke(tmp_path)
+    assert pd.read_table(root / "modules.tsv").empty
+    assert pd.read_table(root / "settings.tsv").dosage_model.item() == "ctmc"
+    invoke(tmp_path, *AUDIT, "--stability-replicates", "2", "--dosage-model", "brownian")
+    settings = pd.read_table(root / "settings.tsv")
+    assert settings.dosage_model.item() == "brownian" and settings.dosage_top.isna().all()
+    modules = pd.read_table(root / "source_modules.tsv")
+    assert modules.module.tolist() == ["dosage_0001", "dosage_0002"]
+    assert modules.genome_jaccard.eq(1).all() and modules.transcriptome_jaccard.eq(1).all()
+    assert pd.read_table(root / "stability.tsv").best_jaccard.tolist() == [1] * 4
+    edge = pd.read_table(root / "edges.tsv")
+    np.testing.assert_allclose(edge.mean_increase + edge.mean_decrease, 1, atol=1e-13)
+    scores = pd.read_table(root / "scores.tsv")
+    x = np.log1p(profile)
+    np.testing.assert_allclose(scores.dosage_0001, (x - x.mean()) / x.std())
+    before = (root / "settings.tsv").read_bytes()
+    err = invoke(tmp_path, "--dosage-model", "brownian", "--dosage-top", "16", success=False)
+    assert "--dosage-top applies only" in err
+    assert (root / "settings.tsv").read_bytes() == before
