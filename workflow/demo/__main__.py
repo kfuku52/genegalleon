@@ -45,7 +45,12 @@ def execute(args, config, rows):
         load(args.data, ws, args.recipe)
         report["dataset"] = dataset.sha256(ws / "manifest.json")
         runner.prepare_taxonomy(ws)
-        runner.run_demo(ws, config, rows, report, args.cpus)
+        if args.action == "wide":
+            from workflow.demo.wide import run_wide
+
+            run_wide(folder, config, rows, report, args.cpus)
+        else:
+            runner.run_demo(ws, config, rows, report, args.cpus)
         report["demo_seconds"] = round(time.monotonic() - started, 3)
         if args.action == "full":
             from workflow.demo.extended import run_extended
@@ -73,7 +78,7 @@ def execute(args, config, rows):
 
 def main():
     parser = argparse.ArgumentParser(prog="bash ./dev demo", description=__doc__)
-    parser.add_argument("action", choices=["run", "verify", "rebuild", "full"], nargs="?", default="run")
+    parser.add_argument("action", choices=["run", "verify", "rebuild", "wide", "full"], nargs="?", default="run")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--recipe", type=Path, default=dataset.RECIPE)
     source.add_argument("--data", type=Path, help="Freshly unpacked input directory or .tar.gz")

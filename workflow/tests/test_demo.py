@@ -342,3 +342,106 @@ def test_marker_contract_rejects_a_missing_species(tmp_path):
     path.write_bytes(gzip.compress(b">Plant_one\nATG\n"))
     with pytest.raises(ValueError, match="Invalid marker"):
         check_markers(tmp_path, species)
+
+
+@pytest.mark.parametrize("cpus", [1, 2, 3, 4, 8])
+def test_wide_parallel_budgets_and_failure_propagation(cpus):
+    from threading import Barrier
+
+    from workflow.demo import wide
+
+    start = Barrier(min(cpus, 3), timeout=5)
+    seen = {}
+
+    def job(i):
+        def run(budget):
+            if i < start.parties:
+                start.wait()
+            seen[i] = budget
+
+        return run
+
+    wide.batch(cpus, *(job(i) for i in range(3)))
+    assert set(seen) == {0, 1, 2}
+    assert min(seen.values()) >= 1 and sum(seen[i] for i in range(start.parties)) == cpus
+
+    def fail(budget):
+        raise ValueError("failed job")
+
+    with pytest.raises(ValueError, match="failed job"):
+        wide.batch(cpus, lambda n: None, fail)
+
+
+def test_wide_rejects_incomplete_or_duplicated_hits(tmp_path):
+    from workflow.demo import wide
+
+    path = tmp_path / "full.tsv"
+    record = "# generated\n1at3193\tComplete\tgeneA\n2at3193\tComplete\tgeneB\n"
+    path.write_text(record)
+    wide.check_hits(path)
+    for invalid in (record.replace("Complete", "Missing"), record.replace("2at3193", "1at3193"), record + record):
+        path.write_text(invalid)
+        with pytest.raises(ValueError, match="two complete"):
+            wide.check_hits(path)
+
+
+def test_wide_requires_matching_synteny_pairs(data, tmp_path):
+    from workflow.demo import blocks
+
+    root = tmp_path / "case"
+    options = blocks.synteny(data, root)
+    assert options["run_pairwise_synteny"] == 1
+    path = root / "output/genome_evolution/synteny/analysis/synthetic/anchors.tsv"
+    pairs = [[f"Target_species_T1_{i}", f"Query_species_Q{j}_{i}"] for i in range(1, 9) for j in (1, 2)]
+    pairs[-1] = pairs[0]
+    dataset.write_table(path, ["target_gene", "query_gene"], pairs)
+    with pytest.raises(ValueError, match="syntenic anchors"):
+        blocks.check_synteny(root, [])
+
+
+def test_wide_accepts_only_observed_extensions(tmp_path, monkeypatch, data):
+    from workflow.demo import wide
+
+    folder = tmp_path / "run"
+    dataset.pack(data, tmp_path / "demo.tar.gz")
+    dataset.unpack(tmp_path / "demo.tar.gz", folder / "workspace")
+    config = runner.schema()
+    rows = runner.coverage(config)
+    report = {"runtime": {}, "steps": {}}
+
+    def reject(ws, species):
+        raise ValueError("failed input verification")
+
+    monkeypatch.setattr(wide, "build_references", lambda *args: None)
+    monkeypatch.setattr(runner, "run_step", lambda *args: None)
+    monkeypatch.setattr(checks, "input_generation", lambda *args: {})
+    monkeypatch.setattr(wide, "check_inputs", reject)
+    with pytest.raises(ValueError, match="failed input verification"):
+        wide.run_wide(folder, config, rows, report, 1)
+    by_key = {(row["entrypoint"], row["run_flag"]): row["result"] for row in rows}
+    assert by_key["input_generation", "run_species_busco"] == "failed"
+    assert by_key["genome_evolution", "run_species_busco"] == "not_run"
+    assert by_key["input_generation", "run_species_omark"] == "not_run"
+    assert not any(result == "passed" for result in by_key.values())
+
+
+def test_astral_plots_reuse_only_identical_trees_in_one_call(tmp_path):
+    core = (ROOT / "workflow/core/gg_genome_evolution_core.sh").read_text()
+    render = core[core.index("render_astral_labels() {") : core.index("transfer_deferred_astral_label_tree_roots() {")]
+    script = render + """
+set -eu
+gg_support_dir=.
+Rscript() {
+    echo "$4" >> calls
+    infile=${4#--infile=}
+    cp "$infile" "${infile%.nwk}.pdf"
+}
+render_astral_labels a.nwk b.nwk c.nwk
+render_astral_labels b.nwk
+"""
+    for name, tree in zip("abc", ["(A,B);", "(A,B);", "(B,A);"], strict=True):
+        (tmp_path / f"{name}.nwk").write_text(tree)
+    subprocess.run(["bash", "-c", script], cwd=tmp_path, check=True)
+    assert (tmp_path / "calls").read_text().splitlines() == ["--infile=a.nwk", "--infile=c.nwk", "--infile=b.nwk"]
+    for name in "abc":
+        assert (tmp_path / f"{name}.pdf").read_bytes() == (tmp_path / f"{name}.nwk").read_bytes()

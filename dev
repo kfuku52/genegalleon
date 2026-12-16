@@ -9,7 +9,7 @@ usage() {
 Usage: bash ./dev <command> [args...]
 
 Commands:
-  demo [rebuild|verify|full] [args]     Build or run the small plant example.
+  demo [rebuild|verify|wide|full] [args]     Build or run the small plant example.
   check smoke|fast|static|runtime       Run one focused test lane.
   check integration-download           Run provider/download integration tests.
   check integration-workflow           Run workflow integration tests.
