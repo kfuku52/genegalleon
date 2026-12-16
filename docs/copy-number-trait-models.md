@@ -283,3 +283,51 @@ publish `selected_species_traits.tsv`, its metadata, and `species_trait_input.js
 Selection's per-trait metadata also records the input audit. See
 [GBIF observation traits](gbif-observation-traits.md) for the interpretation and
 acquisition rules; these associations concern retained records, not true ranges.
+
+## Unsupervised discovery of co-changing orthogroups
+
+Use this standalone analysis after producing the copy-number matrix with
+a GeneGalleon runtime that includes NWKIT's `copy_modules` API.
+
+```bash
+python workflow/support/orthogroup_copy_number_modules.py \
+  --copy-number orthogroup_copy_number.tsv --tree dated_species_tree.nwk \
+  --outdir copy_modules
+```
+
+Supply a rooted bifurcating tree with branch lengths and an `Orthogroup`
+column plus one nonnegative integer count per tree tip. The optional
+`besthit_0.95` column is ignored. Missing counts must be resolved upstream.
+A zero records non-detection, which can reflect sequencing or assembly quality.
+
+NWKIT estimates the probability of an increase or decrease between branch
+endpoints in two separate analyses. Presence distinguishes zero from a
+positive count. Dosage uses bins 0, 1, 2–3, 4–7, 8–15 and 16+. Discovery
+removes the mean branch pattern across variable groups and uses average
+linkage on cosine distances between signed residual profiles. Choose the
+cut and minimum size before examining traits (defaults `--cut 0.35` and
+`--minimum 5`). Distance storage is quadratic in variable group count.
+
+- `membership.tsv` lists each orthogroup per channel with an empty module
+  for unassigned groups. Module identifiers are local to a fit.
+- `modules.tsv` gives sizes and the largest single edge's fraction of
+  squared signed change. Check for concentration in one lineage.
+- `edges.tsv` reports mean posterior probabilities per module and edge.
+  These summarize net change. Multiple transitions can go undetected.
+- `scores.tsv` averages member-wise standardized detections or log1p
+  counts by species. `settings.tsv` records the analysis options.
+
+For exploratory association append `--traits species_trait.tsv --trait present
+--quality quality.tsv`. Both tables use species keys in their first column.
+Supply one complete binary trait (0/1), `source_type` (genome or transcriptome)
+and `busco_complete_pct` (0–100, variable within sources). NWKIT draws conditional
+binary traits preserving the number of maximal positive clades and positive
+tips by source. Both phylogenetic correlations adjust for source and BUSCO.
+The null generator does not model a continuous BUSCO effect. With concordant
+signs the weaker correlation and larger two-sided P value are reported.
+Discordant signs give statistic zero and P equal to one. The defaults are
+`--replicates 49999 --seed 986101`. BH includes every module across both
+channels for this trait, counting non-estimable results as one in the
+adjustment and reporting them as NA. `associations.tsv` has only the header
+when no trait or no modules are available. Check sensitivity to sampling
+and data quality before interpreting repeated evolutionary changes.
