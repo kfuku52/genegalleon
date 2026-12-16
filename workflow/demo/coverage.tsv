@@ -38,13 +38,13 @@ genome_annotation	run_genome_mmseqs2taxonomy	extended	contamination	MMseqs2 Taxo
 genome_annotation	run_genomescope	extended	ploidy	GenomeScope
 genome_annotation	run_jcvi_dotplot	extended	ploidy	JCVI synteny dotplot
 genome_annotation	run_multispecies_summary	extended	annotation	Multispecies annotation summary
+genome_annotation	run_paralog_ks	extended	ploidy	NWKIT paralog Ks distribution
 genome_annotation	run_scaffold_histogram	extended	annotation	scaffold size histogram
 genome_annotation	run_scaffold_taxonomy	extended	contamination	Host scaffold taxonomy composition
 genome_annotation	run_smudgeplot	extended	ploidy	Smudgeplot
 genome_annotation	run_subphaser	extended	ploidy	-
 genome_annotation	run_transcript_quantification	extended	annotation	amalgkit quant
 genome_annotation	run_uniprot_annotation	extended	annotation	UniProt annotation (mmseqs2)
-genome_annotation	run_wgd_ksd	extended	ploidy	NWKIT paralog Ks distribution
 fractionation_bias	run_kffractbias	demo	blocks	LOCUSKIT Target_species vs Query_species (1:2)
 genome_evolution	run_astral_dna	extended	markers	ASTRAL of individual single-copy DNA trees
 genome_evolution	run_astral_pep	extended	markers	ASTRAL of individual single-copy protein trees

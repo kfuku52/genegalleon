@@ -552,7 +552,8 @@ file_sp_genome_busco_short="${gg_workspace_output_dir}/species_genome_busco_shor
 file_sp_uniprot_annotation="${gg_workspace_output_dir}/species_cds_uniprot_annotation/${sp_ub}_uniprot.tsv"
 file_sp_cdskit_localize="${gg_workspace_output_dir}/species_cds_cdskit_localize/${sp_ub}_cdskit_localize.tsv"
 file_sp_annotation="${gg_workspace_output_dir}/species_cds_annotation/${sp_ub}_annotation.tsv"
-file_sp_wgd_ksd="${gg_workspace_output_dir}/species_cds_wgd_ksd/${sp_ub}_wgd_ksd.tsv"
+# Keep the original TSV path and provenance key so existing results remain reusable.
+file_sp_paralog_ks="${gg_workspace_output_dir}/species_cds_wgd_ksd/${sp_ub}_wgd_ksd.tsv"
 file_sp_subphaser="${gg_workspace_output_dir}/species_genome_subphaser/${sp_ub}_subphaser.zip"
 file_sp_cds_fx2tab="${gg_workspace_output_dir}/species_cds_fx2tab/${sp_ub}_fx2tab_cds.tsv"
 file_sp_genome_fx2tab="${gg_workspace_output_dir}/species_genome_fx2tab/${sp_ub}_fx2tab_genome.tsv"
@@ -1084,29 +1085,29 @@ else
 fi
 
 task="NWKIT paralog Ks distribution"
-disable_if_no_input_file "run_wgd_ksd" "${file_sp_cds}"
-wgd_ksd_needs_update=0
-gg_artifact_contract_init wgd_ksd_provenance_args "genome_annotation_wgd_ksd" "${sp_ub}" "${annotation_provenance_dir}/${sp_ub}.wgd_ksd.json"
-wgd_ksd_provenance_args+=(
+disable_if_no_input_file "run_paralog_ks" "${file_sp_cds}"
+paralog_ks_needs_update=0
+gg_artifact_contract_init paralog_ks_provenance_args "genome_annotation_wgd_ksd" "${sp_ub}" "${annotation_provenance_dir}/${sp_ub}.wgd_ksd.json"
+paralog_ks_provenance_args+=(
   --input "cds=${file_sp_cds}"
   --input "runner=${gg_support_dir}/paralog_ks.py"
   --parameter "clustering=diamond_bitscore_1e-10_mcl_2.0"
   --parameter "estimator=nwkit_gy94_f3x4"
-  --output "ks_distribution=${file_sp_wgd_ksd}"
+  --output "ks_distribution=${file_sp_paralog_ks}"
   --parameter "genetic_code=${genetic_code}"
   --parameter "aligner=mafft"
   --parameter "weighting_method=alc"
   --parameter "max_pairwise=1000"
 )
-gg_artifact_prepare_stage wgd_ksd_needs_update run_wgd_ksd "${wgd_ksd_provenance_args[@]}" || exit $?
-if [[ ${wgd_ksd_needs_update} -eq 1 && ${run_wgd_ksd} -eq 1 && ${gg_debug_mode:-0} -eq 0 ]]; then
+gg_artifact_prepare_stage paralog_ks_needs_update run_paralog_ks "${paralog_ks_provenance_args[@]}" || exit $?
+if [[ ${paralog_ks_needs_update} -eq 1 && ${run_paralog_ks} -eq 1 && ${gg_debug_mode:-0} -eq 0 ]]; then
   gg_step_start "${task}"
 
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
     python "${gg_support_dir}/paralog_ks.py" \
-    --cds "${file_sp_cds}" --outfile "${file_sp_wgd_ksd}" \
+    --cds "${file_sp_cds}" --outfile "${file_sp_paralog_ks}" \
     --genetic-code "${genetic_code}" --threads "${GG_TASK_CPUS}" --max-pairwise 1000 || exit $?
-  gg_artifact_record "${wgd_ksd_provenance_args[@]}"
+  gg_artifact_record "${paralog_ks_provenance_args[@]}"
 
 else
   gg_step_skip "${task}"

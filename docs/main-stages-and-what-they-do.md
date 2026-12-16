@@ -451,8 +451,11 @@ Notable defaults:
 
 #### Paralog Ks distribution
 
-Enable `run_wgd_ksd=1` in genome annotation. The existing setting and path
-are retained. The stage uses CDSKIT and NWKIT without calling wgd or CODEML.
+Enable `run_paralog_ks=1` in genome annotation or set
+`GG_GENOME_ANNOTATION_RUN_PARALOG_KS=1` in the environment. Update older
+settings from `run_wgd_ksd` or `GG_GENOME_ANNOTATION_RUN_WGD_KSD` to the
+corresponding new name. Existing TSVs and their provenance remain reusable.
+The stage uses CDSKIT and NWKIT without calling wgd or CODEML.
 Use a rebuilt container with `nwkit ksd`, DIAMOND, MCL and MAFFT.
 
 CDSKIT prepares and translates resolved CDS under the species genetic code,

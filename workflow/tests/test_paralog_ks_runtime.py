@@ -2,12 +2,29 @@
 
 import csv
 import gzip
+import os
+import subprocess
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
 from workflow.demo import blocks, dataset
 from workflow.support import paralog_ks as ks
+
+
+@pytest.mark.parametrize("name", ["run_wgd_ksd", "GG_GENOME_ANNOTATION_RUN_WGD_KSD"])
+def test_old_ks_setting_reports_replacement(tmp_path, name):
+    entry = Path(__file__).resolve().parents[1] / "gg_genome_annotation_entrypoint.sh"
+    result = subprocess.run(
+        ["bash", str(entry)],
+        cwd=entry.parent.parent,
+        env={**os.environ, "GG_COMMON_TMP_ROOT": str(tmp_path), name: "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0 and name in result.stderr
+    assert "run_paralog_ks" in result.stderr and "GG_GENOME_ANNOTATION_RUN_PARALOG_KS" in result.stderr
 
 
 def test_preparation_and_code():

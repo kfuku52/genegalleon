@@ -430,7 +430,7 @@ run_scaffold_histogram
 run_subphaser
 run_cdskit_localize
 run_uniprot_annotation
-run_wgd_ksd
+run_paralog_ks
 uniprot_annotation_method
 gzip_final_outputs
 run_transcript_quantification

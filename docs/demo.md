@@ -146,7 +146,7 @@ The offline controls include the following.
   must match the original simulation. The separate localization fixture
   trains a tiny cdskit model with arbitrary labels.
 - JCVI must find 36 paired anchors on two synthetic chromosomes.
-  With `run_wgd_ksd=1`, DIAMOND and MCL independently recover those
+  With `run_paralog_ks=1`, DIAMOND and MCL independently recover those
   same 36 families from CDS. The test verifies every ID pair, 150 retained
   codons, finite positive Ks and Ka, their ratio and unit node weights.
   The [paralog Ks stage](main-stages-and-what-they-do.md#paralog-ks-distribution)
