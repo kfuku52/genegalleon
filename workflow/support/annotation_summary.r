@@ -525,7 +525,7 @@ generate_annotation_summary <- function(dir_species_annotation, outbase, tr = NA
         cat("Annotation directory not found:", dir_species_annotation, "\n")
         return()
     }
-    files <- list.files(dir_species_annotation)
+    files <- list.files(dir_species_annotation, pattern = "[.]tsv([.]gz)?$")
     cat(paste0("Number of annotation tables: ", length(files), "\n"))
     if (length(files) == 0) {
         cat("Skipping the analysis of annotation tables.\n")

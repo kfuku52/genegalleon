@@ -189,6 +189,14 @@ add_cis_similarity_column = function(g, args, path_fimo, path_promoters, qvalue=
     # Retain legacy commented headers; ignore FIMO's trailing command comments.
     lines = readLines(path_fimo,warn=FALSE)
     headers = which(grepl('sequence[ _]name',lines,ignore.case=TRUE) & grepl('motif|pattern',lines,ignore.case=TRUE))
+    # FIMO 5.5 may emit only the standard report footer when there are
+    # no matches. Treat this like a header-only table, never like a hit.
+    if (!length(headers) && all(grepl('^[[:space:]]*(#|$)',lines)) &&
+        any(startsWith(lines, '# FIMO (Find Individual Motif Occurrences): Version ')) &&
+        any(startsWith(lines, '# fimo '))) {
+        lines = 'motif_id\tsequence_name\tq-value'
+        headers = 1L
+    }
     if (!length(headers)) stop('FIMO similarity input lacks a recognized table header.')
     lines = lines[seq.int(headers[1],length(lines))]
     lines[1] = sub('^#[[:space:]]*','',lines[1])

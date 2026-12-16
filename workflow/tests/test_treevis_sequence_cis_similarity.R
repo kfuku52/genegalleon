@@ -5,6 +5,7 @@ if (nzchar(similarity_source)) {
     implementation = new.env(parent=asNamespace('genegalleon.treevis'))
     sys.source(similarity_source, envir=implementation)
     add_sequence_similarity_column = implementation$add_sequence_similarity_column
+    add_cis_similarity_column = implementation$add_cis_similarity_column
 }
 sequence_add = add_sequence_similarity_column
 g=list(tree=ggtree::ggtree(ape::read.tree(text='((a:1,b:1):1,c:2,d:2);')))
@@ -53,6 +54,14 @@ stopifnot(value(p2,'a','b')==.5)
 write.table(hits[FALSE,],fimo,sep='\t',quote=FALSE,row.names=FALSE)
 p=add_cis_similarity_column(g,args,fimo,prom)$cis_similarity
 stopifnot(all(is.na(p$data$similarity)))
+footer=c('', '# FIMO (Find Individual Motif Occurrences): Version 5.5.9', '# fimo --oc results motifs promoters')
+writeLines(footer,fimo)
+p=add_cis_similarity_column(g,args,fimo,prom)$cis_similarity
+stopifnot(all(is.na(p$data$similarity)))
+for (invalid in list(c('unrecognized hit',footer), '# fimo --oc results motifs promoters')) {
+    writeLines(invalid,fimo)
+    stopifnot(inherits(try(add_cis_similarity_column(g,args,fimo,prom),silent=TRUE),'try-error'))
+}
 # Legacy commented header and trailing comments; never use p-values as q-values.
 writeLines(c('#pattern name\tsequence name\tq-value','M1\ta\t0.001','M1\tb\t0.001','# command'),fimo)
 p=add_cis_similarity_column(g,args,fimo,prom)$cis_similarity

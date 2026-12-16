@@ -102,17 +102,18 @@ check_annotation_counts <- function() {
     for (lines in cases) {
         path <- file.path(fixture, 'Species_a.tsv')
         writeLines(lines, path)
+        writeLines('{}', paste0(path, '.scope.json'))
         original <- read.table(path, sep='\t', header=TRUE, comment.char='#', fill=TRUE, quote='')
         expected <- apply(original, 2, function(x) sum(!is.na(x) & x!=''))[columns]
         expected[is.na(expected)] <- 0
         invisible(capture.output(actual <- fn(fixture, 'unused')))
-        stopifnot(identical(as.integer(actual[1, -1]), as.integer(expected)))
+        stopifnot(nrow(actual) == 1L, identical(as.integer(actual[1, -1]), as.integer(expected)))
     }
     # Annotation tables are generated TSVs: hashes inside their identifiers
     # and annotation values are data, not end-of-line comments.
     writeLines(c('gene_id\tbusco_id', 'g#1\tb#1', 'g2\tb2'), path)
     invisible(capture.output(actual <- fn(fixture, 'unused')))
-    stopifnot(identical(as.integer(actual[1, -1]), c(2L, 0L, 0L, 0L, 2L)))
+    stopifnot(nrow(actual) == 1L, identical(as.integer(actual[1, -1]), c(2L, 0L, 0L, 0L, 2L)))
 }
 check_annotation_counts()
 cat('Selective annotation count checks passed.\n')

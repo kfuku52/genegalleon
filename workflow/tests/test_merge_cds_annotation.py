@@ -311,3 +311,16 @@ def test_merge_cli_preserves_identifiers_and_exact_metric_names(tmp_path, ncpu):
     assert result.length_ratio.tolist() == [0.5] * 4
     assert result.busco_id.tolist() == ['B0', 'B1', 'B2', 'B3']
     assert result.busco_description.tolist() == ['nan'] * 4
+
+
+@pytest.mark.parametrize("accepted", [["a"], ["a", "b"]])
+def test_numeric_predictions_are_masked_without_overwriting_orthogroups(accepted):
+    mod = load_module()
+    frame = pandas.DataFrame(
+        {"orthogroup": ["OG1", "OG2"], "score": [1.5, 2.3], "product": ["first", "second"]},
+        index=["a", "b"],
+    )
+    mod.mask_excluded_predictions(frame, accepted)
+    rows = frame.to_csv(sep="\t", header=False).splitlines()
+    assert rows[0] == "a\tOG1\t1.5\tfirst"
+    assert rows[1] == ("b\tOG2\t2.3\tsecond" if "b" in accepted else "b\tOG2\t\t")
