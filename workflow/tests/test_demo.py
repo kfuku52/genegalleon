@@ -204,6 +204,8 @@ def test_extended_execution_failure_is_not_reported_as_unattempted(tmp_path, mon
     rows = runner.coverage(config)
     stage = "genome_evolution"
     options = {"run_wgd_ssd": 1}
+    flag = next(r for r in rows if r["entrypoint"] == stage and r["run_flag"] == "run_wgd_ssd")
+    flag["result"] = "missing_references"
 
     def fail(*args):
         raise RuntimeError("analysis failed")

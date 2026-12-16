@@ -72,23 +72,28 @@ def prepare_case(src, ws):
     runner.prepare_traits(ws)
 
 
+def enabled_extensions(rows, stage, options):
+    for row in rows:
+        if row["entrypoint"] == stage and row["planned_suite"] == "extended" and options.get(row["run_flag"]) == 1:
+            yield row
+
+
 def run_case(ws, stage, options, config, rows, report, cpus):
-    result = {}
+    result = {"status": "failed"}
     report["extended"][ws.name + "/" + stage] = result
     # If execution or a later output assertion fails, distinguish the attempt
     # from a case that was never started. Only complete() can award a pass.
-    for row in rows:
-        if row["entrypoint"] == stage and row["planned_suite"] == "extended" and options.get(row["run_flag"]) == 1:
-            row.setdefault("result", "failed")
+    for row in enabled_extensions(rows, stage, options):
+        if row.get("result") != "passed":
+            row["result"] = "failed"
     runner.run_step(ws, stage, config, rows, report["runtime"], result, cpus, options)
     return result
 
 
 def complete(result, rows, stage, options):
     result["status"] = "passed"
-    for row in rows:
-        if row["entrypoint"] == stage and row["planned_suite"] == "extended" and options.get(row["run_flag"]) == 1:
-            row["result"] = "passed"
+    for row in enabled_extensions(rows, stage, options):
+        row["result"] = "passed"
 
 
 def check_wgd(ws):
