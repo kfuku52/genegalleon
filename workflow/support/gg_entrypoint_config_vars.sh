@@ -176,6 +176,7 @@ representative_inputs
 intron_gain_rate
 iqtree_ufboot_reuse_model
 iqtree_fast_mode_gt
+iqtree_search_threads
 jaspar_file
 max_num_gene_blast_hit_retrieval
 mode_gene_evolution

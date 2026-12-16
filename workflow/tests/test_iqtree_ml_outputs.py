@@ -128,6 +128,9 @@ def test_native_stages_publish_ml_tree_and_invalidate_consensus_contract(
         dir_concat_iqtree_pep=str(iqtree_dir), dir_concat_iqtree_dna=str(iqtree_dir),
         file_concat_iqtree_pep=str(published), file_concat_iqtree_dna=str(published),
         run_generax=str(generax), iqtree_fast_mode_gt=str(fast_threshold), artifact_legacy_policy='adopt')
+    fixed = stage == 'gene' and bootstrap
+    if fixed:
+        env['iqtree_search_threads'] = '1'
     completed = subprocess.run(['bash', '-c', PRELUDE + stage_body(stage)], env=env,
                                cwd=tmp_path, capture_output=True, text=True)
     assert completed.returncode == 0, completed.stdout + completed.stderr
@@ -154,6 +157,12 @@ def test_native_stages_publish_ml_tree_and_invalidate_consensus_contract(
         assert internal and all(node.support is not None and 0 <= node.support <= 100 for node in internal)
         assert source.with_suffix('.contree').is_file()
     log = completed.stdout if large_gene_search else source.with_suffix('.log').read_text()
+    if fixed:
+        assert '-T 1' in log and '--threads-max' not in log
+        assert 'search_threads=1' in (tmp_path / 'contract.txt').read_text().splitlines()
+    elif stage == 'gene' and not large_gene_search:
+        assert '-T AUTO --threads-max 1' in log
+        assert 'search_threads=' not in (tmp_path / 'contract.txt').read_text()
     assert ('--ufboot 1000' in log) == bootstrap
     assert ('--fast' in log) == (stage == 'gene' and ntaxa > fast_threshold)
 
@@ -427,3 +436,12 @@ def test_iqtree_empirical_frequencies_are_recomputed_for_a_matching_model(tmp_pa
         args = [sys.executable, str(SUPPORT / "sequence_model_start.py"),
                 "--model", model, "iqtree", str(path)]
         assert subprocess.check_output(args, text=True).strip() == "GTR{1,2,3,4,5}+F+G6{0.8}"
+
+@pytest.mark.parametrize("threads", ["0", "-1", "two", "2"])
+def test_initial_search_rejects_invalid_or_over_budget_threads(tmp_path, threads):
+    env = dict(os.environ, dir_output_active=str(tmp_path), gg_workspace_dir=str(tmp_path),
+               file_og_trimmed_aln_analysis="input.fa", file_og_iqtree_tree="output.nwk",
+               run_generax="0", iqtree_fast_mode_gt="2000", iqtree_search_threads=threads)
+    result = subprocess.run(["bash", "-c", PRELUDE + stage_body("gene")], env=env,
+                            cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode and "iqtree_search_threads must be" in result.stderr

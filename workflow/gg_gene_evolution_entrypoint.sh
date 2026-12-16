@@ -206,6 +206,7 @@ cdskit_localize_no_model_download=0 # Set 1 to require the localize model to alr
 
 # Phylogeny reconstruction and reconciliation parameters
 iqtree_ufboot_reuse_model="${iqtree_ufboot_reuse_model:-1}" # Re-optimize initial IQ-TREE GTR or LG estimates with +Rk or +Gk in the GeneRax support search.
+iqtree_search_threads="${iqtree_search_threads:-auto}" # auto or fixed threads for the initial gene-tree search, up to GG_TASK_CPUS.
 iqtree_fast_mode_gt=2000 # Sequence-count threshold above which IQ-TREE runs with --fast and disables UFBOOT for large alignments.
 tree_rooting_method="${tree_rooting_method:-mad}" # mad|reconciliation|midpoint|md; reconciliation uses the pruned species tree with NWKIT, and md maps to NWKIT method "mv".
 gene_tree_model="${gene_tree_model:-auto}" # Shared by IQ-TREE, GeneRax and RADTE. auto selects GTR+R4 for CDS or LG+R4 for protein.

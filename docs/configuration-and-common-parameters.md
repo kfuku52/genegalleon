@@ -997,6 +997,12 @@ to follow this choice. An explicit `radte_model` still allows codon dating on
 a CDS family with a nucleotide tree. CSUBST and NWKIT branch dN/dS each
 use their own codon model.
 
+For the initial gene-tree search, `iqtree_search_threads=auto` lets IQ-TREE
+benchmark thread counts up to the task allocation. To skip this benchmark
+for small jobs, set `GG_GENE_EVOLUTION_IQTREE_SEARCH_THREADS` to a positive
+integer up to `GG_TASK_CPUS`. This setting leaves downstream support searches
+and dating unchanged. A fixed count is recorded in tree provenance.
+
 The old `generax_model` and `GG_GENE_EVOLUTION_GENERAX_MODEL` are deprecated
 aliases for the shared setting. They emit a warning. Conflicting explicit
 values stop the run. The GeneRax reconciliation model (`generax_rec_model`)

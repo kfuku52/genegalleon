@@ -3207,6 +3207,13 @@ iqtree_provenance_args=(
   --parameter "fast_mode_threshold=${iqtree_fast_mode_gt}"
   --parameter "tree_output=treefile"
 )
+if [[ ${run_iqtree} -eq 1 && "${iqtree_search_threads:-auto}" != auto ]]; then
+  if [[ ! "${iqtree_search_threads}" =~ ^[1-9][0-9]*$ || ${iqtree_search_threads} -gt ${GG_TASK_CPUS} ]]; then
+    echo "iqtree_search_threads must be auto or a positive integer up to GG_TASK_CPUS (${GG_TASK_CPUS})." >&2
+    exit 1
+  fi
+  iqtree_provenance_args+=(--parameter "search_threads=${iqtree_search_threads}")
+fi
 iqtree_ufboot_reuse_model="${iqtree_ufboot_reuse_model:-1}"
 case "${iqtree_ufboot_reuse_model}" in
   0|1) ;;
@@ -3270,8 +3277,12 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
   echo "IQ-TREE starting..."
 
   build_iqtree_mem_args
+  iqtree_thread_args=(-T AUTO --threads-max "${GG_TASK_CPUS}")
+  if [[ "${iqtree_search_threads:-auto}" != auto ]]; then
+    iqtree_thread_args=(-T "${iqtree_search_threads}")
+  fi
   iqtree_search_args=(
-    -m "${gene_tree_model}" -T AUTO --threads-max "${GG_TASK_CPUS}"
+    -m "${gene_tree_model}" "${iqtree_thread_args[@]}"
     "${IQTREE_MEM_ARGS[@]}" --seed 12345 "${other_iqtree_params[@]}"
   )
 
