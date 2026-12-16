@@ -396,10 +396,11 @@ def _tree_pdf(path, tree, order, x, records, *, weighted, depths, genome_screen=
         headers.extend(("Observed", "Weighted") if consensus else ("Depth", "Replication"))
     show_ks = any(values[5] != "NA" for values, _, _ in records.values())
     columns = [i for i in range(len(headers)) if i != 5 or show_ks]
+    compact = (2, 3, 5, 6, 7) if genome_screen else (2, 3, 5, 6, 7, 8)
     cells = {}
     for node, (values, _, _) in records.items():
         row = [str(v) for v in values]
-        for i in (2, 3, 5, 6, 7, 8):
+        for i in compact:
             row[i] = row[i].replace("%", "").replace(" ", "")
         cells[node] = row
 

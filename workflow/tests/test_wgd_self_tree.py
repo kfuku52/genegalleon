@@ -37,17 +37,21 @@ def results(s, ages=(), minimum=1):
     return {r["descendant_taxa"]: r for r in s.rows(ages, .01, minimum)}
 
 
-@pytest.mark.parametrize("weighted, expected", [(False, "2 taxa"), (True, "A")])
-def test_pdf_marks_only_primary_supported_branches(tmp_path, monkeypatch, weighted, expected):
+@pytest.mark.parametrize("mode, expected", [("basic", "2 taxa"), ("age", "A"), ("genome", "B")])
+def test_pdf_marks_only_primary_supported_branches(tmp_path, monkeypatch, mode, expected):
     from matplotlib.figure import Figure
 
     rows = results(scan())
     rows["A,B"]["assessment"] = "supported"
     ages = []
-    if weighted:
+    genomes = []
+    if mode != "basic":
         for name, row in rows.items():
             status = {"A": "supported", "A,B": "age_sensitive"}.get(name, row["assessment"])
             ages.append(dict(row, age_assessment=status, age_score="NA", density_only_score="NA"))
+            if mode == "genome":
+                genomes.append(dict(row, primary_assessment="supported" if name == "B" else "not_significant",
+                                    components=2, clean_families=2, eligible=10, q=.01 if name == "B" else 1.))
 
     figures = []
 
@@ -56,10 +60,12 @@ def test_pdf_marks_only_primary_supported_branches(tmp_path, monkeypatch, weight
             figures.append(fig)
 
     monkeypatch.setattr(Figure, "savefig", capture)
-    plot(tree("((A:1,B:1):1,C:2);"), list(rows.values()), tmp_path, age_rows=ages)
+    plot(tree("((A:1,B:1):1,C:2);"), list(rows.values()), tmp_path, age_rows=ages, genome_rows=genomes)
     fig, = figures
     ax, = fig.axes
     labels = {t.get_text(): t.get_position()[1] for t in ax.texts}
+    if mode == "genome":
+        assert "age sensitive" in labels and "Adj. P" in labels
     marks = [(x, y) for line in ax.lines if line.get_marker() == "D" for x, y in line.get_xydata()]
     assert sorted(y for _, y in marks) == sorted([labels["Supported WGD"], labels[expected]])
     x, = [x for x, y in marks if y == labels[expected]]
