@@ -493,3 +493,16 @@ Best hits provide tentative functional assignments. Shared paralogs,
 database coverage and annotation dependence can bias enrichment. The
 two counting schemes use the same evidence. Test trait associations
 separately on the full prespecified module family.
+
+### Joint detection and dosage sensitivity
+
+For the module helper, `--dosage-model hurdle` uses NWKIT's joint presence
+and positive log2 dosage model. Both channels change. Only dosage paths
+without a loss contribute to the dosage event probabilities. The tip score
+uses standardized positive log counts with zero contribution for nondetections.
+Do not set `--dosage-top`. An optional `--false-negative FILE` takes a TSV
+with species and false_negative columns (one probability in [0,1) per tip).
+The default is zero. The helper saves observation.tsv and subsets the same
+assumptions in source audits and stability refits. Specify these independently
+of trait labels. Compare plausible assumptions when calibration is unavailable.
+BUSCO completeness alone does not calibrate these probabilities.

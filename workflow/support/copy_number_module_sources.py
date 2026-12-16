@@ -19,6 +19,8 @@ def refit_subset(tree, counts, keep, options):
     for node in list(sub.traverse("postorder")):
         if node.is_leaf and (node not in original or node.name not in retained):
             node.detach()
+    if options.get("false_negative") is not None:
+        options = dict(options, false_negative={k: options["false_negative"][k] for k in keep})
     return discover_modules(sub, keep, counts.index.tolist(), counts[keep].to_numpy(dtype=float), **options)
 
 

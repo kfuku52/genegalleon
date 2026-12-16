@@ -434,3 +434,20 @@ def test_continuous_dosage_model_is_used_in_all_refits(tmp_path):
     err = invoke(tmp_path, "--dosage-model", "brownian", "--dosage-top", "16", success=False)
     assert "--dosage-top applies only" in err
     assert (root / "settings.tsv").read_bytes() == before
+
+
+def test_hurdle_tip_refit(inputs):
+    # Two variable profiles per channel survive removal of the shared direction.
+    counts = pd.read_table(inputs / "counts", keep_default_na=False)
+    counts.loc[5:9, "e"] = 0
+    counts.loc[:4, "c"] = 4
+    counts.to_csv(inputs / "counts", sep="\t", index=False)
+    frame = pd.DataFrame(dict(species=list("abcdefgh"), false_negative=[0.1, 0.2] * 4))
+    frame.iloc[::-1].to_csv(inputs / "errors", sep="\t", index=False)
+    flags = ("--dosage-model", "hurdle", "--false-negative", "errors")
+    invoke(inputs, *flags, "--stability-replicates", "2", "--audit-sources", "--quality", "quality")
+    pd.testing.assert_frame_equal(pd.read_table(inputs / "out" / "observation.tsv"), frame)
+    assert len(pd.read_table(inputs / "out" / "stability.tsv")) > 0
+    assert "requires" in invoke(inputs, "--false-negative", "errors", success=False)
+    frame.iloc[:-1].to_csv(inputs / "errors", sep="\t", index=False)
+    assert "false_negative" in invoke(inputs, *flags, success=False)

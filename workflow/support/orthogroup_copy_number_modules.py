@@ -110,7 +110,7 @@ def refit_stability(tree, counts, labels, repeats, seed, options):
         del new
 
 
-def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dosage_top=None, dosage_model="ctmc"):
+def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dosage_top=None, dosage_model="ctmc", false_negative=None):
     """Keep responses, annotations and quality data out of module discovery."""
     membership, modules, edges = [], [], []
     scores = {}
@@ -127,6 +127,7 @@ def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dos
             min_support=min_support,
             dosage_top=dosage_top,
             dosage_model=dosage_model,
+            false_negative=false_negative,
         )
         fit = discover_modules(tree, names, ids, values, **options)
         keys = [""] + [f"{channel}_{i:04d}" for i in range(1, len(fit.scores) + 1)]
@@ -244,7 +245,15 @@ def run(args):
             raise ValueError("Missing Orthogroup column.")
         counts = frame.set_index("Orthogroup").drop(columns=["besthit_0.95"], errors="ignore")
         counts.columns = counts.columns.str.replace(" ", "_", regex=False)
+    missing = None
+    if args.false_negative:
+        inputs.append(("false_negative", args.false_negative))
+        frame = load_species_table(args.false_negative)
+        if "false_negative" not in frame or set(frame.index) != set(counts.columns):
+            raise ValueError("Expected false_negative for each tree species exactly once.")
+        missing = frame.false_negative.astype(float).to_dict()
     options = dict(
+        false_negative=missing,
         minimum=args.minimum,
         cut=args.cut,
         min_support=args.min_support,
@@ -252,6 +261,10 @@ def run(args):
         dosage_model=args.dosage_model,
     )
     tables = discover(tree, counts, repeats=args.stability_replicates, seed=args.seed, **options)
+    if args.dosage_model == "hurdle":
+        tables["observation.tsv"] = pd.DataFrame(
+            {"species": counts.columns, "false_negative": [(missing or {}).get(k, 0.0) for k in counts.columns]}
+        )
     tables.update(selection)
     quality = load_quality(args.quality, counts.columns) if args.quality else None
     response = load_response(args, counts.columns) if args.trait else None
@@ -293,10 +306,11 @@ def main():
     selection.add_argument("--min-percent-species-coverage", type=float, help="Minimum catalog coverage (default 50).")
     parser.add_argument(
         "--dosage-model",
-        choices=("ctmc", "brownian"),
+        choices=("ctmc", "brownian", "hurdle"),
         default="ctmc",
-        help="Use binned states (ctmc, default) or continuous log1p counts (brownian) for dosage.",
+        help="Use binned states (ctmc, default) continuous log1p (brownian), or joint occupancy and log dosage (hurdle).",
     )
+    parser.add_argument("--false-negative", help="Species and false_negative TSV for hurdle (default zero).")
     parser.add_argument("--dosage-top", type=int, help="Start of last CTMC dosage bin (default 2048, legacy 16).")
     for name in ("tree", "outdir"):
         parser.add_argument("--" + name, required=True)
@@ -321,7 +335,9 @@ def main():
     parser.add_argument("--replicates", type=int, default=49999)
     parser.add_argument("--seed", type=int, default=986101)
     args = parser.parse_args()
-    if args.dosage_model == "brownian" and args.dosage_top is not None:
+    if args.false_negative and args.dosage_model != "hurdle":
+        parser.error("--false-negative requires --dosage-model hurdle.")
+    if args.dosage_model != "ctmc" and args.dosage_top is not None:
         parser.error("--dosage-top applies only to --dosage-model ctmc.")
     if args.dosage_model == "ctmc" and args.dosage_top is None:
         args.dosage_top = 2048
