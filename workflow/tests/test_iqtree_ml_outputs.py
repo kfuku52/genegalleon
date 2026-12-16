@@ -17,7 +17,8 @@ def stage_body(stage):
     if stage == 'gene':
         core = (ROOT / 'workflow/core/gg_gene_evolution_core.sh').read_text()
         start = core.index('task="IQ-TREE"')
-        end = core.index('gene_nwkit_identity=', start)
+        # Include the NWKIT serializer identity consumed by GeneRax provenance.
+        end = core.index('task="Gene tree rooting"', start)
     else:
         core = (ROOT / 'workflow/core/gg_genome_evolution_core.sh').read_text()
         model, label = ('Protein', 'protein') if stage == 'protein' else ('DNA', 'DNA')
@@ -189,6 +190,7 @@ def test_model_shared_by_iqtree_generax_and_support_mapping(tmp_path, mode):
     core = (ROOT / "workflow/core/gg_gene_evolution_core.sh").read_text()
     model_check = core[core.index("gene_evolution_model_is_aa() {"):
                        core.index("write_species_trait_foreground_regex_table() {")]
+    analysis_files = core[core.index('set_analysis_file() {'):core.index('set_default_analysis_files() {')]
     reconciliation = core[core.index('task="GeneRax"'):core.index('task="NWKIT reconciliation"')]
     # The eight synthetic CDS records use one-letter species names as gene IDs.
     fixture = ROOT / "workflow/tests/data/csubst_scan_inference"
@@ -228,8 +230,9 @@ file_og_generax_nhx=gene.nhx
 file_og_iqtree_generax_ufboot=support.nwk
 gg_species_name_from_path() { printf -v "$2" '%s' "$1"; }
 gg_artifact_set_needs_update() { printf -v "$1" 1; }
-set_analysis_file() { :; }
-""", stage_body("gene"), change, reconciliation,
+""", analysis_files, stage_body("gene"), change, reconciliation,
+        '[[ "$lca_input_rooted_tree" == "$file_og_generax_nhx" ]]',
+        '[[ "$file_og_unrooted_tree_analysis" == "$file_og_iqtree_generax_ufboot" ]]',
     ])
     result = subprocess.run(["bash", "-s"], input=script, env=env, cwd=tmp_path,
                             capture_output=True, text=True, timeout=120)

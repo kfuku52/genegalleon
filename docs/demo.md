@@ -67,8 +67,8 @@ versions. Reproducibility tests compare two clean builds in the same runtime.
 
 ## What runs
 
-The wrapper calls are sequential. Independent fractionation inputs have a
-separate workspace. Output manifests and resource records make disabled or
+Fractionation runs in a separate workspace. The other entrypoints share
+the main workspace. Output manifests and resource records make disabled or
 skipped required steps visible. A zero wrapper exit alone cannot pass the demo.
 
 | Entrypoint | Flags | Evidence |
@@ -91,8 +91,10 @@ No annotations or biological predictions should be inferred from these
 artificial examples. Small-sample or boundary warnings are expected in some
 extended models.
 
-Inspect `report.json` for settings, actual stages, elapsed seconds, peak
-individual-process RSS and results. RSS is not aggregate container memory.
+Inspect `report.json` for each stage's CPU allocation, settings, actual steps,
+elapsed seconds, peak individual-process RSS and results. Use `demo_seconds`
+for total wall time because parallel stages overlap. Peak RSS covers a single
+process, so it excludes memory used by other processes in the container.
 `coverage.tsv` distinguishes each entrypoint's flags. Per-stage logs and
 analysis results live under `workspace/`. For example, inspect
 `workspace/output/query2family/tree_plot/YABBY_tree_plot.pdf` and
@@ -133,9 +135,13 @@ cache nor that larger CDS collection is part of the portable archive.
 
 **The bundled cases cover a subset of the 142 flags.** A full run exits
 nonzero with `incomplete` if any remain unverified. It never credits an
-unexecuted option. Additional data and execution environments are needed for
-the other scenarios including prediction backends, several species-tree
-and population analyses and external services. Continue to use the dedicated
+unexecuted option. In `coverage.tsv`, `failed` marks an attempted case that
+did not pass all of its checks, `not_run` marks an unattempted flag and
+`missing_references` indicates an unavailable cache.
+
+Other scenarios require additional data or execution environments, including
+prediction backends, several species-tree and population analyses and
+external services. Continue to use the dedicated
 [validation lanes](development-and-tests.md) for provider connections,
 GPU qualification, multi-task arrays, recovery, failure and numerical tests.
 
