@@ -197,6 +197,23 @@ def test_full_rejects_unverified_extensions(monkeypatch, tmp_path, data):
     assert report["missing_references"]
 
 
+def test_extended_execution_failure_is_not_reported_as_unattempted(tmp_path, monkeypatch):
+    from workflow.demo import extended
+
+    config = runner.schema()
+    rows = runner.coverage(config)
+    stage = "genome_evolution"
+    options = {"run_wgd_ssd": 1}
+
+    def fail(*args):
+        raise RuntimeError("analysis failed")
+
+    monkeypatch.setattr(runner, "run_step", fail)
+    with pytest.raises(RuntimeError, match="analysis failed"):
+        extended.run_case(tmp_path, stage, options, config, rows, {"extended": {}, "runtime": {}}, 1)
+    assert [r["run_flag"] for r in rows if r.get("result") == "failed"] == ["run_wgd_ssd"]
+
+
 def test_case_requires_new_outputs_and_an_executed_stage(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -228,6 +245,48 @@ def test_case_requires_new_outputs_and_an_executed_stage(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Stage skipped"):
         extended.run_additional_cases(target, config, rows, {}, opts)
     assert not any(row.get("result") == "passed" for row in rows)
+
+
+@pytest.mark.parametrize("cpus", [1, 2, 3, 4])
+def test_demo_schedules_each_step_once_within_budget(tmp_path, monkeypatch, cpus):
+    from threading import Barrier
+
+    seen = {}
+    started = Barrier(2, timeout=10)
+    report = {"steps": {}, "runtime": {}}
+
+    def step(folder, stage, config, rows, container, record, budget):
+        assert stage not in seen and budget >= 1
+        if stage == "gene_evolution":
+            assert (tmp_path / "traits").exists()
+        if stage in ("transcriptome_generation", "genome_annotation"):
+            assert "input_generation" in seen
+        if cpus > 1 and stage in {name for batch in runner.BATCHES if len(batch) == 2 for name in batch}:
+            started.wait()
+        seen[stage] = budget
+        record.update(status="passed")
+
+    monkeypatch.setattr(runner, "run_step", step)
+    monkeypatch.setattr(runner, "prepare_traits", lambda folder: (folder / "traits").touch())
+    runner.run_demo(tmp_path, {}, [], report, cpus)
+    assert seen.keys() == runner.SETTINGS.keys() == report["steps"].keys()
+    if cpus == 1:
+        assert list(seen) == list(runner.SETTINGS) and set(seen.values()) == {1}
+    else:
+        assert all(sum(seen[s] for s in batch) == cpus for batch in runner.BATCHES)
+
+
+def test_parallel_failure_stops_dependents(tmp_path, monkeypatch):
+    report = {"steps": {}, "runtime": {}}
+
+    def step(folder, stage, *args):
+        if stage == "fractionation_bias":
+            raise RuntimeError("failed fractionation")
+
+    monkeypatch.setattr(runner, "run_step", step)
+    with pytest.raises(RuntimeError, match="failed fractionation"):
+        runner.run_demo(tmp_path, {}, [], report, 4)
+    assert set(report["steps"]) == {"input_generation", "fractionation_bias"}
 
 
 def test_accepted_completion_code_and_skips(tmp_path, monkeypatch, data):

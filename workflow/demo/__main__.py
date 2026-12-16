@@ -45,12 +45,7 @@ def execute(args, config, rows):
         load(args.data, ws, args.recipe)
         report["dataset"] = dataset.sha256(ws / "manifest.json")
         runner.prepare_taxonomy(ws)
-        for stage in runner.SETTINGS:
-            if stage == "gene_evolution":
-                runner.prepare_traits(ws)
-            result = {}
-            report["steps"][stage] = result
-            runner.run_step(ws, stage, config, rows, report["runtime"], result, args.cpus)
+        runner.run_demo(ws, config, rows, report, args.cpus)
         report["demo_seconds"] = round(time.monotonic() - started, 3)
         if args.action == "full":
             from workflow.demo.extended import run_extended

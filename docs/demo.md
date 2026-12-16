@@ -21,7 +21,14 @@ workspace. It reads the original seven-species inputs from this checkout, with t
 The demo uses the installed image without updating it. Docker gets a pinned
 image ID, no pull, no network and a four-CPU limit by default. SIF relies on
 the site's network and resource policy. Use `--cpus N` to adjust the workflow
-CPU budget. The scheduler settings assume 4 GiB per CPU.
+CPU budget. The scheduler settings assume 4 GiB per CPU. With two or more
+CPUs the demo splits this budget between input generation and fractionation,
+then between RNA assembly and annotation. After each pair both checks must
+pass before the next stage can start. With one CPU the stages run sequentially
+and the assembly reserves 1 GiB, subject to the scheduler's minimum reserve.
+For the 14-tip family the initial IQ-TREE search uses up to three fixed
+threads to avoid a thread benchmark on each run. Its model, seed and 1,000
+bootstrap replicates are unchanged.
 
 ## Distribute the inputs
 

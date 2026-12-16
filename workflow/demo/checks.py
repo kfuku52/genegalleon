@@ -83,7 +83,9 @@ def transcriptome_generation(root, recipe):
         middle = seq[len(seq) // 2 - 40 : len(seq) // 2 + 40]
         matches = [k for k, s in refs.items() if middle in s or reverse(middle) in s]
         require(len(matches) == 1, f"Ambiguous transcript {target}")
-        assignments[target.split("-i")[0]] = matches[0]
+        key = target.split("-i")[0]
+        require(key not in assignments, f"Duplicated assembled marker: {key}")
+        assignments[key] = matches[0]
     require(
         Counter(assignments.values()) == Counter(list(refs)) and counts.keys() == assignments.keys(),
         "Missing or duplicated marker",
@@ -209,6 +211,7 @@ def gene_evolution(root, recipe):
     require(
         len(branches) == 2 * len(expected) - 1
         and len(mapped) == len(branches) - 1
+        and mapped.keys() == {k for k, row in branches.items() if row["parent"] != "-999"}
         and {r["node_name"] for r in branches.values() if r["so_event"] == "L"} == expected,
         "Gene tree topology or taxa",
     )

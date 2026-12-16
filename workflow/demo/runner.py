@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from workflow.demo import checks
@@ -43,6 +44,37 @@ SETTINGS = {
 }
 
 
+# Fractionation owns a separate workspace. Once input generation has published
+# the species files, RNA assembly and annotation write disjoint result trees.
+BATCHES = (
+    ("input_generation", "fractionation_bias"),
+    ("transcriptome_generation", "genome_annotation"),
+    ("genome_evolution",),
+    ("gene_evolution",),
+    ("gene_summary",),
+    ("progress_summary",),
+)
+
+
+def run_demo(ws, config, rows, report, cpus):
+    def run(stage, budget):
+        run_step(ws, stage, config, rows, report["runtime"], report["steps"][stage], budget)
+
+    batches = BATCHES if cpus > 1 else [(name,) for name in SETTINGS]
+    for batch in batches:
+        if "gene_evolution" in batch:
+            prepare_traits(ws)
+        report["steps"].update((stage, {}) for stage in batch)
+        if len(batch) == 1:
+            run(batch[0], cpus)
+        else:
+            # The second job is smaller. Give the first the odd CPU, if any.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                other = pool.submit(run, batch[1], cpus // 2)
+                run(batch[0], cpus - cpus // 2)
+                other.result()
+
+
 def schema():
     return json.loads(subprocess.check_output(["bash", "./dev", "config-schema", "json"], cwd=ROOT))["entrypoints"]
 
@@ -50,6 +82,7 @@ def schema():
 def coverage(config):
     with (HERE / "coverage.tsv").open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    require(sorted(s for batch in BATCHES for s in batch) == sorted(SETTINGS), "Incomplete demo schedule")
     expected = {
         (name.removeprefix("gg_").removesuffix("_entrypoint.sh"), key)
         for name, info in config.items()
@@ -96,6 +129,11 @@ def run_step(folder, stage, config, rows, container, report, cpus=4, options=Non
         if r["entrypoint"] == stage and r["run_flag"] != ""
     }
     settings.update(SETTINGS[stage])
+    if stage == "transcriptome_generation" and cpus == 1:
+        # The usual 4 GiB reserve consumes the entire single-CPU budget.
+        settings["assembly_ram_offset"] = 1
+    if stage == "gene_evolution" and options is None:
+        settings["iqtree_search_threads"] = min(3, cpus)
     if options is not None:
         settings.update(options)
     unknown = settings.keys() - set(info["editable_parameters"])
@@ -107,7 +145,7 @@ def run_step(folder, stage, config, rows, container, report, cpus=4, options=Non
     ]
     if settings.get("gene_family_source") == "orthogroup":
         stages = ["Orthogroup completion" if s == "Query family completion" else s for s in stages]
-    report.update(settings=settings, required_stages=stages, status="failed")
+    report.update(cpus=cpus, settings=settings, required_stages=stages, status="failed")
     ws = folder / "fractionation" if stage == "fractionation_bias" else folder
     env = {
         k: v
