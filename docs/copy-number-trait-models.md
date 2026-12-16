@@ -349,6 +349,59 @@ refits run by default. The scores describe sensitivity to taxon sampling.
 Small clusters can also arise under independent histories. Neither a high
 score nor cross-channel overlap establishes convergent evolution.
 
+### Checking genome and transcriptome sampling
+
+Add `--audit-sources --quality quality.tsv` to the discovery command.
+This requires the two quality fields above and works without traits.
+The audit runs **after** discovery. It keeps every module, the original
+trait tests and their multiplicity correction intact. Use a separate
+output directory for each run.
+
+- `source_modules.tsv` reports the screen and its components. Positive
+  `source_r` means higher module scores in transcriptomes. The conditional
+  test uses the two phylogenetic weights above with BUSCO adjustment
+  (omitted when constant), holding the transcriptome count and number
+  of maximal transcriptome clades fixed. BH covers both channels together.
+  When a binary trait is supplied, `conditioned_*` repeats the diagnostic
+  holding transcriptome counts fixed within trait classes and adjusting
+  for the trait. This separate BH family does not change the screen.
+  Source labels reflect sampling decisions. The model is a sensitivity
+  analysis and its P values depend on the assumed label distribution.
+- `source_pairs.tsv` lists edge-disjoint comparisons selected without
+  scores. Work up the tree, retaining the nearest unmatched descendant
+  per subtree (ties by tip name). Pair opposite sources where they meet.
+  `median_score_delta` is the median transcriptome minus genome score
+  over these pairs. Inspect the list for distant comparisons.
+- `source_ogs.tsv` gives detection counts and total copies by source.
+  An unavailable source has NA values. With at least five species per
+  source, `genome_only` counts OGs detected in at least five genomes
+  and zero transcriptomes. `transcriptome_only` is the converse.
+- `source_refits.tsv` repeats discovery on all OGs separately for each
+  source with at least three tips when both sources occur. It preserves
+  the root, branch lengths and discovery settings. `source_strata.tsv`
+  reports the best same-channel Jaccard match, shared OG count and number
+  still variable. Zero indicates no overlap. NA means no refit. Subsets
+  have fewer species and may represent different clades.
+- `source_strata.tsv` also describes each fixed module overall and by
+  source. `positive_r` is the median Pearson correlation across estimable
+  OG pairs, requiring at least ten jointly positive species. Each OG's
+  log1p counts are residualized on positive tips against an intercept,
+  BUSCO, sampling source when mixed and the species mean log1p count
+  over positive OGs unassigned in both channels. Species without this
+  background are omitted. Constant profiles and unestimable correlations
+  contribute no pairs. `common_r` compares the same pairs estimable in
+  both sources. Check pair counts before interpreting these descriptive
+  correlations, which do not adjust for phylogeny.
+
+The exploratory `screen` marks a `score` difference at source BH ≤ 0.05,
+`coverage` when at least 20% of OGs are exclusive to one source in the
+same direction, or `coverage_and_score` for both. Fewer than five contrasts
+or an unavailable source test set `limited_comparison`. In the absence
+of a flag these cases are `insufficient`, others are `no_flag`.
+Check source-specific recovery even for flagged modules. Genuine lineage
+differences, assembly redundancy, expression and OG assignment can all
+affect these diagnostics. They cannot identify the mechanism.
+
 ### Functional annotation after discovery
 
 ```bash

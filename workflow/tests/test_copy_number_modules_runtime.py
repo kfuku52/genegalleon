@@ -229,3 +229,109 @@ def test_refit_stability_does_not_change_full_membership(inputs):
     assert d["repeat"].tolist() == [1, 1, 2, 2, 3, 3]
     assert d.best_jaccard.eq(1.0).all()
     assert "nonnegative stability" in invoke(inputs, "--stability-replicates", "-1", success=False)
+
+
+AUDIT = ["--audit-sources", "--quality", "quality", "--replicates", "199"]
+
+
+def test_source_audit_preserves_trait_outputs_and_identifiers(inputs):
+    invoke(inputs, *TRAIT)
+    root = inputs / "out"
+    frozen = {path.name: path.read_bytes() for path in root.glob("*.tsv")}
+    invoke(inputs, *TRAIT, "--audit-sources")
+    for name, value in frozen.items():
+        assert (root / name).read_bytes() == value
+    sources = pd.read_table(root / "source_modules.tsv")
+    assert sources.limited_comparison.all() and sources.contrasts.eq(4).all()
+    np.testing.assert_allclose(sources.source_bh, false_discovery_control(sources.source_p))
+    assert sources.conditioned_status.eq("ok").all()
+    np.testing.assert_allclose(sources.conditioned_bh, false_discovery_control(sources.conditioned_p))
+    pairs = pd.read_table(root / "source_pairs.tsv")
+    assert pairs.genome.tolist() == list("aceg")
+    assert pairs.transcriptome.tolist() == list("bdfh")
+    og = pd.read_table(root / "source_ogs.tsv", dtype=str, keep_default_na=False)
+    assert og.Orthogroup.tolist() == [f"{i:03d}" for i in range(10)] + ["NA"]
+    strata = pd.read_table(root / "source_strata.tsv")
+    assert len(strata) == 6 and strata.positive_r.isna().all() and strata.positive_pairs.eq(0).all()
+    assert len(pd.read_table(root / "source_refits.tsv")) == 44
+    # Changing the branch-length unit and leaving out the trait must preserve the primary screen.
+    tree = inputs / "tree"
+    tree.write_text(tree.read_text().replace(":1", ":100"))
+    invoke(inputs, *AUDIT)
+    pd.testing.assert_frame_equal(
+        sources.drop(columns=sources.filter(regex="^conditioned_").columns), pd.read_table(root / "source_modules.tsv")
+    )
+
+
+def test_source_audit_single_source_tiny_stratum_and_no_modules(inputs):
+    path = inputs / "quality"
+    original = path.read_text()
+    path.write_text(original.replace("transcriptome", "genome"))
+    invoke(inputs, *AUDIT)
+    root = inputs / "out"
+    summary = pd.read_table(root / "source_modules.tsv")
+    assert summary.source_p.isna().all() and summary.screen.eq("insufficient").all()
+    assert summary.genome_jaccard.isna().all() and pd.read_table(root / "source_pairs.tsv").empty
+    assert pd.read_table(root / "source_ogs.tsv").transcriptome_detected.isna().all()
+    path.write_text(original.replace("transcriptome", "genome", 2))
+    invoke(inputs, *AUDIT)
+    assert pd.read_table(root / "source_modules.tsv").transcriptome_jaccard.isna().all()
+    assert pd.read_table(root / "source_refits.tsv").source_type.eq("genome").all()
+    invoke(inputs, *AUDIT, "--minimum", "20")
+    for name in ("source_modules", "source_strata", "associations"):
+        assert pd.read_table(root / f"{name}.tsv").empty
+
+
+def test_source_audit_confounding_and_atomic_validation(inputs):
+    quality = pd.read_table(inputs / "quality")
+    quality["source_type"] = ["genome"] * 4 + ["transcriptome"] * 4
+    quality["busco_complete_pct"] = [95] * 4 + [80] * 4
+    quality.iloc[::-1].to_csv(inputs / "quality", sep="\t", index=False)
+    invoke(inputs, *AUDIT)
+    root = inputs / "out"
+    summary = pd.read_table(root / "source_modules.tsv")
+    assert summary.contrasts.eq(1).all() and summary.source_bh.isna().all()
+    assert summary.test_status.str.contains("explained").all()
+    assert "requires --quality" in invoke(inputs, "--audit-sources", success=False)
+    before = (inputs / "quality").read_bytes()
+    target = root / "source_pairs.tsv"
+    target.unlink()
+    target.symlink_to(inputs / "quality")
+    invoke(inputs, *AUDIT, success=False)
+    assert (inputs / "quality").read_bytes() == before
+
+
+def test_source_audit_separates_sampling_gap_from_shared_dosage(tmp_path):
+    names = [f"s{i:02d}" for i in range(24)]
+
+    def balanced(tips):
+        if len(tips) == 1:
+            return tips[0]
+        k = len(tips) // 2
+        return f"({balanced(tips[:k])}:1,{balanced(tips[k:])}:1)"
+
+    (tmp_path / "tree").write_text(balanced(names) + ";\n")
+    quality = pd.DataFrame(dict(species=names, source_type=["genome", "transcriptome"] * 12, busco_complete_pct=95))
+    quality.to_csv(tmp_path / "quality", sep="\t", index=False)
+    data = [[0, 2] * 12] * 5 + [[1, 1, 4, 4] * 6] * 5 + [[2, 2, 2, 2, 8, 8] * 4] * 5 + [[1] * 24]
+    frame = pd.DataFrame(data, columns=names)
+    frame.insert(0, "Orthogroup", [f"og{i}" for i in range(len(frame))])
+    frame.to_csv(tmp_path / "counts", sep="\t", index=False)
+    invoke(tmp_path, *AUDIT)
+    root = tmp_path / "out"
+    membership = pd.read_table(root / "membership.tsv")
+    key = membership[membership.channel == "dosage"].set_index("Orthogroup").module
+    summary = pd.read_table(root / "source_modules.tsv").set_index("module")
+    gap, shared = summary.loc[key.og0], summary.loc[key.og5]
+    assert gap.screen == "coverage_and_score" and gap.transcriptome_only == 5
+    assert gap.genome_jaccard == 0 and gap.source_r == pytest.approx(1)
+    assert shared.screen == "no_flag" and shared.genome_jaccard == shared.transcriptome_jaccard == 1
+    strata = pd.read_table(root / "source_strata.tsv")
+    shared_rows = strata[(strata.module == key.og5) & (strata.source_type != "all")]
+    assert shared_rows.common_pairs.tolist() == [10, 10]
+    np.testing.assert_allclose(shared_rows.common_r, 1)
+    assert strata[strata.module == key.og0].positive_r.isna().all()
+    # No unassigned OGs means no positive background for adjustment.
+    frame.iloc[:-1].to_csv(tmp_path / "counts", sep="\t", index=False)
+    invoke(tmp_path, *AUDIT)
+    assert pd.read_table(root / "source_strata.tsv").positive_r.isna().all()

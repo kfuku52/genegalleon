@@ -20,6 +20,7 @@ SUPPORT = Path(__file__).resolve().parent
 if str(SUPPORT) not in sys.path:
     sys.path.insert(0, str(SUPPORT))
 
+from copy_number_module_sources import audit_sources, refit_subset
 from orthogroup_copy_number_trait_selection import load_species_table, read_table
 from species_trait_contract import metadata_path, select_analysis_traits
 from species_trait_schema import schema_path
@@ -46,13 +47,7 @@ def refit_stability(tree, counts, labels, repeats, seed, options):
         raise ValueError("Stability analysis needs at least three tips.")
     for _ in range(repeats):
         keep = sorted(rng.choice(names, size=retained, replace=False).tolist())
-        sub = tree.copy("deepcopy")
-        # Preserve unary paths to keep the original stem and branch lengths.
-        original = set(sub.leaves())
-        for node in list(sub.traverse("postorder")):
-            if node.is_leaf and (node not in original or node.name not in keep):
-                node.detach()
-        new = discover_modules(sub, keep, counts.index.tolist(), counts[keep].to_numpy(dtype=float), **options)
+        new = refit_subset(tree, counts, keep, options)
         yield best_overlap(labels, new.labels)
         del new
 
@@ -102,30 +97,46 @@ def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0):
     }
 
 
-def associate(tree, scores, args):
-    columns = ["trait", "module", "statistic", "p", "bh"]
-    if args.trait is None:
-        return pd.DataFrame(columns=columns)
+def load_quality(path, names):
+    quality = load_species_table(path)
+    if not set(names) <= set(quality.index):
+        raise ValueError("Quality table must cover every tree species.")
+    if not {"source_type", "busco_complete_pct"} <= set(quality):
+        raise ValueError("Quality table requires source_type and busco_complete_pct.")
+    quality = quality.loc[names].copy()
+    if not quality.source_type.isin(["genome", "transcriptome"]).all():
+        raise ValueError("Unknown source_type.")
+    quality["busco_complete_pct"] = quality.busco_complete_pct.astype(float)
+    if not quality.busco_complete_pct.between(0, 100).all():
+        raise ValueError("Expected complete BUSCO percentages in [0, 100].")
+    return quality
+
+
+def load_response(args, names):
     selected, audit = select_analysis_traits(args.traits, args.trait)
     if audit["selected"] != [args.trait]:
         raise ValueError("Specify exactly one binary trait column.")
     traits = load_species_table(args.traits, selected)
-    quality = load_species_table(args.quality)
-    names = scores.species.tolist()
-    if not set(names) <= set(traits.index) or not set(names) <= set(quality.index):
-        raise ValueError("Trait and quality tables must cover every tree species.")
+    if not set(names) <= set(traits.index):
+        raise ValueError("Trait table must cover every tree species.")
     y = traits.loc[names, args.trait].to_numpy(dtype=float)
     if set(y) != {0, 1}:
         raise ValueError("Expected a complete binary trait with both 0 and 1.")
-    if not {"source_type", "busco_complete_pct"} <= set(quality):
-        raise ValueError("Quality table requires source_type and busco_complete_pct.")
+    return y
+
+
+def associate(tree, scores, args, quality=None, y=None):
+    columns = ["trait", "module", "statistic", "p", "bh"]
+    if args.trait is None:
+        return pd.DataFrame(columns=columns)
+    names = scores.species.tolist()
+    if y is None:
+        y = load_response(args, names)
+    if quality is None:
+        quality = load_quality(args.quality, names)
     source = quality.loc[names, "source_type"]
-    if not source.isin(["genome", "transcriptome"]).all():
-        raise ValueError("Unknown source_type.")
     strata = source.eq("transcriptome").to_numpy(int) if source.nunique() > 1 else None
     busco = quality.loc[names, ["busco_complete_pct"]].to_numpy(dtype=float)
-    if not ((busco >= 0) & (busco <= 100)).all():
-        raise ValueError("Expected complete BUSCO percentages in [0, 100].")
     predictors = scores.set_index("species")
     if predictors.empty:
         return pd.DataFrame(columns=columns)
@@ -147,8 +158,10 @@ def associate(tree, scores, args):
 
 def run(args):
     inputs = [("copy_number", args.copy_number), ("tree", args.tree)]
+    if args.quality:
+        inputs.append(("quality", args.quality))
     if args.traits:
-        inputs.extend([("traits", args.traits), ("quality", args.quality)])
+        inputs.append(("traits", args.traits))
         for path in (schema_path(args.traits), metadata_path(Path(args.traits))):
             if path.exists():
                 inputs.append((path.name, str(path)))
@@ -162,7 +175,12 @@ def run(args):
     counts = frame.set_index("Orthogroup").drop(columns=["besthit_0.95"], errors="ignore")
     counts.columns = counts.columns.str.replace(" ", "_", regex=False)
     tables = discover(tree, counts, args.minimum, args.cut, args.min_support, args.stability_replicates, args.seed)
-    tables["associations.tsv"] = associate(tree, tables["scores.tsv"], args)
+    quality = load_quality(args.quality, counts.columns) if args.quality else None
+    response = load_response(args, counts.columns) if args.trait else None
+    tables["associations.tsv"] = associate(tree, tables["scores.tsv"], args, quality, response)
+    if args.audit_sources:
+        options = dict(minimum=args.minimum, cut=args.cut, min_support=args.min_support)
+        tables.update(audit_sources(tree, counts, tables, quality, options, args.replicates, args.seed, response))
     tables["settings.tsv"] = pd.DataFrame(
         [
             dict(
@@ -189,6 +207,11 @@ def main():
         parser.add_argument("--" + name, required=True)
     for name in ("traits", "trait", "quality"):
         parser.add_argument("--" + name)
+    parser.add_argument(
+        "--audit-sources",
+        action="store_true",
+        help="Use --quality to compare genome and transcriptome data after discovery, with or without a trait.",
+    )
     parser.add_argument("--minimum", type=int, default=5)
     parser.add_argument("--cut", type=float, default=0.35)
     parser.add_argument(
@@ -203,8 +226,11 @@ def main():
     parser.add_argument("--replicates", type=int, default=49999)
     parser.add_argument("--seed", type=int, default=986101)
     args = parser.parse_args()
-    options = [args.traits, args.trait, args.quality]
-    if any(v is not None for v in options) and not all(options):
+    if args.audit_sources and not args.quality:
+        parser.error("--audit-sources requires --quality.")
+    if (args.traits or args.trait or (args.quality and not args.audit_sources)) and not all(
+        [args.traits, args.trait, args.quality]
+    ):
         parser.error("Supply --traits, --trait and --quality together.")
     if args.stability_replicates < 0:
         parser.error("Expected nonnegative stability replicates.")
