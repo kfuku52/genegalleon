@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from nwkit.conditional_binary import ConditionalBinaryNull
+from nwkit.copy_evidence import module_evidence
 from nwkit.copy_modules import discover_modules
 from nwkit.file_paths import validate_outputs_do_not_replace_inputs
 from nwkit.output_transaction import output_transaction
@@ -110,9 +111,13 @@ def refit_stability(tree, counts, labels, repeats, seed, options):
         del new
 
 
-def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dosage_top=None, dosage_model="ctmc", false_negative=None):
+def discover(
+    tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dosage_top=None,
+    dosage_model="ctmc", false_negative=None, evidence_replicates=0, strata=None,
+):
     """Keep responses, annotations and quality data out of module discovery."""
     membership, modules, edges = [], [], []
+    evidence = {}
     scores = {}
     support = []
     stability = []
@@ -146,12 +151,25 @@ def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dos
             down = fit.decrease[members].mean(axis=0)
             for j, (descendants, inc, dec) in enumerate(zip(tips, up, down, strict=True), 1):
                 edges.append((key, j, descendants, inc, dec))
+        if evidence_replicates:
+            result = module_evidence(
+                tree, names, ids, values, fit, strata=strata, minimum=minimum, cut=cut, min_support=min_support,
+                seed=seed, recluster=evidence_replicates,
+            )
+            evidence[channel] = evidence_tables(result, keys, fit.labels, ids)
+            for frame in evidence[channel].values():
+                frame.insert(0, "channel", channel)
         labels = fit.labels
         del fit
         if repeats and len(keys) > 1:
             for iteration, values_j in enumerate(refit_stability(tree, counts, labels, repeats, seed, options), 1):
                 stability.extend((key, iteration, j) for key, j in zip(keys[1:], values_j, strict=True))
+    tables = {}
+    if evidence:
+        for name in evidence["presence"]:
+            tables[name] = pd.concat([v[name] for v in evidence.values()], ignore_index=True)
     return {
+        **tables,
         "membership.tsv": pd.concat(membership, ignore_index=True),
         "stability.tsv": pd.DataFrame(stability, columns=["module", "repeat", "best_jaccard"]),
         "support.tsv": pd.concat(support, ignore_index=True),
@@ -160,6 +178,25 @@ def discover(tree, counts, minimum, cut, min_support=0.0, repeats=0, seed=0, dos
         "edges.tsv": pd.DataFrame(
             edges, columns=["module", "edge", "descendant_tips", "mean_increase", "mean_decrease"]
         ),
+    }
+
+
+def evidence_tables(result, keys, labels, ids):
+    maxima = result.null_max
+    return {
+        "evidence.tsv": pd.DataFrame(dict(
+            module=keys[1:], strength=result.strength, matched_tail=result.matched_tail,
+            shuffle_max_tail=(1 + (maxima[:, None] >= result.strength - 1e-12).sum(axis=0)) / (1 + len(maxima)),
+            cutoff=result.cutoff,
+        )),
+        "expansion.tsv": pd.DataFrame(dict(
+            Orthogroup=ids, member=labels > 0, target=np.asarray(keys)[result.target],
+            score=result.score, support=result.support, proposed=result.proposed,
+        )),
+        "shuffle.tsv": pd.DataFrame(dict(
+            repeat=np.arange(1, len(maxima) + 1), n_modules=result.null_count, max_strength=maxima,
+        )),
+        "common.tsv": pd.DataFrame(dict(edge=np.arange(1, len(result.common) + 1), change=result.common)),
     }
 
 
@@ -245,6 +282,8 @@ def run(args):
             raise ValueError("Missing Orthogroup column.")
         counts = frame.set_index("Orthogroup").drop(columns=["besthit_0.95"], errors="ignore")
         counts.columns = counts.columns.str.replace(" ", "_", regex=False)
+    if sorted(counts.columns) != sorted(leaf.name for leaf in tree.leaves()):
+        raise ValueError("Names must match all tree tips exactly once.")
     missing = None
     if args.false_negative:
         inputs.append(("false_negative", args.false_negative))
@@ -260,13 +299,17 @@ def run(args):
         dosage_top=args.dosage_top,
         dosage_model=args.dosage_model,
     )
-    tables = discover(tree, counts, repeats=args.stability_replicates, seed=args.seed, **options)
+    quality = load_quality(args.quality, counts.columns) if args.quality else None
+    strata = quality.source_type.eq("transcriptome").to_numpy(int) if quality is not None else None
+    tables = discover(
+        tree, counts, repeats=args.stability_replicates, seed=args.seed, **options,
+        evidence_replicates=args.evidence_replicates, strata=strata,
+    )
     if args.dosage_model == "hurdle":
         tables["observation.tsv"] = pd.DataFrame(
             {"species": counts.columns, "false_negative": [(missing or {}).get(k, 0.0) for k in counts.columns]}
         )
     tables.update(selection)
-    quality = load_quality(args.quality, counts.columns) if args.quality else None
     response = load_response(args, counts.columns) if args.trait else None
     tables["associations.tsv"] = associate(tree, tables["scores.tsv"], args, quality, response)
     if args.audit_sources:
@@ -332,6 +375,7 @@ def main():
     parser.add_argument(
         "--stability-replicates", type=int, default=0, help="Number of 90%% tip subsamples for refitting (default 0)."
     )
+    parser.add_argument("--evidence-replicates", type=int, default=0, help="Recluster stratified edge shuffles.")
     parser.add_argument("--replicates", type=int, default=49999)
     parser.add_argument("--seed", type=int, default=986101)
     args = parser.parse_args()
@@ -358,7 +402,9 @@ def main():
         parser.error("Catalog selection options require --annotated-counts.")
     if args.audit_sources and not args.quality:
         parser.error("--audit-sources requires --quality.")
-    if (args.traits or args.trait or (args.quality and not args.audit_sources)) and not all(
+    if args.evidence_replicates < 0:
+        parser.error("Expected nonnegative evidence replicates.")
+    if (args.traits or args.trait or (args.quality and not (args.audit_sources or args.evidence_replicates))) and not all(
         [args.traits, args.trait, args.quality]
     ):
         parser.error("Supply --traits, --trait and --quality together.")

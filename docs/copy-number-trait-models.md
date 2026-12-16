@@ -506,3 +506,61 @@ The default is zero. The helper saves observation.tsv and subsets the same
 assumptions in source audits and stability refits. Specify these independently
 of trait labels. Compare plausible assumptions when calibration is unavailable.
 BUSCO completeness alone does not calibrate these probabilities.
+
+### Evidence and expansion of frozen modules
+
+Pass `--evidence-replicates 19` to the module helper to repeat discovery
+after independent within-stratum edge shuffles. Supply `--quality` to use
+source strata. The optional files are:
+
+- `common.tsv` with average changes for variable families per channel
+- `shuffle.tsv` with counts and maximum module strength on each reshuffle
+- `evidence.tsv` with fixed-set matched tails (99 draws), channel-wide
+  shuffle maximum tails, summed member support and the expansion cutoff
+- `expansion.tsv` with held-out member scores and each unassigned variable
+  family's best target. Proposals exceed the positive held-out cutoff and
+  meet the support threshold. No proposal alters the frozen membership.
+
+NWKIT's Copy Modules guide describes the matching bins and predictive
+score. A matched set does not repeat selection. Edge shuffles do repeat it
+but can break correlations of nearby branches. These diagnostics do not
+supply calibrated P values for coevolution. Check recovery in independent
+tip subsets and inspect source audits before expanding a module.
+
+### Joint association of fixed runs
+
+Supply one or more runs on the same tree and catalog. For example:
+
+```bash
+python workflow/support/copy_number_module_branches.py \
+  --run discrete=ctmc_out --run continuous=brownian_out --run joint=hurdle_out \
+  --tree species.nwk --traits traits.tsv --trait status --quality quality.tsv \
+  --common --replicates 49999 --seed 986101 --outdir joint_tests
+```
+
+Use separate output directories. Each run needs scores.tsv and edges.tsv
+with its ordered descendant-tip identifiers. Use the original tree including
+branch lengths. The helper validates edge identities but cannot infer the
+original lengths or OG catalog from those files. `--common` additionally
+projects out variable-family directions from each run's common.tsv.
+Omit it for older runs. Binary trait and quality requirements match the
+discovery helper. Source-specific positive totals and the number of maximal
+all-positive clades are fixed. In a separate sensitivity run, add
+`--match-sizes` to fix their size histogram (1, 2, 3–4, 5–8, ...).
+Continuous BUSCO enters the statistics, not the sampling law.
+
+- `tests.tsv` gives simultaneous net change, sustained agreement of
+  length-weighted root-to-midpoint changes, and tip concordance. Raw P
+  values use two-sided deviations from the conditional mean. maxT compares
+  against each draw's largest absolute standardized statistic across all
+  supplied modules, runs and tests. BH includes all rows, even repeated
+  presence profiles. Identical profiles do not enlarge the maximum.
+  The new tip statistic ranks the signed weaker concordant correlation
+  directly. Historical associations.tsv retains its two component tests.
+- `contributions.tsv` contains the unadjusted simultaneous statistic,
+  adjusted gain and loss contributions, the strongest edge and sensitivity
+  to removing that edge or each positive clade's incoming edge in turn.
+  This does not refit the ancestral states after deleting an edge.
+- `randomization.tsv` records settings, distinct simulated tip patterns
+  and draws with the observed size histogram. Neither the histogram nor
+  the edge probabilities identify the number of actual evolutionary gains.

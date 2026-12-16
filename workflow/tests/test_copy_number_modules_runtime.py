@@ -451,3 +451,39 @@ def test_hurdle_tip_refit(inputs):
     assert "requires" in invoke(inputs, "--false-negative", "errors", success=False)
     frame.iloc[:-1].to_csv(inputs / "errors", sep="\t", index=False)
     assert "false_negative" in invoke(inputs, *flags, success=False)
+
+
+def test_frozen_branch_tests(inputs):
+    counts = pd.read_table(inputs / "counts", keep_default_na=False)
+    counts.loc[5:9, "e"] = 0
+    counts.loc[:4, "c"] = 4
+    counts.to_csv(inputs / "counts", sep="\t", index=False)
+    invoke(inputs, "--quality", "quality", "--evidence-replicates", "3")
+    root = inputs / "out"
+    modules = pd.read_table(root / "modules.tsv")
+    evidence = pd.read_table(root / "evidence.tsv")
+    assert modules.module.tolist() == evidence.module.tolist()
+    assert len(pd.read_table(root / "shuffle.tsv")) == 6
+    ex = pd.read_table(root / "expansion.tsv")
+    assert not (ex.member & ex.proposed).any()
+    assert len(ex) == 2 * len(counts)
+    args = [
+        sys.executable, str(SCRIPT.with_name("copy_number_module_branches.py")),
+        "--run", "one=out", "--run", "two=out", "--tree", "tree", "--traits", "traits",
+        "--trait", "status", "--quality", "quality", "--replicates", "39", "--match-sizes",
+        "--common", "--outdir", "results",
+    ]
+    subprocess.run(args, cwd=inputs, check=True)
+    path = inputs / "results" / "tests.tsv"
+    table = pd.read_table(path)
+    assert len(table) == 6 * len(modules)
+    assert (table.maxT >= table.p).all()
+    np.testing.assert_allclose(table[table.run == "one"].maxT, table[table.run == "two"].maxT)
+    assert pd.read_table(inputs / "results" / "randomization.tsv").size_matches.item() == 39
+    saved = path.read_bytes()
+    edges = pd.read_table(root / "edges.tsv")
+    edges.loc[0, "descendant_tips"] = '["wrong"]'
+    edges.to_csv(root / "edges.tsv", sep="\t", index=False)
+    result = subprocess.run(args, cwd=inputs, capture_output=True, text=True)
+    assert result.returncode != 0 and "edge mismatch" in result.stderr
+    assert path.read_bytes() == saved
