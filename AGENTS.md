@@ -69,6 +69,21 @@ command and change-to-test reference; do not create a second runner or test list
 For repeated selection and result reporting, use
 [validate-change](.agents/skills/validate-change/SKILL.md).
 
+## Demo-based validation
+
+Use the [reproducible plant demo](docs/demo.md) for workflow integration
+and regression testing.
+
+- Run `bash ./dev demo` for routine integration checks.
+- Run `bash ./dev demo wide` after substantial workflow changes.
+- Inspect `report.json` and `coverage.tsv` for actual stage execution,
+  output checks and untested flags.
+- When adding features, extend the demo generator,
+  [coverage registry](workflow/demo/coverage.tsv) and output checks where applicable.
+- Preserve deterministic regeneration and keep the dataset small,
+  portable and offline-capable.
+- Use fresh temporary workspaces. Never overwrite curated data.
+
 ## Preserve Research Inputs and Contracts
 
 Entrypoint editable blocks, `workflow/gg_common_params.sh`, scheduler directives,
