@@ -25,15 +25,18 @@ import sys
 import tempfile
 import time
 from collections import defaultdict, deque
-from concurrent.futures import ProcessPoolExecutor
 from itertools import chain, islice, pairwise
-from multiprocessing import get_context
 from pathlib import Path
 from urllib.parse import quote
 
 from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 from cdskit.translate import translate_sequence_string
+
+if __package__:
+    from .supervised_pool import supervised_pool
+else:
+    from supervised_pool import supervised_pool
 
 try:
     import annevo_gene_models
@@ -185,7 +188,7 @@ def implementation():
                     'format_species_provider_config.py', 'format_species_taxonomy.py',
                     'rescue_terminal_completion.py', 'rescue_coding_paths.py',
                     'rescue_homology_policy.py', 'rescue_path_compatibility.py', 'rescue_boundary_revalidation.py',
-                    'rescue_model_store.py', 'rescue_prediction_cache.py', 'rescue_raw_validation.py',
+                    'rescue_model_store.py', 'rescue_prediction_cache.py', 'rescue_raw_validation.py', 'supervised_pool.py',
                     'rescue_prepared_snapshot.py', 'rescue_source_verification.py', 'refinement_receipt_snapshot.py',
                     'refinement_input_snapshot.py', 'refinement_native_splits.py', 'refinement_transcript_repairs.py', 'rescue_split_replay.py', 'annevo_gene_models.py', 'oriongeno_runtime.py', 'oriongeno_model_profiles.py', 'transcript_utrs.py', 'genome_sequence_identity.py',
                     'gene_model_source_retention.py', 'gene_model_transcriptome.py', 'rename_rnabloom_transcripts.py',
@@ -957,7 +960,7 @@ def _build_catalogs(root, value, names, cpus):
             directories[name] = catalog_species(root, value, name)
 
     pending, receipts = deque(), {}
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn')) as executor:
+    with supervised_pool(max_workers=workers) as executor:
         for name in build_order:
             pending.append(executor.submit(_build_catalog_worker, root, value, name))
             if len(pending) >= workers * 2:
@@ -2001,7 +2004,7 @@ def _ordered_scores(inputs, function, options, cpus):
 
     workers = min(cpus, 8)
     pending = deque()
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn')) as executor:
+    with supervised_pool(max_workers=workers) as executor:
         while batch := list(islice(remaining, batch_size)):
             contexts, rows = zip(*batch, strict=True)
             pending.append((contexts, executor.submit(_score_batch, function, rows, options)))
