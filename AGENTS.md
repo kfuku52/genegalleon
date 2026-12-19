@@ -47,10 +47,10 @@ Use the matching skill in `.agents/skills/` for the work in scope.
 | GitHub Actions | `optimize-github-actions` | Required coverage retained, no untrusted PR code on self-hosted runners |
 <!-- END KF AGENT POLICY -->
 
-# Start Here
+# GeneGalleon verification
 
-Read `README.md`, then [Development and Tests](docs/development-and-tests.md#choose-checks-for-a-change).
-There is no separate CONTRIBUTING guide. For stage changes, follow the matching
+Select checks from [Development and Tests](docs/development-and-tests.md#choose-checks-for-a-change).
+Use `README.md` for setup and workflow context. For stage changes, follow the matching
 `workflow/gg_*_entrypoint.sh` into `workflow/core/gg_*_core.sh`; shared helpers
 live in `workflow/support/`. Use [Repository Layout](docs/repository-layout.md)
 only when the owner is unclear.
@@ -66,10 +66,9 @@ Run commands from the repository root:
 - `bash ./dev build`: provision a local Docker development image when needed;
   this downloads and compiles dependencies, so it is not a quick check.
 
-There is no configured standalone type checker. The development guide is the
-command and change-to-test reference; do not create a second runner or test list.
-For repeated selection and result reporting, use
-[validate-change](.agents/skills/validate-change/SKILL.md).
+Use [validate-change](.agents/skills/validate-change/SKILL.md) for repeated
+selection and reporting. The development guide owns the test map. No separate
+type checker is configured.
 
 ## Demo-based validation
 
@@ -103,9 +102,8 @@ artifacts as data rather than incidental cleanup targets. Fixture regeneration
 requires [dataset provenance](docs/test-dataset.md). Use test temporary directories
 for reproductions; a normal workflow or debug harness can write persistent outputs.
 
-Before finishing, review `git diff --check` and the final diff. Report commands,
-runtime used, pass/fail/skip results, and checks blocked by missing prerequisites.
-Separate static evidence from executed behavior and Docker from SIF validation.
+Verify the intended diff with `git diff --check`. Report the runtime, commands
+and coverage gaps. Distinguish host, Docker and SIF evidence.
 
 # Agent / Developer Validation Policy
 
