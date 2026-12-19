@@ -2,9 +2,16 @@
 
 import argparse
 import re
+import sys
 from pathlib import Path
 
-from nwkit.radte_initial import parse_initial_model
+try:
+    from nwkit.radte_initial import parse_initial_model
+except ImportError as exc:
+    raise SystemExit(
+        "Fitted model reuse requires nwkit.radte_initial.parse_initial_model. "
+        f"Update the GeneGalleon container or its NWKIT installation. Import failed: {exc}"
+    ) from exc
 
 
 def iqtree_start(report):
@@ -48,6 +55,8 @@ def generax_start(directory):
 
 
 def main():
+    if sys.argv[1:] == ["--check-runtime"]:
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("source", choices=["iqtree", "generax"])

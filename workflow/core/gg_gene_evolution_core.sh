@@ -821,6 +821,16 @@ prepare_species_tree_pruned() (
   gg_artifact_record "${pruned_provenance_args[@]}" || return $?
 )
 
+# The producer waits for its child and keeps the family protected from archival.
+# Only this producer's own reader can participate in the exclusive deletion.
+delete_family_output() {
+  local -a args=(delete --root "${dir_output_active}" --path "$1" --family-id "${og_id}")
+  if [[ -n "${GG_ADVISORY_SHARED_LOCK_TOKEN:-}" ]]; then
+    args+=(--parent-reader-token "${GG_ADVISORY_SHARED_LOCK_TOKEN}")
+  fi
+  python "${gene_family_store_script}" "${args[@]}"
+}
+
 cleanup_tmp_dir_on_normal_exit() {
   local exit_code=$?
   if [[ -n "${gene_family_run_token:-}" && ${gene_family_state_finalized:-1} -eq 0 ]]; then
@@ -3237,6 +3247,9 @@ iqtree_legacy_policy=${artifact_legacy_policy:-adopt}
 if [[ "${iqtree_legacy_policy}" == "adopt" ]]; then iqtree_legacy_policy=rebuild; fi
 artifact_legacy_policy="${iqtree_legacy_policy}" gg_artifact_prepare_stage iqtree_needs_update run_iqtree "${iqtree_provenance_args[@]}" || exit $?
 if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
+  if [[ -n "${iqtree_model_file}" ]]; then
+    python "${gg_support_dir}/sequence_model_start.py" --check-runtime || exit $?
+  fi
   gg_step_start "${task}"
   num_seq=$(gg_count_fasta_records "${file_og_trimmed_aln_analysis}")
   if [[ ${num_seq} -lt 3 ]]; then
@@ -3664,6 +3677,9 @@ if [[ -n "${tree_fit_model:-}" &&
 fi
 gg_artifact_prepare_stage generax_needs_update run_generax "${generax_provenance_args[@]}" || exit $?
 if [[ ${generax_needs_update} -eq 1 && ${run_generax} -eq 1 ]]; then
+  if [[ -n "${generax_model_file}" ]]; then
+    python "${gg_support_dir}/sequence_model_start.py" --check-runtime || exit $?
+  fi
   generax_input_fasta_type="codon"
   if [[ "${input_sequence_mode}" == "protein" ]]; then
     generax_input_fasta_type="protein"
@@ -5832,10 +5848,7 @@ if [[ ${csubst_needs_update} -eq 1 && ${run_csubst} -eq 1 ]]; then
   shopt -u nullglob
   for old_csubst_cb_file in "${old_csubst_cb_files[@]}"; do
     old_csubst_cb_logical_path=${old_csubst_cb_file#"${dir_output_active}"/}
-    if ! python "${gene_family_store_script}" delete \
-      --root "${dir_output_active}" \
-      --path "${old_csubst_cb_logical_path}" \
-      --family-id "${og_id}"; then
+    if ! delete_family_output "${old_csubst_cb_logical_path}"; then
       echo "Failed to remove stale managed CSUBST output: ${old_csubst_cb_file}" >&2
       exit 1
     fi
@@ -6418,8 +6431,8 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     cp_out orthogroup.species_branch.tsv "${file_og_stat_species_branch}"
     cp_out orthogroup.reconciliation.json "${file_og_reconciliation_events}"
   else
-    python "${gene_family_store_script}" delete --root "${dir_output_active}" --path "stat_species_branch/${og_id}_stat.species_branch.tsv" --family-id "${og_id}"
-    python "${gene_family_store_script}" delete --root "${dir_output_active}" --path "reconciliation_events/${og_id}_reconciliation.json" --family-id "${og_id}"
+    delete_family_output "stat_species_branch/${og_id}_stat.species_branch.tsv" || exit $?
+    delete_family_output "reconciliation_events/${og_id}_reconciliation.json" || exit $?
   fi
   summary_outputs_changed=1
 

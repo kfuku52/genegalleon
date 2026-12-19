@@ -468,3 +468,23 @@ def test_followup_rejects_invalid_or_over_budget_threads(threads):
         capture_output=True, text=True,
     )
     assert result.returncode and "iqtree_followup_threads must be" in result.stderr
+
+
+def test_missing_fitted_model_reader_stops_before_iqtree(tmp_path):
+    package = tmp_path / "nwkit"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    script = PRELUDE + """
+run_generax=1
+tree_fit_model=LG+R4
+iqtree_fast_mode_gt=2000
+iqtree() { touch search_started; exit 1; }
+""" + stage_body("gene")
+    env = dict(os.environ, PYTHONPATH=str(tmp_path), gg_support_dir=str(SUPPORT),
+               gg_workspace_dir=str(tmp_path), dir_output_active=str(tmp_path), dir_tmp=str(tmp_path),
+               file_og_trimmed_aln_analysis="input.fa", file_og_iqtree_tree="initial.nwk")
+    write_alignment(tmp_path / "input.fa", "gene", 6)
+    result = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "nwkit.radte_initial.parse_initial_model" in result.stderr
+    assert not (tmp_path / "search_started").exists()

@@ -2138,7 +2138,7 @@ def test_gene_evolution_core_uses_content_and_parameter_provenance_for_csubst_ch
     assert '--parameter "nonsyn_recode=${csubst_nonsyn_recode}"' in core
     assert '--optional-output "csubst_cb_${i}=${!csubst_cb_varname}"' in core
     assert 'old_csubst_cb_logical_path=${old_csubst_cb_file#"${dir_output_active}"/}' in core
-    assert 'python "${gene_family_store_script}" delete \\' in core
+    assert 'delete_family_output "${old_csubst_cb_logical_path}"' in core
 
     assert "csubst_scan_needs_update=0" in core
     assert "gg_artifact_prepare_stage csubst_scan_needs_update run_csubst_scan" in core

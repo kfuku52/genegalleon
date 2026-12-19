@@ -259,3 +259,61 @@ printf 'acquired\\n'
     assert stdout == "acquired\n"
     with namespace_lock(path, exclusive=True, nonblocking=True) as available:
         assert available
+
+
+def test_child_write_retains_parent_lease_and_excludes_other_readers(tmp_path):
+    path = tmp_path / "family.lock"
+    token = acquire(path, exclusive=False, owner_pid=os.getppid())
+    other = acquire(path, exclusive=False)
+    try:
+        with pytest.raises(NamespaceLockError, match="parent process"):
+            acquire(path, exclusive=True, parent_reader_token=other, nonblocking=True)
+        with pytest.raises(NamespaceLockError, match="Missing parent"):
+            acquire(path, exclusive=True, parent_reader_token="0" * 32, nonblocking=True)
+        assert acquire(path, exclusive=True, parent_reader_token=token, nonblocking=True) is None
+    finally:
+        release(path, other, exclusive=False)
+
+    with namespace_lock(path, exclusive=True, parent_reader_token=token, nonblocking=True) as acquired:
+        assert acquired
+        assert acquire(path, exclusive=False, nonblocking=True) is None
+        assert acquire(path, exclusive=True, nonblocking=True) is None
+    assert acquire(path, exclusive=True, nonblocking=True) is None
+    release(path, token, exclusive=False)
+    with namespace_lock(path, exclusive=True, nonblocking=True) as acquired:
+        assert acquired
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_no_species_tree_summary_cleanup_under_live_producer_lock(tmp_path, stale):
+    support = HELPER.parent
+    core = (support.parent / "core/gg_gene_evolution_core.sh").read_text()
+    helper = core[core.index("delete_family_output() {"):core.index("cleanup_tmp_dir_on_normal_exit() {")]
+    summary = core[core.index('  cp_out orthogroup.tree.tsv'):]
+    cleanup = summary[summary.index('  if [[ -s "${species_tree_pruned}" ]]'):summary.index("  summary_outputs_changed=1")]
+    root = tmp_path / "query2family"
+    root.mkdir()
+    paths = [root / "stat_species_branch/TPS_stat.species_branch.tsv",
+             root / "reconciliation_events/TPS_reconciliation.json"]
+    if stale:
+        for path in paths:
+            path.parent.mkdir()
+            path.write_text("old output")
+    script = """
+set -euo pipefail
+source "$gg_support_dir/gg_shared_lock.sh"
+gene_family_store_script="$gg_support_dir/gene_family_output_store.py"
+og_id=TPS
+species_tree_pruned="$dir_output_active/absent.nwk"
+args=(lock-path --root "$dir_output_active" --family-id "$og_id")
+family=$(python "$gene_family_store_script" "${args[@]}")
+gate=$(python "$gene_family_store_script" "${args[@]}" --gate)
+gg_advisory_shared_lock_acquire "$family" "$gate"
+trap gg_advisory_shared_lock_release EXIT
+""" + helper + cleanup + """
+test -s "$family.namespace-v1/readers/$GG_ADVISORY_SHARED_LOCK_TOKEN"
+"""
+    subprocess.run(["bash", "-c", script], cwd=tmp_path, check=True, timeout=25,
+                   env=dict(os.environ, gg_support_dir=str(support), dir_output_active=str(root)))
+    assert not any(path.exists() for path in paths)
+    assert not list(root.rglob("*.namespace-v1/readers/*"))

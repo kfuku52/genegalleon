@@ -88,8 +88,25 @@ def _remove_owned(path: Path, token: str) -> None:
     path.unlink()
 
 
+def _only_parent_reader(root: Path, token: str) -> bool:
+    """Under the gate, retain the waiting producer's read lease during a child write."""
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise NamespaceLockError("Invalid parent reader token")
+    reader = root / "readers" / token
+    if reader.is_symlink() or not reader.is_file():
+        raise NamespaceLockError(f"Missing parent reader: {reader}")
+    owner = json.loads(reader.read_text())
+    if (not isinstance(owner, dict) or owner.get("token") != token or owner.get("host") != socket.gethostname()
+            or owner.get("pid") != os.getppid()):
+        raise NamespaceLockError(f"Reader is not owned by the parent process: {reader}")
+    return all(entry == reader for entry in reader.parent.iterdir())
+
+
 def acquire(path: Path, *, exclusive: bool, nonblocking: bool = False,
-            timeout: float = 300, owner_pid: int | None = None) -> str | None:
+            timeout: float = 300, owner_pid: int | None = None,
+            parent_reader_token: str | None = None) -> str | None:
+    if parent_reader_token is not None and not exclusive:
+        raise ValueError("Parent reader requires an exclusive lock")
     if timeout < 0:
         raise ValueError("Lock timeout must be nonnegative")
     root = _root(Path(path))
@@ -119,7 +136,11 @@ def acquire(path: Path, *, exclusive: bool, nonblocking: bool = False,
                 if exclusive:
                     # Do not wait while holding the gate: an existing reader
                     # may need a nested shared lock before it can finish.
-                    if not any((root / "readers").iterdir()):
+                    if parent_reader_token is None:
+                        available = not any((root / "readers").iterdir())
+                    else:
+                        available = _only_parent_reader(root, parent_reader_token)
+                    if available:
                         keep_gate = True
                         return token
                 else:
@@ -158,8 +179,9 @@ def release(path: Path, token: str, *, exclusive: bool) -> None:
 
 @contextlib.contextmanager
 def namespace_lock(path: Path, *, exclusive: bool, nonblocking: bool = False,
-                   timeout: float = 300):
-    token = acquire(path, exclusive=exclusive, nonblocking=nonblocking, timeout=timeout)
+                   timeout: float = 300, parent_reader_token: str | None = None):
+    token = acquire(path, exclusive=exclusive, nonblocking=nonblocking, timeout=timeout,
+                    parent_reader_token=parent_reader_token)
     try:
         yield token is not None
     finally:
