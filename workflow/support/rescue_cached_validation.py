@@ -6,12 +6,15 @@ read-only indexed genome handles and local validation memos live in workers.
 import os
 import time
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from functools import lru_cache
 from itertools import batched, chain, islice
-from multiprocessing import get_context
 from threading import Condition
+
+if __package__:
+    from .supervised_pool import supervised_pool
+else:
+    from supervised_pool import supervised_pool
 
 
 def _r():
@@ -101,7 +104,7 @@ def validate_cached(models, genome, code, params, proteins, cpus, serial, audit)
     workers = min(cpus, (len(initial) + 63) // 64)
     pending, snapshots = deque(), {}
     audit['workers'] = workers
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn'),
+    with supervised_pool(max_workers=workers,
             initializer=_initialise, initargs=(os.fsdecode(genome.filename), code, params)) as pool:
         def consume(item):
             inputs, future = item
@@ -271,8 +274,8 @@ def validate_native(models, genome, code, params, proteins, cpus, memo, audit, *
             future = None
             if repair:
                 if executor is None:
-                    executor = stack.enter_context(ProcessPoolExecutor(
-                        max_workers=workers, mp_context=get_context('spawn'), initializer=_initialise,
+                    executor = stack.enter_context(supervised_pool(
+                        max_workers=workers, initializer=_initialise,
                         initargs=(os.fsdecode(genome.filename), code, params)))
                     audit['workers'] = workers
                 audit['offloaded'] += len(repair)

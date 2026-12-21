@@ -159,19 +159,19 @@ impute_expression_for_dimensional_reduction = function(df_exp_filtered) {
 cat('Starting transcriptome dimensionality reduction plot.\n')
 
 cat('Generating busco_table.tsv\n')
-my_command = paste('python', shQuote(file.path(args[['dir_myscript']], 'collect_common_BUSCO_genes.py')))
-my_command = paste(my_command, '--busco_outdir', shQuote(dir_busco_longest_cds))
-my_command = paste(my_command, '--outfile', 'busco_table.tsv')
-cat(paste0('Command: ', my_command, '\n'))
-if (file.exists('busco_table.tsv')) {
-    file.remove('busco_table.tsv')
-}
-busco_status = system(my_command)
+busco_ncpu = if (is.null(args[['ncpu']])) '1' else args[['ncpu']]
+busco_status = system2('python', c(shQuote(file.path(args[['dir_myscript']], 'collect_common_BUSCO_genes.py')),
+    '--busco_outdir', shQuote(dir_busco_longest_cds), '--ncpu', shQuote(busco_ncpu),
+    '--outfile', 'busco_table.tsv', '--lineage-map', 'busco_table.lineages.tsv'))
 if (busco_status != 0) {
     stop(sprintf('collect_common_BUSCO_genes.py failed with exit code %s', busco_status))
 }
-df_busco = read.table('busco_table.tsv', header=TRUE, sep='\t', quote='')
-if (ncol(df_busco) >= 4) {
+busco_lineages = read.delim('busco_table.lineages.tsv', colClasses='character', na.strings=NULL)
+shared_busco_lineage = length(unique(busco_lineages[['lineage']])) <= 1L
+if (shared_busco_lineage) {
+    df_busco = read.table('busco_table.tsv', header=TRUE, sep='\t', quote='')
+}
+if (shared_busco_lineage && ncol(df_busco) >= 4) {
     original_busco_cols = colnames(df_busco)[4:ncol(df_busco)]
     normalized_busco_cols = vapply(original_busco_cols, normalize_busco_species_colname, character(1))
     gg_stop_on_duplicate_species_keys(normalized_busco_cols, original_busco_cols, 'BUSCO table species columns')
@@ -183,16 +183,20 @@ if (ncol(df_busco) >= 4) {
     colnames(df_busco)[4:ncol(df_busco)] = normalized_busco_cols
 }
 
-cat('Generating expression.tsv\n')
-if (file.exists('expression.tsv')) {
-    file.remove('expression.tsv')
-}
-tpm_files = list.files(path=dir_amalgkit_merge, pattern="_tpm\\.tsv$", recursive=TRUE, full.names=TRUE)
-if (nrow(df_busco) == 0) {
+ordination_basenames = paste0('multisp_', c('pca', 'tsne', 'mds'))
+unlink(c('expression.tsv', 'expression.imputed.tsv',
+         paste0(ordination_basenames, '.pdf'), paste0(ordination_basenames, '.svg')))
+tpm_files = if (shared_busco_lineage) {
+    list.files(path=dir_amalgkit_merge, pattern="_tpm\\.tsv(\\.gz)?$", recursive=TRUE, full.names=TRUE)
+} else character()
+if (!shared_busco_lineage) {
+    cat('Skipping joint BUSCO-linked expression and dimensional reduction: BUSCO lineages differ.\n')
+} else if (nrow(df_busco) == 0) {
     cat('Skipping BUSCO-linked expression summary and dimensional reduction: no detected BUSCO genes.\n')
 } else if (length(tpm_files)==0) {
     cat(paste0('Skipping. No tsv file found in: ', dir_amalgkit_merge, '\n'))
 } else {
+    cat('Generating expression.tsv\n')
     tpm_list = list()
     tpm_species = gg_species_label_from_filename(tpm_files)
     gg_stop_on_duplicate_species_keys(tpm_species, tpm_files, 'TPM expression files')

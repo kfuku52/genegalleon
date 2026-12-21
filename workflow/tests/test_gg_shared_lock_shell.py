@@ -326,3 +326,23 @@ def test_shared_semaphore_releases_slot_when_term_arrives_during_acquire_return(
         if completed.poll() is None:
             os.killpg(completed.pid, signal.SIGKILL)
             completed.wait(timeout=5)
+
+
+def test_waiting_reader_can_finish_without_claiming_or_releasing_writer_lock(tmp_path):
+    lock = tmp_path / "projection.lock"
+    ready = tmp_path / "cache ready"
+    script = f'''
+set -euo pipefail
+source "{SUPPORT_DIR / 'gg_shared_lock.sh'}"
+gg_shared_lock_try_create "{lock}"
+trap 'gg_shared_lock_release "{lock}"' EXIT
+# Simulate publication during the first polling delay while the writer
+# still owns the lock. A waiting reader must not run the writer section.
+sleep() {{ touch "{ready}"; }}
+status=0
+gg_shared_lock_acquire "{lock}" projection --ready test -f "{ready}" || status=$?
+[[ "$status" == 3 && -e "{lock}" ]]
+'''
+    result = subprocess.run(["bash", "-c", script], timeout=10, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ready.is_file() and not lock.exists()

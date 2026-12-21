@@ -65,6 +65,42 @@ def test_sequence_search_replaces_both_fragments_with_one_clone_and_retains_audi
         cloned.evidence_paths(metadata)
 
 
+def test_reformatting_cloned_cds_keeps_one_species_prefix_and_audit(tmp_path):
+    task, sequence, source, _, _ = fixture(tmp_path / 'inputs')
+    source_id = 'Test_species_scaffold-UJTT-2002501-Test_species'
+    retained = 'ATG' + 'ACG' * 40 + 'TAA'
+    original = source.read_text() + '>' + source_id + ' sample description\n' + retained + '\n'
+    source.write_text(original)
+    output = tmp_path / 'formatted'
+    output.mkdir()
+    result = fsi.format_cds(task, output, False, False)
+    observed = dict(fsi.iter_fasta_records(result['output_path']))
+    assert observed[source_id] == retained
+    audit_path = Path(task['cloned_model_audit'])
+    audit = json.loads(audit_path.read_text())
+    assert audit['removed_CDS_ids'] == ['C_fragment', 'N_fragment']
+    assert observed[audit['decisions'][0]['formatted_output_id']] == sequence
+    staged_id = source_id.removeprefix('Test_species_')
+    assert (staged_id + ' sample description', retained) in list(fsi.iter_fasta_records(task['cds_path']))
+    mapping_path = audit_path.parent / audit['outputs']['retained_cds_id_map']
+    with mapping_path.open() as handle:
+        assert list(csv.DictReader(handle, delimiter='\t')) == [
+            {'source_cds_id': source_id, 'staged_cds_id': staged_id},
+        ]
+    assert source.read_text() == original
+
+
+@pytest.mark.parametrize('other', ['duplicate', 'Test_species_Test_species_duplicate', 'duplicate_'])
+def test_reformatting_cloned_cds_rejects_prefix_collisions(tmp_path, other):
+    task, _, source, _, _ = fixture(tmp_path / 'inputs')
+    retained = 'ATG' + 'ACG' * 40 + 'TAA'
+    with source.open('a') as handle:
+        handle.write('>Test_species_duplicate\n' + retained + '\n>' + other + '\n' + retained + '\n')
+    with pytest.raises(ValueError, match='collide after species-prefix normalization'):
+        fsi.format_cds(task, tmp_path / 'formatted', False, False)
+    assert not list((tmp_path / 'formatted').glob('*.fa.gz'))
+
+
 def test_longer_only_equal_length_is_explicitly_retained(tmp_path):
     task, sequence, _, _, _ = fixture(tmp_path / 'inputs', longer=True)
     cloned.apply_to_task(task, tmp_path / 'curated')
@@ -197,9 +233,10 @@ def test_competing_clones_do_not_arbitrarily_choose_a_transcript(tmp_path):
     assert Path(task['cds_path']).read_text() == source.read_text()
 
 
-def test_no_hit_preserves_sources_and_explicit_alignment_evidence(tmp_path):
+@pytest.mark.parametrize('identifier', ['unrelated', 'Test_species_unrelated'])
+def test_no_hit_preserves_sources_and_explicit_alignment_evidence(tmp_path, identifier):
     task, _, source, _, _ = fixture(tmp_path / 'inputs')
-    source.write_text('>unrelated\nATG' + 'A' * 300 + 'TAA\n')
+    source.write_text('>' + identifier + '\nATG' + 'A' * 300 + 'TAA\n')
     cloned.apply_to_task(task, tmp_path / 'curated')
     audit = json.loads(Path(task['cloned_model_audit']).read_text())
     assert audit['decisions'][0]['status'] == 'no_supported_match'

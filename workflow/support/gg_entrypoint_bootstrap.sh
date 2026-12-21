@@ -50,7 +50,12 @@ gg_validate_explicit_runtime_release() {
     return 1
   }
 
-  "${GG_BOOTSTRAP_PYTHON:-python}" - "${release_root}" "${expected_workflow}" "${bootstrap_path}" "${snapshot_sha256}" <<'PY'
+  # This check runs before the container or the rest of gg_util is available.
+  local interpreter=${GG_BOOTSTRAP_PYTHON:-python}
+  if [[ -z "${GG_BOOTSTRAP_PYTHON:-}" ]] && ! command -v python >/dev/null 2>&1; then
+    interpreter=python3
+  fi
+  "${interpreter}" - "${release_root}" "${expected_workflow}" "${bootstrap_path}" "${snapshot_sha256}" <<'PY'
 import fcntl
 import hashlib
 import json

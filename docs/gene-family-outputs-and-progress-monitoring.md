@@ -54,7 +54,13 @@ typically written under `workspace/output/query2family/` as:
 - `query_gene/2_WOX`
 - `query_aa_fasta/2_WOX_query.aa.fa.gz`
 - `cds_fasta/2_WOX_cds.fa.gz`
-- `mafft/`, `clipkit/`, and/or `trimal/` alignment products depending on the enabled cleaning steps
+- `mafft/` and optionally `maxalign/` hold the alignments before trimming.
+- `run_cdskit_trim=1` writes one trimmed alignment to `clipkit/` and its
+  site log to `clipkit_log/`. The accompanying `<family>_cds.columns.tsv`
+  maps each one-based original position to its final position after all
+  column filters. Removed positions have an empty second field. The output
+  directories preserve compatibility with saved
+  families. New gene-family runs do not produce a separate `trimal/` output.
 - `mafft_backbone/` contains the per-candidate representative decisions and
   the one-based final-to-backbone amino-acid column map when
   `mafft_strategy=query_backbone` is enabled. An empty backbone column marks
@@ -1004,7 +1010,7 @@ Practical interpretation:
   predictions on the same row order as the tree tips,
 - the alignment panel uses amino-acid columns in protein mode and nucleotide
   columns in CDS mode. Domain hits are projected through the retained columns
-  in the ClipKIT log. If an exact column map is unavailable for a changed
+  in the CDSKIT keep/trim log. If an exact column map is unavailable for a changed
   alignment, for example after `cdskit hammer` removes additional CDS columns,
   the affected rows show alignment coverage without domain colors,
 - if an upstream analysis was disabled, or the corresponding inputs were not

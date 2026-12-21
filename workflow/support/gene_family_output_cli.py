@@ -196,6 +196,7 @@ def build_parser(
     delete_parser.add_argument("--path", required=True)
     delete_parser.add_argument("--keep-live", action="store_true")
     delete_parser.add_argument("--family-id")
+    delete_parser.add_argument("--parent-reader-token", help=argparse.SUPPRESS)
 
     batch_delete_parser = subparsers.add_parser("delete-batch", help="Retire explicit path/family_id JSON records in one durable batch.")
     add_root(batch_delete_parser)

@@ -1,58 +1,6 @@
 # shellcheck shell=bash
-# Genetic-code and FASTA collection helpers.
+# FASTA collection helpers.
 # This file is sourced by workflow/support/gg_util.sh.
-
-get_hyphy_genetic_code() {
-  local ncbi_genetic_code=$1
-  if [[ ${ncbi_genetic_code} -eq 1 ]]; then
-    echo "Universal"
-  elif [[ ${ncbi_genetic_code} -eq 2 ]]; then
-    echo "Vertebrate-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 3 ]]; then
-    echo "Yeast-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 4 ]]; then
-    echo "Mold-Protozoan-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 5 ]]; then
-    echo "Invertebrate-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 6 ]]; then
-    echo "Ciliate-Nuclear"
-  elif [[ ${ncbi_genetic_code} -eq 9 ]]; then
-    echo "Echinoderm-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 10 ]]; then
-    echo "Euplotid-Nuclear"
-  elif [[ ${ncbi_genetic_code} -eq 12 ]]; then
-    echo "Alt-Yeast-Nuclear"
-  elif [[ ${ncbi_genetic_code} -eq 13 ]]; then
-    echo "Ascidian-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 14 ]]; then
-    echo "Flatworm-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 15 ]]; then
-    echo "Blepharisma-Nuclear"
-  elif [[ ${ncbi_genetic_code} -eq 16 ]]; then
-    echo "Chlorophycean-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 21 ]]; then
-    echo "Trematode-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 22 ]]; then
-    echo "Scenedesmus-obliquus-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 23 ]]; then
-    echo "Thraustochytrium-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 24 ]]; then
-    echo "Pterobranchia-mtDNA"
-  elif [[ ${ncbi_genetic_code} -eq 25 ]]; then
-    echo "SR1-and-Gracilibacteria"
-  elif [[ ${ncbi_genetic_code} -eq 26 ]]; then
-    echo "Pachysolen-Nuclear"
-  elif [[ ${ncbi_genetic_code} -eq 29 ]]; then
-    echo "Mesodinium-Nuclear"
-  elif [[ ${ncbi_genetic_code} -eq 30 ]]; then
-    echo "Peritrich-Nuclear"
-  elif [[ ${ncbi_genetic_code} -eq 33 ]]; then
-    echo "Cephalodiscidae-mtDNA"
-  else
-    echo "Unknown"
-    >&2 echo "This NCBI genetic code cannot be used in HyPhy: ${ncbi_genetic_code}"
-  fi
-}
 
 get_fasta_extensions_for_grep() {
   printf -- "-e %s " ".fa$" ".fa.gz$" ".fas$" ".fas.gz$" ".fasta$" ".fasta.gz$" ".fna$" ".fna.gz$"

@@ -649,7 +649,7 @@ def test_core_binarization_preserves_unknowns_and_excludes_observations(tmp_path
     import os
     import subprocess
     core = (SUPPORT.parent / "core/gg_gene_evolution_core.sh").read_text()
-    function = core[core.index("binarize_species_trait() {"):core.index("normalize_mapnh_params_for_mapnh_v1() {")]
+    function = core[core.index("binarize_species_trait() {"):core.index("assert_strictly_bifurcating_tree() {")]
     source, output = tmp_path / "source.tsv", tmp_path / "binary.tsv"
     source.write_text("species\tbinary\tsize\tbool\tgbif_observed_record_mean_lat\na\t0\t1\ttrue\t10\nb\t1\t3\tfalse\t20\nc\tNA\tNA\tunknown\t30\n")
     subprocess.run(["bash", "-c", function + '\nbinarize_species_trait "$1" "$2"', "test", str(source), str(output)],

@@ -353,7 +353,7 @@ def test_genomic_qc_hashes_effective_once_and_fences_changes(tmp_path, monkeypat
     root = tmp_path / 'run'
     value = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
     effective = refinement.finalize(root, value)
-    target = effective / 'species_cds/Species_target.fa'
+    target = effective / 'species_cds/Species_target.fa.gz'
     original, reads = state.digest, Counter()
 
     def track(path):

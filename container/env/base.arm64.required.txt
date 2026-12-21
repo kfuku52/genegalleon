@@ -26,16 +26,15 @@ zstandard
 
 # genegalleon bioinformatics core (intended to be cross-arch)
 blast
-clipkit
 diamond
 # Keep unpinned to allow newer releases. Runtime stability is checked
 # in container/scripts/ensure_generax_stable.sh with automatic fallback.
 generax
-hyphy
 # IQ-TREE CLI and library worker are built together from official source.
 jcvi
 kallisto
 mafft
+mcl
 meme
 minimap2
 miniprot
@@ -54,7 +53,6 @@ pymol-open-source
 corset
 seqkit
 sra-tools>=3
-trimal
 
 # Merged from former BUSCO-specific environment.
 # NOTE: Trinity + jellyfish are currently excluded on arm64:

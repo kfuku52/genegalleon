@@ -8,7 +8,6 @@ import math
 import os
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import ete4
@@ -16,6 +15,9 @@ import numpy
 import pandas
 from cdskit.alignment_metrics import alignment_length_stats
 from ete4.parser.newick import NewickError
+from nwkit.branch_features import ensure_branch_ids as _ensure_branch_ids
+from nwkit.branch_features import get_node_label as _get_node_label
+from nwkit.branch_features import iter_leaves
 from nwkit.rooting_state import extract_rooting_token
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -23,7 +25,6 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from detect_ou_shift_native import branch_summary as native_ou_branch_summary
-from parallel_io import bounded_results
 from reconciled_speciation_contrast import summarize_for_stat_tree as summarize_rsc_for_stat_tree
 from species_labeling import extract_species_label, strip_species_label
 from species_labeling import scientific_name_from_label as scientific_name_from_label
@@ -189,10 +190,6 @@ def iter_descendants(node):
     return node.descendants()
 
 
-def iter_leaves(node):
-    return (n for n in node.traverse() if n.is_leaf)
-
-
 def node_is_leaf(node):
     return bool(node.is_leaf)
 
@@ -312,27 +309,9 @@ def build_arg_parser():
     parser.add_argument("--native_ou_model", metavar="PATH", default="", help="Completed NWKIT OU model JSON.")
     parser.add_argument("--expression", metavar="PATH", default="", type=str, help="Path used by --expression.")
 
-    parser.add_argument(
-        "--mapdnds_tree_dn", metavar="PATH", default="", type=str, help="Path used by --mapdnds_tree_dn."
-    )
-    parser.add_argument(
-        "--mapdnds_tree_ds", metavar="PATH", default="", type=str, help="Path used by --mapdnds_tree_ds."
-    )
+    parser.add_argument("--mapdnds_table", metavar="PATH", default="",
+                        help="Normalized NWKIT mapdnds branch TSV for the rooted analysis tree.")
     parser.add_argument("--codeml_tsv", metavar="PATH", default="", type=str, help="Path used by --codeml_tsv.")
-    parser.add_argument(
-        "--hyphy_dnds_json", metavar="PATH", default="", type=str, help="Path used by --hyphy_dnds_json."
-    )
-    parser.add_argument(
-        "--hyphy_relax_json", metavar="PATH", default="", type=str, help="Path used by --hyphy_relax_json."
-    )
-    parser.add_argument(
-        "--hyphy_relax_reversed_json",
-        metavar="PATH",
-        default="",
-        type=str,
-        help="Path used by --hyphy_relax_reversed_json.",
-    )
-
     parser.add_argument("--character_gff", metavar="PATH", default="", type=str, help="Path used by --character_gff.")
     parser.add_argument("--asr_intron", metavar="PATH", default="", type=str, help="NWKIT intron ASR summary table.")
     parser.add_argument("--fimo", metavar="PATH", default="", type=str, help="Path used by --fimo.")
@@ -362,7 +341,6 @@ def build_arg_parser():
     parser.add_argument(
         "--clade_ortholog_prefix", metavar="STR", default="", type=str, help="Value used by --clade_ortholog_prefix."
     )
-    parser.add_argument("--ncpu", metavar="INT", default=1, type=int, help="Number of worker threads.")
     return parser
 
 
@@ -606,25 +584,28 @@ def load_synteny_summary(path):
     return out.loc[:, base_cols]
 
 
-def _get_node_prop(node, key, default=None):
-    if hasattr(node, key):
-        return getattr(node, key)
-    if hasattr(node, "props"):
-        return node.props.get(key, default)
-    return default
-
-
-def _get_node_label(node):
-    label = _get_node_prop(node, "branch_id", None)
-    if label is None:
-        raise AttributeError("Node branch_id is unavailable.")
-    try:
-        return int(label)
-    except (TypeError, ValueError):
-        return label
-
-
-from nwkit.branch_features import _ensure_branch_ids as _ensure_branch_ids
+def load_mapdnds_branch_table(path, rooted_tree):
+    """Join the normalized NWKIT map to the original tree's clade ranks."""
+    fields = ["ds", "dn", "omega"]
+    table = pandas.read_csv(
+        path, sep="\t", usecols=["branch_id", "node_name", *fields],
+        dtype={"branch_id": "int64", "node_name": str, **dict.fromkeys(fields, float)},
+        keep_default_na=False, na_values=dict.fromkeys(fields, ["NA"]), float_precision="round_trip",
+    ).sort_values("branch_id")
+    # Removing single-child nodes leaves the order of surviving clade ranks
+    # unchanged. The largest surviving clade is the root and has no branch.
+    nodes = sorted((node for node in rooted_tree.traverse() if len(node.children) != 1),
+                   key=_get_node_label)[:-1]
+    if not numpy.array_equal(table.branch_id, numpy.arange(len(nodes))):
+        raise ValueError("NWKIT mapdnds branch IDs do not cover the rooted tree exactly.")
+    for node, name in zip(nodes, table.node_name, strict=True):
+        # Internal names can be absent or interpreted as support. Tip names
+        # are literal FASTA IDs, including strings such as NA and 001.
+        if (node_is_leaf(node) or name not in ("NA", "")) and name != node.name:
+            raise ValueError(f"NWKIT mapdnds node {name!r} does not match the rooted tree.")
+    result = table[fields].add_prefix("mapdnds_")
+    result.insert(0, "branch_id", [_get_node_label(node) for node in nodes])
+    return result
 
 
 def load_asr_intron_branch_table(asr_intron_path, dated_tree_path):
@@ -739,7 +720,6 @@ def merge_asr_intron_traits(branches, asr):
 def main():
     parser = build_arg_parser()
     args = parser.parse_args()
-    args.ncpu = max(1, int(args.ncpu))
     params = vars(args).copy()
 
     print("Command: {}".format(" ".join(sys.argv)), flush=True)
@@ -752,69 +732,6 @@ def main():
 
     def add_dict_key_prefix(d, prefix):
         return {f"{prefix}_{k}": v for k, v in d.items()}
-
-    def get_node_prop(node, key, default=None):
-        if hasattr(node, key):
-            return getattr(node, key)
-        if hasattr(node, "props"):
-            return node.props.get(key, default)
-        return default
-
-    def set_node_prop(node, key, value):
-        if hasattr(node, "add_prop"):
-            node.add_prop(key, value)
-            return
-        try:
-            setattr(node, key, value)
-            return
-        except (AttributeError, TypeError):
-            pass
-        if hasattr(node, "props"):
-            node.props[key] = value
-
-    def get_node_label(node):
-        label = get_node_prop(node, "branch_id", None)
-        if label is None:
-            raise AttributeError("Node branch_id is unavailable.")
-        try:
-            return int(label)
-        except (TypeError, ValueError):
-            return label
-
-    def ensure_branch_ids(tree):
-        nodes = list(tree.traverse())
-        if len(nodes) == 0:
-            return tree
-        all_leaf_names = sorted([leaf.name for leaf in iter_leaves(tree)])
-        if len(all_leaf_names) == 0:
-            for i, node in enumerate(nodes):
-                set_node_prop(node, "branch_id", i)
-            return tree
-        leaf_branch_ids = {leaf_name: (1 << i) for i, leaf_name in enumerate(all_leaf_names)}
-        node_label_sum = {}
-        for node in tree.traverse(strategy="postorder"):
-            if node_is_leaf(node):
-                node_label_sum[node] = leaf_branch_ids[node.name]
-            else:
-                node_mask = 0
-                for child in node.get_children():
-                    node_mask |= node_label_sum[child]
-                node_label_sum[node] = node_mask
-        branch_ids = [node_label_sum[node] for node in nodes]
-        sorted_node_indices = sorted(range(len(nodes)), key=lambda idx: branch_ids[idx])
-        rank_by_node_index = {node_index: rank for rank, node_index in enumerate(sorted_node_indices)}
-        for node_index, node in enumerate(nodes):
-            set_node_prop(node, "branch_id", rank_by_node_index[node_index])
-        return tree
-
-    def get_leaf_names_compat(node):
-        if hasattr(node, "get_leaf_names"):
-            return list(node.get_leaf_names())
-        if hasattr(node, "leaf_names"):
-            leaf_names_attr = getattr(node, "leaf_names")
-            return list(leaf_names_attr() if callable(leaf_names_attr) else leaf_names_attr)
-        return [leaf.name for leaf in iter_leaves(node)]
-
 
     def transfer_root(tree_to, tree_from, verbose=False):
         from nwkit.root import transfer_root_with_taxon_mode
@@ -896,9 +813,8 @@ def main():
 
     def get_ancestor_and_descendant(tree, df_in):
         df_out = df_in.copy()
-        tree = ensure_branch_ids(tree)
         nodes = list(tree.traverse())
-        labels = {node: get_node_label(node) for node in nodes}
+        labels = {node: _get_node_label(node) for node in nodes}
         label_text = {node: str(label) for node, label in labels.items()}
         ancestors_by_node = {}
         ancestors_map = {}
@@ -910,7 +826,7 @@ def main():
                 if parent_ancestors:
                     ancestors += "," + parent_ancestors
             else:
-                ancestors = ",".join(str(get_node_label(n)) for n in iter_ancestors(node))
+                ancestors = ",".join(str(_get_node_label(n)) for n in iter_ancestors(node))
             ancestors_by_node[node] = ancestors
             nlabel = labels[node]
             ancestors_map[nlabel] = ancestors
@@ -918,19 +834,6 @@ def main():
         df_out["ancestors"] = df_out["branch_id"].map(ancestors_map).fillna("")
         df_out["descendants"] = df_out["branch_id"].map(descendants_map).fillna("")
         return df_out
-
-    def flatten_dict(data, col_name_prefix=""):
-        flat_data = []
-        for key, value in data.items():
-            flat_record = {"id": key}  # or any other name for the key field
-            for sub_key, sub_value in value.items():
-                if isinstance(sub_value, dict):
-                    for sub_sub_key, sub_sub_value in sub_value.items():
-                        flat_record[f"{col_name_prefix}{sub_key}_{sub_sub_key}"] = sub_sub_value
-                else:
-                    flat_record[f"{col_name_prefix}{sub_key}"] = sub_value
-            flat_data.append(flat_record)
-        return flat_data
 
     def compute_min_expression_corr_by_node(gene_tree, exp_index_locs, corr_matrix):
         min_cor_by_label = {}
@@ -944,7 +847,7 @@ def main():
             and corr_matrix.flags.c_contiguous
         )
         for node in gene_tree.traverse(strategy="postorder"):
-            nlabel = get_node_label(node)
+            nlabel = _get_node_label(node)
             if node_is_leaf(node):
                 idx = exp_index_locs.get(node.name)
                 exp_leaf_locs[nlabel] = None if idx is None else [idx]
@@ -959,7 +862,7 @@ def main():
             child_minima = []
             has_missing = False
             for child in node.get_children():
-                child_label = get_node_label(child)
+                child_label = _get_node_label(child)
                 locs = exp_leaf_locs.get(child_label)
                 if locs is None:
                     has_missing = True
@@ -996,53 +899,6 @@ def main():
                 reusable_minima[nlabel] = minimum if children_reusable else None
         return min_cor_by_label
 
-    def build_hyphy_relax_branch_table(task):
-        trait, json_data = task
-        if len(json_data) == 0:  # Empty if no foreground lineage is included in the gene tree.
-            return trait, None
-        flat_dict = flatten_dict(data=json_data["branch attributes"]["0"])
-        df_tmp1 = pandas.DataFrame(flat_dict)
-        df_tmp1 = df_tmp1.drop(labels=["original name"], axis=1)
-        df_tmp1.columns = df_tmp1.columns.str.replace(" ", "_")
-        df_tmp1 = df_tmp1.add_prefix("hyphy_relax_")
-        df_tmp1 = df_tmp1.add_suffix("_" + trait)
-        tree_txt = json_data["input"]["trees"]["0"] + ";"
-        hyphy_tree = new_tree(tree_txt, format=1)
-        df_tmp = nwk2table(tree=hyphy_tree, attr="name")
-        df_tmp = pandas.merge(df_tmp, df_tmp1, left_on="name", right_on=f"hyphy_relax_id_{trait}", how="left")
-        df_tmp = df_tmp.drop(labels=["name", f"hyphy_relax_id_{trait}"], axis=1)
-        return trait, df_tmp
-
-    def get_hyphy_relax_branch_tables(json_data_all_traits, ncpu):
-        tasks = [(trait, json_data) for trait, json_data in sorted(json_data_all_traits.items())]
-        if len(tasks) == 0:
-            return []
-        if ncpu > 1 and len(tasks) > 1:
-            max_workers = min(ncpu, len(tasks))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                results = dict(bounded_results(
-                    executor, build_hyphy_relax_branch_table, ((task,) for task in tasks),
-                    max_pending=2 * max_workers,
-                ))
-                return [(trait, results[trait]) for trait, _ in tasks]
-        return [build_hyphy_relax_branch_table(task) for task in tasks]
-
-    def extract_hyphy_relax_tree_metrics(json_data_all_traits):
-        out = {}
-        for trait, json_data in json_data_all_traits.items():
-            if len(json_data) == 0:  # Empty if no foreground lineage is included in the gene tree.
-                continue
-            for key in json_data["test results"].keys():
-                key_new = key.replace(" ", "_").replace("p-value", "pvalue")
-                out[f"hyphy_relax_{key_new}_{trait}"] = json_data["test results"][key]
-        return out
-
-    def merge_hyphy_relax_tables(relax_tables):
-        tables = [df_tmp.set_index("branch_id") for _, df_tmp in relax_tables if df_tmp is not None]
-        if len(tables) == 0:
-            return None
-        return pandas.concat(tables, axis=1, join="outer").reset_index()
-
     def concat_tables_on_key(tables, key):
         prepared = []
         for table in tables:
@@ -1057,7 +913,7 @@ def main():
         return pandas.concat(prepared, axis=1, join="outer").reset_index()
 
     def annotate_clade_signatures(tree, collect_leaf_labels=False):
-        tree = ensure_branch_ids(tree)
+        tree = _ensure_branch_ids(tree)
         leaf_labels = {} if collect_leaf_labels else None
         for node in tree.traverse(strategy="postorder"):
             if node_is_leaf(node):
@@ -1076,15 +932,13 @@ def main():
                 if collect_leaf_labels:
                     node.add_prop("_leaf_labels", leaf_labels_this_node)
             if collect_leaf_labels:
-                leaf_labels[get_node_label(node)] = "; ".join(node.props["_leaf_labels"])
+                leaf_labels[_get_node_label(node)] = "; ".join(node.props["_leaf_labels"])
         if collect_leaf_labels:
             for node in tree.traverse():
                 node.props.pop("_leaf_labels", None)
             return tree, leaf_labels
         return tree
 
-    hyphy_relax_json_data = None
-    hyphy_relax_reversed_json_data = None
     numlabel_merge_tables = []
     node_left_merge_tables = []
     rooted_has_spnode_coverage = False
@@ -1104,7 +958,6 @@ def main():
         species_tree = None
     if os.path.exists(params["rooted_tree"]):
         rooted_tree = new_tree(params["rooted_tree"], format=1)
-        rooted_tree = ensure_branch_ids(rooted_tree)
         rooted_tree, gene_labels = annotate_clade_signatures(rooted_tree, collect_leaf_labels=True)
         df_tmp_name = nwk2table(tree=rooted_tree, attr="name")
         df_tmp_name.columns = ["branch_id", "node_name"]
@@ -1156,7 +1009,7 @@ def main():
             for rnode in rooted_tree.traverse():
                 unode = unrooted_by_clade.get(rnode.props.get("clade_sig"))
                 if unode is not None:
-                    df_tmp.at[get_node_label(rnode), "bl_unrooted"] = unode.dist
+                    df_tmp.at[_get_node_label(rnode), "bl_unrooted"] = unode.dist
         except Exception as exc:
             print(
                 "Warning: Failed to transfer unrooted-tree branch lengths to the rooted tree. "
@@ -1207,7 +1060,7 @@ def main():
         numlabel_merge_tables.append(df_tmp)
     if os.path.exists(params["generax_nhx"]):
         generax_tree = new_tree(params["generax_nhx"], format=1)
-        generax_tree = ensure_branch_ids(generax_tree)
+        generax_tree = _ensure_branch_ids(generax_tree)
         df_tmp = nwk2table(tree=generax_tree, attr="S")
         for attr in ["H", "D"]:
             df_tmp1 = nwk2table(tree=generax_tree, attr=attr)
@@ -1219,55 +1072,14 @@ def main():
         df_tmp.loc[is_N, "generax_event"] = "S"
         df_tmp.loc[is_Y, "generax_event"] = "D"
         df_tmp.loc[is_H, "generax_event"] = "H"
-        leaf_nlabels = {get_node_label(leaf) for leaf in iter_leaves(generax_tree)}
+        leaf_nlabels = {_get_node_label(leaf) for leaf in iter_leaves(generax_tree)}
         df_tmp.loc[df_tmp["branch_id"].isin(leaf_nlabels), "generax_event"] = "L"
         numlabel_merge_tables.append(df_tmp)
         needs_generax_parent = True
-    if all([os.path.exists(params[key]) for key in ["mapdnds_tree_ds", "mapdnds_tree_dn"]]):
-        df_tmp_ds = nwk2table(tree=params["mapdnds_tree_ds"], attr="dist")
-        df_tmp_ds.columns = ["branch_id", "mapdnds_ds"]
-        df_tmp_dn = nwk2table(tree=params["mapdnds_tree_dn"], attr="dist")
-        df_tmp_dn.columns = ["branch_id", "mapdnds_dn"]
-        df_tmp = pandas.merge(df_tmp_ds, df_tmp_dn, on="branch_id", how="outer")
-        df_tmp["mapdnds_omega"] = df_tmp["mapdnds_dn"] / df_tmp["mapdnds_ds"]
-        numlabel_merge_tables.append(df_tmp)
-    if all([os.path.exists(params[key]) for key in ["hyphy_dnds_json"]]):
-        with open(params["hyphy_dnds_json"], "r") as json_file:
-            json_data = json.load(json_file)
-        flat_dict = flatten_dict(data=json_data["branch attributes"]["0"])
-        df_tmp1 = pandas.DataFrame(flat_dict)
-        df_tmp1 = df_tmp1.drop(
-            labels=[
-                "original name",
-            ],
-            axis=1,
-        )
-        df_tmp1.columns = df_tmp1.columns.str.replace(" ", "_")
-        df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_LB", "omega_ci_lower_bound")
-        df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_UB", "omega_ci_upper_bound")
-        df_tmp1.columns = df_tmp1.columns.str.replace("Confidence_Intervals_MLE", "omega")
-        df_tmp1.columns = df_tmp1.columns.str.replace("p-value", "pvalue").str.replace("P-value", "pvalue")
-        df_tmp1.columns = "hyphy_dnds_" + df_tmp1.columns
-        tree_txt = json_data["input"]["trees"]["0"] + ";"
-        hyphy_tree = new_tree(tree_txt, format=1)
-        df_tmp = nwk2table(tree=hyphy_tree, attr="name")
-        df_tmp = pandas.merge(df_tmp, df_tmp1, left_on="name", right_on="hyphy_dnds_id", how="left")
-        df_tmp = df_tmp.drop(labels=["name", "hyphy_dnds_id"], axis=1)
-        numlabel_merge_tables.append(df_tmp)
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_json"]]):
-        with open(params["hyphy_relax_json"], "r") as json_file:
-            hyphy_relax_json_data = json.load(json_file)
-        relax_tables = get_hyphy_relax_branch_tables(hyphy_relax_json_data, params["ncpu"])
-        relax_merged = merge_hyphy_relax_tables(relax_tables)
-        if relax_merged is not None:
-            numlabel_merge_tables.append(relax_merged)
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_reversed_json"]]):
-        with open(params["hyphy_relax_reversed_json"], "r") as json_file:
-            hyphy_relax_reversed_json_data = json.load(json_file)
-        relax_tables = get_hyphy_relax_branch_tables(hyphy_relax_reversed_json_data, params["ncpu"])
-        relax_merged = merge_hyphy_relax_tables(relax_tables)
-        if relax_merged is not None:
-            numlabel_merge_tables.append(relax_merged)
+    if os.path.exists(params["mapdnds_table"]):
+        if not os.path.exists(params["rooted_tree"]):
+            raise ValueError("NWKIT mapdnds statistics require --rooted_tree.")
+        numlabel_merge_tables.append(load_mapdnds_branch_table(params["mapdnds_table"], rooted_tree))
     if all([os.path.exists(params[key]) for key in ["character_gff"]]):
         df_tmp = load_gff_gene_traits(params["character_gff"])
         df_branch = pandas.merge(df_branch, df_tmp, on="node_name", how="left", validate="many_to_one")
@@ -1365,7 +1177,7 @@ def main():
             df_cor = numpy.corrcoef(df_exp)
             exp_index_locs = {name: i for i, name in enumerate(df_exp.index)}
             gene_tree = new_tree(params["rooted_tree"], format=1)
-            gene_tree = ensure_branch_ids(gene_tree)
+            gene_tree = _ensure_branch_ids(gene_tree)
             min_cor_by_label = compute_min_expression_corr_by_node(gene_tree, exp_index_locs, df_cor)
             if len(min_cor_by_label) > 0:
                 df_branch.loc[:, col] = df_branch["branch_id"].map(min_cor_by_label)
@@ -1401,7 +1213,7 @@ def main():
         clade_ortholog_species = params["clade_ortholog_prefix"].rstrip("_")
         ortholog_ids_by_label = {}
         for node in rooted_tree.traverse(strategy="postorder"):
-            nlabel = get_node_label(node)
+            nlabel = _get_node_label(node)
             if node_is_leaf(node):
                 if extract_species_label(node.name) == clade_ortholog_species:
                     ortholog_ids_by_label[nlabel] = [
@@ -1412,20 +1224,20 @@ def main():
             else:
                 ids = []
                 for child in node.get_children():
-                    ids.extend(ortholog_ids_by_label.get(get_node_label(child), []))
+                    ids.extend(ortholog_ids_by_label.get(_get_node_label(child), []))
                 ortholog_ids_by_label[nlabel] = sorted(set(ids)) if len(ids) > 0 else []
 
         closest_by_label = {}
         closest_ids_by_label = {}
         for node in rooted_tree.traverse(strategy="preorder"):
-            nlabel = get_node_label(node)
+            nlabel = _get_node_label(node)
             own_ids = ortholog_ids_by_label.get(nlabel, [])
             if len(own_ids) > 0:
                 closest_ids = own_ids
             elif node_is_root(node):
                 closest_ids = []
             else:
-                closest_ids = closest_ids_by_label.get(get_node_label(node.up), [])
+                closest_ids = closest_ids_by_label.get(_get_node_label(node.up), [])
             closest_ids_by_label[nlabel] = closest_ids
             if len(closest_ids) > 0:
                 closest_by_label[nlabel] = ", ".join(closest_ids)
@@ -1501,16 +1313,6 @@ def main():
         tree_info.update(summarize_rsc_for_stat_tree(params["rsc_regression"], params["rsc_status"]))
     if os.path.exists(params["pgls_method_status"]) or os.path.exists(params["pgls_comparison"]):
         tree_info.update(summarize_species_pgls_for_stat_tree(params["pgls_comparison"], params["pgls_method_status"]))
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_json"]]):
-        if hyphy_relax_json_data is None:
-            with open(params["hyphy_relax_json"], "r") as json_file:
-                hyphy_relax_json_data = json.load(json_file)
-        tree_info.update(extract_hyphy_relax_tree_metrics(hyphy_relax_json_data))
-    if all([os.path.exists(params[key]) for key in ["hyphy_relax_reversed_json"]]):
-        if hyphy_relax_reversed_json_data is None:
-            with open(params["hyphy_relax_reversed_json"], "r") as json_file:
-                hyphy_relax_reversed_json_data = json.load(json_file)
-        tree_info.update(extract_hyphy_relax_tree_metrics(hyphy_relax_reversed_json_data))
 
     df_tree = pandas.DataFrame(
         tree_info,

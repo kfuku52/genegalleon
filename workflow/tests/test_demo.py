@@ -1,0 +1,609 @@
+"""Portable checks for the distributable dataset and the deployment entrypoint."""
+
+import gzip
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from workflow.demo import checks, dataset, runner  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    root = tmp_path_factory.mktemp("demo") / "data"
+    dataset.rebuild(root)
+    return root
+
+
+def test_archive_is_reproducible_small_and_usable_from_elsewhere(data, tmp_path):
+    first = tmp_path / "first.tar.gz"
+    second = tmp_path / "second.tar.gz"
+    dataset.pack(data, first)
+    subprocess.run(
+        ["bash", str(ROOT / "dev"), "demo", "rebuild", "--out", "other", "--archive", second],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONHASHSEED": "77"},
+        check=True,
+    )
+    assert first.read_bytes() == second.read_bytes()
+    assert first.stat().st_size < 5_000_000
+    recipe = dataset.unpack(first, tmp_path / "unpacked")
+    assert len(recipe["species"]) == 7
+    assert len(dataset.table(data / "truth/loci.tsv")) == 98
+    assert len(checks.queries(data)) == 14
+    subprocess.run(["bash", str(ROOT / "dev"), "demo", "verify", "--data", first], cwd=tmp_path, check=True)
+
+
+def test_rebuild_protects_inputs_and_rejects_changed_seeds(data, tmp_path):
+    with pytest.raises(ValueError, match="new destination"):
+        dataset.rebuild(data)
+    with pytest.raises(ValueError, match="new destination"):
+        dataset.rebuild(dataset.SOURCE / "nested")
+    recipe = dataset.verify(data)
+    recipe["species"][recipe["read_species"]]["source"]["species_cds"] = "0" * 64
+    settings = tmp_path / "wrong.json"
+    settings.write_text(json.dumps(recipe))
+    with pytest.raises(ValueError, match="Seed checksum"):
+        dataset.rebuild(tmp_path / "wrong", settings)
+    assert not (tmp_path / "wrong").exists()
+
+
+def test_rebuild_rejects_conflicting_archive_before_creating_output(tmp_path):
+    dest = tmp_path / "dataset"
+    existing = tmp_path / "old.tar.gz"
+    existing.write_bytes(b"original")
+    for path in (existing, dest / "self.tar.gz", dataset.SOURCE / "bad.tar.gz"):
+        with pytest.raises(ValueError, match="new destination"):
+            dataset.rebuild(dest, archive=path)
+        assert not dest.exists()
+    assert existing.read_bytes() == b"original"
+
+
+def test_run_rejects_output_inside_source_even_via_symlink(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from workflow.demo.__main__ import execute
+
+    original = tmp_path / "source"
+    original.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(original)
+    monkeypatch.setattr(dataset, "SOURCE", original)
+    with pytest.raises(ValueError, match="new destination"):
+        execute(SimpleNamespace(out=alias / "demo", data=None, resources=None), {}, [])
+    assert not list(original.iterdir())
+
+
+def test_more_tissues_preserve_reference_sequences_and_read_pairs(data, tmp_path):
+    recipe = dataset.verify(data)
+    recipe["tissues"] += 1
+    settings = tmp_path / "more.json"
+    settings.write_text(json.dumps(recipe))
+    other = tmp_path / "new"
+    dataset.rebuild(other, settings)
+    for key in ("assets", "input/species_rnaseq"):
+        assert dataset.inventory(data / key) == dataset.inventory(other / key)
+    assert dataset.inventory(data / "input/species_expression") != dataset.inventory(other / "input/species_expression")
+
+
+@pytest.mark.parametrize("symlink", [True, False])
+def test_corruption_or_symlinks_fail_verification(data, tmp_path, symlink):
+    import shutil
+
+    root = tmp_path / "fixture"
+    shutil.copytree(data, root)
+    path = root / "truth/species_trait.tsv"
+    if symlink:
+        path.unlink()
+        path.symlink_to(data / "truth/species_trait.tsv")
+    else:
+        path.write_text("truncated")
+    with pytest.raises(ValueError, match="symbolic links|checksum"):
+        dataset.verify(root)
+
+
+@pytest.mark.parametrize("member", ["../escape", "nested/../../escape", "/absolute"])
+def test_unpack_rejects_nonlocal_paths(tmp_path, member):
+    archive = tmp_path / "bad.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.addfile(tarfile.TarInfo(member), io.BytesIO())
+    with pytest.raises(ValueError, match="archive member"):
+        dataset.unpack(archive, tmp_path / "new")
+    assert not (tmp_path / "escape").exists()
+
+
+def test_gff_phase_is_checked_independently_of_manifest(data, tmp_path):
+    import shutil
+
+    root = tmp_path / "copy"
+    shutil.copytree(data, root)
+    sp = dataset.verify(data)["read_species"]
+    path = root / "assets" / f"{sp}.gff3"
+    text = path.read_text()
+    path.write_text(text.replace("\t0\tParent=", "\t1\tParent=", 1))
+    with pytest.raises(ValueError, match="phase"):
+        dataset.check_model(root, sp)
+
+
+def test_registry_covers_current_configuration_and_rejects_drift():
+    config = runner.schema()
+    rows = runner.coverage(config)
+    assert len(runner.SETTINGS) == 8
+    enabled = [row for row in rows if row["planned_suite"] == "demo" and row["run_flag"]]
+    assert len(enabled) == 36
+    for stage, settings in runner.SETTINGS.items():
+        assert settings.keys() <= set(config[f"gg_{stage}_entrypoint.sh"]["editable_parameters"])
+    entry = config["gg_gene_evolution_entrypoint.sh"]
+    entry["editable_parameters"] = [*entry["editable_parameters"], "run_example"]
+    with pytest.raises(ValueError, match="run_example"):
+        runner.coverage(config)
+
+
+def test_merge_matrix_accepts_either_format_but_not_both(tmp_path):
+    prefix = tmp_path / "A_b"
+    plain = tmp_path / "A_b_est_counts.tsv"
+    compressed = tmp_path / "A_b_est_counts.tsv.gz"
+    payload = "target_id\tlib1\nmarker1\t3\n"
+
+    def count():
+        return checks.indexed(checks.fpath(prefix, "est_counts"), "target_id")["marker1"]["lib1"]
+
+    plain.write_text(payload)
+    assert count() == "3"
+    compressed.write_bytes(gzip.compress(payload.encode()))
+    with pytest.raises(ValueError, match="Ambiguous table"):
+        count()
+    plain.unlink()
+    assert count() == "3"
+
+
+def test_progress_rejects_partial_completion(tmp_path):
+    (tmp_path / "query2family_summary.tsv").write_text("query\tmafft\nYABBY\t0\n")
+    (tmp_path / "transcriptome_assembly_summary.tsv").write_text("species\tassembly_stat\nA_b\t1\n")
+    with pytest.raises(ValueError, match="mafft"):
+        checks.progress_summary(tmp_path, {"read_species": "A_b"})
+
+
+def test_full_rejects_unverified_extensions(monkeypatch, tmp_path, data):
+    from types import SimpleNamespace
+
+    from workflow.demo import extended
+
+    config = runner.schema()
+    rows = runner.coverage(config)
+    # Simulate a successful CPU lane. No other analytical flag may get credit.
+    monkeypatch.setattr(extended, "run_case", lambda *args: {})
+    monkeypatch.setattr(extended, "check_taxonomy", lambda *args: None)
+    monkeypatch.setattr(extended, "check_wgd", lambda *args: None)
+    import shutil
+
+    shutil.copytree(data, tmp_path / "workspace")
+    report = {}
+    with pytest.raises(RuntimeError, match="flags still unverified"):
+        extended.run_extended(tmp_path, config, rows, report, SimpleNamespace(cpus=1, resources=None, cases=None))
+    assert report["status"] == "incomplete"
+    assert {(r["entrypoint"], r["run_flag"]) for r in rows if r.get("result") == "passed"} == {
+        ("genome_evolution", "run_wgd_ssd"),
+        ("input_generation", "run_species_taxonomy"),
+    }
+    assert report["missing_references"]
+
+
+def test_extended_execution_failure_is_not_reported_as_unattempted(tmp_path, monkeypatch):
+    from workflow.demo import extended
+
+    config = runner.schema()
+    rows = runner.coverage(config)
+    stage = "genome_evolution"
+    options = {"run_wgd_ssd": 1}
+    flag = next(r for r in rows if r["entrypoint"] == stage and r["run_flag"] == "run_wgd_ssd")
+    flag["result"] = "missing_references"
+
+    def fail(*args):
+        raise RuntimeError("analysis failed")
+
+    monkeypatch.setattr(runner, "run_step", fail)
+    with pytest.raises(RuntimeError, match="analysis failed"):
+        extended.run_case(tmp_path, stage, options, config, rows, {"extended": {}, "runtime": {}}, 1)
+    assert [r["run_flag"] for r in rows if r.get("result") == "failed"] == ["run_wgd_ssd"]
+
+
+def test_case_requires_new_outputs_and_an_executed_stage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from workflow.demo import extended
+
+    config = runner.schema()
+    rows = runner.coverage(config)
+    src = tmp_path / "fixture"
+    src.mkdir()
+    target = tmp_path / "results"
+    cases = tmp_path / "cases.json"
+    case = dict(
+        entrypoint="genome_annotation",
+        workspace="fixture",
+        expect={"run_scaffold_histogram": dict(stage="scaffold size histogram", output="output.pdf")},
+    )
+    cases.write_text(json.dumps([case]))
+    opts = SimpleNamespace(cases=cases, cpus=1)
+    (src / "output.pdf").write_text("stale")
+    with pytest.raises(ValueError, match="new output"):
+        extended.run_additional_cases(target, config, rows, {}, opts)
+    (src / "output.pdf").unlink()
+
+    def write_unverified_output(ws, *args):
+        (ws / "output.pdf").write_text("unexpected")
+        return {"executed": []}
+
+    monkeypatch.setattr(extended, "run_case", write_unverified_output)
+    with pytest.raises(ValueError, match="Stage skipped"):
+        extended.run_additional_cases(target, config, rows, {}, opts)
+    assert not any(row.get("result") == "passed" for row in rows)
+
+
+@pytest.mark.parametrize("cpus", [1, 2, 3, 4])
+def test_demo_schedules_each_step_once_within_budget(tmp_path, monkeypatch, cpus):
+    from threading import Barrier
+
+    seen = {}
+    started = Barrier(2, timeout=10)
+    report = {"steps": {}, "runtime": {}}
+
+    def step(folder, stage, config, rows, container, record, budget):
+        assert stage not in seen and budget >= 1
+        if stage == "gene_evolution":
+            assert (tmp_path / "traits").exists()
+        if stage in ("transcriptome_generation", "genome_annotation"):
+            assert "input_generation" in seen
+        if cpus > 1 and stage in {name for batch in runner.BATCHES if len(batch) == 2 for name in batch}:
+            started.wait()
+        seen[stage] = budget
+        record.update(status="passed")
+
+    monkeypatch.setattr(runner, "run_step", step)
+    monkeypatch.setattr(runner, "prepare_traits", lambda folder: (folder / "traits").touch())
+    runner.run_demo(tmp_path, {}, [], report, cpus)
+    assert seen.keys() == runner.SETTINGS.keys() == report["steps"].keys()
+    if cpus == 1:
+        assert list(seen) == list(runner.SETTINGS) and set(seen.values()) == {1}
+    else:
+        assert all(sum(seen[s] for s in batch) == cpus for batch in runner.BATCHES)
+
+
+def test_parallel_failure_stops_dependents(tmp_path, monkeypatch):
+    report = {"steps": {}, "runtime": {}}
+
+    def step(folder, stage, *args):
+        if stage == "fractionation_bias":
+            raise RuntimeError("failed fractionation")
+
+    monkeypatch.setattr(runner, "run_step", step)
+    with pytest.raises(RuntimeError, match="failed fractionation"):
+        runner.run_demo(tmp_path, {}, [], report, 4)
+    assert set(report["steps"]) == {"input_generation", "fractionation_bias"}
+
+
+def test_accepted_completion_code_and_skips(tmp_path, monkeypatch, data):
+    from types import SimpleNamespace
+
+    config = runner.schema()
+    rows = runner.coverage(config)
+    stage = "gene_evolution"
+    names = [r["required_stage"] for r in rows if r["entrypoint"] == stage and r["planned_suite"] == "demo"]
+    shared = dict(
+        workflow="gg_gene_evolution",
+        execution_accepted=True,
+        exit_code=8,
+        stage_boundaries=[{"stage": s} for s in names],
+        skipped_stages=[],
+        peak_process_rss_gb=0.1,
+    )
+
+    def wrapper(*args, stdout, **kwargs):
+        stdout.write("fixture: Ending\n")
+        path = tmp_path / "output/resource_metrics"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / f"attempt-{len(list(path.iterdir()))}.json").write_text(json.dumps(shared))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, "run", wrapper)
+    report = {}
+    runner.run_step(tmp_path, stage, config, rows, {}, report, options={})
+    assert report["core_exit_code"] == 8
+    shared["skipped_stages"] = [names[0]]
+    with pytest.raises(ValueError, match="Missing stages"):
+        runner.run_step(tmp_path, stage, config, rows, {}, {}, options={})
+
+
+def test_marker_contract_rejects_a_missing_species(tmp_path):
+    import gzip
+
+    from workflow.demo.extended import check_markers
+
+    output = tmp_path / "output"
+    species = ["Plant_one", "Plant_two"]
+    for sp in species:
+        for kind, ext in (("full", "tsv"), ("short", "txt")):
+            dataset.write(output / f"species_cds_busco_{kind}/{sp}.busco.{kind}.{ext}", "fixture\n")
+    tree = output / "species_tree"
+    dataset.write(tree / "busco_summary_table/busco_summary.tsv", "busco_id\tPlant_one\tPlant_two\n100at1\tg1\tg2\n")
+    path = tree / "single_copy_cds_fasta/100at1.cds.fa.gz"
+    path.parent.mkdir()
+    path.write_bytes(gzip.compress(b">Plant_one\nATG\n>Plant_two\nATG\n"))
+    assert check_markers(tmp_path, species)["all_species"] == 1
+    path.write_bytes(gzip.compress(b">Plant_one\nATG\n"))
+    with pytest.raises(ValueError, match="Invalid marker"):
+        check_markers(tmp_path, species)
+
+
+@pytest.mark.parametrize("cpus", [1, 2, 3, 4, 8])
+def test_wide_parallel_budgets_and_failure_propagation(cpus):
+    from threading import Barrier
+
+    from workflow.demo import wide
+
+    start = Barrier(min(cpus, 4), timeout=5)
+    seen = {}
+
+    def job(i):
+        def run(budget):
+            if i < start.parties:
+                start.wait()
+            seen[i] = budget
+
+        return run
+
+    wide.batch(cpus, *((i, job(i)) for i in range(4)))
+    assert set(seen) == {0, 1, 2, 3}
+    assert min(seen.values()) >= 1 and sum(seen[i] for i in range(start.parties)) == cpus
+
+    def fail(budget):
+        raise ValueError("failed job")
+
+    with pytest.raises(ValueError, match="failed job"):
+        wide.batch(cpus, (0, lambda n: None), (1, fail), (0, job(5), fail))
+    assert 5 not in seen
+
+
+def test_wide_rejects_incomplete_or_duplicated_hits(tmp_path):
+    from workflow.demo import wide
+
+    path = tmp_path / "full.tsv"
+    record = "# generated\n1at3193\tComplete\tgeneA\n2at3193\tComplete\tgeneB\n"
+    path.write_text(record)
+    wide.check_hits(path)
+    for invalid in (record.replace("Complete", "Missing"), record.replace("2at3193", "1at3193"), record + record):
+        path.write_text(invalid)
+        with pytest.raises(ValueError, match="two complete"):
+            wide.check_hits(path)
+
+
+def test_wide_requires_matching_synteny_pairs(data, tmp_path):
+    from workflow.demo import blocks
+
+    root = tmp_path / "case"
+    options = blocks.synteny(data, root)
+    assert options["run_pairwise_synteny"] == 1
+    path = root / "output/genome_evolution/synteny/analysis/synthetic/anchors.tsv"
+    pairs = [[f"Target_species_T1_{i}", f"Query_species_Q{j}_{i}"] for i in range(1, 9) for j in (1, 2)]
+    pairs[-1] = pairs[0]
+    dataset.write_table(path, ["target_gene", "query_gene"], pairs)
+    with pytest.raises(ValueError, match="syntenic anchors"):
+        blocks.check_synteny(root, [])
+
+
+def test_wide_accepts_only_observed_extensions(tmp_path, monkeypatch, data):
+    from workflow.demo import wide
+
+    folder = tmp_path / "run"
+    folder.mkdir()
+    dataset.pack(data, tmp_path / "demo.tar.gz")
+    dataset.unpack(tmp_path / "demo.tar.gz", folder / "workspace")
+    config = runner.schema()
+    rows = runner.coverage(config)
+    report = {"runtime": {}, "steps": {}}
+
+    def reject(ws, species):
+        raise ValueError("failed input verification")
+
+    monkeypatch.setattr(wide, "build_references", lambda *args: None)
+    monkeypatch.setattr(runner, "run_step", lambda *args: None)
+    monkeypatch.setattr(checks, "input_generation", lambda *args: {})
+    monkeypatch.setattr(wide, "check_inputs", reject)
+    with pytest.raises(ValueError, match="failed input verification"):
+        wide.run_wide(folder, config, rows, report, 1)
+    by_key = {(row["entrypoint"], row["run_flag"]): row["result"] for row in rows}
+    assert by_key["input_generation", "run_species_busco"] == "failed"
+    assert by_key["genome_evolution", "run_species_busco"] == "not_run"
+    assert by_key["input_generation", "run_species_omark"] == "not_run"
+    assert not any(result == "passed" for result in by_key.values())
+
+
+def test_wide_does_not_wait_for_unrelated_lane():
+    from threading import Event
+
+    from workflow.demo import wide
+
+    ready = Event()
+    finished = []
+
+    def slow(n):
+        assert ready.wait(timeout=5)
+        finished.append("other")
+
+    def consume(n):
+        assert finished == ["inputs"]
+        ready.set()
+
+    def inputs(n):
+        finished.append("inputs")
+
+    wide.batch(3, (0, inputs), (1, slow), (2, consume, inputs))
+    assert finished == ["inputs", "other"]
+
+
+def test_rescue_hides_one_model_in_private_panel(data, tmp_path):
+    from workflow.demo import rescue
+
+    src = tmp_path / "source"
+    dataset.pack(data, tmp_path / "demo.tar.gz")
+    dataset.unpack(tmp_path / "demo.tar.gz", src)
+    for sub in ("uniprot_sprot", "busco_downloads"):
+        (src / "downloads" / sub).mkdir(parents=True)
+    ws = tmp_path / "panel"
+    rescue.prepare(src, ws)
+    assert {r["species_key"] for r in dataset.table(ws / "input/input_generation/local.tsv")} == rescue.PANEL
+    for sp in rescue.PANEL:
+        orig, test = (root / f"assets/{sp}.cds.fa" for root in (src, ws))
+        expected = dataset.read_records(orig)
+        if sp == rescue.HOST:
+            hidden = expected.pop(rescue.HIDDEN)
+            assert hidden[1] == dataset.read_records(ws / "hidden.fa")[rescue.HIDDEN][1]
+            assert rescue.HIDDEN not in (ws / f"assets/{sp}.gff3").read_text()
+        assert dataset.read_records(test) == expected
+        genome = f"assets/{sp}.genome.fa"
+        assert (ws / genome).read_bytes() == (src / genome).read_bytes()
+    assert dataset.inventory(src) == dataset.inventory(data)
+
+
+def test_wide_checks_recovered_fragment_counts(tmp_path):
+    from workflow.demo import rescue
+
+    dataset.write_table(
+        tmp_path / "output/input_generation/gene_model_rescue.swissprot/loci.tsv",
+        ["species", "gene_id", "support_accessions"],
+        [[rescue.HOST, "recovered", "DEMO1"]],
+    )
+    dataset.write_table(tmp_path / "truth/fragments.tsv", ["library", "gene", "pairs"], [["lib", rescue.HIDDEN, 13]])
+    prefix = tmp_path / f"output/transcriptome_quantification/amalgkit_merge/{rescue.HOST}/{rescue.HOST}"
+    dataset.write_table(Path(str(prefix) + "_metadata.tsv"), ["run"], [["lib"]])
+    for n in (13, 12):
+        dataset.write_table(Path(str(prefix) + "_est_counts.tsv"), ["target_id", "lib"], [["recovered.t1", n]])
+        if n == 13:
+            assert rescue.check_quantification(tmp_path, [])["restored_pairs"] == {"lib": 13}
+        else:
+            with pytest.raises(ValueError, match="abundance"):
+                rescue.check_quantification(tmp_path, [])
+
+
+def test_taxonomy_control_requires_matching_filtered_fasta(tmp_path):
+    from workflow.demo import quality
+
+    path = tmp_path / "cds_contamination_removal_tsv/demo.tsv"
+    dataset.write_table(
+        path, ["query", "lca_taxid", "is_compatible_lineage"], [["plant", 13333, True], ["foreign", 3702, False]]
+    )
+    fasta = tmp_path / "cds_contamination_removal_fasta/demo.fa.gz"
+    fasta.parent.mkdir()
+    fasta.write_bytes(gzip.compress(b">plant\nATG\n"))
+    assert quality.filtered(tmp_path, "cds", 2, "foreign") == {"kept": 1, "excluded": "foreign"}
+    with pytest.raises(ValueError, match="Wrong sequence"):
+        quality.filtered(tmp_path, "cds", 2, "plant")
+    fasta.write_bytes(gzip.compress(b">foreign\nATG\n"))
+    with pytest.raises(ValueError, match="Clean FASTA"):
+        quality.filtered(tmp_path, "cds", 2, "foreign")
+
+
+def test_comparative_checks_use_method_directory_and_match_target_branch(tmp_path):
+    from workflow.demo import comparative
+
+    output = tmp_path / "output"
+    base = output / "genome_evolution"
+    cafe = base / "cafe"
+    go = cafe / "go_enrichment/cafe_branch_flags_all_go"
+    group = "OG0000002"
+    dataset.write_table(
+        base / "omark_summary_table/omark_summary.tsv",
+        ["species", "single_count", "missing_count"],
+        [["Plant_one", 10, 0]],
+    )
+    dataset.write_table(
+        output / "orthofinder/Orthogroups_filtered/Orthogroups.selected.tsv",
+        ["Orthogroup", "Plant_one"],
+        [[group, "Plant_one_gene_Marker00"]],
+    )
+    dataset.write_table(
+        base / "grampa_orthogroup/grampa_summary.tsv",
+        ["file_name", "dups", "losses", "total_score"],
+        [[group + "_root.nwk", 1, 2, 3]],
+    )
+    dataset.write(cafe / "summary_plot/summary_all.pdf", "%PDF-1.5\n" + " " * 32 + "%%EOF\n")
+    dataset.write_table(cafe / "cafe_output/Gamma_change.tab", ["FamilyID", "Arabidopsis_thaliana<2>"], [[group, -1]])
+    dataset.write_table(
+        go / "enrichment_significant_decrease_Arabidopsis_thaliana<2>_all_go.tsv",
+        ["go_ids", "p_value_adjusted"],
+        [["GO:0008150", 1], ["GO:0009987", 1]],
+    )
+    flags = go / "family_branch_flags.tsv"
+    dataset.write_table(flags, ["FamilyID", "target_change"], [[group, -1]])
+    assert comparative.check(tmp_path, ["Plant_one"]) == {"omark_summaries": 1, "cafe_families": 1, "go_terms": 2}
+    dataset.write_table(flags, ["FamilyID", "target_change"], [[group, 1]])
+    with pytest.raises(ValueError, match="CAFE target mismatch"):
+        comparative.check(tmp_path, ["Plant_one"])
+
+
+def test_quantification_must_observe_actual_delegated_stage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from workflow.demo import extended
+
+    config = runner.schema()
+    rows = runner.coverage(config)
+    stage = "genome_annotation"
+    options = dict(extended.flags(rows, stage, 0), run_transcript_quantification=1)
+    metrics = tmp_path / "output/resource_metrics"
+    metrics.mkdir(parents=True)
+    attempt = dict(
+        workflow="gg_transcriptome_generation",
+        execution_accepted=True,
+        exit_code=0,
+        peak_process_rss_gb=0.1,
+        stage_boundaries=[{"stage": "amalgkit quant"}],
+        skipped_stages=[],
+    )
+
+    def invoke(*args, stdout, **kwargs):
+        stdout.write("demo: Ending\n")
+        dataset.write(metrics / f"attempt-{len(list(metrics.iterdir()))}.json", json.dumps(attempt))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", invoke)
+    info = {}
+    runner.run_step(tmp_path, stage, config, rows, {}, info, 2, options)
+    assert info["executed"] == ["amalgkit quant"]
+    attempt["skipped_stages"] = ["amalgkit quant"]
+    with pytest.raises(ValueError, match="Missing stages"):
+        runner.run_step(tmp_path, stage, config, rows, {}, {}, 2, options)
+    attempt.update(workflow="gg_genome_annotation", skipped_stages=[])
+    with pytest.raises(ValueError, match="Expected one accepted"):
+        runner.run_step(tmp_path, stage, config, rows, {}, {}, 2, options)
+
+
+def test_astral_plots_reuse_only_identical_trees_in_one_call(tmp_path):
+    core = (ROOT / "workflow/core/gg_genome_evolution_core.sh").read_text()
+    render = core[core.index("render_astral_labels() {") : core.index("transfer_deferred_astral_label_tree_roots() {")]
+    script = render + """
+set -eu
+gg_support_dir=.
+Rscript() {
+    echo "$4" >> calls
+    infile=${4#--infile=}
+    cp "$infile" "${infile%.nwk}.pdf"
+}
+render_astral_labels a.nwk b.nwk c.nwk
+render_astral_labels b.nwk
+"""
+    for name, tree in zip("abc", ["(A,B);", "(A,B);", "(B,A);"], strict=True):
+        (tmp_path / f"{name}.nwk").write_text(tree)
+    subprocess.run(["bash", "-c", script], cwd=tmp_path, check=True)
+    assert (tmp_path / "calls").read_text().splitlines() == ["--infile=a.nwk", "--infile=c.nwk", "--infile=b.nwk"]
+    for name in "abc":
+        assert (tmp_path / f"{name}.pdf").read_bytes() == (tmp_path / f"{name}.nwk").read_bytes()

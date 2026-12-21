@@ -130,3 +130,16 @@ def test_package_import_and_enabled_telemetry_preserve_the_public_import_boundar
     assert result.returncode == 0, result.stderr
     rows = json.loads(result.stdout)
     assert len(rows) == 1 and rows[0]["phase"] == "package-import" and rows[0]["elapsed"] == 1
+
+
+def test_first_telemetry_write_can_happen_at_process_exit(tmp_path):
+    import subprocess
+
+    root = tmp_path / "versions" / "performance"
+    result = subprocess.run(
+        [sys.executable, "-c", "from workflow.support import performance_metrics"],
+        env={**os.environ, "GG_PERFORMANCE_DIR": str(root)},
+        cwd=SUPPORT.parents[1], capture_output=True, text=True,
+    )
+    assert result.returncode == 0 and not result.stderr, result.stderr
+    assert [row["phase"] for row in log.records(root)] == ["process"]

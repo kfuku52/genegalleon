@@ -1663,3 +1663,32 @@ extract_transcriptomic_rows_for_requested_accessions "$1" "$2" "$3"
     assert output.read_text(encoding="utf-8") == "old\n"
     assert list(tmp_path.glob("metadata.tsv.raw.*"))
     assert not list(tmp_path.glob("metadata.tsv.normalized.*"))
+
+
+@pytest.mark.parametrize(("summary", "retry"), [
+    ("1/3 SRA runs. SRR19544629: Original FASTQ download failed for SRR19544629.", True),
+    ("1/3 SRA runs. SRR20982553: ENA original FASTQ fallback failed for SRR20982553.", True),
+    ("2/3 SRA runs. SRR33792259: SRA file download failed for SRR33792259. "
+     "Expected PATH: /tmp/SRR33792259.sra. Configured download sources were exhausted.; "
+     "SRR30899280: ENA original FASTQ fallback failed for SRR30899280.", True),
+    ("2/3 SRA runs. SRR1: Original FASTQ download failed for SRR1.; SRR2: CRC check failed.", False),
+    ("1/3 SRA runs. SRR1: Original FASTQ download failed for SRR2.", False),
+    ("2/3 SRA runs. SRR1: Original FASTQ download failed for SRR1.", False),
+    ("1/3 SRA runs. SRR1: Original FASTQ download failed for SRR1.\nERROR: bad metadata", False),
+])
+def test_getfastq_retries_only_transfer_failures_once_with_original_settings(tmp_path, summary, retry):
+    (tmp_path / "amalgkit_getfastq.initial.log").write_text("ERROR: getfastq failed for " + summary + "\n")
+    script = _source_core() + "\n" + r"""
+set -u
+dir_tmp=$1
+amalgkit_rrna_filter=no
+run_amalgkit_getfastq_attempt() {
+    echo "attempt:$1:$2"
+    return 2
+}
+run_amalgkit_getfastq_or_fallback
+"""
+    result = subprocess.run(["bash", "-s", "--", str(tmp_path)], input=script, text=True, capture_output=True)
+    assert result.returncode == 2, result.stderr
+    attempts = [line for line in result.stdout.splitlines() if line.startswith("attempt:")]
+    assert attempts == ["attempt:no:initial"] + (["attempt:no:retry_download"] if retry else [])

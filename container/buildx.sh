@@ -186,12 +186,6 @@ run_build() {
     --build-arg FASTK_REPO_URL="${FASTK_REPO_URL}" \
     --build-arg FASTK_REPO_REF="${FASTK_REPO_REF}" \
     --build-arg FASTK_REPO_SHA="${FASTK_REPO_SHA}" \
-    --build-arg RAPIDNJ_REPO_URL="${RAPIDNJ_REPO_URL}" \
-    --build-arg RAPIDNJ_REPO_REF="${RAPIDNJ_REPO_REF}" \
-    --build-arg RAPIDNJ_REPO_SHA="${RAPIDNJ_REPO_SHA}" \
-    --build-arg RAPIDNJ_ARM_REPO_URL="${RAPIDNJ_ARM_REPO_URL}" \
-    --build-arg RAPIDNJ_ARM_REPO_REF="${RAPIDNJ_ARM_REPO_REF}" \
-    --build-arg RAPIDNJ_ARM_REPO_SHA="${RAPIDNJ_ARM_REPO_SHA}" \
     --build-arg SMUDGEPLOT_REPO_URL="${SMUDGEPLOT_REPO_URL}" \
     --build-arg KMC_REPO_URL="${KMC_REPO_URL}" \
     --build-arg GENOMESCOPE_REPO_URL="${GENOMESCOPE_REPO_URL}" \
@@ -201,7 +195,6 @@ run_build() {
     --build-arg SMUDGEPLOT_REPO_SHA="${SMUDGEPLOT_REPO_SHA}" \
     --build-arg KMC_REPO_SHA="${KMC_REPO_SHA}" \
     --build-arg GENOMESCOPE_REPO_SHA="${GENOMESCOPE_REPO_SHA}" \
-    --build-arg TESTNH_TARBALL_SHA256="${TESTNH_TARBALL_SHA256}" \
     --build-arg CAFE5_TARBALL_SHA256="${CAFE5_TARBALL_SHA256}" \
     --tag "${IMAGE}:${TAG}" \
     "$@" \

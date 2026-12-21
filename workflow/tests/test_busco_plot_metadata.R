@@ -17,8 +17,8 @@ conflict <- try(gg_busco_lineage_from_header(c('# lineage dataset is: a_odb12', 
 stopifnot(inherits(conflict, 'try-error'))
 
 # Exercise the real producer, including propagation into the saved summary
-# and the two-line label in its SVG, without writing curated workflow data.
-check_summary_producer <- function(with_lineage=TRUE) {
+# and the lineage label in its SVG, without writing curated workflow data.
+check_summary_producer <- function(with_lineage=TRUE, mixed=FALSE, with_tree=FALSE) {
     fixture <- tempfile('busco-plot-metadata-')
     dir.create(fixture)
     on.exit(unlink(fixture, recursive=TRUE), add=TRUE)
@@ -29,6 +29,10 @@ check_summary_producer <- function(with_lineage=TRUE) {
                'id2\tDuplicated\tseq2', 'id3\tFragmented\tseq3', 'id4\tMissing\t')
     if (!with_lineage) lines[[1L]] <- '# The lineage dataset is:'
     for (species in c('A_a', 'B_b')) {
+        if (mixed && species == 'B_b') {
+            lines[[1L]] <- '# The lineage dataset is: solanales_odb12 (number of BUSCOs: 5)'
+            lines <- c(lines, 'id5\tMissing\t')
+        }
         writeLines(lines, file.path(input, paste0(species, '.busco.full.tsv')))
     }
     # Native BUSCO exports keep reusable single-copy records beside the tables.
@@ -39,22 +43,35 @@ check_summary_producer <- function(with_lineage=TRUE) {
     previous <- getwd()
     on.exit(setwd(previous), add=TRUE)
     setwd(fixture)
+    tree_arg <- NULL
+    if (with_tree) {
+        dir.create('species_tree_summary')
+        writeLines('((A_a:1,B_b:1):1,C_c:2);', 'species_tree_summary/undated_species_tree.nwk')
+        tree_arg <- '--dir_species_tree=.'
+    }
     output <- system2(file.path(R.home('bin'), 'Rscript'),
         c(shQuote(file.path(dirname(script), '..', 'support', 'annotation_summary.r')),
-          paste0('--dir_species_cds_busco=', shQuote(input)), '--min_og_species=auto'),
+          paste0('--dir_species_cds_busco=', shQuote(input)), '--min_og_species=auto', tree_arg),
         stdout=TRUE, stderr=TRUE)
     if (!is.null(attr(output, 'status'))) stop(paste(output, collapse='\n'))
     stopifnot(any(grepl('Number of BUSCO full tables: 2', output, fixed=TRUE)))
     summary <- read.delim('annotation_summary.tsv', check.names=FALSE)
-    stopifnot(nrow(summary) == 2L, all(summary$busco_cds_total == 4L), all(summary$busco_cds_single == 1L))
-    if (with_lineage) stopifnot(all(summary$busco_cds_lineage == 'embryophyta_odb12'))
+    stopifnot(nrow(summary) == if (with_tree) 3L else 2L)
+    summary <- summary[summary$Species %in% c('A a', 'B b'), ]
+    stopifnot(nrow(summary) == 2L, identical(summary$busco_cds_total, c(4L, if (mixed) 5L else 4L)),
+              all(summary$busco_cds_single == 1L))
+    if (mixed) stopifnot(identical(summary$busco_cds_lineage, c('embryophyta_odb12', 'solanales_odb12')))
+    else if (with_lineage) stopifnot(all(summary$busco_cds_lineage == 'embryophyta_odb12'))
     else stopifnot(all(is.na(summary$busco_cds_lineage)))
     svg <- readLines('busco_cds.svg')
     stopifnot(any(grepl('Number of BUSCO genes', svg, fixed=TRUE)),
-              any(grepl('(embryophyta_odb12)', svg, fixed=TRUE)) == with_lineage)
+              any(grepl('(embryophyta_odb12)', svg, fixed=TRUE)) == (with_lineage && !mixed))
+    if (mixed) for (name in summary$busco_cds_lineage) stopifnot(any(grepl(name, svg, fixed=TRUE)))
 }
 check_summary_producer()
 check_summary_producer(FALSE)
+check_summary_producer(mixed=TRUE)
+check_summary_producer(mixed=TRUE, with_tree=TRUE)
 cat('BUSCO plot metadata checks passed.\n')
 
 # Compare the production annotation reader with the original full-table counts,
@@ -85,17 +102,18 @@ check_annotation_counts <- function() {
     for (lines in cases) {
         path <- file.path(fixture, 'Species_a.tsv')
         writeLines(lines, path)
+        writeLines('{}', paste0(path, '.scope.json'))
         original <- read.table(path, sep='\t', header=TRUE, comment.char='#', fill=TRUE, quote='')
         expected <- apply(original, 2, function(x) sum(!is.na(x) & x!=''))[columns]
         expected[is.na(expected)] <- 0
         invisible(capture.output(actual <- fn(fixture, 'unused')))
-        stopifnot(identical(as.integer(actual[1, -1]), as.integer(expected)))
+        stopifnot(nrow(actual) == 1L, identical(as.integer(actual[1, -1]), as.integer(expected)))
     }
     # Annotation tables are generated TSVs: hashes inside their identifiers
     # and annotation values are data, not end-of-line comments.
     writeLines(c('gene_id\tbusco_id', 'g#1\tb#1', 'g2\tb2'), path)
     invisible(capture.output(actual <- fn(fixture, 'unused')))
-    stopifnot(identical(as.integer(actual[1, -1]), c(2L, 0L, 0L, 0L, 2L)))
+    stopifnot(nrow(actual) == 1L, identical(as.integer(actual[1, -1]), c(2L, 0L, 0L, 0L, 2L)))
 }
 check_annotation_counts()
 cat('Selective annotation count checks passed.\n')

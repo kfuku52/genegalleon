@@ -3,7 +3,6 @@ build-essential
 cmake
 gfortran
 libboost-dev
-libbpp-phyl-dev
 libcurl4-openssl-dev
 libeigen3-dev
 libssl-dev

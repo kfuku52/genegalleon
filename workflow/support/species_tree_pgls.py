@@ -413,8 +413,10 @@ def _gene_species_map(reconciliation: pandas.DataFrame) -> dict[str, str]:
     missing = sorted(required - set(reconciliation.columns))
     if missing:
         raise ValueError("Reconciliation table is missing gene/species mapping columns: " + ", ".join(missing))
-    tips = reconciliation.loc[reconciliation["node_class"].astype(str) == "tip", ["gene_name", "species_name"]].copy()
-    tips = tips.loc[~tips["gene_name"].map(_is_missing) & ~tips["species_name"].map(_is_missing)]
+    # NWKIT calls terminal branches "leaf". Older reconciliation tables use "tip".
+    tips = reconciliation.loc[reconciliation["node_class"].isin(["leaf", "tip"]), ["gene_name", "species_name"]]
+    if not tips.empty:
+        tips = tips.loc[~tips["gene_name"].map(_is_missing) & ~tips["species_name"].map(_is_missing)]
     if tips.empty:
         raise ValueError("Reconciliation table contains no mapped gene tips")
     duplicated = tips.groupby("gene_name")["species_name"].nunique()
@@ -750,7 +752,7 @@ def _comparison_table(
 ) -> pandas.DataFrame:
     frames: list[pandas.DataFrame] = []
     if rsc_path and rsc_path.is_file():
-        rsc = read_pgls_results(rsc_path)
+        rsc = read_pgls_results(rsc_path).rename(columns={"estimand": "nwkit_estimand"})
         if not rsc.empty:
             rsc.insert(0, "analysis_method", "rsc")
             rsc.insert(1, "aggregation", "gene_lineage_contrasts")
@@ -1173,6 +1175,7 @@ def _run_staged(args: argparse.Namespace) -> int:
                         allow_large_dense=args.allow_large_dense == "yes",
                         **bootstrap_options,
                     )
+                    result = result.rename(columns={"estimand": "nwkit_estimand"})
                     result.insert(0, "analysis_id", analysis_id)
                     result["tree_id"] = args.tree_id
                     result.insert(0, "estimand", f"species-level {aggregation} paralog expression")

@@ -7,7 +7,6 @@ base	bsdtar
 base	unzip
 base	cafe5
 base	cdskit
-base	clipkit
 base	codeml
 base	csubst
 base	diamond
@@ -21,8 +20,8 @@ base	locuskit
 base	lastal
 base	lastdb
 base	mafft
+base	mcl
 base	makeblastdb
-base	mapnh
 base	minimap2
 base	miniprot
 base	mcmctree
@@ -41,7 +40,6 @@ base	rpsblast
 base	samtools
 base	seqkit
 base	tblastn
-base	trimal
 base	corset
 base	augustus
 base	busco
@@ -49,7 +47,6 @@ base	stats.sh
 base	hmmsearch
 base	metaeuk
 base	prodigal
-base	hyphy
 base	python
 base	pytest
 base	Rscript
@@ -60,7 +57,6 @@ base	Logex
 base	Symmex
 base	Fastrm
 base	smudgeplot
-base	rapidnj
 base	gg-kmer-distance
 base	kmc
 base	kmc_tools

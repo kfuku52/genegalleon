@@ -3,16 +3,47 @@
 import gzip
 import io
 import os
+import shutil
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 
+def final_path(path):
+    """Choose the storage format only when creating a new publication."""
+    flag = os.environ.get("gzip_final_outputs", os.environ.get("GG_COMMON_GZIP_FINAL_OUTPUTS", "1"))
+    if flag not in ("0", "1"):
+        raise ValueError("gzip_final_outputs must be 0 or 1")
+    return path.with_name(path.name + ".gz") if flag == "1" and path.suffix != ".gz" else path
+
+
+def text_writer(path):
+    return gzip_text_writer(path) if path.suffix == ".gz" else path.open("w", encoding="utf-8", newline="")
+
+
+@contextmanager
+def _gzip_writer(path):
+    # Receipts hash stored bytes. Exclude the temporary path and wall clock.
+    with Path(path).open("wb") as raw, gzip.GzipFile(
+            fileobj=raw, filename="", mode="wb", compresslevel=1, mtime=0) as stream:
+        yield stream
+
+
+def copy_final_file(source, destination):
+    """Stream conversions and preserve identical storage formats byte-for-byte."""
+    compressed = Path(source).suffix.lower() == ".gz"
+    if compressed == (destination.suffix == ".gz"):
+        shutil.copyfile(source, destination)
+    else:
+        reader = gzip.open if compressed else open
+        with reader(source, "rb") as src, (destination.open("wb") if compressed else _gzip_writer(destination)) as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
 @contextmanager
 def gzip_text_writer(path):
-    with Path(path).open('wb') as raw, gzip.GzipFile(
-            fileobj=raw, filename='', mode='wb', compresslevel=1, mtime=0) as compressed:
-        with io.TextIOWrapper(compressed, encoding='utf-8', newline='') as text:
+    with _gzip_writer(path) as compressed:
+        with io.TextIOWrapper(compressed, encoding="utf-8", newline="") as text:
             yield text
 
 

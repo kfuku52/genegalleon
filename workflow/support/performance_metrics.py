@@ -12,9 +12,13 @@ import threading
 import time
 from pathlib import Path
 
+# The first write can run at shutdown, after registration of new thread
+# finalizers is closed. Load the logging stack while Python is still active.
 if __package__:
+    from .performance_log import append
     from .shared_namespace_lock import NamespaceLockError
 else:
+    from performance_log import append
     from shared_namespace_lock import NamespaceLockError
 
 _started = time.perf_counter()
@@ -46,10 +50,6 @@ def write_row(record):
               "job_id": os.environ.get("GG_JOB_ID", os.environ.get("SLURM_JOB_ID", os.environ.get("JOB_ID", ""))),
               "array_task_id": os.environ.get("GG_ARRAY_TASK_ID", os.environ.get("SLURM_ARRAY_TASK_ID", ""))}
     try:
-        if __package__:
-            from .performance_log import append
-        else:
-            from performance_log import append
         append(Path(directory), os.getpid(), (json.dumps(record, sort_keys=True) + "\n").encode())
     except (OSError, ValueError, NamespaceLockError) as exc:
         # Diagnostics cannot invalidate scientific outputs or certify success.

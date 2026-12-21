@@ -1,16 +1,5 @@
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
-
 import pytest
-
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "support" / "extract_astral_support_label.py"
-
-
-def load_module():
-    spec = spec_from_file_location("extract_astral_support_label", SCRIPT_PATH)
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from nwkit.astral import extract_support_labels
 
 
 @pytest.mark.parametrize(
@@ -29,8 +18,7 @@ def load_module():
     ],
 )
 def test_extract_support_labels_handles_field_order(tree, support_key, expected):
-    mod = load_module()
-    converted, missing = mod.extract_support_labels(tree, support_key)
+    converted, missing = extract_support_labels(tree, support_key)
     assert missing == 0
     assert f"[{support_key}=" not in converted
     assert expected in converted

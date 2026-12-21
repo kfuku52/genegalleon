@@ -512,8 +512,125 @@ fit_one_orthogroup_copy_number_trait <- function(model_df, tree, family_id, trai
   out
 }
 
+validate_binomial_options <- function(method, replicates, seed) {
+  if (!method %in% c("wald", "likelihood-ratio", "score", "null-bootstrap", "score-bootstrap", "conditional-ctmc", "conditional-ctmc-multiple")) {
+    stop("Invalid binomial inference method.")
+  }
+  valid_count <- function(x, minimum) {
+    length(x) == 1L && is.numeric(x) && is.finite(x) && x == floor(x) &&
+      x >= minimum && x <= .Machine$integer.max
+  }
+  if (!valid_count(replicates, 2L) || !valid_count(seed, 0L)) stop("Invalid bootstrap replicates or seed.")
+}
+
+# The supplemental comparisons are scoped to one trait and one complete cohort.
+# Keep these columns even for skipped rows and mixed response families.
+add_ctmc_columns <- function(out, method) {
+  if (method != "conditional-ctmc-multiple") return(out)
+  fields <- paste0("ctmc_", c("planned", "alpha", "raw_bh", "raw_by", "calibrated_p", "calibrated_bh",
+    "discrete_by", "minimum_p", "tarone_k", "tarone_testable", "tarone_reject", "discrete_bonferroni", "minp"))
+  for (field in setdiff(fields, names(out))) out[[field]] <- rep(NA_real_, nrow(out))
+  out
+}
+
+# Every family uses the same tips because the input count matrix is complete.
+# Send numeric column positions so family IDs cannot collide with metadata.
+fit_binary_cohort <- function(copy_matrix, trait_df, tree, trait_col, min_species,
+                              method = "wald", replicates = 999L, seed = 1L, covariates = character(), alpha = 0.05) {
+  if (any(!is.finite(copy_matrix) | copy_matrix < 0 | copy_matrix != floor(copy_matrix))) {
+    stop("Predictor copy numbers must be finite non-negative integers.")
+  }
+  species <- tree$tip.label[tree$tip.label %in% rownames(copy_matrix)]
+  data <- trait_df[match(species, trait_df$species), , drop = FALSE]
+  keep <- is.finite(data$trait_value)
+  for (field in covariates) keep <- keep & is.finite(data[[field]])
+  species <- species[keep]
+  data <- data[keep, , drop = FALSE]
+  n <- length(species)
+  ids <- colnames(copy_matrix)
+  out <- make_empty_result_row("", trait_col, n)[rep(1L, length(ids)), , drop = FALSE]
+  out$Orthogroup <- ids
+  out$response_family <- "binomial"
+  out$link_function <- "logit"
+  out$covariance_estimator <- "laplace-ML"
+  out$inference_method <- method
+  out <- add_ctmc_columns(out, method)
+  conditional <- method %in% c("conditional-ctmc", "conditional-ctmc-multiple")
+  if (conditional) {
+    out$link_function <- "none"
+    out$evolution_model <- "two-state-ctmc"
+    out$covariance_estimator <- "fixed"
+    out$confidence_level <- NA_real_
+  }
+  if (n < min_species || length(unique(data$trait_value)) < 2L) {
+    out$skip_reason <- if (n < min_species) "too_few_species" else "invariant_trait"
+    return(out)
+  }
+  x <- log1p(copy_matrix[species, , drop = FALSE])
+  variable <- colSums(x != x[rep(1L, n), , drop = FALSE]) > 0
+  out$skip_reason <- "invariant_copy_number"
+  if (!any(variable)) return(out)
+  design <- cbind(1, as.matrix(data[, covariates, drop = FALSE]))
+  eligible <- which(variable)
+  if (n <= ncol(design) + 1L || length(covariates)) {
+    rank_ok <- vapply(eligible, function(i) {
+      n > ncol(design) + 1L && qr(cbind(design, x[, i]))$rank == ncol(design) + 1L
+    }, logical(1))
+    out$status[eligible[!rank_ok]] <- "not_estimable"
+    out$skip_reason[eligible[!rank_ok]] <- "rank_deficient_or_no_residual_df"
+    eligible <- eligible[rank_ok]
+  }
+  if (!length(eligible)) return(out)
+  x <- x[, eligible, drop = FALSE]
+  colnames(x) <- paste0("x", seq_along(eligible))
+  work <- tempfile("nwkit-binary-")
+  dir.create(work)
+  on.exit(unlink(work, recursive = TRUE), add = TRUE)
+  input <- file.path(work, "input.tsv")
+  output <- file.path(work, "output.tsv")
+  path <- file.path(work, "tree.nwk")
+  ape::write.tree(subset_tree_to_species(tree, species), file = path, digits = 17)
+  cohort <- data.frame(species = species, response = data$trait_value,
+                       data[, covariates, drop = FALSE], x, check.names = FALSE)
+  write_tsv_base(cohort, input)
+  args <- c(file.path(support_dir, "copy_number_binary_scan.py"), path, input, output,
+            method, as.character(as.integer(replicates)), as.character(as.integer(seed)))
+  if (method == "conditional-ctmc-multiple") {
+    args <- c(args, "--planned", as.character(length(ids)), "--alpha", sprintf("%.17g", alpha))
+  }
+  log <- suppressWarnings(system2("python", shQuote(args), stdout = TRUE, stderr = TRUE))
+  if (!is.null(attr(log, "status"))) stop(paste(c("NWKIT binary scan failed:", log), collapse = "\n"))
+  fitted <- read_tsv_base(output, col_classes = "character")
+  if (!identical(fitted$index, as.character(seq_along(eligible)))) stop("Incomplete binary scan.")
+  for (field in intersect(names(out), names(fitted))) {
+    values <- fitted[[field]]
+    if (is.numeric(out[[field]])) values <- as.numeric(values)
+    out[[field]][eligible] <- values
+  }
+  ok <- fitted$inference_status %in% c("ok", "null-bootstrap", "score-bootstrap", "conditional-ctmc", "conditional-ctmc-multiple") &
+    is.finite(out$pval[eligible])
+  failed <- fitted$inference_status == "fit-failed"
+  out$status[eligible] <- ifelse(ok, "ok", ifelse(failed, "error", "not_estimable"))
+  out$skip_reason[eligible] <- ifelse(ok, "", ifelse(failed, "fit_failed", "nwkit_inference_unavailable"))
+  out$fit_mode[eligible] <- if (startsWith(method, "score")) "nwkit_binomial_null" else "nwkit_binomial_ml"
+  if (conditional) out$fit_mode[eligible] <- "nwkit_conditional_ctmc"
+  out$response_reference[eligible] <- "0"
+  out$small_sample_warning[eligible] <- if (n < 20L) "yes" else "no"
+  out$degrees_of_freedom[eligible] <- if (conditional || endsWith(method, "bootstrap")) NA_real_ else 1
+  centered <- sweep(x, 2L, colMeans(x))
+  sums <- colSums(centered^2)
+  cross <- as.vector(crossprod(centered, data$trait_value - mean(data$trait_value)))
+  out$OLS_slope[eligible] <- cross / sums
+  out$PCC[eligible] <- cross / sqrt(sums * var(data$trait_value) * (n - 1))
+  out
+}
+
 run_orthogroup_copy_number_trait_associations <- function(copy_matrix, trait, tree, trait_cols, min_species = 4L,
-                                        p_adjust_method = "BH", verbose = FALSE, response_families = "") {
+                                        p_adjust_method = "BH", verbose = FALSE, response_families = "",
+                                        binomial_inference = "wald", binomial_replicates = 999L,
+                                        binomial_seed = 1L, adjustment_scope = "estimable", alpha = 0.05) {
+  validate_binomial_options(binomial_inference, binomial_replicates, binomial_seed)
+  if (!adjustment_scope %in% c("estimable", "planned")) stop("Invalid adjustment scope.")
   family_map <- resolve_response_families(response_families, trait_cols)
   rows <- list()
   idx <- 0L
@@ -524,6 +641,16 @@ run_orthogroup_copy_number_trait_associations <- function(copy_matrix, trait, tr
     trait_values <- parse_response_values(trait[[trait_col]], family_map[[trait_col]])
     validate_response_values(trait_values, family_map[[trait_col]])
     trait_df <- data.frame(species = trait$species, trait_value = trait_values, stringsAsFactors = FALSE)
+    if (family_map[[trait_col]] == "binomial" && ncol(copy_matrix)) {
+      n_tips <- sum(tree$tip.label %in% trait_df$species[is.finite(trait_values)])
+      if (n_tips <= 500L) {
+        idx <- idx + 1L
+        rows[[idx]] <- fit_binary_cohort(copy_matrix, trait_df, tree, trait_col, min_species,
+                                         binomial_inference, binomial_replicates, binomial_seed, alpha = alpha)
+        next
+      }
+      if (binomial_inference != "wald") stop("Binary scans above 500 tips require the sparse Wald path.")
+    }
     for (family_id in colnames(copy_matrix)) {
       idx <- idx + 1L
       copy_df <- data.frame(species = rownames(copy_matrix), copy_number = copy_matrix[, family_id], stringsAsFactors = FALSE)
@@ -542,16 +669,18 @@ run_orthogroup_copy_number_trait_associations <- function(copy_matrix, trait, tr
     }
   }
   if (!length(rows)) {
-    return(empty_orthogroup_copy_number_trait_result())
+    return(add_ctmc_columns(empty_orthogroup_copy_number_trait_result(), binomial_inference))
   }
-  out <- do.call(rbind, rows)
+  out <- do.call(rbind, lapply(rows, add_ctmc_columns, method = binomial_inference))
   ok <- out$status == "ok" & is.finite(out$pval)
   if (any(ok)) {
-    out$p.adj.global[ok] <- p.adjust(out$pval[ok], method = p_adjust_method)
+    out$p.adj.global[ok] <- p.adjust(out$pval[ok], method = p_adjust_method,
+      n = if (adjustment_scope == "planned") nrow(out) else sum(ok))
     for (trait_col in unique(out$trait)) {
       trait_ok <- ok & out$trait == trait_col
       if (any(trait_ok)) {
-        out$p.adj.by_trait[trait_ok] <- p.adjust(out$pval[trait_ok], method = p_adjust_method)
+        out$p.adj.by_trait[trait_ok] <- p.adjust(out$pval[trait_ok], method = p_adjust_method,
+          n = if (adjustment_scope == "planned") sum(out$trait == trait_col) else sum(trait_ok))
       }
     }
   }
@@ -615,7 +744,9 @@ run_orthogroup_copy_number_trait_pgls <- function(file_orthogroup_copy_number, f
                                 trait_arg = "all", min_species = 4L,
                                 family_ids = "", family_file = "", max_families = "all",
                                 p_adjust_method = "BH", alpha = 0.05, plot_top_n = 50L,
-                                verbose = FALSE, response_families = "") {
+                                verbose = FALSE, response_families = "",
+                                        binomial_inference = "wald", binomial_replicates = 999L,
+                                        binomial_seed = 1L, adjustment_scope = "estimable") {
   if (!nzchar(Sys.which("nwkit"))) stop("nwkit regress is required for copy-number PGLS.")
   work <- tempfile("nwkit-copy-number-results-")
   dir.create(work)
@@ -655,6 +786,8 @@ run_orthogroup_copy_number_trait_pgls <- function(file_orthogroup_copy_number, f
     min_species = min_species,
     p_adjust_method = p_adjust_method,
     response_families = response_families,
+    binomial_inference = binomial_inference, binomial_replicates = binomial_replicates,
+    binomial_seed = binomial_seed, adjustment_scope = adjustment_scope, alpha = alpha,
     verbose = verbose
   )
   write_tsv_base(df_stat, file.path(work, "orthogroup_copy_number_trait_pgls.tsv"))
@@ -685,6 +818,10 @@ main <- function() {
     outdir = parse_string(args, "outdir"),
     trait_arg = parse_string(args, "trait", "all"),
     response_families = parse_string(args, "response_families", ""),
+    binomial_inference = parse_string(args, "binomial_inference", "wald"),
+    binomial_replicates = parse_numeric(args, "binomial_replicates", 999L),
+    binomial_seed = parse_numeric(args, "binomial_seed", 1L),
+    adjustment_scope = parse_string(args, "adjustment_scope", "estimable"),
     min_species = parse_integer(args, "min_species", 4L),
     family_ids = parse_string(args, "family_ids", ""),
     family_file = parse_string(args, "family_file", ""),

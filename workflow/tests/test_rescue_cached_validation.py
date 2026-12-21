@@ -192,3 +192,77 @@ def test_native_repair_uses_idle_scoring_slots_and_releases_failed_tasks():
     with pytest.raises(ValueError, match='scoring failed'):
         budget.score(fail)
     assert budget.available == 2
+
+
+def test_spawned_validation_workers_release_pipes_after_parent_sigkill():
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    # Use a separate session so a regression cannot strand test workers.
+    script = """
+import os, signal, time
+from workflow.support.supervised_pool import supervised_pool
+with supervised_pool(max_workers=1) as pool:
+    print(pool.submit(os.getpid).result(), flush=True)
+    pool.submit(time.sleep, 120)
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+    process = subprocess.Popen([sys.executable, "-c", script], start_new_session=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        stdout, stderr = process.communicate(timeout=20)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate(timeout=10)
+        raise
+    assert process.returncode == -signal.SIGKILL, stderr
+    assert int(stdout.strip()) != process.pid
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_deferred_predictions_match_in_memory_order_owners_and_payload(tmp_path, native, monkeypatch):
+    import json
+    import sys
+    from contextlib import closing
+
+    if not native:
+        monkeypatch.setitem(sys.modules, "zstandard", None)
+
+    existing = [{"seqid": "chr", "strand": "+", "start": 0, "end": 9, "gene_id": "g"}]
+    ownership = rescue.OwnershipIndex(existing)
+    source = []
+    for i in range(417):
+        model = dict(query=str(i), strand="+", seqid="chr", cds=[[0, 9, 0]],
+                     sequence="ATGAAATAA", coverage=1., identity=1.,
+                     evidence={"donor": "d", "query": "p", "genome_only": i % 17 == 0},
+                     problems=["frameshift"] if i % 8 else [],
+                     raw_prediction={"unknown": [i, "日本語"]},
+                     terminal_completion={"status": "unchanged"})
+        if i == 1:
+            model["boundary_revalidation"] = {"status": "ambiguous", "attempts": []}
+        if i == 2:
+            model["problems"] = ["missing_start", "unanchored_genome_search"]
+        if i == 3:
+            model["problems"] = ["outside_expected_synteny_interval"]
+        source.append(model)
+    expected = rescue.consolidate(copy.deepcopy(source), existing, "target")
+    audits = rescue.CandidateAuditStore()
+    with closing(rescue.DeferredPredictions(tmp_path, native=native)) as spool:
+        retained = []
+        for group in (source[:45], source[45:]):
+            spool.extend(retained, group, audits)
+        assert spool.count > 256
+        assert "1" not in spool.detected and "3" not in spool.detected
+        assert ("2" in spool.detected) == (not native)
+        assert ("17" in spool.detected) == (not native)
+        assert spool.count + len(retained) == len(expected)
+        rescue.consolidate(retained, existing, "target")
+        for _ in range(2):  # diagnostic and publication passes
+            result = [audits.restore_model(row.copy()) for row in spool.merge(iter(retained), ownership)]
+            assert json.dumps(result) == json.dumps(expected)
+    assert not list(tmp_path.iterdir())

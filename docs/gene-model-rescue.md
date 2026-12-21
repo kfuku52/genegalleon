@@ -136,7 +136,7 @@ do not silently change model admission or claim experimentally confirmed functio
 ```mermaid
 flowchart LR
   A[Formatted CDS, GFF, genomes] --> B[Initial single-copy BUSCO proteins]
-  B --> T[k-mer distances and RapidNJ guide tree]
+  B --> T[k-mer distances and NWKIT BioNJ guide tree]
   T --> C[Freeze common references and nearest donors]
   C --> J[Audit and admit existing protein anchors]
   J --> D[Deduplicated pair comparisons and unquota self synteny]
@@ -250,7 +250,7 @@ pairs, or a species saturated against every other species fail instead of
 selecting arbitrary neighbours. The error names the affected species. These distances guide
 reference choice; they are not calibrated substitution lengths or divergence dates.
 
-RapidNJ uses `-n` to adjust negative lengths. Two interleaved marker panels also
+NWKIT BioNJ floors negative output lengths at zero after tree inference. Two interleaved marker panels also
 produce trees; their nearest-donor agreement is a sensitivity diagnostic, not
 bootstrap support. When panels disagree, retain up to three additional nearest
 alternatives from their union (at most six nearest donors with defaults).
@@ -275,11 +275,12 @@ BUSCO never reselects donors.
 | `GG_INPUT_GENE_MODEL_RESCUE_GUIDE_DIR` | `<rescue output>/guide_tree` |
 | `GG_INPUT_GENE_MODEL_RESCUE_GUIDE_CACHE` | `<rescue parent>/busco_guide_sketch_cache` |
 
-A C++17 kernel performs sketching and threaded pairwise comparisons; RapidNJ
-builds the trees. Container builds record both moving source branches:
-[somme89/rapidNJ](https://github.com/somme89/rapidNJ) for x86 and the existing
-[johnlees/rapidNJ-M1](https://github.com/johnlees/rapidNJ-M1) ARM implementation.
-The exact corresponding sources and licence notices are included in runtimes.
+A C++17 kernel performs sketching and threaded pairwise comparisons.
+NWKIT receives each distance matrix directly. BioNJ uses variance-weighted
+distance reduction, so branch lengths, topology and donor selection can
+differ from the former RapidNJ guide. The receipt identifies the method
+and hashes both the NWKIT module and its native kernel. Keep frozen guides
+in place and select a new guide directory when changing methods.
 See `workflow/benchmarks/benchmark_busco_guide_tree.py` for a reproducible
 synthetic scaling benchmark, which excludes BUSCO execution.
 
@@ -731,6 +732,8 @@ completion, placement and donor support are evaluated independently.
 | `augmented/anchor_admission/SPECIES.json`, `.tsv` | Admission audits after full export validation |
 | `qc_report/before_after.tsv` | Initial/post-rescue BUSCO and changes, after the input-generation QC stage |
 
+New exports default to `SPECIES.rescue.cds.fa.gz` and `SPECIES.rescue.gff3.gz`.
+Use the paths in `augmented/inputs.tsv` for compressed and plain exports.
 Exported FASTA keeps all original IDs, headers and sequences. GFF keeps all
 original features, including any embedded FASTA. New transcript/gene IDs follow
 the source mapping granularity. Finalization checks full CDS-to-GFF mapping and

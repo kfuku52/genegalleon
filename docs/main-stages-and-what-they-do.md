@@ -173,6 +173,21 @@ the longer ORF when its hit has at least as high a bit score and target coverage
 with a strict advantage in either metric. The selection report records the
 retained hit and the reason `retain_dominant_baseline_hit`.
 
+To run BUSCO or quantification on a previously selected reference, stage
+verified copies of the isoform, representative CDS and matching transcript
+FASTAs in their usual output paths in a separate workspace. Set
+`GG_TRANSCRIPTOME_RUN_ASSEMBLY=0`, `GG_TRANSCRIPTOME_RUN_LONGESTCDS=0` and
+`GG_TRANSCRIPTOME_ORF_REPRESENTATIVE_MODE=existing`. For expression against
+full transcripts, use `GG_TRANSCRIPTOME_KALLISTO_REFERENCE=longest_transcript`.
+Enable only the downstream steps you need.
+
+This mode validates the three nucleotide FASTAs before downloading reads and
+records their digests in `artifact_provenance/<species>.existing_representatives.json`.
+It cannot infer the historical selection method or establish that unrelated
+FASTAs came from the same run. Verify that association at the source.
+It rejects mixed producer manifests, changed inputs and rebuild requests.
+Normal selection still requires its configured reports.
+
 For Trinity and rnaSPAdes with aggregation level `i` and `homology-orfs`,
 `GG_TRANSCRIPTOME_ORF_CATALOG_RESCUE=auto` enables rescue by default
 when the regular assembler groups are used. Rescue first checks that the
@@ -250,6 +265,12 @@ switch between original FASTQ and SRA, set
 switch can change stored read qualities or extraction details. The options also
 apply when genome annotation invokes transcript quantification.
 
+The multispecies summary preserves each species' BUSCO counts and lineage.
+When lineages differ, the plots use separate count axes, and `busco_table.tsv`
+qualifies marker IDs with their lineage. The accompanying
+`busco_table.lineages.tsv` records the lineage of each species. Joint
+BUSCO-linked expression summaries and ordination require a common marker set.
+
 Main outputs:
 
 - `workspace/output/transcriptome_assembly/assembled_transcripts_with_isoforms`
@@ -290,9 +311,12 @@ is mounted read-only. Paths below are under
 | --- | --- |
 | `amalgkit_quant/<species>/<run>/` | Per-run abundance and mapping statistics |
 | `amalgkit_quant/<species>/transcript_gene.tsv` | Quantification target IDs and their gene IDs |
-| `amalgkit_merge/<species>/` | `<species>_est_counts.tsv`, `<species>_tpm.tsv`, `<species>_eff_length.tsv` and `<species>_metadata.tsv` |
+| `amalgkit_merge/<species>/` | `<species>_est_counts.tsv.gz`, `<species>_tpm.tsv.gz`, `<species>_eff_length.tsv.gz` and `<species>_metadata.tsv` |
 | `amalgkit_getfastq/<species>/` | Read-acquisition receipt and diagnostics |
 | `artifact_provenance/` | Per-species read-acquisition, quantification and merge provenance |
+
+New matrices use [gzip by default](configuration-and-common-parameters.md#final-output-compression).
+Existing plain matrices remain readable. Keep only one format per matrix.
 
 Set `GG_TRANSCRIPTOME_AMALGKIT_QUANT_STORAGE=zip` to publish a ZIP per species
 at `amalgkit_quant/<species>.zip`, containing the same `<species>/` directory
@@ -391,6 +415,7 @@ Purpose:
 - UniProt annotation (`blastp` or `mmseqs2`),
 - `cdskit localize` targeting-peptide and peroxisome localization prediction (enabled by default),
 - optional MMseqs2 taxonomy and contamination removal,
+- optional [paralog Ks distribution](#paralog-ks-distribution),
 - optional genome analyses (SubPhaser, dotplot, [GenomeScope](genomescope.md) and [Smudgeplot](smudgeplot.md)).
 
 Main outputs:
@@ -423,6 +448,35 @@ Notable defaults:
 - `run_cdskit_localize=1` (set `0` to disable localization prediction),
 - `cdskit_localize_organism_group="auto"` infers plant/non-plant mode from `busco_lineage` where possible,
 - `run_multispecies_summary=1` by default.
+
+#### Paralog Ks distribution
+
+Enable `run_paralog_ks=1` in genome annotation or set
+`GG_GENOME_ANNOTATION_RUN_PARALOG_KS=1` in the environment. Update older
+settings from `run_wgd_ksd` or `GG_GENOME_ANNOTATION_RUN_WGD_KSD` to the
+corresponding new name. Existing TSVs and their provenance remain reusable.
+The stage uses CDSKIT and NWKIT without calling wgd or CODEML.
+Use a rebuilt container with `nwkit ksd`, DIAMOND, MCL and MAFFT.
+
+CDSKIT prepares and translates resolved CDS under the species genetic code,
+preserving the selected reading frame. It masks unresolved codons and
+internal stops and removes a terminal stop. A protein self-search with
+DIAMOND (E-value ≤ 1e-10) supplies bit scores to MCL (inflation 2).
+Singletons and families with more than 1,000 unordered pairs are excluded
+before alignment. The log reports oversized families. Families run in
+parallel within `GG_TASK_CPUS`. Distinct proteins are aligned with MAFFT,
+then CDSKIT projects the alignment onto codons. Identical protein sets
+already have an exact alignment and retain synonymous differences.
+
+The table at `workspace/output/species_cds_wgd_ksd/<species>_wgd_ksd.tsv`
+contains one row per unordered pair with its family, original CDS IDs,
+retained codon count, fit status, Ks, Ka, ω, κ and average-linkage weights.
+Use `Ks` with `Weight` to give each merge one unit of mass. Inspect `status`
+before filtering. A failed fit leaves distances empty and prevents weighting
+the entire family. If no families qualify, the table has only its header.
+See the [NWKIT model and fields](https://github.com/kfuku52/nwkit/blob/master/docs/guides/KSD.md)
+for details. This distribution alone cannot establish whole-genome duplication.
+The separate [WGD and SSD analysis](wgd-ssd.md) uses its own inputs.
 
 ### `gg_fractionation_bias_entrypoint.sh`
 
@@ -753,6 +807,54 @@ Wrapper-specific note:
   species-tree-assisted duplication/loss rooting without NOTUNG. If GeneRax is
   enabled, this selected root is passed as a rooted starting tree and enforced
   during GeneRax correction instead of being replaced by GeneRax MAD rooting.
+
+#### Branch dN/dS
+
+Enable both stages for a new analysis. They are off by default.
+
+```bash
+GG_GENE_EVOLUTION_RUN_MAPDNDS_PARAMETER_ESTIMATION=1 \
+GG_GENE_EVOLUTION_RUN_MAPDNDS=1 \
+bash workflow/gg_gene_evolution_entrypoint.sh
+```
+
+GeneGalleon uses `nwkit mapdnds` for both stages. A fresh run with both
+flags set fits GY+F3X4+G4 and maps the branches in one invocation. It reads
+the rooted tree and trimmed CDS FASTA (including `.fa.gz`) directly.
+NWKIT receives the task CPU allocation through `--threads`. During fitting
+and replay, each worker uses one BLAS/OpenMP thread to avoid oversubscription.
+NWKIT collapses single-child nodes and requires a bifurcating result. When
+a species genetic-code table is present, NWKIT resolves it against family
+tips with the configured species parser and uses the default code for
+unlisted species. Each family must use one supported genetic code.
+
+Set only `run_mapdnds_parameter_estimation=1` to fit without mapping. Both
+fit modes save `model.json` under the existing family prefix in
+`mapdnds_parameter/<family>_parameter.zip`. To resume from an unchanged
+fit, enable only `run_mapdnds=1`. Only a separate mapping run needs to
+extract the saved model. Complete gaps and ambiguous observations
+are integrated over the possible sense codons. Fix partial gaps and stop
+codons in the input before fitting.
+
+The two existing `mapdnds_dn_tree` and `mapdnds_ds_tree` paths now carry rates
+per nucleotide normalized using neutral opportunities at omega one.
+`mapdnds_branch/<family>_mapdNdS.tsv` also reports expected counts and status.
+Branch statistics read `mapdnds_dn`, `mapdnds_ds` and `mapdnds_omega` directly
+from that table. The root and any collapsed single-child nodes have no
+mapped branch. The standalone summary helper takes `--mapdnds_table`
+and `--rooted_tree` in place of the two tree input options.
+A zero dS gives an undefined ratio. Branch ratios describe mapped changes
+under a shared model and do not supply a selection test.
+
+Earlier IQ-TREE and MapNH runs wrote expected counts to the same tree paths.
+Their ratios have different units. Keep old results separate. Use a fresh
+output workspace or set both `artifact_legacy_policy=rebuild` and
+`artifact_stale_policy=rebuild` to recompute the fit, maps and dependent
+summaries. These stages reject silent adoption or reuse of mismatched
+artifacts. The former backend selector and count-tree converter have been
+removed. Unset `GG_GENE_EVOLUTION_MAPDNDS_BACKEND` before running. Requests
+for the old backend stop before launch to avoid changing units silently.
+Historical counts require the corresponding historical software.
 
 ### Inlined Stage: Genome Evolution
 

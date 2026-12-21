@@ -9,17 +9,18 @@ import shutil
 import tempfile
 import zipfile
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
-from multiprocessing import get_context
 from pathlib import Path
 
 if __package__:
     from . import rescue_model_store as store
     from .stage_output_hashes import hash_paths
+    from .supervised_pool import supervised_pool
 else:
     import rescue_model_store as store
     from stage_output_hashes import hash_paths
+    from supervised_pool import supervised_pool
 
 
 def _copy(source, destination, expected, *, verify_destination=True):
@@ -150,7 +151,7 @@ def _patch_shards(source, output, shards, manifest, ordered_changes, changes, wo
             yield from _patch_shard(*args(shard, first, last), shard_root=shard_root)
         return
     pending = deque()
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn'),
+    with supervised_pool(max_workers=workers,
                              initializer=_initialize_patch_shards,
                              initargs=(source, archive)) as pool:
         for shard, first, last in shards:

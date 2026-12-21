@@ -127,15 +127,12 @@ run_cdskit_localize=1 # Predict targeting-peptide and peroxisome localization si
 run_mafft=1 # In-frame nucleotide alignment using MAFFT.
 mafft_strategy="standard" # standard|query_backbone; select and align representatives before adding query2family candidates.
 mafft_backbone_size=100 # Maximum representatives including matching query sequences in query_backbone mode.
-run_alignment_stats_original=1 # Alignment statistics before MaxAlign and TrimAl using cdskit stats.
+run_alignment_stats_original=1 # Alignment statistics before MaxAlign and CDSKIT trimming using cdskit stats.
 run_maxalign=0 # Remove anomalous sequences by cdskit maxalign.
-run_trimal=0 # Remove less-alignable codon sites.
-run_clipkit=1 # Remove less-alignable codon sites.
-clipkit_mode="gappy" # gappy uses a fixed gap threshold; smart-gap estimates it from the alignment.
-clipkit_gaps="0.90" # Missing-data fraction at which gappy mode removes a site.
-clipkit_binary="clipkit" # Command or executable path for the native ClipKIT runtime.
-clipkit_source_manifest="" # Optional immutable source inventory for an external native ClipKIT runtime.
-run_alignment_stats_cleaned=1 # Alignment statistics after MaxAlign and TrimAl using cdskit stats.
+run_cdskit_trim=1 # Trim protein or codon alignments with cdskit trim.
+cdskit_trim_mode="gappy" # gappy uses a fixed gap threshold. smart-gap estimates it from the alignment.
+cdskit_trim_gaps="0.90" # Missing-data fraction at which gappy removes a site.
+run_alignment_stats_cleaned=1 # Alignment statistics after MaxAlign and CDSKIT trimming using cdskit stats.
 run_iqtree=1 # Maximum-likelihood phylogenetic reconstruction.
 run_tree_root=1 # Root gene tree using tree_rooting_method.
 
@@ -172,12 +169,9 @@ gene_evolution_plot_producer_support="" # Optional host support directory of tha
 gene_evolution_statistics_only=0 # Reuse existing gene trees; regenerate LCA reconciliation and summary statistics only.
 
 # dN/dS workflow flags
-run_mapdnds_parameter_estimation=0 # Parameter estimation for mapdNdS.
-run_mapdnds=0 # Stochastic substitution mapping to estimate dN/dS by mapdNdS.
+run_mapdnds_parameter_estimation=0 # Fit the NWKIT codon model and save a reusable checkpoint.
+run_mapdnds=0 # Map branch dN/dS with NWKIT. Enable both flags for a joint fit and map.
 run_codeml_two_ratio=0 # Run codeml two-ratio model for dN/dS.
-run_hyphy_dnds=0 # ML dN/dS estimation by HyPhy FitMG94.bf.
-run_hyphy_relax="${run_hyphy_relax:-0}" # Run HyPhy RELAX.
-run_hyphy_relax_reversed="${run_hyphy_relax_reversed:-0}" # Run HyPhy RELAX with reversed foreground/background.
 
 # Comparative-analysis workflow flags
 run_asr_intron=0 # NWKIT ancestral-state probabilities of intron presence/absence.
@@ -211,21 +205,27 @@ cdskit_localize_include_features=0 # Include internal cdskit localize sequence f
 cdskit_localize_no_model_download=0 # Set 1 to require the localize model to already exist in the cdskit model cache.
 
 # Phylogeny reconstruction and reconciliation parameters
+iqtree_ufboot_reuse_model="${iqtree_ufboot_reuse_model:-1}" # Re-optimize initial IQ-TREE GTR or LG estimates with +Rk or +Gk in the GeneRax support search.
+iqtree_followup_threads="${iqtree_followup_threads:-auto}" # auto or fixed threads for GeneRax UFBOOT and codon reconstruction.
+iqtree_search_threads="${iqtree_search_threads:-auto}" # auto or fixed threads for the initial gene-tree search, up to GG_TASK_CPUS.
 iqtree_fast_mode_gt=2000 # Sequence-count threshold above which IQ-TREE runs with --fast and disables UFBOOT for large alignments.
 tree_rooting_method="${tree_rooting_method:-mad}" # mad|reconciliation|midpoint|md; reconciliation uses the pruned species tree with NWKIT, and md maps to NWKIT method "mv".
-generax_model="GTR+G4" # GeneRax substitution model.
+gene_tree_model="${gene_tree_model:-auto}" # Shared by IQ-TREE, GeneRax and RADTE. auto selects GTR+R4 for CDS or LG+R4 for protein.
 generax_rec_model="UndatedDL" # "UndatedDTL" or "UndatedDL"; GeneRax reconciliation model, with DL modeling duplication/loss and DTL also allowing transfer events for HGT-oriented analyses.
 radte_max_age=1000 # Upper limit of estimated divergence time in MY.
+radte_initial_model="${radte_initial_model:-auto}" # auto|none|iqtree|generax. Native GTR or LG starting estimates with +Rk or +Gk.
+radte_model="${radte_model:-auto}" # Optional dating override. auto follows the compatible gene_tree_model.
+radte_sequence_threads="${radte_sequence_threads:-auto}" # Threads per fit, auto or a positive integer capped by the task and bootstrap allocation.
 radte_sequence_engine="${radte_sequence_engine:-native}" # native|iqtree; NWKIT handles dates for both.
 radte_iqtree_interface="${radte_iqtree_interface:-auto}" # auto|cli|library; optional externally built library worker.
 radte_iqtree_worker="${radte_iqtree_worker:-}" # Optional external worker executable.
-radte_iqtree_model="${radte_iqtree_model:-}" # Optional complete IQ-TREE model, e.g. GY+F3X4+R4.
-radte_substitution_model="${radte_substitution_model:-auto}" # auto: GY94 for CDS, LG for protein; also ecmk07, ecmrest, hky, gtr.
-radte_codon_frequencies="${radte_codon_frequencies:-}" # Empty: GY94 f3x4, ECM published frequencies; f selects alignment codon frequencies.
+radte_iqtree_model="${radte_iqtree_model:-}" # Deprecated. Use radte_model.
+radte_substitution_model="${radte_substitution_model:-}" # Deprecated. Use radte_model.
+radte_codon_frequencies="${radte_codon_frequencies:-}" # Deprecated. Use radte_model.
 radte_kappa="${radte_kappa:-}" # Empty estimates HKY/GY94 kappa; a number fixes it.
 radte_omega="${radte_omega:-}" # Empty estimates GY94 omega; a number fixes it.
-radte_gamma_shape="${radte_gamma_shape:-}" # Empty estimates gamma shape.
-radte_gamma_categories="${radte_gamma_categories:-4}" # Number of site-rate gamma categories.
+radte_gamma_shape="${radte_gamma_shape:-}" # Only for +G models. Empty estimates gamma shape.
+radte_gamma_categories="${radte_gamma_categories:-}" # Deprecated. Use radte_model.
 radte_inference="${radte_inference:-auto}" # auto|marginal|joint-map.
 radte_likelihood="${radte_likelihood:-auto}" # auto|exact|quadratic.
 radte_uncertainty="${radte_uncertainty:-profile}" # profile|laplace|bootstrap|none; conditional on fixed species ages.
@@ -234,7 +234,7 @@ radte_interval_level="${radte_interval_level:-0.95}" # Nominal conditional inter
 radte_rate_sd="${radte_rate_sd:-}" # Empty estimates relaxed-clock SD; 0 selects a strict clock.
 radte_maxiter="${radte_maxiter:-1000}" # Maximum optimizer iterations.
 radte_seed="${radte_seed:-1}" # Random seed.
-radte_species_intervals_tsv="${radte_species_intervals_tsv:-}" # Optional external species intervals for display only; workspace-relative or absolute TSV.
+radte_species_intervals_tsv="${radte_species_intervals_tsv:-auto}" # auto uses MCMCtree age intervals for display only. Use none or a workspace-relative or absolute TSV to override.
 
 
 # species_expression data (value in input files)
@@ -378,14 +378,28 @@ delete_tmp_dir=1 # After this run, delete tmp directory created for each job. Se
 delete_preexisting_tmp_dir=1 # Before starting this job, delete tmp directory created by previous run.
 
 source "${gg_support_dir}/gg_util.sh" # loading utility functions
+# Ignoring an old selector could silently enable trimming or change the cutoff.
+for retired_trim_option in run_trimal run_clipkit clipkit_mode clipkit_gaps clipkit_binary clipkit_source_manifest; do
+  retired_trim_env=$(gg_config_var_env_override_name GG_GENE_EVOLUTION_ "${retired_trim_option}")
+  if [[ -n "${!retired_trim_option+x}" || -n "${!retired_trim_env+x}" ]]; then
+    echo "Remove ${retired_trim_option} or ${retired_trim_env}. Use run_cdskit_trim, cdskit_trim_mode and cdskit_trim_gaps for gene-family trimming." >&2
+    exit 1
+  fi
+done
+unset retired_trim_option retired_trim_env
+# An ignored count-backend request would silently change the units of the output.
+if [[ "${mapdnds_backend:-nwkit}" != nwkit || "${GG_GENE_EVOLUTION_MAPDNDS_BACKEND:-nwkit}" != nwkit ]]; then
+  echo "The mapdnds backend selector is retired. Remove the override to compute normalized dN/dS with NWKIT." >&2
+  exit 1
+fi
 # Reject retired SCM overrides instead of silently leaving ASR disabled.
 if [[ -n "${run_scm_intron+x}" || -n "${GG_GENE_EVOLUTION_RUN_SCM_INTRON+x}" ]]; then
   echo "run_scm_intron is retired; use run_asr_intron (GG_GENE_EVOLUTION_RUN_ASR_INTRON for environment overrides)." >&2
   exit 1
 fi
-# Forward config variables (including external overrides) into container environment.
-gg_apply_registered_env_overrides "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir"
-forward_config_vars_to_container_env "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir"
+# Forward the retired generax_model only for compatibility with existing overrides.
+gg_apply_registered_env_overrides "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir" "generax_model"
+forward_config_vars_to_container_env "${gg_entrypoint_name}" "delete_tmp_dir" "delete_preexisting_tmp_dir" "generax_model"
 if ! gg_entrypoint_prepare_container_runtime 1; then
   exit 1
 fi

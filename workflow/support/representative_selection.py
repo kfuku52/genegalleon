@@ -16,9 +16,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 try:
+    from fasta_sequence_store import open_text
     from format_species_annotation.grouping_identity import strip_gff_feature_prefix
     from species_labeling import extract_species_label
 except ImportError:  # package imports in tests
+    from .fasta_sequence_store import open_text
     from .format_species_annotation.grouping_identity import strip_gff_feature_prefix
     from .species_labeling import extract_species_label
 
@@ -56,7 +58,7 @@ class RepresentativeMap:
         self.by_species = {}
         self.alias_rows = {}
         candidate_owners, transcript_owners = {}, {}
-        with self.path.open(newline="", encoding="utf-8") as handle:
+        with open_text(self.path, newline="") as handle:
             reader = csv.DictReader(handle, delimiter="\t")
             fields = reader.fieldnames or []
             if len(set(fields)) != len(fields) or set(REQUIRED_COLUMNS) - set(fields):
@@ -149,7 +151,7 @@ def verify_published_inputs(path, rows, source_hashes):
         for role in EFFECTIVE_ROLES:
             source = Path(row[role])
             root = (source.parent if role == 'representative_map' else source.parent.parent)
-            canonical = (source.name == 'representative_map.tsv' if role == 'representative_map'
+            canonical = (source.name in ('representative_map.tsv', 'representative_map.tsv.gz') if role == 'representative_map'
                          else source.parent.name == 'species_' + role)
             published = (root / 'receipt.json').exists()
             if canonical and not published:

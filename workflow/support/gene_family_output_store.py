@@ -402,11 +402,13 @@ def _bucket_lock(
     *,
     exclusive: bool,
     nonblocking: bool = False,
+    parent_reader_token: str | None = None,
 ) -> Iterator[bool]:
     if _OBSERVATION_STORES.get() is not None:
         raise ArchiveStoreError("Mutating/namespace-lock operations are forbidden during a read-only observation")
     try:
-        with namespace_lock(_store_lock_path(lock_path), exclusive=exclusive, nonblocking=nonblocking) as acquired:
+        with namespace_lock(_store_lock_path(lock_path), exclusive=exclusive, nonblocking=nonblocking,
+                            parent_reader_token=parent_reader_token) as acquired:
             yield acquired
     except NamespaceLockError as exc:
         raise ArchiveStoreError(str(exc)) from exc
@@ -419,6 +421,7 @@ def family_bucket_lock(
     *,
     exclusive: bool,
     nonblocking: bool = False,
+    parent_reader_token: str | None = None,
 ) -> Iterator[bool]:
     # A shared gate lets unrelated families proceed while offline maintenance
     # can exclude every family, including locks that do not exist yet.
@@ -428,7 +431,8 @@ def family_bucket_lock(
             yield False
             return
         with _bucket_lock(family_lock_path(archive_root, family_id),
-                          exclusive=exclusive, nonblocking=nonblocking) as acquired:
+                          exclusive=exclusive, nonblocking=nonblocking,
+                          parent_reader_token=parent_reader_token) as acquired:
             yield acquired
 
 
@@ -3097,6 +3101,7 @@ class GeneFamilyOutputStore:
         family_id: Optional[str] = None,
         *,
         _family_locked: bool = False,
+        parent_reader_token: str | None = None,
     ) -> None:
         subdir, name = logical_path.split("/", 1)
         _safe_logical_path(subdir, name)
@@ -3106,6 +3111,7 @@ class GeneFamilyOutputStore:
             self.archive_root,
             family_id,
             exclusive=True,
+            parent_reader_token=parent_reader_token,
         )
         with family_context as family_idle:
             if not family_idle:
@@ -7933,6 +7939,7 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.command == "delete":
         store.delete(
             args.path,
+            parent_reader_token=args.parent_reader_token,
             remove_live=not args.keep_live,
             family_id=getattr(args, "family_id", None),
         )

@@ -116,6 +116,80 @@ binary_sensitivity <- quality_sensitivity(copies[, "OG1", drop = FALSE],
 stopifnot(all(binary_sensitivity$results$response_family == "binomial"),
           all(binary_sensitivity$results$link_function == "logit"),
           !any(binary_sensitivity$results$status == "error"))
+conditional <- quality_sensitivity(copies, numeric_traits$values[, c("species", "binary")],
+  loaded, tree, 4, 95, "binary=binomial", "conditional-ctmc", 19L, 5L)$results
+adjusted <- subset(conditional, variant == "busco_adjusted" & Orthogroup == "OG1")
+baseline <- subset(conditional, variant == "baseline_all" & Orthogroup == "OG1")
+stopifnot(nrow(adjusted) == 1, adjusted$status == "ok", is.finite(adjusted$pval),
+          grepl("adjustment=busco_quality ", adjusted$optimizer_message),
+          isTRUE(all.equal(adjusted$quality_qvalue, min(1, adjusted$pval * 2))),
+          nrow(baseline) == 1, baseline$status == "ok", is.finite(baseline$pval))
+# A source indicator preserves the actual count in each source and adjusts
+# both projections. Metadata are keyed by species even with a shuffled table.
+sources <- busco_missing
+sources$source_type <- rep(c("genome", "transcriptome"), each = 4)
+sources$reference_mean_log1p <- c(.6, .9, .5, .7, .2, .4, .8, .5)
+write(sources[8:1, ], file.path(tmp, "source.tsv"))
+joined <- quality_load_busco(file.path(tmp, "source.tsv"), "", species, tmp)
+by_source <- quality_sensitivity(copies, numeric_traits$values[, c("species", "binary")],
+  joined, tree, 4, 95, "binary=binomial", "conditional-ctmc", 399L, 13L)
+source_rows <- subset(by_source$results, Orthogroup == "OG1")
+stratified <- subset(source_rows, variant == "source_adjusted")
+joint <- subset(source_rows, variant == "source_busco_adjusted")
+reference <- subset(source_rows, variant == "source_busco_reference_adjusted")
+stopifnot(identical(by_source$cohorts$source_type, sources$source_type),
+          nrow(stratified) == 1, stratified$n_species == 8, stratified$status == "ok",
+          grepl("stratum1_positive=2 stratum1_size=4", stratified$optimizer_message),
+          nrow(joint) == 1, joint$n_species == 7, joint$status == "ok",
+          grepl("stratum1_positive=1 stratum1_size=3", joint$optimizer_message),
+          nrow(reference) == 1, reference$status == "ok",
+          grepl("source_indicator,busco_quality,reference_mean_log1p", reference$optimizer_message),
+          all(source_rows$n_species[source_rows$variant %in% c("genome_only","transcriptome_only")] == 4),
+          all(is.na(by_source$results$pval[by_source$results$Orthogroup == "OG_constant"])))
+retained <- as.numeric(sub(".*effective_replicates=([0-9]+).*", "\\1", joint$optimizer_message))
+stopifnot(retained >= 2, retained < 399, abs(joint$pval * (retained + 1) - round(joint$pval * (retained + 1))) < 1e-8)
+# Genome-wide metadata affect just their matched comparison. Missing values
+# remove the same tips on both sides. Constant families stay in the denominator.
+genomes <- sources
+genomes$busco_complete_pct <- loaded$busco_complete_pct
+genomes$genome_size_mb <- c(100, NA, 70, 60, 310, 150, 430, 200)
+genomes$wgd_count <- c(0,0,1,0,1,1,2,1)
+write(genomes[8:1, ], file.path(tmp, "genomes.tsv"))
+meta <- quality_load_busco(file.path(tmp, "genomes.tsv"), "", species, tmp)
+comparison <- quality_sensitivity(copies, numeric_traits$values[, c("species", "binary")],
+  meta, tree, 4, 95, "binary=binomial", "conditional-ctmc-multiple", 199L, 13L, alpha = .1)
+valid <- subset(comparison$results, Orthogroup == "OG1")
+paired <- subset(valid, variant %in% c("genome_covariates_matched", "genome_covariates_adjusted"))
+direct <- subset(valid, variant == "source_busco_adjusted")
+stopifnot(sum(comparison$cohorts$genome_covariates_observed) == 7L, nrow(paired) == 2L,
+          all(paired$n_species == 7L), all(paired$status == "ok"),
+          all(paired$ctmc_planned == 2L), all(paired$ctmc_alpha == .1),
+          isTRUE(all.equal(paired$ctmc_raw_bh, paired$quality_qvalue)),
+          grepl("log_genome_size_mb,wgd_count", paired$optimizer_message[paired$variant == "genome_covariates_adjusted"]),
+          !grepl("log_genome_size_mb", paired$optimizer_message[paired$variant == "genome_covariates_matched"]),
+          direct$n_species == 8L, grepl("effective_replicates=199 ", direct$optimizer_message),
+          all(is.na(comparison$results$ctmc_minp[comparison$results$Orthogroup == "OG_constant"])))
+# Six species and four covariates leave no residual degrees of freedom.
+small <- data.frame(species = species[1:6], trait_value = traits$binary[1:6],
+                    busco_quality = meta$busco_complete_pct[1:6], source_indicator = rep(0:1, each = 3),
+                    wgd_count = meta$wgd_count[1:6], log_genome_size_mb = log(100:105))
+unavailable <- .quality_pgls$fit_binary_cohort(copies, small, tree, "binary", 4,
+  "conditional-ctmc-multiple", covariates = names(small)[3:6])
+stopifnot(unavailable$status[1] == "not_estimable", is.na(unavailable$ctmc_discrete_by[1]),
+          unavailable$skip_reason[1] == "rank_deficient_or_no_residual_df")
+for (field in c("wgd_count","genome_size_mb")) {
+  bad <- genomes
+  bad[[field]][1] <- if (field == "wgd_count") .5 else 0
+  write(bad, file.path(tmp, "invalid-genomes.tsv"))
+  expect_error(quality_load_busco(file.path(tmp, "invalid-genomes.tsv"), "", species, tmp), field)
+}
+sources$source_type[1] <- "unknown"
+write(sources, file.path(tmp, "invalid-source.tsv"))
+expect_error(quality_load_busco(file.path(tmp, "invalid-source.tsv"), "", species, tmp), "source_type")
+sources$source_type[1] <- NA_character_
+sources$reference_mean_log1p[2] <- -1
+write(sources, file.path(tmp, "negative-reference.tsv"))
+expect_error(quality_load_busco(file.path(tmp, "negative-reference.tsv"), "", species, tmp), "non-negative")
 # A missing fitting executable is a workflow failure, not an unassessable biological result.
 saved_path <- Sys.getenv("PATH")
 Sys.setenv(PATH = file.path(tmp, "no-executables"))

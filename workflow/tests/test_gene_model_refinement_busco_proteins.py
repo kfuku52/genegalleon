@@ -155,7 +155,8 @@ def test_native_admitted_view_uses_completed_publications_and_rejects_tampering(
     for pair in pairs:
         name = pair["species"]
         descriptor = descriptors[name]["after"]
-        assert Path(descriptor["protein_path"]).read_bytes() == (root / "effective/species_protein" / (name + ".fa")).read_bytes()
+        assert Path(descriptor["protein_path"]).read_bytes() == gzip.decompress(
+            (root / "effective/species_protein" / (name + ".fa.gz")).read_bytes())
         audit = busco._validate_admitted_input(descriptor, sha(pair["after"]), codes[name], species=name, phase="after")
         assert audit["counts"]["records"] == audit["counts"]["included"] + audit["counts"]["excluded"]
     target = Path(next(iter(descriptors.values()))["before"]["protein_path"])

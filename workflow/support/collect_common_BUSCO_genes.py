@@ -4,6 +4,7 @@
 import argparse
 import csv
 import os
+import re
 import warnings
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,6 +13,23 @@ import pandas as pd
 from busco_table_utils import SOURCE_COORDINATE_PATTERN, normalize_species_label
 
 BUSCO_TABLE_COLUMNS = ["busco_id", "sequence", "orthodb_url", "description"]
+LINEAGE_PATTERN = re.compile(r"lineage dataset is:[ \t]*(\S+)", re.IGNORECASE)
+
+
+def read_busco_lineage(path):
+    names = set()
+    with open(path, encoding="utf-8") as rows:
+        for row in rows:
+            if not row.strip():
+                continue
+            if not row.startswith("#"):
+                break
+            match = LINEAGE_PATTERN.search(row)
+            if match:
+                names.add(match[1])
+    if len(names) > 1:
+        raise ValueError(f"Conflicting BUSCO lineage datasets in {path}: {', '.join(sorted(names))}")
+    return next(iter(names), "")
 
 
 def empty_busco_table():
@@ -77,6 +95,10 @@ def build_arg_parser():
         "--outfile", metavar="PATH", default="busco_summary.tsv", type=str, help="Path used by --outfile."
     )
     parser.add_argument("--ncpu", metavar="INT", default=1, type=int, help="Number of worker threads.")
+    parser.add_argument(
+        "--lineage-map", metavar="PATH",
+        help="Write species and BUSCO lineages to PATH and qualify marker IDs when lineages differ.",
+    )
     return parser
 
 
@@ -86,19 +108,15 @@ def main():
     args.ncpu = max(1, int(args.ncpu))
     print("Starting collect_common_BUSCO_gene.py")
 
-    if not os.path.isdir(args.busco_outdir):
-        warnings.warn(f"BUSCO output directory does not exist. Skipping: {args.busco_outdir}")
-        pd.DataFrame(columns=["busco_id", "orthodb_url", "description"]).to_csv(args.outfile, sep="\t", index=None)
-        print("Ending collect_common_BUSCO_gene.py")
-        raise SystemExit(0)
-
-    species_infiles = sorted(
-        [
+    species_infiles = []
+    if os.path.isdir(args.busco_outdir):
+        species_infiles = sorted(
             f
             for f in os.listdir(path=args.busco_outdir)
             if (not f.startswith(".")) and f.endswith(".tsv") and os.path.isfile(os.path.join(args.busco_outdir, f))
-        ]
-    )
+        )
+    else:
+        warnings.warn(f"BUSCO output directory does not exist. Skipping: {args.busco_outdir}")
 
     sequence_tables = {}
     metadata_tables = {}
@@ -115,6 +133,14 @@ def main():
             raise ValueError(f"Ambiguous BUSCO full tables for species: {species_label}")
         seen_species_labels.add(species_label)
         tasks.append((species_infile, species_label, path_to_table))
+
+    lineages = {}
+    if args.lineage_map is not None:
+        lineages = {species: read_busco_lineage(path) for _, species, path in tasks}
+        with open(args.lineage_map, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+            writer.writerow(("species", "lineage"))
+            writer.writerows(lineages.items())
 
     if len(tasks) == 0:
         pd.DataFrame(columns=["busco_id", "orthodb_url", "description"]).to_csv(args.outfile, sep="\t", index=None)
@@ -149,6 +175,13 @@ def main():
     ordered_species = [
         species_label for _species_infile, species_label, _path_to_table in tasks if species_label in sequence_tables
     ]
+    if len(set(lineages.values())) > 1:
+        for species in ordered_species:
+            # A legacy table without a lineage header has no verified shared marker set.
+            namespace = lineages[species] or f"unrecorded/{species}"
+            for table in (sequence_tables[species], metadata_tables[species]):
+                table["busco_id"] = namespace + "::" + table["busco_id"]
+
     merged_sequence = pd.concat(
         [sequence_tables[species].set_index("busco_id") for species in ordered_species],
         axis=1,

@@ -159,8 +159,8 @@ transfer_internal_labels <- function(target_tree, source_tree) {
 tree_specs = list(
   list(label = build_iqtree_label('DNA', iqtree_dna_params), nwk = args[['iqtree_dna_nwk']], support_nwk = infer_iqtree_support_nwk(args[['iqtree_dna_nwk']]), support_note = 'Support: ultrafast bootstrap (%).\nBranch length: nucleotide substitutions per site.'),
   list(label = build_iqtree_label('protein', iqtree_pep_params), nwk = args[['iqtree_pep_nwk']], support_nwk = infer_iqtree_support_nwk(args[['iqtree_pep_nwk']]), support_note = 'Support: ultrafast bootstrap (%).\nBranch length: amino acid substitutions per site.'),
-  list(label = build_astral_label('DNA', astral_dna_params, iqtree_dna_params), nwk = args[['astral_dna_nwk']], support_note = 'Support: ASTRAL local posterior probability-like support.\nBranch length: nucleotide substitutions per site.'),
-  list(label = build_astral_label('protein', astral_pep_params, iqtree_pep_params), nwk = args[['astral_pep_nwk']], support_note = 'Support: ASTRAL local posterior probability-like support.\nBranch length: amino acid substitutions per site.')
+  list(label = build_astral_label('DNA', astral_dna_params, iqtree_dna_params), nwk = args[['astral_dna_nwk']], support_note = 'Support: ASTRAL quartet support (q1).\nBranch length: nucleotide substitutions per site.'),
+  list(label = build_astral_label('protein', astral_pep_params, iqtree_pep_params), nwk = args[['astral_pep_nwk']], support_note = 'Support: ASTRAL quartet support (q1).\nBranch length: amino acid substitutions per site.')
 )
 tree_specs = Filter(function(spec) has_nonempty_file(spec[['nwk']]), tree_specs)
 

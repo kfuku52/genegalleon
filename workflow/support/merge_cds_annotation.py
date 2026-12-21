@@ -219,6 +219,13 @@ def join_if_available(df, tmp):
     return df.join(tmp, how="left")
 
 
+def mask_excluded_predictions(df, accepted):
+    excluded = ~df.index.isin(accepted)
+    if excluded.any():
+        # Missing values serialize as empty TSV cells, including in numeric columns.
+        df.loc[excluded, df.columns.difference(["orthogroup"])] = pandas.NA
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -309,8 +316,7 @@ def main():
     if scoped:
         # Predictions remain restricted to resolved CDS; excluded catalogue rows
         # retain their identity and evidence, without borrowing functional hits.
-        excluded = ~df.index.isin(accepted)
-        df.loc[excluded, df.columns.difference(["orthogroup"])] = ""
+        mask_excluded_predictions(df, accepted)
         for column in QC_COLUMNS:
             df[column] = [qc_rows[gene][column] for gene in df.index]
 

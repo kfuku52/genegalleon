@@ -193,6 +193,7 @@ species after ancient duplications or polyploidy.
 
 - `GG_COMMON_TMP_ROOT` (default `auto`, see [temporary storage](temporary-storage.md) for external scratch and SHIROKANE `age:N`)
 - `GG_COMMON_GENETIC_CODE` (default `1`)
+- `GG_COMMON_GZIP_FINAL_OUTPUTS` (default `1`, [final output compression](#final-output-compression))
 - `GG_COMMON_BUSCO_LINEAGE` (default `eukaryota_odb12`; set `auto` to infer a lineage from species names)
 - `GG_COMMON_REFERENCE_SPECIES` (default `auto`)
 - `GG_COMMON_INPUT_SEQUENCE_MODE` (default `cds`)
@@ -327,6 +328,19 @@ Typical examples:
 - one genetic code reused by annotation and gene-family stages,
 - one annotation species reused by GO-enrichment and tree-visualization steps.
 
+## Final output compression
+
+New rescue and refinement FASTA and GFF files, representative maps and merged
+expression matrices use gzip by default. Set `GG_COMMON_GZIP_FINAL_OUTPUTS=0`
+to request the previous formats for new outputs. Stage overrides are
+`GG_INPUT_GZIP_FINAL_OUTPUTS`, `GG_TRANSCRIPTOME_GZIP_FINAL_OUTPUTS` and
+`GG_GENOME_ANNOTATION_GZIP_FINAL_OUTPUTS` for annotation-driven quantification.
+
+Read paths from `inputs.tsv` and publication receipts. Existing publications
+keep their original filenames and hashes on reuse. Manifests and merge
+metadata remain plain text. Exact source CDS copies and the separate
+per-run quantification archive setting retain their existing formats.
+
 ## Mixed genetic code datasets
 
 `GG_COMMON_GENETIC_CODE` and the local `genetic_code` parameter still act as a single default code.
@@ -443,21 +457,35 @@ The default `mafft_strategy=standard` uses a single MAFFT alignment.
 
 MAFFT adds every remaining candidate to the backbone. Insertion columns
 retain original protein residues and allow the existing CDS back-alignment
-and domain-coordinate projection to consume the result. ClipKIT and any
+and domain-coordinate projection to consume the result. CDSKIT trimming and any
 other configured filters run afterwards. The selection and column mapping
 are saved under `mafft_backbone/`. Use `artifact_stale_policy=rebuild` to
 change the strategy for an existing tracked alignment or regenerate a
 tracked backbone produced before the switch to CDSKIT.
 
-Gene-family protein and codon alignments use ClipKIT `gappy` with
-`clipkit_gaps=0.90` by default. Sites with at least 90% missing data are
-removed. Set `GG_GENE_EVOLUTION_CLIPKIT_GAPS` to change the fixed cutoff or
-`GG_GENE_EVOLUTION_CLIPKIT_MODE=smart-gap` to estimate the cutoff from the
-alignment. The fixed cutoff applies only in `gappy` mode. The ClipKIT
-manifest records the mode and any fixed cutoff used. To replace a tracked
-alignment produced with different settings, use `artifact_stale_policy=rebuild`.
-For an alignment without provenance, use `artifact_legacy_policy=rebuild`
-to apply the fixed cutoff.
+Gene-family protein and codon alignments have one trimming stage,
+`run_cdskit_trim=1`. Set `GG_GENE_EVOLUTION_RUN_CDSKIT_TRIM=0` to skip it.
+The default `cdskit_trim_mode=gappy` removes sites with at least 90% missing
+data. Set `GG_GENE_EVOLUTION_CDSKIT_TRIM_GAPS` to change the fixed threshold
+(`cdskit_trim_gaps=0.90`) or `GG_GENE_EVOLUTION_CDSKIT_TRIM_MODE=smart-gap`
+to estimate it from the alignment. Both settings use the same CDSKIT
+command and produce the same site log format.
+
+Remove `run_trimal`, `run_clipkit`, `clipkit_binary` and
+`clipkit_source_manifest` from older job settings. Move gap settings from
+`clipkit_mode` and `clipkit_gaps` to `cdskit_trim_mode` and `cdskit_trim_gaps`.
+The entrypoint rejects retired settings, including environment overrides.
+The former `automated1` family option is retired. The separate genome
+evolution workflow still uses `automated1` for species-tree alignments.
+
+The `clipkit` manifest records the CDSKIT mode, any fixed cutoff and the
+final column map. For existing families, rebuilding the alignment and trimming
+stages refreshes these contracts. Archived plots can still use a verified
+legacy keep/trim log if no final map was recorded.
+To replace tracked outputs from different settings, use
+`artifact_stale_policy=rebuild`. For an alignment without provenance, use
+`artifact_legacy_policy=rebuild` to apply the fixed cutoff. See
+[alignment trimming](workflow-efficiency.md#alignment-trimming).
 
 Gene-tree inference and concatenated protein/DNA species-tree inference use
 IQ-TREE's maximum-likelihood `.treefile`, including its UFBoot branch supports
@@ -949,6 +977,59 @@ they do not pin the first `latest` selection. Model-specific backbone weights
 (such as ESM2) remain managed by CDSKIT and may also need an initial download.
 A newly published checkpoint must be supported by the installed CDSKIT runtime;
 GeneGalleon does not silently substitute an older model on load failure.
+
+## Gene-family substitution models
+
+For `gg_gene_evolution`, the following defaults apply when the corresponding
+stages are enabled. Each program fits its own parameters.
+
+| Stage | CDS | Protein |
+| --- | --- | --- |
+| IQ-TREE gene tree, GeneRax and IQ-TREE support on the GeneRax tree (`gene_tree_model`) | `GTR+R4` | `LG+R4` |
+| [NWKIT RADTE](gene-tree-dating.md) (`radte_model=auto`) | `GTR+R4` | `LG+R4` |
+| IQ-TREE ancestral reconstruction for CSUBST, CSUBST search and scan | `ECMK07_GY0K+F+R4` for genetic code 1, `GY+F+R4` otherwise | Disabled |
+| [NWKIT branch dN/dS](main-stages-and-what-they-do.md#branch-dnds) | `GY+F3X4+G4` | Disabled |
+
+Use `gene_tree_model` once for all three programs. Leave it at `auto` for the
+defaults above. For example, set `GG_GENE_EVOLUTION_GENE_TREE_MODEL=GTR+R5` for CDS
+or `GG_GENE_EVOLUTION_GENE_TREE_MODEL=LG+G4` for proteins. Leave `radte_model=auto`
+to follow this choice. An explicit `radte_model` still allows codon dating on
+a CDS family with a nucleotide tree. CSUBST and NWKIT branch dN/dS each
+use their own codon model.
+
+For the initial gene-tree search, `iqtree_search_threads=auto` lets IQ-TREE
+benchmark thread counts up to the task allocation. To skip this benchmark
+for small jobs, set `GG_GENE_EVOLUTION_IQTREE_SEARCH_THREADS` to a positive
+integer up to `GG_TASK_CPUS`. This setting leaves downstream support searches
+and dating unchanged. A fixed count is recorded in tree provenance.
+
+For the unconstrained GeneRax support search and codon reconstruction,
+`iqtree_followup_threads` accepts the same values. It defaults to `auto`.
+Set `GG_GENE_EVOLUTION_IQTREE_FOLLOWUP_THREADS` to select a fixed count
+and record it in both affected artifact contracts.
+
+The old `generax_model` and `GG_GENE_EVOLUTION_GENERAX_MODEL` are deprecated
+aliases for the shared setting. They emit a warning. Conflicting explicit
+values stop the run. The GeneRax reconciliation model (`generax_rec_model`)
+still controls duplication, loss and transfer.
+
+For CDS GTR and protein LG with `+Rk` or `+Gk`, `iqtree_ufboot_reuse_model=1`
+starts the unconstrained IQ-TREE support search from the initial IQ-TREE
+estimates on the same alignment. IQ-TREE re-estimates the parameters with
+`-optfromgiven` and computes 1,000 UFBoot replicates with BNNI. The search and
+support values may change. Set `GG_GENE_EVOLUTION_IQTREE_UFBOOT_REUSE_MODEL=0`
+to use the usual start.
+
+GeneRax fits its own exchangeabilities and site-rate parameters where applicable.
+Passing those estimates numerically in the family file would fix them.
+Use plain `GTR+Rk` or `GTR+Gk` with GeneRax. IQ-TREE and native RADTE
+use empirical nucleotide frequencies for GTR. GeneRax estimates its own
+frequencies. GeneRax 2.1.3 can abort on an explicit `+F` (observed with
+`GTR+F+R5`). The workflow warns and passes the shared model unchanged.
+
+[Native RADTE starting values](gene-tree-dating.md#starting-values-from-the-same-alignment)
+are controlled separately by `GG_GENE_EVOLUTION_RADTE_INITIAL_MODEL`
+(`auto`, `none`, `iqtree` or `generax`).
 
 ## Candidate limits in CSUBST sites
 

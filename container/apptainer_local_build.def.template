@@ -82,12 +82,6 @@ From: mambaorg/micromamba@sha256:a0a4da2d5315f0d5b9d98196f2e9ecf50152c750bed4023
     fastk_repo_url="@@FASTK_REPO_URL@@"
     fastk_repo_ref="@@FASTK_REPO_REF@@"
     fastk_repo_sha="@@FASTK_REPO_SHA@@"
-    rapidnj_repo_url="@@RAPIDNJ_REPO_URL@@"
-    rapidnj_repo_ref="@@RAPIDNJ_REPO_REF@@"
-    rapidnj_repo_sha="@@RAPIDNJ_REPO_SHA@@"
-    rapidnj_arm_repo_url="@@RAPIDNJ_ARM_REPO_URL@@"
-    rapidnj_arm_repo_ref="@@RAPIDNJ_ARM_REPO_REF@@"
-    rapidnj_arm_repo_sha="@@RAPIDNJ_ARM_REPO_SHA@@"
     smudgeplot_repo_url="@@SMUDGEPLOT_REPO_URL@@"
     kmc_repo_url="@@KMC_REPO_URL@@"
     genomescope_repo_url="@@GENOMESCOPE_REPO_URL@@"
@@ -97,7 +91,6 @@ From: mambaorg/micromamba@sha256:a0a4da2d5315f0d5b9d98196f2e9ecf50152c750bed4023
     smudgeplot_repo_sha="@@SMUDGEPLOT_REPO_SHA@@"
     kmc_repo_sha="@@KMC_REPO_SHA@@"
     genomescope_repo_sha="@@GENOMESCOPE_REPO_SHA@@"
-    testnh_tarball_sha256="@@TESTNH_TARBALL_SHA256@@"
     cafe5_tarball_sha256="@@CAFE5_TARBALL_SHA256@@"
 
     bash /opt/pg/scripts/install_system_packages.sh development
@@ -127,9 +120,8 @@ From: mambaorg/micromamba@sha256:a0a4da2d5315f0d5b9d98196f2e9ecf50152c750bed4023
         -r /opt/pg/pip-compatibility.requirements.txt
     micromamba run -n base python -c "import ete4, genomepy, lxml, ortools, PIL"
     micromamba run -n base python -m pip check
-    TESTNH_TARBALL_SHA256="${testnh_tarball_sha256}" \
     CAFE5_TARBALL_SHA256="${cafe5_tarball_sha256}" \
-        /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 mapnh astral r-cran verify-r
+        /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 astral r-cran verify-r
     rm -f "${reconciled_required}"
 
     runtime_required="/opt/pg/spec/required_commands.tsv"
@@ -191,18 +183,6 @@ From: mambaorg/micromamba@sha256:a0a4da2d5315f0d5b9d98196f2e9ecf50152c750bed4023
     bash /opt/pg/scripts/build_source_artifact.sh genomescope genomescope \
         "${genomescope_repo_url}" "${genomescope_repo_sha:-${genomescope_repo_ref}}" \
         "${artifact_root}/genomescope"
-    rapidnj_kind=rapidnj
-    rapidnj_arm_kind=source
-    if [[ "${target_arch}" == arm64 ]]; then
-        rapidnj_kind=source
-        rapidnj_arm_kind=rapidnj
-    fi
-    bash /opt/pg/scripts/build_source_artifact.sh "${rapidnj_kind}" rapidnj \
-        "${rapidnj_repo_url}" "${rapidnj_repo_sha:-${rapidnj_repo_ref}}" \
-        "${artifact_root}/rapidnj"
-    bash /opt/pg/scripts/build_source_artifact.sh "${rapidnj_arm_kind}" rapidnjArm \
-        "${rapidnj_arm_repo_url}" "${rapidnj_arm_repo_sha:-${rapidnj_arm_repo_ref}}" \
-        "${artifact_root}/rapidnjArm"
     g++ -std=c++17 -O3 -pthread /opt/pg/src/busco_kmer_distance.cpp -o /usr/local/bin/gg-kmer-distance
     alignment_source_sha="$(sha256sum /opt/pg/src/rescue_protein_alignment.cpp | cut -d' ' -f1)"
     g++ -std=c++17 -O3 -fPIC -shared -DGG_RESCUE_ALIGNMENT_SOURCE_SHA="${alignment_source_sha}" \

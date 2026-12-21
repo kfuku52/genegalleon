@@ -182,8 +182,8 @@ ordered_steps=(
   "gg_genome_annotation|gg_genome_annotation_entrypoint.sh|"
   "gg_fractionation_bias|gg_fractionation_bias_entrypoint.sh|run_kffractbias=0"
   "gg_genome_evolution|gg_genome_evolution_entrypoint.sh|"
-  "gg_gene_evolution_mode_orthogroup|gg_gene_evolution_entrypoint.sh|mode_gene_evolution=orthogroup run_hyphy_relax=0 run_hyphy_relax_reversed=0"
-  "gg_gene_evolution_mode_query2family|gg_gene_evolution_entrypoint.sh|mode_gene_evolution=query2family run_hyphy_relax=0 run_hyphy_relax_reversed=0"
+  "gg_gene_evolution_mode_orthogroup|gg_gene_evolution_entrypoint.sh|mode_gene_evolution=orthogroup"
+  "gg_gene_evolution_mode_query2family|gg_gene_evolution_entrypoint.sh|mode_gene_evolution=query2family"
   "gg_gene_summary|gg_gene_summary_entrypoint.sh|run_gene_family_database_build=0 run_csubst_scan_aa_change_summary=0 run_hgt_candidate_summary=0 run_hgt_summary_plots=0 run_csubst_site_convergence_summary=0"
   "gg_progress_summary|gg_progress_summary_entrypoint.sh|"
 )

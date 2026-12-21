@@ -114,7 +114,7 @@ This stage does not estimate a CAFE error model or rerun CAFE on a pruned tree.
 ## PGLS sensitivity comparisons
 
 With `copy_number_quality_sensitivity=1` (default within the enabled stage),
-the same family/trait set receives four separately labeled phylogenetic fits:
+the same family/trait set receives four standard comparisons:
 
 1. `baseline_all`: `trait ~ log1p(copy number)` on all available trait species.
 2. `baseline_busco_observed`: the same model on species with BUSCO measurements.
@@ -142,6 +142,69 @@ other mappings). The shared adapter validates raw counts and applies `log1p`
 exactly once. The ordinary PGLS outputs and their global BH family
 remain unchanged. No measurement-error model is inferred from BUSCO, and the
 covariate adjustment is not a causal or observation-error correction.
+
+### Source and completeness in conditional CTMC
+
+For binary traits using `conditional-ctmc` or `conditional-ctmc-multiple`,
+`busco_adjusted` uses partial phylogenetic correlations with continuous
+completeness. It leaves regression coefficients and standard errors empty.
+The diagnostic stage can also use an explicit `copy_number_quality_busco_table`
+with a `source_type` column. Use `genome` or `transcriptome` and preserve missing
+entries. The existing `source` field records BUSCO provenance only.
+
+| Variant | Species and adjustment |
+|---|---|
+| `source_adjusted` | Known source, binary source adjustment and within-source positive counts fixed |
+| `source_busco_adjusted` | Both metadata available, same source constraints plus continuous BUSCO |
+| `genome_only`, `transcriptome_only` | Unadjusted comparisons restricted to each source |
+| `source_busco_reference_adjusted` | Optional additional continuous covariate from a separate reference panel |
+
+For the last comparison, supply `reference_mean_log1p`, the nonnegative mean
+of natural `log1p(copy number)` across prespecified reference families for
+each species. Exclude all tested families. Record the reference IDs externally.
+The workflow cannot infer overlap from a numeric column. A reference can
+reflect biological changes or miss family-specific detection bias.
+
+Compare each adjusted table with the same species in
+`baseline_source_observed`, `baseline_source_busco_observed` or
+`baseline_reference_observed`. Missing values affect only the corresponding
+comparisons. Continuous covariates adjust the statistic for the observed and
+simulated responses. They do not constrain simulated completeness distributions.
+Source matching further conditions the tree simulation on each source's
+positive count. The original tip and maximal positive clade counts still apply.
+
+With `conditional-ctmc`, the specified replicate count is a proposal budget. The `optimizer_message`
+field records the covariates, matching `effective_replicates`, and the size
+and positive count for stratum 1 (transcriptomes). The smallest attainable
+P-value is `1 / (effective_replicates + 1)`. Fewer than two matches
+give unavailable inference. Associations can remain confounded if detection
+depends on the trait within a source. Report sensitivity comparisons together
+and avoid selecting the smallest adjusted P-value across variants.
+
+With [`conditional-ctmc-multiple`](copy-number-trait-models.md#experimental-multiple-testing-comparisons),
+the sampler directly conditions on both source counts. All requested
+draws match. A fixed seed gives a different stream from rejection sampling.
+The extra comparisons cover the planned OGs within each trait and variant.
+The existing `quality_qvalue` still pools all planned traits per variant.
+
+### Genome size and duplication history
+
+In this multiple-testing mode the explicit BUSCO table can also supply
+`genome_size_mb` (positive megabases) or `wgd_count` (nonnegative integer
+number of whole-genome duplications over a consistent time window), or both.
+Use comparable, independently documented estimates. Leave unknown values
+missing. An observed zero WGD count has a different meaning from missing.
+These values cannot be inferred from CDS counts or BUSCO duplication scores.
+
+The `genome_covariates_matched` and `genome_covariates_adjusted` rows use
+the same species with complete trait, BUSCO, provided genome covariates and
+source if supplied. Both adjust for BUSCO and for source when both sources
+are present. The second adds natural log genome size and/or WGD count to
+both GLS projections. These continuous adjustments change only the test
+statistic. Check `genome_covariates_observed` in the cohort table, the
+covariates in `optimizer_message` and any rank or residual-degree failures.
+Genome-wide changes can mediate the biological association, so report both
+comparisons and the origin of the covariates.
 
 ## Standalone plotting or diagnostics
 

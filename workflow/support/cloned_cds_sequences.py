@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 from contextlib import nullcontext
+from itertools import chain
 from pathlib import Path
 
 from input_generation_array_state import FreshDigestBatch, atomic_json, digest
@@ -189,9 +190,9 @@ def choose_replacements(clones, grouped, longer_only):
 
 def build_sequence(task, directory):
     from cloned_cds_models import cloned_records
-    from format_species_annotation.common import iter_fasta_records
+    from format_species_annotation.common import first_token, iter_fasta_records, sanitize_identifier
     from format_species_annotation.tasks import build_gene_aggregate_id, iter_task_cds_records
-    from transcriptome_orfs import write_audit
+    from transcriptome_orfs import input_type, write_audit
 
     clones = cloned_records(Path(task['cloned_cds_path']), task.get('cloned_cds_ids', []), int(task.get('genetic_code', 1)))
     longer = set(task.get('cloned_cds_longer_only_ids', []))
@@ -244,15 +245,48 @@ def build_sequence(task, directory):
     output = directory / Path(task['cds_path']).name
     removed_path = directory / 'removed_sequences.fa'
     opener = gzip.open if output.suffix == '.gz' else open
+    # A sequence-only replacement may use CDS from an earlier formatting run.
+    # The next formatting pass adds this prefix, so stage the original token
+    # without the extra namespace. Keep search IDs and removed headers intact.
+    prefix = task['species_prefix'] + '_' if additions and input_type(task) == 'cds' else ''
+    renamed = {}
+    normalized_ids = set()
     with opener(output, 'wt') as retained, (removed_path.open('w') if removed else nullcontext()) as discarded:
         for header, sequence in iter_fasta_records(task['cds_path']):
-            stream = discarded if header.split()[0] in removed else retained
-            stream.write('>' + header + '\n' + sequence + '\n')
+            source_id = first_token(header)
+            if source_id in removed:
+                discarded.write('>' + header + '\n' + sequence + '\n')
+                continue
+            staged_id = source_id
+            while prefix and staged_id.startswith(prefix) and len(staged_id) > len(prefix):
+                staged_id = staged_id[len(prefix):]
+            if staged_id != source_id:
+                token = sanitize_identifier(staged_id)
+                if token in normalized_ids:
+                    raise ValueError('Retained CDS identifiers collide after species-prefix normalization: ' + staged_id)
+                normalized_ids.add(token)
+                renamed[source_id] = staged_id
+                header = header.lstrip()
+                header = staged_id + header[len(source_id):]
+            retained.write('>' + header + '\n' + sequence + '\n')
+        if renamed:
+            # Check only collisions introduced by stripping a prefix. Unchanged
+            # identifiers keep their usual provider-specific grouping rules.
+            for identifier in chain(additions, seen):
+                if identifier not in removed and identifier not in renamed and sanitize_identifier(identifier) in normalized_ids:
+                    raise ValueError('Retained CDS identifiers collide after species-prefix normalization: ' + identifier)
         for identifier, row in additions.items():
             retained.write('>' + identifier + '\n' + clones[row['clone_id']] + '\n')
             row['output_id'] = identifier
             row['formatted_output_id'] = build_gene_aggregate_id(task, identifier, identifier)
     outputs = dict(cds=output.name, alignments=alignments.name)
+    if renamed:
+        path = directory / 'retained_cds_id_map.tsv'
+        with path.open('w', newline='') as stream:
+            writer = csv.writer(stream, delimiter='\t', lineterminator='\n')
+            writer.writerow(('source_cds_id', 'staged_cds_id'))
+            writer.writerows(renamed.items())
+        outputs['retained_cds_id_map'] = path.name
     if groups:
         received = directory / 'received_cloned_cds.fa'
         received.write_text(''.join('>' + name + '\n' + sequence + '\n' for name, sequence in clones.items()))

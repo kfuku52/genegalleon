@@ -20,18 +20,19 @@ import sys
 import tempfile
 import zipfile
 from collections import OrderedDict, deque
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from itertools import batched, chain, islice
-from multiprocessing import get_context
 from pathlib import Path, PurePosixPath
 
 if __package__:
     from .filesystem_io import scratch_build_directory
     from .stage_output_hashes import hash_paths
+    from .supervised_pool import supervised_pool
 else:
     from filesystem_io import scratch_build_directory
     from stage_output_hashes import hash_paths
+    from supervised_pool import supervised_pool
 
 FORMAT = "gg_rescue_model_store_v1"
 SHARD_ARCHIVE = "models.zip"
@@ -450,7 +451,7 @@ def _encoded_models(models, track_fingerprint, workers):
 
     pending = deque()
     ordinal = 0
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+    with supervised_pool(max_workers=workers) as pool:
         def consume():
             batch, future = pending.popleft()
             yield from zip(batch, future.result(), strict=True)
@@ -1119,7 +1120,7 @@ def _selected_shard_rows(store, manifest, verify_shards, predicate, workers, *, 
     archive = manifest.get("shard_archive") or (legacy_archive.name if legacy_archive else None)
     pending = deque()
     with tempfile.TemporaryDirectory(prefix="gg-model-selection-") as directory, \
-            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"),
+            supervised_pool(max_workers=workers,
                                 initializer=_initialize_worker_shards,
                                 initargs=(store, archive)) as pool:
         def consume():

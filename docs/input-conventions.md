@@ -1217,6 +1217,12 @@ alignments and any source ORF audit remain with the derived input. Original
 source files are preserved. These inputs use the same standard native
 single/array plan, formatting, receipt and resume paths.
 
+When a clone is added to supplied CDS, the staged copy drops matching species
+prefixes from retained identifiers so final formatting adds the prefix once.
+The audit includes `retained_cds_id_map.tsv` whenever an identifier changes.
+A collision after normalization stops the operation. Transcriptome inputs
+and runs with no accepted clones keep their original headers.
+
 For reviewed competing clones or an experimentally validated CDS absent from
 the available sequence catalog, opt in to
 [`cloned_cds_sequence_groups`](experimental-cloned-sequences.md). One explicit

@@ -442,8 +442,8 @@ def test_gg_prepare_cds_fasta_stream_pipes_to_cdskit_pad():
     util_path = WORKFLOW_DIR / "support" / "gg_util.sh"
     text = _read_text(util_path)
     body = _function_body(text, "gg_prepare_cds_fasta_stream")
-    assert "| cdskit pad --codon_table" in body
-    assert "| cdskit pad" in body
+    assert "| cdskit pad --normalize_unknown --codon_table" in body
+    assert "| cdskit pad --normalize_unknown --mode" in body
 
 
 def test_debug_tree_annotation_paths_do_not_use_legacy_gg_pipeline_repo():
@@ -522,8 +522,6 @@ def test_gene_summary_entrypoint_uses_stage_scoped_config_names():
 def test_gene_evolution_entrypoint_allows_debug_runner_mode_overrides():
     text = _read_text(WORKFLOW_DIR / "gg_gene_evolution_entrypoint.sh")
     assert 'mode_gene_evolution="${mode_gene_evolution:-query2family}"' in text
-    assert 'run_hyphy_relax="${run_hyphy_relax:-0}"' in text
-    assert 'run_hyphy_relax_reversed="${run_hyphy_relax_reversed:-0}"' in text
     assert "mode_orthogroup=0 # Analyze OrthoFinder orthogroups" not in text
     assert "mode_query2family=1 # Analyze all homologs of input genelist" not in text
 
@@ -584,8 +582,9 @@ def test_genome_annotation_core_uses_clean_safe_mkdir_for_task_tmp_dirs():
 def test_gene_evolution_core_cleans_stale_packaging_dirs_before_mkdir():
     script = CORE_DIR / "gg_gene_evolution_core.sh"
     text = _read_text(script)
-    assert 'if [[ -e "${og_id}.mapdnds_parameter" ]]; then' in text
-    assert 'mkdir -p "${og_id}.mapdnds_parameter"' in text
+    assert 'mapdnds_work=$(mktemp -d "${dir_tmp}/mapdnds.XXXXXXXX")' in text
+    assert 'mkdir "${og_id}.mapdnds_parameter"' in text
+    assert 'zip -q parameter.zip "${og_id}.mapdnds_parameter/model.json"' in text
     assert 'if [[ -e "${og_id}.iqtree.anc" ]]; then' in text
     assert 'mkdir -p "${og_id}.iqtree.anc"' in text
 
@@ -1005,6 +1004,10 @@ def test_genome_evolution_exposes_orthogroup_copy_number_trait_pgls_parameters()
         "orthogroup_copy_number_trait_family_ids",
         "orthogroup_copy_number_trait_family_file",
         "orthogroup_copy_number_trait_max_families",
+        "orthogroup_copy_number_trait_binomial_inference",
+        "orthogroup_copy_number_trait_binomial_replicates",
+        "orthogroup_copy_number_trait_binomial_seed",
+        "orthogroup_copy_number_trait_adjustment_scope",
         "orthogroup_copy_number_trait_p_adjust_method",
         "orthogroup_copy_number_trait_alpha",
         "orthogroup_copy_number_trait_plot_top_n",
@@ -1095,10 +1098,8 @@ def test_gene_evolution_uses_shared_input_mode_and_limits_protein_mode_to_suppor
     assert '--parameter "gff_annotation_schema=5"' in core
     assert '--input "sequence_source_index=${gff_info_sequence_manifest}"' in core
     assert '--sequence-store "${gff_info_sequence_store}"' in core
-    assert (
-        'seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_primary_fasta}" --out-file "${og_id}.gff2genestat_input.fasta"'
-        in core
-    )
+    assert '--seqfile "${file_og_primary_fasta}"' in core
+    assert "gff2genestat_input.fasta" not in core
     assert 'disable_if_no_input_file "run_extract_promoter_fasta" "${file_og_gff_info}"' in core
     assert 'disable_if_no_input_file "run_fimo" "${file_og_promoter_fasta}" "${jaspar_path}"' in core
     assert (
@@ -1436,7 +1437,7 @@ def test_gene_evolution_summary_freshness_tracks_summary_tables_and_analysis_inp
     assert '--output "stat_branch=${file_og_stat_branch}"' in text
     assert '--output "stat_tree=${file_og_stat_tree}"' in text
     for analysis_input in (
-        '"${file_og_hyphy_relax}"',
+        '"${file_og_mapdnds_table}"',
         '"${file_og_csubst_b}"',
         '"${file_og_rpsblast}"',
     ):
@@ -1672,7 +1673,10 @@ def test_gene_evolution_core_uses_writable_orthogroup_intersection_outputs():
     assert "--outfile /dev/null" not in extraction_block
     assert "--seqout /dev/null" not in extraction_block
     assert '--outfile "${og_id}.orthogroup_extraction.rooted.tmp.nwk"' in extraction_block
-    assert '--seqout "${og_id}.orthogroup_extraction.intersected.tmp.fasta"' in extraction_block
+    assert '--seqout "${intersection_output}"' in extraction_block
+    assert 'intersection_output="${og_id}.orthogroup_extraction.intersected.tmp.fasta"' in extraction_block
+    assert 'intersection_output="${og_id}.orthogroup_extraction.out.fa.gz"' in extraction_block
+    assert 'cdskit hammer --nail 4 --codon_table "${genetic_code}"' in extraction_block
 
 
 def test_gene_evolution_core_uses_array_optional_args_for_iqtree_and_csubst():
@@ -1795,7 +1799,7 @@ def test_gene_evolution_core_maps_unconstrained_bootstrap_splits_to_generax_tree
     assert '--parameter "bootstrap_topology_search=unconstrained"' in ufboot_block
     assert '--parameter "bootstrap_identical_sequences=keep"' in ufboot_block
     assert ' -g "${og_id}.generax_ufboot' not in ufboot_block
-    assert 'prepare_generax_ufboot_target.py" \\' in ufboot_block
+    assert 'python -m nwkit.tool_trees ufboot-target \\' in ufboot_block
     assert '--prefix "${og_id}.generax_ufboot.unconstrained"' in ufboot_block
     assert '-t "${og_id}.generax_ufboot.unconstrained.ufboot"' in ufboot_block
     assert '--support "${og_id}.generax_ufboot.target.nwk"' in ufboot_block
@@ -2001,31 +2005,18 @@ def test_core_scripts_quote_is_output_older_than_inputs_target_path():
         )
 
 
-def test_gene_evolution_core_tree_pruning_uses_awk_id_match_instead_of_python_split_filter():
-    script = CORE_DIR / "gg_gene_evolution_core.sh"
-    text = _read_text(script)
-    banned_tokens = [
-        "python -c \"import sys,re; keys = open(sys.argv[1]).read().split('\\n'); entries = open(sys.argv[2]).read().split('>'); [ sys.stdout.write('>'+e) for e in entries if (re.sub('\\n.*','',e) in keys)&(len(e)!=0) ]\"",
-    ]
-    for token in banned_tokens:
-        assert token not in text
-    assert 'sub(/[[:space:]].*$/, "", id)' in text
-    assert "keep_seq = (id in keep)" in text
-    assert '\' target_genes.txt "${og_id}.untrimmed.input.fasta" > "${og_id}.untrimmed.pruned.tmp.fasta"' in text
-    assert '\' target_genes.txt "${og_id}.trimmed.input.fasta" > "${og_id}.trimmed.pruned.tmp.fasta"' in text
-
-
-def test_gene_evolution_rooted_pruning_preserves_reconciliation_properties():
-    script = CORE_DIR / "gg_gene_evolution_core.sh"
-    text = _read_text(script)
-    pruning_start = text.index('task="Tree pruning"')
-    rooted_start = text.index('if [[ -s "${file_og_rooted_tree_analysis}" ]]; then', pruning_start)
-    rooted_end = text.index('if [[ -s "${file_og_dated_tree_analysis}" ]]; then', rooted_start)
-    rooted_block = text[rooted_start:rooted_end]
-
-    assert "--preserve-properties yes" in rooted_block
-    assert "nwkit drop --target root --length yes --preserve-properties yes" in rooted_block
-    assert "nwkit sanitize --remove-singleton yes --resolve-polytomy no --preserve-properties yes" in rooted_block
+def test_gene_evolution_tree_pruning_uses_literal_ids_and_rooted_properties():
+    text = _read_text(CORE_DIR / "gg_gene_evolution_core.sh")
+    start = text.index('task="Tree pruning"')
+    pruning = text[start:text.index('gg_artifact_record "${tree_pruning_provenance_args[@]}"', start)]
+    assert 'for stage in untrimmed trimmed' in pruning
+    assert 'seqkit grep --threads "${GG_TASK_CPUS}" --pattern-file target_genes.txt' in pruning
+    assert 'prune_selection=(--keep-file target_genes.txt)' in pruning
+    assert 'for stage in unrooted rooted dated' in pruning
+    assert 'if [[ "${stage}" == rooted ]]; then preserve=yes; fi' in pruning
+    assert '--preserve-properties "${preserve}"' in pruning
+    assert '--clean-root yes' in pruning
+    assert 'prune_pattern=' not in pruning
 
 
 def test_gg_util_python_package_check_uses_importlib_with_argv():
@@ -2147,7 +2138,7 @@ def test_gene_evolution_core_uses_content_and_parameter_provenance_for_csubst_ch
     assert '--parameter "nonsyn_recode=${csubst_nonsyn_recode}"' in core
     assert '--optional-output "csubst_cb_${i}=${!csubst_cb_varname}"' in core
     assert 'old_csubst_cb_logical_path=${old_csubst_cb_file#"${dir_output_active}"/}' in core
-    assert 'python "${gene_family_store_script}" delete \\' in core
+    assert 'delete_family_output "${old_csubst_cb_logical_path}"' in core
 
     assert "csubst_scan_needs_update=0" in core
     assert "gg_artifact_prepare_stage csubst_scan_needs_update run_csubst_scan" in core
@@ -2480,3 +2471,11 @@ def test_genome_evolution_core_does_not_generate_unused_partitions_txt():
     ]
     for token in banned_tokens:
         assert token not in text
+
+
+def test_lca_summary_uses_the_reconciled_tree_even_after_expression_pruning():
+    text = _read_text(CORE_DIR / "gg_gene_evolution_core.sh")
+    assert text.index('lca_input_rooted_tree="${file_og_rooted_tree_analysis}"') < text.index('task="Tree pruning"')
+    assert '--input "rooted_tree=${lca_input_rooted_tree}"' in text
+    assert 'reconciliation_args=(--infile "${lca_input_rooted_tree}"' in text
+    assert '--gene-tree "${lca_input_rooted_tree}" --lca "${file_og_reconciliation}"' in text

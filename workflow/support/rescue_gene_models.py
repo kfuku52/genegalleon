@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -42,6 +43,7 @@ try:
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
+    from filesystem_io import final_path, text_writer
     from gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from gff_attribute_syntax import validate_gff
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -104,6 +106,7 @@ except ImportError:
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from .cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
+    from .filesystem_io import final_path, text_writer
     from .gene_model_species_profiles import DEFAULT_MIN_INTRON, parameters_for, read_profiles
     from .gff_attribute_syntax import validate_gff
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -262,6 +265,7 @@ def identities():
     versions["raw_validation_implementation"] = digest(sys.modules[RawValidationMemo.__module__].__file__)
     versions["rescue_diagnostics_implementation"] = digest(Path(rescue_diagnostics.__file__))
     versions["rescue_checkpoint_storage_implementation"] = digest(Path(__file__).with_name("rescue_checkpoint_storage.py"))
+    versions["supervised_pool_implementation"] = digest(Path(__file__).with_name("supervised_pool.py"))
     versions["cached_validation_implementation"] = digest(Path(__file__).with_name("rescue_cached_validation.py"))
     for module in ('rescue_admission_replay', 'rescue_model_store_patch'):
         versions[('admission_replay' if module == 'rescue_admission_replay' else 'admission_patch')
@@ -1583,12 +1587,13 @@ class CandidateAuditStore:
                 )
         return model
 
-    def read_local_checkpoint(self, lines):
+    def read_local_checkpoint(self, lines, *, compact=True):
         # Each JSON line normally allocates a new copy of its field names.
         # Share those keys across the retained records and nested evidence.
         decoder = json.JSONDecoder(object_pairs_hook=lambda pairs: {sys.intern(key): value for key, value in pairs})
         for line in lines:
-            yield self.compact(decoder.decode(line))
+            model = decoder.decode(line)
+            yield self.compact(model) if compact else model
 
     def boundary_source(self, model):
         """Expose a full boundary audit only for possibly ambiguous paths."""
@@ -1615,6 +1620,91 @@ class CandidateAuditStore:
                 self._restore_fields(alternative)
             model["alternative_coding_paths"] = restored
         return model
+
+
+class DeferredPredictions:
+    """Spool intrinsically rejected mappings, retaining their exact stream order.
+
+    Use one anonymous scratch file, never part of a checkpoint or publication.
+    Only this process writes and reads the marshal payloads. An ordinal counts
+    retained rows, so we need no in-memory offset or placeholder per rejection.
+    """
+
+    def __init__(self, directory, *, native):
+        self.directory = directory
+        self.native = native
+        self.stream = None
+        self.pending = []
+        self.bases = 0
+        self.detected = set()
+        self.count = 0
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+
+    def can_defer(self, model):
+        # Placement flags can be cleared, and even a rejected alternative
+        # boundary may supply a complete candidate. Native engines also use
+        # partial terminal matches and *all* genome-only placement windows.
+        if not set(model["problems"]) - {"outside_expected_synteny_interval",
+                                         "unanchored_genome_search", "overlap_existing_annotation"}:
+            return False
+        if (model.get("boundary_revalidation") or {}).get("status") == "ambiguous":
+            return False
+        if self.native and (model["evidence"].get("genome_only") or
+                            not set(model["problems"]) - {"missing_start", "missing_stop", "unanchored_genome_search"}):
+            return False
+        return True
+
+    def _flush(self):
+        if not self.pending:
+            return
+        if self.stream is None:
+            self.stream = tempfile.TemporaryFile(dir=self.directory)
+            try:
+                import zstandard
+            except ImportError:
+                self.compress = lambda data: zlib.compress(data, 1)
+                self.decompress = zlib.decompress
+            else:
+                self.compress = zstandard.ZstdCompressor(level=1, write_checksum=True).compress
+                self.decompress = zstandard.ZstdDecompressor().decompress
+        marshal.dump(self.compress(marshal.dumps(self.pending)), self.stream)
+        self.pending = []
+        self.bases = 0
+
+    def extend(self, retained, predictions, audits):
+        for model in predictions:
+            if not self.can_defer(model):
+                retained.append(audits.compact(model))
+                continue
+            self.detected.add(model["query"])
+            self.pending.append((len(retained), model))
+            self.bases += len(model.get("sequence") or "") + len(model.get("paf") or "")
+            self.count += 1
+            if len(self.pending) >= 128 or self.bases >= 1024 * 1024:
+                self._flush()
+
+    def merge(self, retained, ownership):
+        """Reapply the same ownership rules, then restore exact input order."""
+        self._flush()
+        if self.stream is not None:
+            self.stream.seek(0)
+            emitted = seen = 0
+            while seen < self.count:
+                batch = marshal.loads(self.decompress(marshal.load(self.stream)))
+                rows = [row for _, row in batch]
+                consolidate(rows, (), None, ownership=ownership)
+                for before, model in batch:
+                    if model["status"] != "unresolved":
+                        raise ValueError("Deferred prediction unexpectedly passed validation")
+                    while emitted < before:
+                        yield next(retained)
+                        emitted += 1
+                    yield model
+                    seen += 1
+        yield from retained
 
 
 def write_rescue_models(directory, models, genetic_code, *, compact, publication_workers=1, packing_workers=None,
@@ -1755,6 +1845,11 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
     checkpoint_proof = {"receipt_sha256": checkpoint_sha256} if checkpoint is not None else None
 
     def build(tmp):
+        native = bool(request.get("annevo") or request.get("oriongeno"))
+        with contextlib.closing(DeferredPredictions(tmp, native=native)) as deferred:
+            build_models(tmp, deferred)
+
+    def build_models(tmp, deferred):
         from gene_model_catalog import indexed_genome
         expanded_genome_sha256 = None
         genomewide_audit = None
@@ -1767,7 +1862,9 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             state = json.loads((tmp / PREDICTION_STATE).read_text())
             (tmp / PREDICTION_STATE).unlink()
             atomic_json(tmp / "miniprot_checkpoint.json", checkpoint_proof)
-            candidate_regions = [] if state["empty"] else json.loads((tmp / "candidates.json").read_text())
+            # Avoid retaining a second multi-GB copy of the entire JSON text.
+            candidate_regions = [] if state["empty"] else [
+                {sys.intern(k): v for k, v in row.items()} for row in stream_json_array(tmp / "candidates.json")]
             extra_count = 0 if state["empty"] else state["additional_genome_queries"]
         else:
             atomic_json(tmp / SEARCH_CONTRACT_FILE, prediction_search_contract())
@@ -1864,6 +1961,12 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             def retain(model):
                 return candidate_audits.compact(model) if candidate_audits is not None else model
 
+            def retain_predictions(rows):
+                if candidate_audits is None or request.get("gemoma_jar"):
+                    validated.extend(map(retain, rows))
+                else:
+                    deferred.extend(validated, rows, candidate_audits)
+
             raw_validation = RawValidationMemo(validate_model, genome, source["genetic_code"], params,
                                                candidate_homology=homology_problems)
             import rescue_cached_validation
@@ -1892,8 +1995,8 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 old_models = (model for model in cached.iter_models()
                               if not any(model.get('evidence', {}).get(e) for e in ('annevo', 'oriongeno')))
                 cached_validation = {}
-                validated.extend(map(retain, rescue_cached_validation.validate_cached(old_models, genome,
-                    source['genetic_code'], params, proteins, cpus, checked_prediction, cached_validation)))
+                retain_predictions(rescue_cached_validation.validate_cached(old_models, genome,
+                    source['genetic_code'], params, proteins, cpus, checked_prediction, cached_validation))
                 if revalidation_reason:
                     cached_validation.update(reuse='raw_prediction_cache', reason=revalidation_reason,
                                              source_receipt_sha256=cached.frozen['receipt_sha256'])
@@ -1904,7 +2007,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 model["cds"] = [[s + region["start"], e + region["start"], p] for s, e, p in model["cds"]]
                 model["evidence"] = region
                 model["search"] = "synteny_interval"
-                validated.append(retain(checked_prediction(model)))
+                retain_predictions((checked_prediction(model),))
             del predictions
             searched_local_windows = len(windows) if checkpoint is None else state["searched_local_windows"]
             del windows
@@ -1913,7 +2016,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                     if candidate_audits is None:
                         validated.extend(json.loads(line) for line in handle)
                     else:
-                        validated.extend(candidate_audits.read_local_checkpoint(handle))
+                        retain_predictions(candidate_audits.read_local_checkpoint(handle, compact=False))
                 (tmp / LOCAL_VALIDATED).unlink()
             def unresolved_regions():
                 preview = [{**m, "problems": list(m["problems"])} for m in validated]
@@ -1980,7 +2083,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                         model["search"] = "genome_fallback"
                         yield model
                 checked = check_predictions(genome_predictions(), "genome_fallback")
-                validated.extend(map(retain, rescue_cached_validation.share_validated_sequences(checked)))
+                retain_predictions(rescue_cached_validation.share_validated_sequences(checked))
                 expanded_genome_sha256 = expanded_digest.hexdigest()
                 # Only optional GeMoMa consumes unresolved after genome search;
                 # final placement and coding-path admission still run below.
@@ -2147,7 +2250,8 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                     "cached_search_contract": cached.search_contract if cached else None,
                     "cached_local_search_compatible": cached.local_search_compatible if cached else None,
                     "cached_genome_search_compatible": cached.genome_search_compatible if cached else None})
-        detected = {m["query"] for m in validated}
+        detected = deferred.detected
+        detected.update(m["query"] for m in validated)
         unresolved_count = 0
 
         def unresolved_rows():
@@ -2164,7 +2268,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 rescue_diagnostics.write_table(tmp / rescue_diagnostics.UNRESOLVED, ("candidate", "donor_gene"),
                                                chain((first,), missing))
         else:
-            audit_rows = chain(map(rescue_diagnostics.audit_row, models),
+            audit_rows = chain(map(rescue_diagnostics.audit_row, deferred.merge(iter(models), placement_ownership)),
                                (rescue_diagnostics.unresolved_row(*row) for row in missing))
             if diagnostics == "legacy":
                 # Preserve exact tabular bytes for older frozen plans.
@@ -2174,7 +2278,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
         detected.clear()
         if storage["format"] == "compact":
             # Larger streams amortize the higher encoding process count.
-            packing_workers = min(cpus, 8 if len(models) >= 1_000_000 else 4)
+            packing_workers = min(cpus, 8 if len(models) + deferred.count >= 1_000_000 else 4)
             # The audit was the final reader of the in-memory candidate list.
             # Release each record as its compact publication is written.
             models.reverse()
@@ -2183,7 +2287,8 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 while models:
                     yield models.pop()
 
-            write_rescue_models(tmp, release_models(), source["genetic_code"], compact=True,
+            write_rescue_models(tmp, deferred.merge(release_models(), placement_ownership),
+                                source["genetic_code"], compact=True,
                                 publication_workers=min(cpus, 4), packing_workers=packing_workers,
                                 diagnostics=diagnostics, unresolved_count=unresolved_count,
                                 candidate_audits=candidate_audits)
@@ -2881,8 +2986,9 @@ def model_repair_candidates(models, ownership, species, source_gff):
     return published
 
 
-def consolidate(validated, existing, species, nearest=(), *, retained_paths=None):
-    ownership = OwnershipIndex(existing)
+def consolidate(validated, existing, species, nearest=(), *, retained_paths=None, ownership=None):
+    if ownership is None:
+        ownership = OwnershipIndex(existing)
     unique = {}
     placement_problems = {'unanchored_genome_search', 'outside_expected_synteny_interval'}
     retained_paths = retained_paths or {}
@@ -3094,10 +3200,10 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
             source = plan["request"]["sources"][name]
             models = list(iter_accepted_models(root / "rescued" / name, verification=source_proof))
             alternative_counts[name] = sum(len(m.get("alternative_coding_paths", [])) for m in models)
-            cds = tmp / "species_cds" / (name + ".rescue.cds.fa")
-            gff = tmp / "species_gff" / (name + ".rescue.gff3")
+            cds = final_path(tmp / "species_cds" / (name + ".rescue.cds.fa"))
+            gff = final_path(tmp / "species_gff" / (name + ".rescue.gff3"))
             existing_ids = set()
-            with cds.open("w") as out:
+            with text_writer(cds) as out:
                 for identifier, header, sequence in fasta_records(Path(source["fasta"])):
                     if identifier in existing_ids:
                         raise ValueError("Duplicate original CDS ID")
@@ -3108,7 +3214,7 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
                         raise ValueError("Rescued ID collides with original")
                     out.write(f">{model['model_id']}\n{model['sequence']}\n")
             mapping = json.loads((root / "prepared" / name / "mapping.json").read_text())
-            with open_text(Path(source["gff"])) as original, gff.open("w") as out:
+            with open_text(Path(source["gff"])) as original, text_writer(gff) as out:
                 gff_ids = set()
                 embedded_directive, last_line = "", ""
                 for line in original:

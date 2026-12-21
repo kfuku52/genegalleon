@@ -275,3 +275,66 @@ for (header in c("species\theight\theight", "species\t\theight", "species\t heig
   writeLines(c(header, "sp1\t10\t90"), malformed)
   stopifnot(inherits(tryCatch(load_trait_table(malformed), error = identity), "error"))
 }
+
+# A dense binary scan must fit each slope separately and keep planned tests
+# in the denominator, including families with a constant copy number.
+binary_tree <- ape::read.tree(text = "(((a:1,b:1):1,(c:1,d:1):1):1,((e:1,f:1):1,(g:1,h:1):1):1);")
+binary_traits <- data.frame(species = letters[1:8], habitat = c(0,0,0,1,1,1,0,1))
+binary_copies <- cbind(OGa = c(0,1,0,2,3,2,1,0), constant = rep(3,8))
+rownames(binary_copies) <- letters[1:8]
+run_binary <- function(method, scope = "planned", values = binary_traits, copies = binary_copies) {
+  run_orthogroup_copy_number_trait_associations(
+    copies, values, binary_tree, "habitat", response_families = "habitat=binomial",
+    binomial_inference = method, binomial_replicates = 3L, binomial_seed = 1e6, adjustment_scope = scope
+  )
+}
+lr <- run_binary("likelihood-ratio")
+stopifnot(identical(lr$Orthogroup, c("OGa", "constant")), identical(lr$status, c("ok", "skipped")),
+          is.finite(lr$pval[1]), is.na(lr$pval[2]), is.na(lr$p.adj.global[2]),
+          isTRUE(all.equal(lr$p.adj.global[1], min(1, 2 * lr$pval[1]))),
+          isTRUE(all.equal(lr$p.adj.global, lr$p.adj.by_trait)))
+unadjusted <- run_binary("likelihood-ratio", "estimable")
+stopifnot(isTRUE(all.equal(unadjusted$p.adj.global[1], lr$pval[1])))
+missing <- binary_traits
+missing$habitat[2] <- NA
+subset <- run_binary("wald", values = missing)
+stopifnot(all(subset$n_species == 7), !any(subset$status == "error"))
+score <- run_binary("score")
+stopifnot(all(is.na(score$coefficient)), identical(score$fit_mode[score$Orthogroup == "OGa"], "nwkit_binomial_null"))
+for (method in c("null-bootstrap", "score-bootstrap")) {
+  result <- run_binary(method)
+  stopifnot(result$status[1] == "ok", result$inference_status[1] == method,
+            result$pval[1] %in% (1:4 / 4), is.na(result$standard_error[1]))
+}
+conditional <- run_binary("conditional-ctmc")
+stopifnot(identical(conditional$status, c("ok", "skipped")),
+          conditional$pval[1] %in% (1:4 / 4), is.na(conditional$pval[2]),
+          isTRUE(all.equal(conditional$p.adj.global[1], min(1, conditional$pval[1] * 2))),
+          all(is.na(conditional$logLik)), all(is.na(conditional$coefficient)),
+          all(is.na(conditional$degrees_of_freedom)), all(is.na(conditional$standard_error)),
+          conditional$fit_mode[1] == "nwkit_conditional_ctmc", conditional$link_function[1] == "none",
+          conditional$evolution_model[1] == "two-state-ctmc",
+          grepl("positive_tips=4 positive_clades=3", conditional$optimizer_message[1]))
+multiple <- run_binary("conditional-ctmc-multiple")
+stopifnot(identical(conditional$pval, multiple$pval),
+          !any(startsWith(names(conditional), "ctmc_")),
+          all(is.na(multiple$ctmc_minp[2])), multiple$ctmc_planned[1] == 2,
+          isTRUE(all.equal(multiple$ctmc_raw_bh, multiple$p.adj.by_trait)),
+          multiple$ctmc_calibrated_p[1] <= multiple$pval[1],
+          multiple$ctmc_discrete_by[1] <= multiple$ctmc_raw_by[1] + 1e-12,
+          multiple$ctmc_tarone_reject[1] == (multiple$pval[1] <= .05 / multiple$ctmc_tarone_k[1]))
+mixed_scan <- run_orthogroup_copy_number_trait_associations(
+  binary_copies, transform(binary_traits, size = 1:8), binary_tree, c("size", "habitat"),
+  response_families = "habitat=binomial", binomial_inference = "conditional-ctmc-multiple",
+  binomial_replicates = 99L, binomial_seed = 58L, alpha = .2)
+stopifnot(nrow(mixed_scan) == 4L, all(is.na(mixed_scan$ctmc_minp[mixed_scan$trait == "size"])),
+          identical(na.omit(mixed_scan$ctmc_alpha)[[1]], .2))
+reordered <- run_binary("conditional-ctmc", values = binary_traits[8:1, ], copies = binary_copies[8:1, 2:1])
+stopifnot(identical(reordered$pval, conditional$pval), identical(reordered$statistic, conditional$statistic))
+partial <- run_binary("conditional-ctmc", values = missing)
+stopifnot(all(partial$n_species == 7), sum(is.finite(partial$pval)) == 1L)
+stopifnot(inherits(tryCatch(run_binary("unknown"), error = identity), "error"),
+          inherits(tryCatch(validate_binomial_options("wald", 2.5, 1), error = identity), "error"),
+          inherits(tryCatch(validate_binomial_options("wald", 10, 2^31), error = identity), "error"),
+          inherits(tryCatch(run_binary("wald", "unknown"), error = identity), "error"))
+cat("shared binary fits and planned adjustment: OK\n")

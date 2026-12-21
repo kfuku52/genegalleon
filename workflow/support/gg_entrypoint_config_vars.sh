@@ -134,10 +134,8 @@ cdskit_localize_include_features
 cdskit_localize_model
 cdskit_localize_no_model_download
 cdskit_localize_organism_group
-clipkit_binary
-clipkit_gaps
-clipkit_mode
-clipkit_source_manifest
+cdskit_trim_gaps
+cdskit_trim_mode
 csubst_cutoff_stat
 csubst_exhaustive_until
 csubst_fg_exclude_wg
@@ -156,7 +154,7 @@ csubst_scan_tree_site_plot_max_sites
 csubst_scan_unit_mode
 exp_value_type
 fimo_qvalue
-generax_model
+gene_tree_model
 generax_rec_model
 gene_evolution_profile
 gene_evolution_plot_only
@@ -176,7 +174,10 @@ gene_family_final_zip_max_bytes
 input_sequence_mode
 representative_inputs
 intron_gain_rate
+iqtree_ufboot_reuse_model
 iqtree_fast_mode_gt
+iqtree_followup_threads
+iqtree_search_threads
 jaspar_file
 max_num_gene_blast_hit_retrieval
 mode_gene_evolution
@@ -208,6 +209,9 @@ query_blast_auto_evalue_maxlen_cutoffs
 query_blast_evalue
 query_blast_method
 radte_max_age
+radte_initial_model
+radte_model
+radte_sequence_threads
 radte_sequence_engine
 radte_iqtree_interface
 radte_iqtree_worker
@@ -279,7 +283,7 @@ rsc_within_variance
 run_alignment_stats_cleaned
 run_alignment_stats_original
 run_cdskit_localize
-run_clipkit
+run_cdskit_trim
 run_codeml_two_ratio
 run_csubst
 run_csubst_scan
@@ -290,9 +294,6 @@ run_extract_primary_fasta
 run_collect_gff_info
 run_extract_promoter_fasta
 run_extract_query_fasta
-run_hyphy_dnds
-run_hyphy_relax
-run_hyphy_relax_reversed
 run_iqtree
 run_iqtree_anc
 run_mafft
@@ -325,7 +326,6 @@ run_tree_dating
 run_tree_plot
 run_tree_pruning
 run_tree_root
-run_trimal
 run_uniprot_annotation
 species_expression_aggregation
 species_label_parser
@@ -430,8 +430,9 @@ run_scaffold_histogram
 run_subphaser
 run_cdskit_localize
 run_uniprot_annotation
-run_wgd_ksd
+run_paralog_ks
 uniprot_annotation_method
+gzip_final_outputs
 run_transcript_quantification
 EOF
       ;;
@@ -451,6 +452,8 @@ wgd_count_fit_checkpoint
 wgd_count_scan_workers
 wgd_count_memory_gb
 wgd_count_family_batch_size
+wgd_count_joint_refine
+wgd_count_joint_null_draws
 wgd_count_joint_search
 wgd_count_joint_screen_branches
 wgd_count_max_joint_events
@@ -472,11 +475,17 @@ wgd_count_event_fractions
 wgd_count_family_gamma_shape
 wgd_alpha
 wgd_gene_trees_file
+wgd_age_weighting
+wgd_block_hierarchy
+wgd_block_permutations
 wgd_duplication_taxon_holdout
 wgd_duplication_coverage_audit
 wgd_duplication_root_audit
 wgd_duplication_copy_split_audit
 wgd_duplication_family_panels
+wgd_depth_reference_mode
+wgd_depth_genomes_file
+wgd_depth_synteny_file
 wgd_cross_synteny_file
 wgd_cross_orientation_audit
 wgd_cross_two_region_holdout
@@ -588,6 +597,10 @@ orthogroup_copy_number_trait_alpha
 orthogroup_copy_number_trait_family_file
 orthogroup_copy_number_trait_family_ids
 orthogroup_copy_number_trait_max_families
+orthogroup_copy_number_trait_binomial_inference
+orthogroup_copy_number_trait_binomial_replicates
+orthogroup_copy_number_trait_binomial_seed
+orthogroup_copy_number_trait_adjustment_scope
 orthogroup_copy_number_trait_min_species
 orthogroup_copy_number_trait_response_families
 orthogroup_copy_number_trait_selection_folds
@@ -697,6 +710,7 @@ run_gene_model_refinement
 gene_model_refinement_dir
 gene_model_refinement_policy
 gene_model_refinement_isoform_adoption
+gzip_final_outputs
 gene_model_refinement_mode
 gene_model_refinement_inputs
 gene_model_refinement_assembly_dir
@@ -896,6 +910,7 @@ transcriptome_tmp_max_dirs
 transcriptome_tmp_max_files
 transcriptome_tmp_retention_days
 run_amalgkit_getfastq
+gzip_final_outputs
 run_amalgkit_merge
 run_amalgkit_metadata_or_integrate
 run_amalgkit_quant

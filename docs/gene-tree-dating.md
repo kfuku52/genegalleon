@@ -13,10 +13,11 @@ coverage, numerical fixes and validation limits.
 The species tree must be a dated, rooted, ultrametric chronogram with positive
 branch lengths. An undated substitution tree is not a time calibration.
 
-The default uses the trimmed CDS alignment with **GY94 + F3x4**, estimates one
-shared κ and ω on an unclocked tree, and holds substitution parameters fixed for
-subsequent dating. Protein mode defaults to LG. Both modes use four gamma rate
-categories, native `inference=auto`, `likelihood=auto`, and **95% profile intervals**.
+By default, RADTE treats the trimmed CDS alignment as nucleotide sites and
+fits **`GTR+R4`**. Protein mode fits **`LG+R4`**. Both use four FreeRate
+categories. Each fit estimates substitution parameters on an
+unclocked tree and holds them fixed during dating. Both modes use native
+`inference=auto`, `likelihood=auto`, and **95% profile intervals**.
 Auto may use validated quadratic marginal inference or exact conditional joint
 MAP; the actual estimator and diagnostics are recorded. Profile intervals are
 conditional on the species ages, reconciliation, and fitted substitution model;
@@ -25,11 +26,36 @@ are reported by NWKIT, without silently changing uncertainty methods. In auto
 mode, a failed quadratic check during profile exploration triggers a recorded
 refit of both point estimates and profile intervals with exact likelihood.
 
-Species ages remain fixed. `radte_species_intervals_tsv` optionally supplies
-external uncertainty for display only, with columns `node` (or stable
-`species_event_id`), `lower`, `upper`, `level`, `kind`, `source`. These intervals
-are neither hard calibration bounds nor propagated samples. Species not included
-in the family's pruned tree must be removed from this table before use.
+### Species age intervals
+
+Species ages stay fixed. The fitted interval for a fixed age has equal
+endpoints when intervals are available. External intervals describe the
+uncertainty reported by the species dating analysis. They are displayed
+separately and do not change the calibration, the fitted gene ages or the
+profile intervals for duplications.
+
+With `radte_species_intervals_tsv=auto` (the default), GeneGalleon looks for
+`mcmctree_95CI.nhx` beside the pruned species tree in `parameters/`, then in
+`output/species_tree/mcmctree_main/`, as in the gene-summary plots. It
+matches surviving splits to the pruned dated tree by their descendant
+species, checks the ages, and discards splits collapsed during pruning.
+Internal labels and child order can differ. Incompatible trees or malformed
+intervals cause an error. Without the annotated tree, dating continues
+without external intervals.
+
+Families sharing the same pruned tree reuse
+`parameters/dated_species_tree.pruned.intervals.tsv`. The cache tracks both
+input trees and the generated table. RADTE receives the table through
+`--species-node-intervals-tsv` and records the annotations in
+`*.species.tsv` under `input_interval_*`. MCMCtree HPD intervals retain
+their level and kind. Equal-tailed intervals use the `credible` kind.
+
+To disable automatic annotation, set
+`GG_GENE_EVOLUTION_RADTE_SPECIES_INTERVALS_TSV=none`. To override the
+automatic source, set it to an absolute or workspace-relative TSV path.
+Supply columns `node` (or `species_event_id`), `lower`, `upper`, `level`,
+`kind`, and `source` for the pruned tree only. RADTE checks explicitly
+supplied tables as given.
 
 ## Configuration
 
@@ -38,22 +64,46 @@ Edit `workflow/gg_gene_evolution_entrypoint.sh`, or use the corresponding
 
 ```sh
 export GG_GENE_EVOLUTION_RUN_TREE_DATING=1
-export GG_GENE_EVOLUTION_RADTE_SUBSTITUTION_MODEL=ecmk07
-# Empty uses ECM's published equilibrium frequencies; f uses smoothed codon counts.
-export GG_GENE_EVOLUTION_RADTE_CODON_FREQUENCIES=f
+export GG_GENE_EVOLUTION_RUN_RECONCILIATION=1  # for the LCA route
+export GG_GENE_EVOLUTION_RADTE_MODEL=auto
+export GG_GENE_EVOLUTION_RADTE_SEQUENCE_THREADS=auto
 ```
+
+Set `gene_tree_model` once to change IQ-TREE, GeneRax and RADTE together.
+For example, use `GG_GENE_EVOLUTION_GENE_TREE_MODEL=GTR+R6` for CDS or
+`GG_GENE_EVOLUTION_GENE_TREE_MODEL=LG+G4` for proteins. Leave `radte_model=auto`
+to share the model. Automatic dating follows GTR, HKY, JC, JC69 or F81 on
+CDS and LG or Poisson on protein. With a translated CDS tree or a different
+base model it warns and uses the dating default for the original alignment.
+The model modifiers must be supported by each program in use.
+
+To override the dating step, `radte_model` accepts a complete model string
+and forwards it to `nwkit radte -m`.
+The native and IQ-TREE engines share this setting. The choice of engine
+remains explicit. A bare model uses homogeneous rates. Use `+G4` for four
+gamma categories or `+R4` to estimate four FreeRate rates and weights.
+Native examples for the same trimmed coding alignment include
+`GY+F3X4+R4` (codon sites) and `GTR+R4` (nucleotide sites). Their branch
+rates have different units. For protein alignments try `LG+R4` or
+`LG+F+I+R4`. Consult the [NWKIT model guide](https://github.com/kfuku52/nwkit/blob/master/docs/guides/RADTE.md)
+for engine-specific support.
+
+For a large family, `GG_GENE_EVOLUTION_RADTE_UNCERTAINTY=none` requests a
+point estimate only. The default profile intervals require repeated fits
+for each free age. Native automatic inference above the 600-edge quadratic
+limit uses exact likelihood with conditional joint MAP.
 
 | Parameter | Default | Meaning |
 |---|---|---|
+| `gene_tree_model` | `auto` | Shared tree model. Defaults to `GTR+R4` for CDS and `LG+R4` for proteins |
+| `radte_initial_model` | `auto` | Native GTR or LG starting estimates with `+Rk` or `+Gk`. Choose `auto`, `iqtree`, `generax` or `none` |
+| `radte_model` | `auto` | Follow the compatible tree model or set a complete dating model |
+| `radte_sequence_threads` | `auto` | Per-fit thread cap for the selected engine. A positive integer requests a smaller cap. |
 | `radte_sequence_engine` | `native` | `native` or `iqtree`; both use NWKIT dating constraints and conditional intervals |
 | `radte_iqtree_interface` | `auto` | Use an installed external library worker when available; `cli` selects standard exports, `library` requires the worker |
 | `radte_iqtree_worker` | empty | Optional path to an externally built `nwkit-iqtree-worker` |
-| `radte_iqtree_model` | empty | Complete IQ-TREE model such as `GY+F3X4+R4`; overrides the substitution model and gamma category setting |
-| `radte_substitution_model` | `auto` | GY94 for CDS, LG for protein; `gy94`, `ecmk07`, `ecmrest`, and NWKIT NT/AA models can be selected |
-| `radte_codon_frequencies` | empty | GY94: `f3x4`; ECM: published frequencies. Alternatives: `f`, `f1x4`, `f3x4`, `fq` |
 | `radte_kappa`, `radte_omega` | empty | Estimate supported parameters; numbers fix them. ω is only for GY94, κ for HKY/GY94 |
-| `radte_gamma_shape` | empty | Estimate gamma shape |
-| `radte_gamma_categories` | `4` | Site-rate categories; `1` disables gamma variation |
+| `radte_gamma_shape` | empty | Estimate gamma shape for `+G` models only |
 | `radte_inference` | `auto` | `auto`, `marginal`, `joint-map` |
 | `radte_likelihood` | `auto` | `auto`, `exact`, `quadratic` |
 | `radte_uncertainty` | `profile` | `profile`, `laplace`, `bootstrap`, `none` |
@@ -62,12 +112,81 @@ export GG_GENE_EVOLUTION_RADTE_CODON_FREQUENCIES=f
 | `radte_rate_sd` | empty | Estimate log-rate SD; a number fixes it |
 | `radte_max_age` | `1000` | Upper age limit for above-root duplications, in the species tree's time units |
 | `radte_maxiter`, `radte_seed` | `1000`, `1` | Optimizer iterations and random seed |
-| `radte_species_intervals_tsv` | empty | Workspace-relative or absolute external interval table |
+| `radte_species_intervals_tsv` | `auto` | MCMCtree annotations if present, `none`, or a workspace-relative or absolute interval table |
 
-Worker counts are capped at the task's CPU allocation. When bootstrap workers
-run concurrently, IQ-TREE receives the task CPU count divided by the worker
-count, rounded down, as its threads per refit. Each worker needs memory for
-its own refit.
+GeneGalleon caps each fit at the allocated task CPUs divided by concurrent
+bootstrap workers, rounded down. For example, eight CPUs and two workers
+allow four native or IQ-TREE threads per worker. Each worker needs memory
+for its own refit. GeneGalleon limits nested BLAS threads to one during
+parallel execution.
+
+### Starting values from the same alignment
+
+For CDS GTR and protein LG with `+Rk` or `+Gk`, `radte_initial_model=auto`
+uses the initial IQ-TREE fit when available. The base model, rate distribution
+and category count must match. For example, a `GTR+R5` fit can initialize
+`GTR+F+R5`. Switching to `GTR+R6` or `GTR+G5` skips automatic transfer.
+IQ-TREE must be enabled and the alignment must be unchanged. Orthogroup
+extraction that changes the alignment disables reuse of the earlier fit.
+Models with `+I`, `LG+F`, fixed gamma shape, legacy split settings and the
+external IQ-TREE dating engine keep their usual starts.
+
+| `radte_initial_model` | Source for the first native RADTE fit |
+| --- | --- |
+| `auto` | Initial IQ-TREE estimates when compatible, otherwise the usual starts |
+| `none` | Usual starts |
+| `iqtree` | Require the matching IQ-TREE fit |
+| `generax` | Require GeneRax on this alignment and use its last gene optimization checkpoint |
+
+The workflow passes FreeRate weights and rates or the gamma shape α via
+`nwkit radte --initial-model`. GTR also passes exchangeabilities. RADTE
+recomputes nucleotide frequencies. LG retains its published exchangeabilities
+and amino acid frequencies. GeneRax estimates its own parameters and can
+supply starts for RADTE. It does not take the IQ-TREE fit as a start.
+
+Use a runtime with NWKIT support for the selected starting model.
+RADTE re-estimates the supplied values, keeping its usual branch-length
+initialization. FreeRate keeps a second independent start. Gamma uses one fit.
+Local optima and run time can differ, so check the inferred dates when changing
+this setting. The native manifest records the input string in
+`options.initial_model` and the final estimates in `sequence_model`.
+
+The initial IQ-TREE stage saves a small `.nwk.model` file beside its tree
+when needed. Selecting `generax` also saves a `.nhx.model` file beside the
+reconciliation. Producer manifests track the files. Downstream manifests
+record the starting values used. A previous run without a required file
+may need to rebuild the corresponding stage under the normal artifact
+policy. A requested source must be available before dating can run.
+
+### Migrating existing runs
+
+Replace `generax_model` with `gene_tree_model` and
+`GG_GENE_EVOLUTION_GENERAX_MODEL` with `GG_GENE_EVOLUTION_GENE_TREE_MODEL`.
+The old names warn and apply the shared model. Conflicting values fail.
+
+For the previous protein gamma model, set `gene_tree_model="LG+G4"`.
+For the previous CDS models, set `gene_tree_model="GTR+G4"` for IQ-TREE and
+GeneRax and `radte_model="GY+F3X4+G4"` for dating. Set
+`iqtree_ufboot_reuse_model=0` and `radte_initial_model=none` to disable reuse.
+The workflow records each resolved model in its stage manifest. If a tracked
+result uses a different model, the default [stale-artifact policy](troubleshooting.md)
+stops the run. To regenerate affected results after preserving prior outputs,
+set `GG_GENE_EVOLUTION_ARTIFACT_STALE_POLICY=rebuild`.
+
+With `radte_model=auto`, fixed CDS `radte_kappa` or `radte_omega` retain the
+prior GY94 gamma model. A fixed `radte_gamma_shape` keeps an explicit compatible
+native gamma tree model. With the default FreeRate tree it selects GY94 gamma
+for CDS or LG gamma for protein. Leave all three empty for automatic starts. Deprecated split settings also require `auto`,
+emit a deprecation warning and preserve the previous gamma defaults.
+Clear the deprecated fields when switching to a complete model. Conflicting
+configurations fail before estimation.
+
+| Deprecated settings | Equivalent `radte_model` |
+|---|---|
+| `radte_substitution_model=gy94` with default frequencies and gamma | `GY+F3X4+G4` |
+| `radte_substitution_model=gtr` and `radte_gamma_categories=1` | `GTR` |
+| `radte_substitution_model=ecmk07` and `radte_codon_frequencies=f` | `ECMK07+F+G4` |
+| `radte_iqtree_model=GY+F3X4+R4` with the IQ-TREE engine | `GY+F3X4+R4` with the same engine |
 
 Codon models currently require standard genetic code 1 for every represented
 species, including per-species overrides. Complete in-frame codon gaps and IUPAC
@@ -82,16 +201,12 @@ pseudocounts.
 
 ```sh
 export GG_GENE_EVOLUTION_RADTE_SEQUENCE_ENGINE=iqtree
-# Optional: FreeRate instead of the default four-category gamma model.
-export GG_GENE_EVOLUTION_RADTE_IQTREE_MODEL='GY+F3X4+R4'
+export GG_GENE_EVOLUTION_RADTE_MODEL='GY+F3X4+R4'
 ```
 
-Leave `radte_iqtree_model` empty to translate the existing model settings into
-IQ-TREE syntax. When supplying a complete model, leave `radte_kappa`,
-`radte_omega`, `radte_codon_frequencies`, and `radte_gamma_shape` empty; put those
-controls in the model string instead. `radte_gamma_categories` is then unused.
-Switch `radte_sequence_engine` back to `native` and clear `radte_iqtree_model` to
-use the internal likelihood implementation.
+For an explicit IQ-TREE model, leave `radte_kappa`, `radte_omega`, and
+`radte_gamma_shape` empty and specify fixed parameters in the model string.
+Use `radte_sequence_engine=native` with a supported native model to switch back.
 
 IQ-TREE receives the reconciled topology and the same alignment used for dating.
 NWKIT retains the species-age constraints, clock optimization and CI computation.
@@ -101,7 +216,7 @@ model fit. For repeated branch evaluations, `auto` uses an installed external
 library worker when available, otherwise the CLI. `library` explicitly requires
 the worker. No analysis downloads or builds software. NWKIT computes full observed
 curvature from branch scores, caches repeated evaluations and retains shared
-marginal-profile matrices. Threads follow `GG_TASK_CPUS`. No MCMCTree process is
+marginal-profile matrices. Threads follow the per-fit CPU cap. No MCMCTree process is
 launched and no upstream source extension is needed.
 
 The adapter supports reversible NT models JC/HKY/GTR/F81, AA models

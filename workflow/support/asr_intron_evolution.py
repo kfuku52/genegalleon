@@ -9,7 +9,6 @@ The input dated tree and its branch lengths are used without modification.
 import argparse
 import math
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -42,6 +41,7 @@ def read_intron_counts(path):
 
 
 def run_asr(args):
+    from nwkit.cli import main as nwkit_main
     from nwkit.file_paths import validate_outputs_do_not_replace_inputs
     from nwkit.output_transaction import output_transaction, validate_output_targets
 
@@ -68,8 +68,8 @@ def run_asr(args):
         gain, loss = args.intron_gain_rate, args.retrotransposition_rate
         q = pd.DataFrame([[-gain, gain], [loss, -loss]], index=STATES, columns=STATES)
         q.to_csv(work / "q.tsv", sep="\t", index_label="state")
-        subprocess.run([
-            "nwkit", "asr", "--infile", str(Path(args.tree_file).resolve()),
+        nwkit_main([
+            "asr", "--infile", str(Path(args.tree_file).resolve()),
             "--trait", str(work / "traits.tsv"), "--state-column", "intron",
             "--trait-type", "discrete", "--states", ",".join(STATES),
             "--model", "CUSTOM", "--rate-matrix", str(work / "q.tsv"),
@@ -78,7 +78,7 @@ def run_asr(args):
             "--unmatched", "ignore", "--outfile", str(work / "summary.tsv"),
             "--model-out", str(work / "model.tsv"), "--tree-out", str(work / "raw.nhx"),
             "--tree-annotation", "all",
-        ], check=True)
+        ])
         summary = pd.read_csv(work / "summary.tsv", sep="\t", dtype={"name": str}, keep_default_na=False)
         # Only observed leaves carry counts; internal names may equal gene IDs.
         summary["num_intron"] = pd.array(
@@ -86,15 +86,15 @@ def run_asr(args):
         )
         summary.to_csv(work / "summary.tsv", sep="\t", index=False, na_rep="NA")
         # Human-readable legend keys while retaining all native ASR annotations.
-        subprocess.run([
-            "nwkit", "transfer", "--infile", str(work / "raw.nhx"),
+        nwkit_main([
+            "transfer", "--infile", str(work / "raw.nhx"),
             "--infile2", str(work / "raw.nhx"),
             "--property-map", "asr_p_intron_absent=Absent",
             "--property-map", "asr_p_intron_present=Present",
             "--outfile", str(work / "tree.nhx"),
-        ], check=True)
-        subprocess.run([
-            "nwkit", "draw", "--infile", str(work / "tree.nhx"),
+        ])
+        nwkit_main([
+            "draw", "--infile", str(work / "tree.nhx"),
             "--node-pie-properties", "Absent,Present", "--node-pie-target", "all",
             "--property-color", "Absent=#D9D9D9", "--property-color", "Present=#222222",
             "--node-label-property", "name", "--node-label-target", "root,intnode",
@@ -102,7 +102,7 @@ def run_asr(args):
             "--figure-height", str(max(3.0, 0.26 * summary.node_class.eq("leaf").sum() + 1.0)),
             "--tip-label-wrap", "auto", "--tip-spacing", "label-aware",
             "--outfile", str(work / "plot.pdf"),
-        ], check=True)
+        ])
         # NWKIT restores the entire previous set on a handled installation failure.
         with output_transaction(outputs.values()) as staged:
             for source, target in outputs.items():

@@ -149,7 +149,7 @@ def test_transcriptome_only_refinement_retains_explicit_baseline_and_verifies_ou
     value = refinement.plan(output, transcriptome_inputs=inputs, edges=edges)
     effective = refinement.finalize(output, value)
     assert all(refinement.inspect_stages(output, value).values())
-    choices = refinement.read_table(effective / 'sequence/representative_map.tsv')
+    choices = refinement.read_table(effective / 'sequence/representative_map.tsv.gz')
     assert len(choices) == 1 and choices[0]['source_transcript_id'] == 'short'
     assert choices[0]['reason'] == 'no_trusted_crossspecies_correspondence'
     assert not (effective / 'inputs.tsv').exists()
@@ -157,13 +157,13 @@ def test_transcriptome_only_refinement_retains_explicit_baseline_and_verifies_ou
         manifest = effective / 'sequence' / 'inputs.tsv'
         quant_map = tmp_path / 'quant_target_gene.tsv'
         reference = Path(refinement.verify_quant_transcripts(manifest, species, quant_map))
-        assert reference.read_text() == '>short\nCGCATGAAATAAGGG\n'
+        assert gzip.decompress(reference.read_bytes()).decode() == '>short\nCGCATGAAATAAGGG\n'
         assert refinement.read_table(quant_map) == [
             {'target_id': 'short', 'gene_id': gene, 'source_transcript_id': 'short'}]
         reference.write_text('>short\nATGAAATAA\n')
         with pytest.raises(ValueError, match='hash mismatch'):
             refinement.verify_quant_transcripts(manifest, species, quant_map)
-    protein = effective / 'sequence/species_protein' / f'{species}.fa'
+    protein = effective / 'sequence/species_protein' / f'{species}.fa.gz'
     protein.write_text('damaged\n')
     assert not refinement.inspect_stages(output, value)['effective']
 
@@ -281,9 +281,9 @@ def test_source_coding_path_phase_inference_reaches_verified_analysis_gff_and_pr
     value = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
     refinement.finalize(root, value)
     refinement.verify_inputs(root / 'effective/inputs.tsv')
-    assert (root / 'effective/species_protein/Species_target.fa').read_text() == '>Species_target_g\nMKP\n'
-    assert '\tCDS\t1\t12\t.\t+\t0\t' in (root / 'effective/analysis_gff/Species_target.gff3').read_text()
-    assert (root / 'effective/source_annotation/Species_target.gff3').read_text() == Path(target['gff']).read_text()
+    assert gzip.decompress((root / 'effective/species_protein/Species_target.fa.gz').read_bytes()).decode() == '>Species_target_g\nMKP\n'
+    assert '\tCDS\t1\t12\t.\t+\t0\t' in gzip.decompress((root / 'effective/analysis_gff/Species_target.gff3.gz').read_bytes()).decode()
+    assert gzip.decompress((root / 'effective/source_annotation/Species_target.gff3.gz').read_bytes()).decode() == Path(target['gff']).read_text()
     locus = json.loads((root / 'catalog/Species_target/loci.jsonl').read_text())
     assert not locus['source_baseline_candidate_id']
     assert all(c['source_fasta_ids'] == [] for c in locus['candidates'])
@@ -308,10 +308,10 @@ def test_gene_only_mismatch_is_archived_but_not_exported_as_genomic_representati
     value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
     effective = refinement.finalize(root, value)
     assert (effective / "source_cds" / (target["species"] + ".fa")).read_text() == original
-    assert (effective / "species_cds" / (target["species"] + ".fa")).read_text() == ""
-    assert (effective / "species_protein" / (target["species"] + ".fa")).read_text() == ""
+    assert gzip.decompress((effective / "species_cds" / (target["species"] + ".fa.gz")).read_bytes()).decode() == ""
+    assert gzip.decompress((effective / "species_protein" / (target["species"] + ".fa.gz")).read_bytes()).decode() == ""
     assert "source_cds_sequence_mismatch" in (effective / "effective_exclusions.tsv").read_text()
-    assert "ID=t1;Parent=g" in (effective / "source_annotation" / (target["species"] + ".gff3")).read_text()
+    assert "ID=t1;Parent=g" in gzip.decompress((effective / "source_annotation" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
     assert refinement.verify_inputs(effective / "inputs.tsv")
 
 
@@ -337,8 +337,8 @@ def test_explained_formatter_difference_retains_dna_with_separate_translation_ad
     effective = refinement.finalize(root, value)
     species = target["species"]
     assert (effective / "source_cds" / (species + ".fa")).read_text() == original
-    assert (effective / "species_cds" / (species + ".fa")).read_text() == f">{species}_g\n{coding}\n"
-    assert (effective / "source_annotation" / (species + ".gff3")).read_text() == Path(target["gff"]).read_text()
+    assert gzip.decompress((effective / "species_cds" / (species + ".fa.gz")).read_bytes()).decode() == f">{species}_g\n{coding}\n"
+    assert gzip.decompress((effective / "source_annotation" / (species + ".gff3.gz")).read_bytes()).decode() == Path(target["gff"]).read_text()
     assert not [r for r in refinement.read_table(effective / "effective_exclusions.tsv") if r["species"] == species]
     admitted = next(r for r in refinement.read_table(effective / "translation_admission.tsv.gz") if r["species"] == species)
     quality = json.loads(admitted["quality"])
@@ -346,7 +346,7 @@ def test_explained_formatter_difference_retains_dna_with_separate_translation_ad
     assert quality["partial"] is partial
     assert quality["ambiguous"] is not partial
     assert admitted["status"] == ("included" if partial else "excluded")
-    assert bool((effective / "species_protein" / (species + ".fa")).read_text()) is partial
+    assert bool(gzip.decompress((effective / "species_protein" / (species + ".fa.gz")).read_bytes()).decode()) is partial
     assert refinement.verify_inputs(effective / "inputs.tsv")
 
 
@@ -393,15 +393,15 @@ def test_effective_withholds_dual_context_protein_and_analysis_but_preserves_dna
     effective = refinement.finalize(root, value)
     for row in rows:
         name = row['species']
-        assert sequence in (effective / 'species_cds' / (name + '.fa')).read_text()
-        assert '\tCDS\t1\t9\t' in (effective / 'species_gff' / (name + '.gff3')).read_text()
-        assert (effective / 'species_protein' / (name + '.fa')).read_text() == ''
-        assert (effective / 'analysis_cds' / (name + '.fa')).read_text() == ''
-        assert '\tCDS\t' not in (effective / 'analysis_gff' / (name + '.gff3')).read_text()
-        assert sequence in (effective / 'all_candidates' / (name + '.fa')).read_text()
+        assert sequence in gzip.decompress((effective / 'species_cds' / (name + '.fa.gz')).read_bytes()).decode()
+        assert '\tCDS\t1\t9\t' in gzip.decompress((effective / 'species_gff' / (name + '.gff3.gz')).read_bytes()).decode()
+        assert gzip.decompress((effective / 'species_protein' / (name + '.fa.gz')).read_bytes()).decode() == ''
+        assert gzip.decompress((effective / 'analysis_cds' / (name + '.fa.gz')).read_bytes()).decode() == ''
+        assert '\tCDS\t' not in gzip.decompress((effective / 'analysis_gff' / (name + '.gff3.gz')).read_bytes()).decode()
+        assert sequence in gzip.decompress((effective / 'all_candidates' / (name + '.fa.gz')).read_bytes()).decode()
         assert (effective / 'source_cds' / (name + '.fa')).read_bytes() == before[row['cds']]
-        assert (effective / 'source_annotation' / (name + '.gff3')).read_bytes() == before[row['gff']]
-        assert '\tCDS\t1\t9\t' in (effective / 'full_annotation' / (name + '.gff3')).read_text()
+        assert gzip.decompress((effective / 'source_annotation' / (name + '.gff3.gz')).read_bytes()) == before[row['gff']]
+        assert '\tCDS\t1\t9\t' in gzip.decompress((effective / 'full_annotation' / (name + '.gff3.gz')).read_bytes()).decode()
     audit = refinement.read_table(effective / 'translation_admission.tsv.gz')
     assert all(row['status'] == 'excluded' and json.loads(row['quality'])['translation_uncertain']
                and json.loads(row['quality'])['rna_supported'] for row in audit)
@@ -770,16 +770,16 @@ def test_off_mode_stages_restart_and_effective_catalog_agrees_with_source_path(t
         candidate = selected["loci"][0]["candidates"][0]
         assert candidate["source_transcript_id"] == "t1"
         assert candidate["cds"] == "ATGAAACCCTAA"
-        full = (effective / "full_annotation" / (row["species"] + ".gff3")).read_text()
+        full = gzip.decompress((effective / "full_annotation" / (row["species"] + ".gff3.gz")).read_bytes()).decode()
         assert "ID=t1;Parent=g" in full and "ID=t2;Parent=g" in full
         assert "ID=shared;Parent=t1,t2;Note=provider" in full
-        assert "ID=shared;Parent=t1;Note=provider" in Path(row["gff"]).read_text()
-        assert "ID=shared;Parent=t1;Note=provider" in Path(row["analysis_gff"]).read_text()
-        assert (effective / "source_annotation" / (row["species"] + ".gff3")).read_bytes() == sources[
+        assert "ID=shared;Parent=t1;Note=provider" in gzip.decompress(Path(row["gff"]).read_bytes()).decode()
+        assert "ID=shared;Parent=t1;Note=provider" in gzip.decompress(Path(row["analysis_gff"]).read_bytes()).decode()
+        assert gzip.decompress((effective / "source_annotation" / (row["species"] + ".gff3.gz")).read_bytes()) == sources[
             str(tmp_path / (row["species"] + ".gff3"))]
-        assert row["representative_map_sha256"] == refinement.digest(effective / "representative_map.tsv")
+        assert row["representative_map_sha256"] == refinement.digest(effective / "representative_map.tsv.gz")
     assert all(Path(path).read_bytes() == content for path, content in sources.items())
-    expected = [row["source_transcript_id"] for row in refinement.read_table(effective / "representative_map.tsv")]
+    expected = [row["source_transcript_id"] for row in refinement.read_table(effective / "representative_map.tsv.gz")]
     assert expected == ["t1"] * 3
 
 
@@ -791,12 +791,12 @@ def test_effective_rejects_common_map_changes_before_publication(tmp_path, monke
     value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
     refinement.select(root, value, predictions=True)
     copied_map, coding_paths, changed = None, 0, False
-    original_copy = shutil.copyfile
+    original_copy = refinement.copy_final_file
 
     def capture_copy(source, destination, *args, **kwargs):
         nonlocal copied_map
         result = original_copy(source, destination, *args, **kwargs)
-        if Path(destination).name == "representative_map.tsv":
+        if Path(destination).name == "representative_map.tsv.gz":
             copied_map = Path(destination)
         return result
 
@@ -826,7 +826,7 @@ def test_effective_rejects_common_map_changes_before_publication(tmp_path, monke
             change_map()
         return result
 
-    monkeypatch.setattr(shutil, "copyfile", capture_copy)
+    monkeypatch.setattr(refinement, "copy_final_file", capture_copy)
     monkeypatch.setattr(refinement, "analysis_coding_candidate", change_between_species)
     monkeypatch.setattr(state.os, "replace", change_after_summary)
     with pytest.raises(OSError):
@@ -857,7 +857,7 @@ def test_effective_input_tampering_fails_verification(tmp_path):
     manifest = effective / "inputs.tsv"
     row = refinement.read_table(manifest)[0]
     cds = Path(row["cds"])
-    cds.write_text(cds.read_text().replace("AAA", "CCC"))
+    cds.write_bytes(gzip.compress(gzip.decompress(cds.read_bytes()).replace(b"AAA", b"CCC")))
     with pytest.raises(ValueError, match="Effective input changed"):
         refinement.verify_inputs(manifest)
 
@@ -883,7 +883,7 @@ def test_effective_verification_freshly_reads_every_unique_publication_file_once
     assert reads == Counter({path.resolve(): 1 for path in expected})
     # A fresh invocation must still read all bytes and catch a changed source.
     genome = Path(rows[0]['genome'])
-    genome.write_text(genome.read_text() + '\n')
+    genome.write_bytes(genome.read_bytes() + b'\n')
     with pytest.raises(ValueError, match='Effective input changed'):
         refinement.verify_inputs(manifest)
     assert reads[genome.resolve()] == 2
@@ -933,6 +933,39 @@ def test_effective_verification_binds_parsing_before_the_hash_batch(tmp_path, mo
         refinement.verify_inputs(manifest)
 
 
+def test_effective_gzip_default_matches_plain_and_resumes_both(tmp_path, monkeypatch):
+    inputs, edges, _ = tiny_inputs(tmp_path)
+    monkeypatch.delenv("GG_COMMON_GZIP_FINAL_OUTPUTS", raising=False)
+    monkeypatch.delenv("gzip_final_outputs", raising=False)
+    results = []
+    for mode in ("default", "0"):
+        if mode == "0":
+            monkeypatch.setenv("gzip_final_outputs", mode)
+        root = tmp_path / mode
+        value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
+        published = refinement.finalize(root, value)
+        manifest = published / "inputs.tsv"
+        rows = refinement.verify_inputs(manifest)
+        layout = refinement.verify_inputs(manifest, "coding_layout").split("\t")
+        assert layout[4] == rows[0]["representative_map"]
+        assert layout[-1] == "1"
+        data = {}
+        for row in rows:
+            for role in refinement.EFFECTIVE_VIEW_NAMES:
+                path = Path(row[role])
+                assert (path.suffix == ".gz") == (mode == "default")
+                raw = path.read_bytes()
+                assert hashlib.sha256(raw).hexdigest() == row[role + "_sha256"]
+                data[row["species"], role] = gzip.decompress(raw) if mode == "default" else raw
+        results.append(data)
+        before = (published / "receipt.json").stat().st_ino
+        monkeypatch.setenv("gzip_final_outputs", "1" if mode == "0" else "0")
+        assert refinement.finalize(root, value) == published
+        assert (published / "receipt.json").stat().st_ino == before
+        assert refinement.verify_inputs(manifest) == rows
+    assert results[0] == results[1]
+
+
 def test_effective_genome_preserves_original_gzip_and_uses_manifest_path(tmp_path):
     import gzip
 
@@ -968,7 +1001,7 @@ def test_effective_verification_retains_external_role_paths_and_checks_their_byt
     receipt['files']['inputs.tsv'] = refinement.digest(manifest)
     refinement.atomic_json(receipt_path, receipt)
     assert refinement.verify_inputs(manifest)[0]['genome'] == str(external)
-    external.write_text(external.read_text() + '\n')
+    external.write_bytes(external.read_bytes() + b'\n')
     with pytest.raises(ValueError, match='Effective input changed'):
         refinement.verify_inputs(manifest)
 
@@ -1100,11 +1133,11 @@ def test_inconsistent_supplied_cds_is_archived_and_excluded_without_genomic_subs
     archived = effective / "source_cds" / (target["species"] + ".fa")
     assert archived.read_bytes() == supplied
     assert hashlib.sha256(archived.read_bytes()).hexdigest() == hashlib.sha256(cds.read_bytes()).hexdigest()
-    assert (effective / "source_annotation" / (target["species"] + ".gff3")).read_bytes() == Path(target["gff"]).read_bytes()
+    assert gzip.decompress((effective / "source_annotation" / (target["species"] + ".gff3.gz")).read_bytes()) == Path(target["gff"]).read_bytes()
     for role in ("species_cds", "species_protein"):
-        assert (effective / role / (target["species"] + ".fa")).read_text() == ""
-    assert "ID=t1" not in (effective / "species_gff" / (target["species"] + ".gff3")).read_text()
-    assert "ID=t1;Parent=g" in (effective / "full_annotation" / (target["species"] + ".gff3")).read_text()
+        assert gzip.decompress((effective / role / (target["species"] + ".fa.gz")).read_bytes()).decode() == ""
+    assert "ID=t1" not in gzip.decompress((effective / "species_gff" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
+    assert "ID=t1;Parent=g" in gzip.decompress((effective / "full_annotation" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
     excluded = refinement.read_table(effective / "effective_exclusions.tsv")
     assert [(r["gene_id"], r["reason"]) for r in excluded] == [(target["species"] + "_g", "source_cds_sequence_mismatch")]
     catalog = json.loads((root / "catalog" / target["species"] / "catalog.json").read_text())
@@ -1123,15 +1156,15 @@ def test_pseudogenic_transcript_type_preserves_cds_but_cannot_admit_protein(tmp_
     root = tmp_path / "run"
     value = refinement.plan(root, inputs=inputs, edges=edges, policy="longest", mode="off")
     effective = refinement.finalize(root, value)
-    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa"),
-                                        effective / "species_gff" / (target["species"] + ".gff3"), target["genome"])
+    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa.gz"),
+                                        effective / "species_gff" / (target["species"] + ".gff3.gz"), target["genome"])
     candidate = selected["loci"][0]["candidates"][0]
     assert candidate["source_transcript_id"] == "t1"
     assert candidate["cds"] == "ATGAAACCCTAA"
     assert candidate["quality"]["annotated_pseudogene"]
     assert not candidate["quality"]["usable"]
-    assert (effective / "species_protein" / (target["species"] + ".fa")).read_text() == ""
-    assert "pseudogenic_transcript" in (effective / "full_annotation" / (target["species"] + ".gff3")).read_text()
+    assert gzip.decompress((effective / "species_protein" / (target["species"] + ".fa.gz")).read_bytes()).decode() == ""
+    assert "pseudogenic_transcript" in gzip.decompress((effective / "full_annotation" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
 
 
 def test_ancestor_axis_problem_is_excluded_consistently_from_effective_views(tmp_path):
@@ -1146,13 +1179,13 @@ def test_ancestor_axis_problem_is_excluded_consistently_from_effective_views(tmp
     value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
     effective = refinement.finalize(root, value)
     for role in ("species_cds", "species_protein"):
-        assert (effective / role / (target["species"] + ".fa")).read_text() == ""
-    assert "\tCDS\t" not in (effective / "species_gff" / (target["species"] + ".gff3")).read_text()
+        assert gzip.decompress((effective / role / (target["species"] + ".fa.gz")).read_bytes()).decode() == ""
+    assert "\tCDS\t" not in gzip.decompress((effective / "species_gff" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
     exclusions = refinement.read_table(effective / "effective_exclusions.tsv")
     assert [(row["species"], row["reason"]) for row in exclusions] == [
         (target["species"], "invalid_annotation_structure:ancestor_contig_or_strand_mismatch")]
-    assert (effective / "source_annotation" / (target["species"] + ".gff3")).read_bytes() == source.read_bytes()
-    assert "chr2\ts\tgene\t1\t12\t.\t-" in (effective / "full_annotation" / (target["species"] + ".gff3")).read_text()
+    assert gzip.decompress((effective / "source_annotation" / (target["species"] + ".gff3.gz")).read_bytes()) == source.read_bytes()
+    assert "chr2\ts\tgene\t1\t12\t.\t-" in gzip.decompress((effective / "full_annotation" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
 
 
 @pytest.mark.parametrize("attributes,identifier", [
@@ -1223,7 +1256,7 @@ def test_source_annotation_archive_preserves_decoded_crlf_bytes(tmp_path, compre
     root = tmp_path / "run"
     value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
     effective = refinement.finalize(root, value)
-    assert (effective / "source_annotation" / (target["species"] + ".gff3")).read_bytes() == content
+    assert gzip.decompress((effective / "source_annotation" / (target["species"] + ".gff3.gz")).read_bytes()) == content
     assert path.read_bytes() == before
 
 
@@ -1245,11 +1278,11 @@ def test_coge_export_copies_share_the_same_catalog_and_effective_graph(tmp_path)
     effective = refinement.finalize(root, plan)
     species = target['species']
     for view in ('species_gff', 'analysis_gff', 'full_annotation'):
-        output = (effective / view / (species + '.gff3')).read_text()
+        output = gzip.decompress((effective / view / (species + '.gff3.gz')).read_bytes()).decode()
         assert output.count('\tmRNA\t') == output.count('\tCDS\t') == 1
-    assert (effective / 'source_annotation' / (species + '.gff3')).read_text() == text
-    assert (effective / 'species_transcript' / (species + '.fa')).read_text().splitlines()[1] == 'ATGAAACCCTAA'
-    assert (effective / 'analysis_cds' / (species + '.fa')).read_text().splitlines()[1] == 'ATGAAACCCTAA'
+    assert gzip.decompress((effective / 'source_annotation' / (species + '.gff3.gz')).read_bytes()).decode() == text
+    assert gzip.decompress((effective / 'species_transcript' / (species + '.fa.gz')).read_bytes()).decode().splitlines()[1] == 'ATGAAACCCTAA'
+    assert gzip.decompress((effective / 'analysis_cds' / (species + '.fa.gz')).read_bytes()).decode().splitlines()[1] == 'ATGAAACCCTAA'
 
 
 @pytest.mark.parametrize("implicit, grouped", [(False, False), (True, False), (False, True)])
@@ -1295,16 +1328,16 @@ def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changin
     accepted = [row for row in predictions if row["status"] == "accepted"]
     assert len(accepted) == 1
     assert accepted[0]["candidate"]["quality"]["representative_eligible"]
-    assert (effective / "source_annotation" / (target["species"] + ".gff3")).read_bytes() == original
-    full = effective / "full_annotation" / (target["species"] + ".gff3")
-    records = [fields for line in full.read_text().splitlines() if not line.startswith("#") and len(fields := line.split("\t")) == 9]
+    assert gzip.decompress((effective / "source_annotation" / (target["species"] + ".gff3.gz")).read_bytes()) == original
+    full = effective / "full_annotation" / (target["species"] + ".gff3.gz")
+    records = [fields for line in gzip.decompress(full.read_bytes()).decode().splitlines() if not line.startswith("#") and len(fields := line.split("\t")) == 9]
     parsed = [(fields, refinement.parse_gff_attributes(fields[8])) for fields in records]
     identifiers = {attrs["ID"][0] for _, attrs in parsed if attrs.get("ID")}
     assert all(set(attrs.get("Parent", ())) <= identifiers for _, attrs in parsed)
     assert next(fields[3:5] for fields, attrs in parsed if attrs.get("ID") == ("g",)) == ["1", "50"]
     assert any(attrs.get("note") == ("noncoding=kept",) for _, attrs in parsed)
     if grouped:
-        gene_group, _ = full.read_text().split('###\n', 1)
+        gene_group, _ = gzip.decompress(full.read_bytes()).decode().split('###\n', 1)
         predicted_id = accepted[0]["candidate"]["source_transcript_id"]
         assert f"ID={predicted_id};Parent=g;" in gene_group
         assert f"Parent={predicted_id}" in gene_group
@@ -1312,8 +1345,8 @@ def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changin
         assert any(attrs.get("gene_name") == ("coding=name",) for _, attrs in parsed)
     audit = json.loads((effective / "gene_bounds_changes.json").read_text())
     assert any(row["species"] == target["species"] and row["source_gene_id"] == "g" and row["after"] == [1, 50] for row in audit)
-    recatalog = refinement.build_catalog(target["species"], effective / "all_candidates" / (target["species"] + ".fa"),
-                                        full, effective / "species_genome" / (target["species"] + ".fa"))
+    recatalog = refinement.build_catalog(target["species"], effective / "all_candidates" / (target["species"] + ".fa.gz"),
+                                        full, effective / "species_genome" / (target["species"] + ".fa.gz"))
     assert recatalog["summary"]["candidates"] == 3
     assert all(candidate["quality"]["usable"] for gene in recatalog["loci"] for candidate in gene["candidates"])
 
@@ -1358,17 +1391,17 @@ def test_refined_representative_preserves_historical_rescue_locus_without_borrow
     value = refinement.plan(root, inputs=inputs, edges=edges, mode='conservative',
                             isoform_adoption='conservation_supported', min_margin=.01)
     effective = refinement.finalize(root, value)
-    chosen, = [r for r in refinement.read_table(effective / 'representative_map.tsv') if r['species'] == name]
+    chosen, = [r for r in refinement.read_table(effective / 'representative_map.tsv.gz') if r['species'] == name]
     assert chosen['gene_id'] == gene_id and '_ggrefine_' in chosen['candidate_id']
     accepted, = [r for r in json.loads((root / 'predictions' / name / 'predictions.json').read_text()) if r['status'] == 'accepted']
     assert accepted['candidate']['quality']['representative_eligible']
     assert accepted['candidate']['quality']['representative_admission'] == 'conservation_supported'
     assert len(accepted['candidate']['support']['donors']) == 2
-    assert (effective / 'source_annotation' / (name + '.gff3')).read_bytes() == source.encode()
-    assert list(refinement.rescue.fasta_records(effective / 'species_cds' / (name + '.fa'))) == [(gene_id, gene_id, full_cds)]
+    assert gzip.decompress((effective / 'source_annotation' / (name + '.gff3.gz')).read_bytes()) == source.encode()
+    assert list(refinement.rescue.fasta_records(effective / 'species_cds' / (name + '.fa.gz'))) == [(gene_id, gene_id, full_cds)]
     for role in ('species_gff', 'analysis_gff'):
-        gff = effective / role / (name + '.gff3')
-        records = [line.split('\t') for line in gff.read_text().splitlines() if '\t' in line]
+        gff = effective / role / (name + '.gff3.gz')
+        records = [line.split('\t') for line in gzip.decompress(gff.read_bytes()).decode().splitlines() if '\t' in line]
         gene_attrs, = [refinement.parse_gff_attributes(row[8]) for row in records if row[2] == 'gene']
         path_attrs, = [refinement.parse_gff_attributes(row[8]) for row in records if row[2] == 'mRNA']
         assert gene_attrs['ID'] == (gene_id,)
@@ -1376,19 +1409,19 @@ def test_refined_representative_preserves_historical_rescue_locus_without_borrow
         assert gene_attrs['source_rescue_locus_independent_donor_species_count'] == ('2',)
         assert 'representative_status' not in path_attrs and 'source_rescue_representative_status' not in path_attrs
         assert path_attrs['path_independent_donor_species_count'] == ('2',)
-        catalog = refinement.build_catalog(name, effective / 'species_cds' / (name + '.fa'), gff,
-                                           effective / 'species_genome' / (name + '.fa'))
+        catalog = refinement.build_catalog(name, effective / 'species_cds' / (name + '.fa.gz'), gff,
+                                           effective / 'species_genome' / (name + '.fa.gz'))
         assert catalog['loci'][0]['gene_id'] == gene_id
         candidate, = catalog['loci'][0]['candidates']
         assert candidate['source_rescue_locus_provenance'] == history
         assert 'rescue_path_selection' not in candidate
         assert catalog['loci'][0]['source_rescue_locus_provenance'] == history
-    full = effective / 'full_annotation' / (name + '.gff3')
-    full_catalog = refinement.build_catalog(name, effective / 'species_cds' / (name + '.fa'), full,
-                                          effective / 'species_genome' / (name + '.fa'))
+    full = effective / 'full_annotation' / (name + '.gff3.gz')
+    full_catalog = refinement.build_catalog(name, effective / 'species_cds' / (name + '.fa.gz'), full,
+                                          effective / 'species_genome' / (name + '.fa.gz'))
     selected_path, = [c for c in full_catalog['loci'][0]['candidates'] if c['source_transcript_id'] == chosen['source_transcript_id']]
     assert selected_path['source_rescue_locus_provenance'] == history and 'rescue_path_selection' not in selected_path
-    assert 'ID=old_primary;' in full.read_text() and 'ID=old_alternative;' in full.read_text()
+    assert 'ID=old_primary;' in gzip.decompress(full.read_bytes()).decode() and 'ID=old_alternative;' in gzip.decompress(full.read_bytes()).decode()
 
 
 def test_historical_rescue_locus_count_cannot_be_borrowed_as_new_path_support():
@@ -1425,19 +1458,19 @@ def test_gtf_without_id_parent_reexports_exact_selected_path_and_metadata(tmp_pa
     root = tmp_path / "run"
     value = refinement.plan(root, inputs=inputs, edges=edges, policy="longest", mode="off")
     effective = refinement.finalize(root, value)
-    selected_gff = effective / "species_gff" / (target["species"] + ".gff3")
-    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa"), selected_gff, target["genome"])
+    selected_gff = effective / "species_gff" / (target["species"] + ".gff3.gz")
+    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa.gz"), selected_gff, target["genome"])
     assert selected["summary"]["candidates"] == 1
     assert selected["loci"][0]["candidates"][0]["source_transcript_id"] == "t1"
     assert selected["loci"][0]["candidates"][0]["cds"] == "ATGAAACCCTAA"
-    parsed = [(fields[2], refinement.parse_gff_attributes(fields[8])) for line in selected_gff.read_text().splitlines()
+    parsed = [(fields[2], refinement.parse_gff_attributes(fields[8])) for line in gzip.decompress(selected_gff.read_bytes()).decode().splitlines()
               if not line.startswith("#") and len(fields := line.split("\t")) == 9]
     assert all("t2" not in attributes.get("transcript_id", ()) for _feature, attributes in parsed)
     assert any(feature == "exon" and attributes.get("custom") == ("selected exon evidence",) for feature, attributes in parsed)
     if not implicit:
         assert any(attributes.get("custom") == ("selected evidence",) for _feature, attributes in parsed)
-        assert '\tprovider\tgene\t1\t12\t6.5\t' in selected_gff.read_text()
-    assert (effective / "source_annotation" / (target["species"] + ".gff3")).read_bytes() == source.read_bytes()
+        assert '\tprovider\tgene\t1\t12\t6.5\t' in gzip.decompress(selected_gff.read_bytes()).decode()
+    assert gzip.decompress((effective / "source_annotation" / (target["species"] + ".gff3.gz")).read_bytes()) == source.read_bytes()
 
 
 def test_embedded_fasta_directive_is_exact_and_comment_mentions_are_preserved(tmp_path):
@@ -1449,11 +1482,11 @@ def test_embedded_fasta_directive_is_exact_and_comment_mentions_are_preserved(tm
     root = tmp_path / "run"
     value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
     effective = refinement.finalize(root, value)
-    selected = (effective / "species_gff" / (target["species"] + ".gff3")).read_text()
+    selected = gzip.decompress((effective / "species_gff" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
     assert "# provider comment mentions ##FASTA" in selected
     assert "ID=t1;Parent=g" in selected
     assert "\n##FASTA\n" not in selected
-    full = (effective / "full_annotation" / (target["species"] + ".gff3")).read_text()
+    full = gzip.decompress((effective / "full_annotation" / (target["species"] + ".gff3.gz")).read_bytes()).decode()
     assert "ID=t1;Parent=g" in full and "ID=t2;Parent=g" in full
     assert full.endswith("##FASTA\n>chr1\nATGAAACCCTAA\n")
 
@@ -1787,16 +1820,16 @@ def test_analysis_view_clips_only_known_partial_bases_and_retains_raw_cds(tmp_pa
     value = refinement.plan(root, inputs=inputs, edges=edges, mode='off', policy='longest')
     effective = refinement.finalize(root, value)
     name = target['species']
-    assert (effective / 'species_cds' / (name + '.fa')).read_text() == f'>{name}_g\nTATGAAATAA\n'
-    assert (effective / 'analysis_cds' / (name + '.fa')).read_text() == f'>{name}_g\nATGAAATAA\n'
-    assert (effective / 'species_protein' / (name + '.fa')).read_text() == f'>{name}_g\nMK\n'
-    coding = refinement.build_catalog(name, effective / 'analysis_cds' / (name + '.fa'),
-                                      effective / 'analysis_gff' / (name + '.gff3'), effective / 'species_genome' / (name + '.fa'))
+    assert gzip.decompress((effective / 'species_cds' / (name + '.fa.gz')).read_bytes()).decode() == f'>{name}_g\nTATGAAATAA\n'
+    assert gzip.decompress((effective / 'analysis_cds' / (name + '.fa.gz')).read_bytes()).decode() == f'>{name}_g\nATGAAATAA\n'
+    assert gzip.decompress((effective / 'species_protein' / (name + '.fa.gz')).read_bytes()).decode() == f'>{name}_g\nMK\n'
+    coding = refinement.build_catalog(name, effective / 'analysis_cds' / (name + '.fa.gz'),
+                                      effective / 'analysis_gff' / (name + '.gff3.gz'), effective / 'species_genome' / (name + '.fa.gz'))
     candidate = coding['loci'][0]['candidates'][0]
     assert candidate['blocks'] == [[1, 10, 0]]
     assert candidate['cds'] == 'ATGAAATAA' and candidate['protein'] == 'MK'
     assert candidate['quality']['usable']
-    assert 'Note=original' in (effective / 'analysis_gff' / (name + '.gff3')).read_text()
+    assert 'Note=original' in gzip.decompress((effective / 'analysis_gff' / (name + '.gff3.gz')).read_bytes()).decode()
     admission = next(row for row in refinement.read_table(effective / 'coding_admission.tsv.gz') if row['species'] == name)
     assert (admission['head_bases_removed'], admission['tail_bases_removed']) == ('1', '0')
     layout = refinement.verify_inputs(effective / 'inputs.tsv', 'coding_layout').split('\t')
@@ -1834,10 +1867,10 @@ def test_effective_gff_preserves_escaped_identity_through_selected_readers(tmp_p
     root = tmp_path / "run"
     value = refinement.plan(root, inputs=inputs, edges=edges, policy="longest", mode="off")
     effective = refinement.finalize(root, value)
-    selected_path = effective / "species_gff" / (target["species"] + ".gff3")
-    assert "ID=" + encoded + ";Parent=g" in selected_path.read_text()
-    assert "Parent=" + encoded in selected_path.read_text()
-    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa"), selected_path, target["genome"])
+    selected_path = effective / "species_gff" / (target["species"] + ".gff3.gz")
+    assert "ID=" + encoded + ";Parent=g" in gzip.decompress(selected_path.read_bytes()).decode()
+    assert "Parent=" + encoded in gzip.decompress(selected_path.read_bytes()).decode()
+    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa.gz"), selected_path, target["genome"])
     assert selected["summary"]["candidates"] == 1
     assert selected["loci"][0]["candidates"][0]["source_transcript_id"] == decoded
     assert selected["loci"][0]["candidates"][0]["cds"] == "ATGAAACCCTAA"
@@ -1845,14 +1878,14 @@ def test_effective_gff_preserves_escaped_identity_through_selected_readers(tmp_p
     columns = ["sequence", "source", "feature", "start", "end", "score", "strand", "phase", "attributes"]
     traits = reader.process_single_gff(selected_path.name, str(selected_path.parent), [target["species"] + "_g"],
                                        "CDS", "longest", columns, ["gene_id", "feature_size", "gff_transcript_id"],
-                                       representative_map=effective / "representative_map.tsv")
+                                       representative_map=effective / "representative_map.tsv.gz")
     assert traits.iloc[0].gff_transcript_id == decoded
     assert traits.iloc[0].feature_size == 12
     resolver = import_module("cds_resolution")
-    resolved, traits_path, report_path = resolver.resolve(effective / "species_cds" / (target["species"] + ".fa"),
+    resolved, traits_path, report_path = resolver.resolve(effective / "species_cds" / (target["species"] + ".fa.gz"),
                                                          selected_path, target["genome"], tmp_path / "resolved",
-                                                         representative_map=effective / "representative_map.tsv")
-    assert resolved.read_bytes() == (effective / "species_cds" / (target["species"] + ".fa")).read_bytes()
+                                                         representative_map=effective / "representative_map.tsv.gz")
+    assert gzip.decompress(resolved.read_bytes()) == gzip.decompress((effective / "species_cds" / (target["species"] + ".fa.gz")).read_bytes())
     assert refinement.read_table(traits_path)[0]["gff_transcript_id"] == decoded
     assert json.loads(report_path.read_text())["accepted_count"] == 1
 
@@ -1867,19 +1900,19 @@ def test_literal_gtf_percent_identity_survives_catalog_export_and_cds_resolution
     root = tmp_path / "run"
     value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
     effective = refinement.finalize(root, value)
-    choices = refinement.read_table(effective / "representative_map.tsv")
+    choices = refinement.read_table(effective / "representative_map.tsv.gz")
     assert next(row for row in choices if row["species"] == target["species"])["source_transcript_id"] == "t%2C1"
-    selected_path = effective / "species_gff" / (target["species"] + ".gff3")
-    assert "ID=t%252C1" in selected_path.read_text()
-    assert "Parent=t%252C1" in selected_path.read_text()
-    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa"), selected_path, target["genome"])
+    selected_path = effective / "species_gff" / (target["species"] + ".gff3.gz")
+    assert "ID=t%252C1" in gzip.decompress(selected_path.read_bytes()).decode()
+    assert "Parent=t%252C1" in gzip.decompress(selected_path.read_bytes()).decode()
+    selected = refinement.build_catalog(target["species"], effective / "species_cds" / (target["species"] + ".fa.gz"), selected_path, target["genome"])
     assert selected["loci"][0]["candidates"][0]["source_transcript_id"] == "t%2C1"
-    attrs = [refinement.parse_gff_attributes(line.split("\t")[8]) for line in selected_path.read_text().splitlines() if "\tCDS\t" in line]
+    attrs = [refinement.parse_gff_attributes(line.split("\t")[8]) for line in gzip.decompress(selected_path.read_bytes()).decode().splitlines() if "\tCDS\t" in line]
     assert attrs[0]["Note"] == ("source,metadata;literal%25",)
     resolver = import_module("cds_resolution")
-    output, traits, report = resolver.resolve(effective / "species_cds" / (target["species"] + ".fa"), selected_path,
-                                              target["genome"], tmp_path / "resolved", representative_map=effective / "representative_map.tsv")
-    assert output.read_text() == ">" + target["species"] + "_g\nATGAAACCCTAA\n"
+    output, traits, report = resolver.resolve(effective / "species_cds" / (target["species"] + ".fa.gz"), selected_path,
+                                              target["genome"], tmp_path / "resolved", representative_map=effective / "representative_map.tsv.gz")
+    assert gzip.decompress(output.read_bytes()).decode() == ">" + target["species"] + "_g\nATGAAACCCTAA\n"
     assert refinement.read_table(traits)[0]["gff_transcript_id"] == "t%2C1"
     assert json.loads(report.read_text())["accepted_count"] == 1
 
@@ -1978,11 +2011,11 @@ def test_refinement_keeps_full_organelle_annotation_but_effective_representative
     value = refinement.plan(root, inputs=inputs, edges=edges, mode="off")
     effective = refinement.finalize(root, value)
     for row in rows:
-        full = (effective / "full_annotation" / (row["species"] + ".gff3")).read_text()
+        full = gzip.decompress((effective / "full_annotation" / (row["species"] + ".gff3.gz")).read_bytes()).decode()
         assert "ID=cp_transcript;Parent=cp_gene" in full
-        selected = (effective / "species_gff" / (row["species"] + ".gff3")).read_text()
+        selected = gzip.decompress((effective / "species_gff" / (row["species"] + ".gff3.gz")).read_bytes()).decode()
         assert "cp_transcript" not in selected
-        assert "cp_transcript" not in (effective / "representative_map.tsv").read_text()
+        assert "cp_transcript" not in gzip.decompress((effective / "representative_map.tsv.gz").read_bytes()).decode()
 
 
 @pytest.mark.parametrize("case,expected", [("matched", 1), ("tandem", 0), ("low_identity", 0), ("contig_break", 0)])

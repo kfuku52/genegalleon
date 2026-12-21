@@ -60,7 +60,7 @@ COPY container/scripts/fetch_git_repo.sh /opt/pg/scripts/fetch_git_repo.sh
 
 # Install Python-only compatibility/security updates once, after the conda
 # solver has finished, so wheels cannot pull the scientific stack away from
-# the NumPy range required by both PyMOL and ClipKIT.
+# the NumPy range required by PyMOL.
 COPY container/pip-compatibility.requirements.txt /opt/pg/pip-compatibility.requirements.txt
 
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -71,7 +71,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Native tools and CRAN fallbacks change much less frequently than the Git
 # sources below, so give them an independent reusable layer.
-ARG TESTNH_TARBALL_SHA256="598337183d2cec9c61cd364fab255a270062844b0ba5172913f7cf97512c43e2"
 ARG CAFE5_TARBALL_SHA256="71871bdc74c2ffc7c1c0f4500f4742f2ff46a15cfaba78dc179d21bb1ba67ba8"
 ARG GG_BUILD_JOBS=2
 
@@ -79,9 +78,8 @@ COPY container/scripts/install_nonconda_fallbacks.sh /opt/pg/scripts/install_non
 
 RUN --mount=type=cache,target=/root/.cache/pip \
  chmod +x /opt/pg/scripts/install_nonconda_fallbacks.sh \
- && TESTNH_TARBALL_SHA256="${TESTNH_TARBALL_SHA256}" \
- CAFE5_TARBALL_SHA256="${CAFE5_TARBALL_SHA256}" \
- /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 mapnh astral r-cran verify-r
+ && CAFE5_TARBALL_SHA256="${CAFE5_TARBALL_SHA256}" \
+ /opt/pg/scripts/install_nonconda_fallbacks.sh cafe5 astral r-cran verify-r
 
 # Each moving source starts from this same environment. Only its own revision
 # is in scope; updating one source cannot invalidate another source's build.
@@ -282,34 +280,6 @@ RUN --mount=type=cache,target=/root/.cache/pip source /opt/pg/source_branches.en
       "${GENOMESCOPE_REPO_SHA:-${GENOMESCOPE_REPO_REF:-${GG_SOURCE_GENOMESCOPE_REPO_REF}}}" \
       /opt/pg/artifact
 
-FROM source-builder AS rapidnj-build
-ARG RAPIDNJ_REPO_URL="https://github.com/somme89/rapidNJ.git"
-ARG RAPIDNJ_REPO_REF=""
-ARG RAPIDNJ_REPO_SHA=""
-ARG TARGETARCH
-RUN source /opt/pg/source_branches.env \
- && kind=rapidnj \
- && if [[ "${TARGETARCH}" == arm64 ]]; then kind=source; fi \
- && bash /opt/pg/scripts/build_source_artifact.sh "${kind}" rapidnj \
-      "${RAPIDNJ_REPO_URL}" \
-      "${RAPIDNJ_REPO_SHA:-${RAPIDNJ_REPO_REF:-${GG_SOURCE_RAPIDNJ_REPO_REF}}}" \
-      /opt/pg/artifact
-
-# The maintained ARM fork replaces x86 SSE2 with sse2neon. Resolve and record
-# both sources once across platforms; retain the corresponding source bundles.
-FROM source-builder AS rapidnj-arm-build
-ARG RAPIDNJ_ARM_REPO_URL="https://github.com/johnlees/rapidNJ-M1.git"
-ARG RAPIDNJ_ARM_REPO_REF=""
-ARG RAPIDNJ_ARM_REPO_SHA=""
-ARG TARGETARCH
-RUN source /opt/pg/source_branches.env \
- && kind=source \
- && if [[ "${TARGETARCH}" == arm64 ]]; then kind=rapidnj; fi \
- && bash /opt/pg/scripts/build_source_artifact.sh "${kind}" rapidnjArm \
-      "${RAPIDNJ_ARM_REPO_URL}" \
-      "${RAPIDNJ_ARM_REPO_SHA:-${RAPIDNJ_ARM_REPO_REF:-${GG_SOURCE_RAPIDNJ_ARM_REPO_REF}}}" \
-      /opt/pg/artifact
-
 FROM system AS guide-kernel-build
 COPY workflow/support/busco_kmer_distance.cpp /tmp/busco_kmer_distance.cpp
 RUN g++ -std=c++17 -O3 -pthread /tmp/busco_kmer_distance.cpp -o /usr/local/bin/gg-kmer-distance
@@ -351,8 +321,6 @@ RUN --mount=from=amalgkit-build,source=/opt/pg/artifact,target=/tmp/artifacts/am
  --mount=from=kftools-build,source=/opt/pg/artifact,target=/tmp/artifacts/kftools \
  --mount=from=rkftools-build,source=/opt/pg/artifact,target=/tmp/artifacts/rkftools \
  --mount=from=fastk-build,source=/opt/pg/artifact,target=/tmp/artifacts/fastk \
- --mount=from=rapidnj-build,source=/opt/pg/artifact,target=/tmp/artifacts/rapidnj \
- --mount=from=rapidnj-arm-build,source=/opt/pg/artifact,target=/tmp/artifacts/rapidnjArm \
  --mount=from=smudgeplot-build,source=/opt/pg/artifact,target=/tmp/artifacts/smudgeplot \
  --mount=from=kmc-build,source=/opt/pg/artifact,target=/tmp/artifacts/kmc \
  --mount=from=genomescope-build,source=/opt/pg/artifact,target=/tmp/artifacts/genomescope \

@@ -462,6 +462,29 @@ jobs:
           prepared-runtime-input: ${{ needs.prepare-sif.outputs.runtime-input }}
           validation-suite: ${{ matrix.suite }}
 
+      - name: Build and run the portable plant demo
+        if: matrix.suite == 'runtime-extra'
+        timeout-minutes: 15
+        env:
+          GG_TEST_RUNTIME: sif
+          GENEGALLEON_SIF: ${{ github.workspace }}/genegalleon.sif
+        run: |
+          bash ./dev demo rebuild --out "${RUNNER_TEMP}/plants" --archive "${RUNNER_TEMP}/plants.tar.gz"
+          bash ./dev demo --data "${RUNNER_TEMP}/plants.tar.gz" --out "${RUNNER_TEMP}/plant-run"
+
+      - name: Save the demo inputs and validation report
+        if: always() && matrix.suite == 'runtime-extra'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: genegalleon-plant-demo
+          path: |
+            ${{ runner.temp }}/plants.tar.gz
+            ${{ runner.temp }}/plant-run/report.json
+            ${{ runner.temp }}/plant-run/coverage.tsv
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
+
   sif-runtime-validation:
     needs: [prepare-sif, sif-python, sif-other]
     if: ${{ !cancelled() && needs.prepare-sif.result != 'skipped' }}

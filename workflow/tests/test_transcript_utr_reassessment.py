@@ -48,7 +48,7 @@ def test_reassessment_corrects_coge_without_modifying_source_or_coding_rows(comp
     assert summary['final_gene_models'] == summary['with_any_utr'] == summary['interpreted_coge_models'] == 1
     assert summary['cds_unchanged']
     for role, old_role in [('species_gff', 'species_gff'), ('full_annotation', 'full_annotation'), ('analysis_gff', 'analysis_gff')]:
-        assert reassess._coding_rows((result/role/'S.gff3').read_text()) == reassess._coding_rows((source/'effective'/old_role/'S.gff3').read_text())
+        assert reassess._coding_rows(gzip.decompress((result/role/'S.gff3.gz').read_bytes()).decode()) == reassess._coding_rows((source/'effective'/old_role/'S.gff3').read_text())
     assert (result / 'receipt.json').is_file()
     audit = json.loads(gzip.decompress((result / 'utr_audit/S.json.gz').read_bytes()))
     assert audit[0]['final_gene_id'] == 'g' and audit[0]['final_exported']
@@ -96,7 +96,8 @@ def test_mid_command_input_change_cannot_publish(completed, monkeypatch):
 
 
 @pytest.mark.parametrize('invalid', [None, 'gff', 'assembly'])
-def test_reassessment_binds_native_prediction_and_target_assembly(completed, invalid):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_reassessment_binds_native_prediction_and_target_assembly(completed, invalid, compressed):
     source, output, expected = completed
     gff, receipt = source/'native.gff3', source/'native.json'
     genome = source/'effective/species_genome/S.fa'
@@ -114,6 +115,16 @@ def test_reassessment_binds_native_prediction_and_target_assembly(completed, inv
     plan_path.write_text(json.dumps(plan))
     effective = source/'effective/receipt.json'
     frozen = json.loads(effective.read_text())
+    if compressed:
+        view = effective.parent
+        manifest = view / 'inputs.tsv'
+        zipped = genome.with_suffix('.fa.gz')
+        zipped.write_bytes(gzip.compress(genome.read_bytes()))
+        genome.unlink()
+        manifest.write_text(manifest.read_text().replace(str(genome), str(zipped)))
+        del frozen['files']['species_genome/S.fa']
+        frozen['files']['species_genome/S.fa.gz'] = sha(zipped)
+        frozen['files']['inputs.tsv'] = sha(manifest)
     frozen['key']['plan'] = sha(plan_path)
     effective.write_text(json.dumps(frozen))
     expected = sha(effective)
@@ -155,7 +166,7 @@ def test_reassessment_does_not_reuse_previous_projected_utr_as_independent_donor
     audit = json.loads(gzip.decompress((result/'utr_audit/S.json.gz').read_bytes()))[0]
     assert audit['utr3']['source'] == 'existing' and audit['utr3']['length'] == 70
     assert audit['utr5']['length'] == 0
-    full = reassess.utrs.load_models(result/'full_annotation/S.gff3')['t']
+    full = reassess.utrs.load_models(result/'full_annotation/S.gff3.gz')['t']
     assert full['exons'] == [[100, 160], [220, 450], [500, 520]]
 
 

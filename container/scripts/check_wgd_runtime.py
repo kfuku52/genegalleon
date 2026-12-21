@@ -18,7 +18,8 @@ def main():
 
     version("locuskit")
     subprocess.run(["locuskit", "fractbias", "version"], check=True, stdout=subprocess.DEVNULL)
-    for module in ("ksrate", "ksrate_cli", "ksrate_model", "wgd_count", "wgd_count_cli",
+    for module in ("ksdist", "ksdist_cli", "ksdist_model",
+                   "ksrate", "ksrate_cli", "ksrate_model", "wgd_count", "wgd_count_cli",
                    "wgd_count_fit", "wgd_count_model", "wgd_tree", "wgd_tree_cli", "wgd_tree_model"):
         importlib.import_module("nwkit." + module)
     if "sequence_type" not in inspect.signature(align_self).parameters:
@@ -43,7 +44,7 @@ def main():
             raise ValueError("locuskit raw block-arm coverage is incompatible.")
         if json.loads(paths["summary"].read_text())["gene_span_coverage"] != 1:
             raise ValueError("locuskit raw coverage summary is incompatible.")
-    for command in ("ksrate", "wgd-count", "wgd-tree"):
+    for command in ("ksd", "ksrate", "wgd-count", "wgd-tree"):
         subprocess.run(["nwkit", command, "--help"], check=True, stdout=subprocess.DEVNULL)
     print("Native WGD imports, CLI commands, full locus ordering and raw self evidence verified.")
 

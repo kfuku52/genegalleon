@@ -430,6 +430,7 @@ def test_busco_requires_current_native_prediction_and_successful_native_proof(tm
                    for flag in cohort.ANNOTATION_RUN_FLAGS)
         assert env['GG_GENOME_ANNOTATION_GENOME_ANNOTATION_BACKEND'] == 'none'
         assert env['GG_GENOME_ANNOTATION_RUN_BUSCO_CDS'] == '1'
+        assert env['GG_GENOME_ANNOTATION_RUN_PARALOG_KS'] == '0'
         assert env['GG_COMMON_BUSCO_LINEAGE'] == 'embryophyta_odb12'
         assert Path(env['gg_workspace_dir']) == workspace / 'busco'
         assert env['GG_ARRAY_TASK_ID'] == '1'

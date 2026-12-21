@@ -7,11 +7,10 @@ import sys
 import zlib
 from array import array
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from itertools import islice
-from multiprocessing import get_context
 from struct import Struct
 
 from Bio.Align import _pairwisealigner
@@ -20,9 +19,11 @@ from cdskit import protein_similarity
 if __package__:
     from . import gene_model_selection as selection
     from . import rescue_alignment_kernel as alignment
+    from .supervised_pool import supervised_pool
 else:
     import gene_model_selection as selection
     import rescue_alignment_kernel as alignment
+    from supervised_pool import supervised_pool
 
 
 CHECKPOINT_PAIRS = 16_384
@@ -220,8 +221,8 @@ def scored_pairs(pairs, queries, subjects, directory, cpus, *, checkpoint=None, 
                     context = resources.enter_context(_scorer(paths, layouts, kernel))
                     pool = resources.enter_context(ThreadPoolExecutor(max_workers=cpus))
                 else:
-                    pool = resources.enter_context(ProcessPoolExecutor(
-                        max_workers=cpus, mp_context=get_context('spawn'), initializer=_initialise,
+                    pool = resources.enter_context(supervised_pool(
+                        max_workers=cpus, initializer=_initialise,
                         initargs=(paths, layouts)))
             if pool is None:
                 if context is None:

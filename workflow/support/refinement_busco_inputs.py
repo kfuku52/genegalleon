@@ -7,6 +7,7 @@ protein bytes. CDS-only species have an explicit, audited frame-zero policy.
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import json
 import shutil
@@ -272,7 +273,10 @@ def _selected_view(species, source, output, admission_path, row, code, frozen, a
                              "reason": reasons[0], "reasons": reasons})
     if set(proteins) - seen:
         raise ValueError("Effective protein lacks its source CDS: " + species)
-    shutil.copyfile(row["protein"], output)
+    # BUSCO and OMArk consume a plain .faa, even for compressed publications.
+    opener = gzip.open if Path(row["protein"]).suffix == ".gz" else open
+    with opener(row["protein"], "rb") as src, output.open("wb") as dst:
+        shutil.copyfileobj(src, dst, 1024 * 1024)
     frozen.batch.check()
     return records, excluded, len(proteins), {
         "annotation_excluded_records": [record for identifier, record in admission.items() if identifier not in seen],
@@ -298,10 +302,9 @@ def prepare_admitted_protein_inputs(pairs, root, destination, genetic_codes):
     effective_rows = {}
     admission_path = None
     if analysed:
-        effective_members = ["inputs.tsv"]
-        effective_members += ["species_protein/" + name + ".fa" for name in analysed]
-        receipt, _paths = frozen.publication(effective, plan_sha, effective_members,
-                                               compressed_members=("translation_admission.tsv",))
+        proteins = {name: "species_protein/" + name + ".fa" for name in analysed}
+        receipt, _paths = frozen.publication(
+            effective, plan_sha, ["inputs.tsv"], compressed_members=("translation_admission.tsv", *proteins.values()))
         admission_path = effective / receipted_compressed_member(receipt['files'], "translation_admission.tsv")
         with (effective / "inputs.tsv").open(newline="") as handle:
             for row in csv.DictReader(handle, delimiter="\t"):
@@ -344,7 +347,8 @@ def prepare_admitted_protein_inputs(pairs, root, destination, genetic_codes):
                 row = effective_rows[name]
                 if (source_path != Path(row["cds"]).resolve() or source_sha != row["cds_sha256"]
                         or int(row["genetic_code"]) != code
-                        or Path(row["protein"]).resolve() != effective / "species_protein" / (name + ".fa")):
+                        or Path(row["protein"]).resolve() != effective / receipted_compressed_member(
+                            receipt["files"], proteins[name])):
                     raise ValueError("After protein inputs differ from effective publication: " + name)
                 frozen.bind(row["protein"], row["protein_sha256"])
                 paths += [effective / "receipt.json", effective / "inputs.tsv", admission_path]

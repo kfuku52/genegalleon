@@ -36,7 +36,7 @@ ORIENTATION_OUTPUT = ("species_event_id", "branch_id", "species_a", "species_b",
                       "a_supports_pair", "b_supports_pair", "status")
 
 
-def read_pairs(path, resolve, species, hash_input):
+def read_pairs(path, resolve, species, hash_input, *, directed=False):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         header = next(csv.reader(stream, delimiter="\t"), [])
     if sorted(header) != sorted(PAIR_FIELDS):
@@ -46,7 +46,7 @@ def read_pairs(path, resolve, species, hash_input):
         a, b = row["species_a"], row["species_b"]
         if a not in species or b not in species:
             raise ValueError("Cross-synteny species must match exact species-tree tips")
-        key = tuple(sorted((a, b)))
+        key = (a, b) if directed else tuple(sorted((a, b)))
         if key in seen:
             raise ValueError(f"Duplicate cross-synteny pair: {key}")
         seen.add(key)
@@ -64,8 +64,8 @@ def read_pairs(path, resolve, species, hash_input):
     return result
 
 
-def coordinates(path, species):
-    entries = {}
+def coordinates(path, species, *, intervals=None):
+    entries, contigs = {}, {}
     with Path(path).open(encoding="utf-8", newline="") as stream:
         for row in csv.reader(stream, delimiter="\t", strict=True):
             if not row or row[0].startswith("#"):
@@ -73,23 +73,26 @@ def coordinates(path, species):
             if len(row) < 4:
                 raise ValueError(f"Malformed cross-synteny BED row in {path}")
             chrom, start, end, gene = row[:4]
+            start, end = int(start), int(end)
             if (not chrom or not gene.startswith(species + "_") or gene == species + "_"
-                    or gene in entries or not 0 <= int(start) < int(end)):
+                    or gene in entries or not 0 <= start < end):
                 raise ValueError(f"Invalid or duplicate cross-synteny BED locus in {path}: {gene}")
-            entries[gene] = chrom, int(start), int(end)
+            entries[gene] = contigs.setdefault(chrom, chrom), start, end
     if not entries:
         raise ValueError(f"Empty cross-synteny BED: {path}")
     ranks = defaultdict(int)
     result = {}
     for gene in sorted(entries, key=lambda name: (*entries[name], name)):
-        chrom = entries[gene][0]
+        chrom, start, end = entries[gene]
+        if intervals is not None:
+            intervals[gene] = start, end
         result[gene] = chrom, ranks[chrom]
         ranks[chrom] += 1
     return result
 
 
-def anchor_links(path, a, b, symmetric=False, *, reversed_input=False):
-    links, neighbors = defaultdict(set), defaultdict(set)
+def iter_anchor_links(path, a, b, *, reversed_input=False):
+    """Stream validated, oriented links so depth scans need no all-pairs adjacency map."""
     path = Path(path)
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt", encoding="utf-8") as stream:
@@ -111,15 +114,21 @@ def anchor_links(path, a, b, symmetric=False, *, reversed_input=False):
                 if contigs is not None and contigs != pair:
                     raise ValueError(f"Anchor block spans multiple contig pairs in {path}")
                 contigs = pair
-                if symmetric and x == y:
-                    continue
-                ids = links[x, y]
-                ids.add(block)
-                neighbors[x].add(y)
-                if symmetric:
-                    # Both directions always receive the same block IDs.
-                    links[y, x] = ids
-                    neighbors[y].add(x)
+                yield x, y, block
+
+
+def anchor_links(path, a, b, symmetric=False, *, reversed_input=False):
+    links, neighbors = defaultdict(set), defaultdict(set)
+    for x, y, block in iter_anchor_links(path, a, b, reversed_input=reversed_input):
+        if symmetric and x == y:
+            continue
+        ids = links[x, y]
+        ids.add(block)
+        neighbors[x].add(y)
+        if symmetric:
+            # Both directions always receive the same block IDs.
+            links[y, x] = ids
+            neighbors[y].add(x)
     return links, neighbors
 
 
@@ -224,7 +233,7 @@ def correspondence(positions, left, right, cross, provenance=None, offset=0):
     return paired, partial
 
 
-def cross_synteny_inputs(pairs):
+def cross_synteny_inputs(pairs, *, intervals=None):
     """Parse shared coordinates and self links once, without retaining cross links."""
     beds, self_blocks = {}, {}
     seen_genes = set()
@@ -232,7 +241,7 @@ def cross_synteny_inputs(pairs):
         for side in ("a", "b"):
             sp = row[f"species_{side}"]
             if sp not in beds:
-                beds[sp] = coordinates(row[f"bed_{side}"], sp)
+                beds[sp] = coordinates(row[f"bed_{side}"], sp, intervals=intervals)
                 if not seen_genes.isdisjoint(beds[sp]):
                     raise ValueError(f"Cross-synteny BED gene IDs are shared between species: {sp}")
                 seen_genes.update(beds[sp])

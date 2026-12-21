@@ -7,7 +7,6 @@ verify_sha256_script="${script_dir}/verify_sha256.sh"
 
 tool_env_name=${GG_TOOL_ENV_NAME:-base}
 r_env_name=${GG_R_ENV_NAME:-base}
-testnh_tarball_sha256=${TESTNH_TARBALL_SHA256:-598337183d2cec9c61cd364fab255a270062844b0ba5172913f7cf97512c43e2}
 cafe5_tarball_sha256=${CAFE5_TARBALL_SHA256:-71871bdc74c2ffc7c1c0f4500f4742f2ff46a15cfaba78dc179d21bb1ba67ba8}
 
 env_prefix() {
@@ -91,94 +90,6 @@ resolve_binary() {
     fi
   done
   return 1
-}
-
-run_mapnh_smoke_test() {
-  local mapnh_bin=$1
-  local smoke_dir
-  smoke_dir=$(mktemp -d)
-
-  cat > "${smoke_dir}/tiny.fasta" <<'EOF'
->t1
-ACGTTGCAACGTTGCAACGTTGCAACGTTGCA
->t2
-ACGTTGCAACGTTGCAACGTTGCAACGTCGCA
->t3
-ACGTTGCAACGTTGCAACGTTGCAACGTCGTA
->t4
-ACGTTGCAACGTTGCAACGTTGCAACGCCGTA
-EOF
-  cat > "${smoke_dir}/tiny.nwk" <<'EOF'
-((t1:0.1,t2:0.1):0.2,(t3:0.1,t4:0.1):0.2);
-EOF
-  cat > "${smoke_dir}/tiny.params" <<'EOF'
-alphabet=DNA
-input.sequence.file=$(SEQ)
-input.sequence.format=Fasta
-input.tree.file=$(TREE)
-input.tree.format=Newick
-model=JC69
-rate_distribution=Constant()
-map.type=Total
-output.counts=PerType(prefix=$(OUT).)
-output.tree_with_id.file=$(OUT).with_id.nwk
-EOF
-
-  if ! "${mapnh_bin}" \
-    SEQ="${smoke_dir}/tiny.fasta" \
-    TREE="${smoke_dir}/tiny.nwk" \
-    OUT="${smoke_dir}/tiny_out" \
-    param="${smoke_dir}/tiny.params" \
-    > "${smoke_dir}/tiny.log" 2>&1; then
-    log "mapnh smoke test failed for ${mapnh_bin}"
-    sed -n '1,120p' "${smoke_dir}/tiny.log" >&2 || true
-    rm -rf -- "${smoke_dir}"
-    return 1
-  fi
-
-  rm -rf -- "${smoke_dir}"
-}
-
-install_mapnh() {
-  if command -v mapnh >/dev/null 2>&1; then
-    local existing_mapnh
-    existing_mapnh=$(command -v mapnh)
-    if run_mapnh_smoke_test "${existing_mapnh}"; then
-      log "mapnh already available and passed smoke test: ${existing_mapnh}"
-      return
-    fi
-    log "Existing mapnh is broken; rebuilding: ${existing_mapnh}"
-  fi
-
-  local workdir
-  workdir=$(mktemp -d)
-  log "Building mapnh from BioPP/testnh v2.3.2 in ${workdir}"
-  download_github_tag_tarball "BioPP" "testnh" "v2.3.2" "${workdir}/testnh" "${testnh_tarball_sha256}"
-
-  local cmake_file="${workdir}/testnh/CMakeLists.txt"
-  sed -i -E 's/find_package[[:space:]]*\([[:space:]]*bpp-phyl[[:space:]]+[0-9.]+[[:space:]]+REQUIRED[[:space:]]*\)/find_package(bpp-phyl REQUIRED)/' "${cmake_file}"
-  # Bio++ >=12 with testnh v2.3.2 triggers a homogeneous-mode null dereference in MapNH.cpp.
-  # Guard mapnh code paths so they use `model` when nonhomogeneous mode is disabled.
-  local mapnh_cpp="${workdir}/testnh/TestNH/MapNH.cpp"
-  sed -i 's/modelSet->getSubstitutionModel(0)/model ? model : modelSet->getSubstitutionModel(0)/g' "${mapnh_cpp}"
-
-  local jobs
-  jobs=$(build_jobs)
-  cmake -S "${workdir}/testnh" -B "${workdir}/testnh/build" -DCMAKE_BUILD_TYPE=Release
-  cmake --build "${workdir}/testnh/build" --target mapnh -j"${jobs}"
-
-  install -m 0755 "${workdir}/testnh/build/TestNH/mapnh" /usr/local/bin/mapnh
-  rm -rf -- "${workdir}"
-
-  if ! command -v mapnh >/dev/null 2>&1; then
-    log "ERROR: mapnh was not installed correctly."
-    exit 1
-  fi
-  if ! run_mapnh_smoke_test "/usr/local/bin/mapnh"; then
-    log "ERROR: mapnh smoke test failed after installation."
-    exit 1
-  fi
-  log "Installed mapnh to /usr/local/bin/mapnh"
 }
 
 install_astral_hybrid_wrapper() {
@@ -364,16 +275,13 @@ main() {
   local component
 
   if [[ ${#components[@]} -eq 0 ]]; then
-    components=(cafe5 mapnh astral r-cran verify-r)
+    components=(cafe5 astral r-cran verify-r)
   fi
 
   for component in "${components[@]}"; do
     case "${component}" in
       cafe5)
         install_cafe5
-        ;;
-      mapnh)
-        install_mapnh
         ;;
       astral)
         install_astral_hybrid_wrapper
@@ -385,7 +293,7 @@ main() {
         verify_plotting_packages_in_r
         ;;
       *)
-        echo "Usage: $0 [cafe5|mapnh|astral|r-cran|verify-r ...]" >&2
+        echo "Usage: $0 [cafe5|astral|r-cran|verify-r ...]" >&2
         exit 2
         ;;
     esac

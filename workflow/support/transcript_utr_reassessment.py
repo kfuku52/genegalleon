@@ -4,6 +4,8 @@ Only consumed members of the completed source view are read and checked against
 its frozen receipt. No source file, CDS, protein or BUSCO result is rewritten.
 """
 import csv
+import gzip
+import hashlib
 import io
 import json
 from collections import defaultdict
@@ -14,7 +16,7 @@ import annevo_gene_models
 import rescue_gene_models as rescue
 import transcript_utrs as utrs
 from fasta_sequence_store import open_text
-from filesystem_io import receipted_compressed_member
+from filesystem_io import final_path, receipted_compressed_member, text_writer
 from gene_model_catalog import indexed_genome
 from input_generation_array_state import atomic_json, digest
 from rescue_prepared_snapshot import _Proof
@@ -86,6 +88,11 @@ def _coding_seed(text, selected_ids=None):
     return result
 
 
+def _read_text(path):
+    with open_text(path) as stream:
+        return stream.read()
+
+
 def reproject(source_output, output, expected_receipt, species=None):
     """Use a receipted completed refinement as immutable coding-model input."""
     source_output, output = Path(source_output).resolve(), Path(output).resolve()
@@ -123,7 +130,9 @@ def reproject(source_output, output, expected_receipt, species=None):
     if (not names or len(set(names)) != len(names) or len(by_name) != len(rows)
             or not set(names) <= set(by_name) or not set(names) <= set(planned)):
         raise ValueError('UTR species must be unique members of the source view')
-    mapping = list(csv.DictReader(io.StringIO(member(source / 'representative_map.tsv').read_text()), delimiter='\t'))
+    map_file = member(source / receipted_compressed_member(receipt['files'], 'representative_map.tsv'))
+    with open_text(map_file, newline='') as stream:
+        mapping = list(csv.DictReader(stream, delimiter='\t'))
     gene_ids = {}
     for row in mapping:
         key = row['species'], unquote(row['source_transcript_id'])
@@ -134,7 +143,8 @@ def reproject(source_output, output, expected_receipt, species=None):
     for name in names:
         row = by_name[name]
         paths = {role: member(row[role]) for role in ('gff', 'genome', 'cds', 'analysis_gff')}
-        paths.update({role: member(source / role / (name+'.gff3')) for role in ('full_annotation', 'source_annotation')})
+        paths.update({role: member(source / receipted_compressed_member(receipt['files'], f'{role}/{name}.gff3'))
+                      for role in ('full_annotation', 'source_annotation')})
         paths['utr_audit'] = member(source / receipted_compressed_member(receipt['files'], f'utr_audit/{name}.json'))
         prediction = plan['request'].get('oriongeno', {}).get('predictions', {}).get(name)
         if prediction:
@@ -145,8 +155,16 @@ def reproject(source_output, output, expected_receipt, species=None):
                 if actual != expected:
                     raise ValueError('Frozen native UTR input changed: ' + role)
                 consumed[str(path)] = actual
+            genome_hash = consumed[str(paths['genome'])]
+            native = prediction['identity']
+            # Older prediction receipts may bind only the original plain FASTA bytes.
+            # The outer gzip member has already been verified against the publication.
+            if (paths['genome'].suffix == '.gz' and native['genome_sha256'] != genome_hash
+                    and not native.get('genome_sequence_sha256')):
+                with gzip.open(paths['genome'], 'rb') as stream:
+                    genome_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
             identity = annevo_gene_models.prediction_identity(prediction['gff'], prediction['receipt'],
-                consumed[str(paths['genome'])], int(row['genetic_code']), str(paths['genome']), engine='oriongeno')
+                genome_hash, int(row['genetic_code']), str(paths['genome']), engine='oriongeno')
             for field in ('receipt_sha256', 'GFF_sha256', 'source_commit', 'model_sha256'):
                 if identity[field] != prediction['identity'][field]:
                     raise ValueError('Native UTR prediction provenance changed: ' + field)
@@ -167,29 +185,31 @@ def reproject(source_output, output, expected_receipt, species=None):
         summaries = []
         for name in names:
             paths, prediction = inputs[name]
-            selected_text = paths['gff'].read_text()
+            selected_text = _read_text(paths['gff'])
             native = utrs.load_models(prediction['gff']) if prediction else None
             with indexed_genome(str(paths['genome'])) as genome:
-                text, audit, sequences = utrs.complete(_coding_seed(selected_text), paths['source_annotation'].read_text(), genome, name, native)
+                text, audit, sequences = utrs.complete(_coding_seed(selected_text), _read_text(paths['source_annotation']), genome, name, native)
             selected = utrs.read_models(text, strict=False)
             updates = {r['transcript_id']: dict(model=selected[r['transcript_id']],
                         exons=selected[r['transcript_id']]['exons'], choices={'5': r['utr5'], '3': r['utr3']})
                        for r in audit if 'utr5' in r}
             for role, original, rendered in (
                     ('species_gff', selected_text, text),
-                    ('analysis_gff', paths['analysis_gff'].read_text(), None),
-                    ('full_annotation', paths['full_annotation'].read_text(), None)):
+                    ('analysis_gff', _read_text(paths['analysis_gff']), None),
+                    ('full_annotation', _read_text(paths['full_annotation']), None)):
                 rendered = utrs.render(_coding_seed(original, selected), updates) if rendered is None else rendered
                 if _coding_rows(rendered) != _coding_rows(original):
                     raise ValueError('UTR reassessment changed CDS rows: ' + role)
-                (tmp / role / (name+'.gff3')).write_text(rendered)
-            with (tmp / 'species_transcript' / (name+'.fa')).open('w') as stream:
+                with text_writer(final_path(tmp / role / (name+'.gff3'))) as stream:
+                    stream.write(rendered)
+            with text_writer(final_path(tmp / 'species_transcript' / (name+'.fa'))) as stream:
                 for tid, sequence in sorted(sequences.items()):
                     stream.write('>'+quote(tid, safe='._-:')+' utr_policy=projected_longest_per_side\n'+sequence+'\n')
             audited = {r['transcript_id'] for r in audit}
             with open_text(paths['utr_audit']) as handle:
                 audit += [r for r in json.load(handle) if r['transcript_id'] not in audited]
-            final_genes = [line[1:].split()[0] for line in paths['cds'].read_text().splitlines() if line.startswith('>')]
+            with open_text(paths['cds']) as stream:
+                final_genes = [line[1:].split()[0] for line in stream if line.startswith('>')]
             if len(final_genes) != len(set(final_genes)):
                 raise ValueError('Duplicate final coding-model identity')
             final_genes = set(final_genes)

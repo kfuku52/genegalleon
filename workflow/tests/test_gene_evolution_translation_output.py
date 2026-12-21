@@ -28,8 +28,10 @@ def test_downstream_fasta_prefix_processors_match_literal_species(tmp_path, stag
         expected = ["g1", near_match, "other_gene3"]
     else:
         source = (CORE_PATH.parent / "gg_genome_evolution_core.sh").read_text()
-        processor = source.split('seqkit translate --transl-table "${species_code}" --threads "${GG_TASK_CPUS}" |', 1)[1]
-        processor = processor.split("sed -e '/^1 1$/d'", 1)[0].rstrip().removesuffix("|")
+        processor = source.split('cdskit translate --seq_file "${cds_path}" --prepare_cds --ambiguous_aa_as_x --codon_table "${species_code}" |', 1)[1]
+        processor, boundary, _ = processor.partition("gzip -1 -c")
+        assert boundary
+        processor = processor.rstrip().removesuffix("|")
         expected = [f"{species}_g1", f"{species}_{near_match}", f"{species}_other_gene3"]
     result = subprocess.run(["bash", "-c", processor], input=payload, text=True, capture_output=True,
                             cwd=tmp_path, env=dict(os.environ, sp_ub=species), check=True)
@@ -77,7 +79,7 @@ def test_declared_species_cannot_silently_drop_records(tmp_path):
         "_", str(CORE_PATH), str(cds), str(protein), str(table),
     ], cwd=tmp_path, env=env, text=True, capture_output=True)
     assert result.returncode != 0
-    assert "different number of sequences" in result.stdout
+    assert "No matching species prefix for Ciliate_species_gene2" in result.stderr
     assert not protein.exists()
 
 
@@ -128,55 +130,15 @@ mv_out() {
   ensure_parent_dir "$2"
   mv -- "$1" "$2"
 }
-gg_species_name_from_path_or_dot() {
-  printf '%s\n' sp1
-}
-gg_lookup_species_genetic_code() {
-  printf '%s\n' 1
-}
-gg_prepare_cds_fasta_stream() {
-  cat
-}
-gg_count_fasta_records() {
-  grep -c '^>' "$1"
-}
-seqkit() {
-  local command=$1
+cdskit() {
+  [[ "$1" == translate ]] || return 2
   shift
-  if [[ "${command}" == "grep" ]]; then
-    printf '>sp1_gene1\nATG\n'
-    return 0
-  fi
-  if [[ "${command}" == "translate" ]]; then
-    cat
-    return 0
-  fi
-  if [[ "${command}" != "seq" ]]; then
-    return 2
-  fi
-  if [[ " $* " == *" --name "* ]]; then
-    printf '>sp1_gene1\n'
-    return 0
-  fi
-  if [[ " $* " == *" --remove-gaps "* ]]; then
-    cat
-    return 0
-  fi
-  local source_path=""
-  local destination_path=""
+  local source_path="" destination_path=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --threads)
-        shift 2
-        ;;
-      --out-file)
-        destination_path=$2
-        shift 2
-        ;;
-      *)
-        source_path=$1
-        shift
-        ;;
+      --seq_file) source_path=$2; shift 2 ;;
+      --out_file) destination_path=$2; shift 2 ;;
+      *) shift ;;
     esac
   done
   if [[ "${fail_final_write}" == "yes" ]]; then
@@ -224,7 +186,7 @@ def test_translation_creates_missing_output_parent_and_atomically_publishes(tmp_
     assert not list(protein_out.parent.glob("OG0001_pep.fa.partial.*"))
 
 
-def test_translation_removes_partial_output_when_seqkit_write_fails(tmp_path):
+def test_translation_removes_partial_output_when_cdskit_write_fails(tmp_path):
     cds_fasta = tmp_path / "input" / "OG0001_cds.fa"
     cds_fasta.parent.mkdir()
     cds_fasta.write_text(">sp1_gene1\nATG\n", encoding="utf-8")
@@ -275,3 +237,20 @@ def test_generax_mapping_preserves_header_order_and_taxonomic_qualifiers(tmp_pat
     assert (tmp_path / "generax_map.txt").read_text() == "".join(
         f"{gene}\t{species}\n" for gene, species in headers
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "has_original", "expected"),
+    [("cds", True, "mafft.fa"), ("cds", False, "analysis.fa"), ("protein", True, "")],
+)
+def test_gene_structure_coordinates_prefer_full_alignment(tmp_path, mode, has_original, expected):
+    source = CORE_PATH.read_text()
+    start = source.index('  gene_structure_alignment=""')
+    panel = source[start:source.index("  tree_plot_panel_args+=(", start)]
+    if has_original:
+        (tmp_path / "mafft.fa").write_text(">A\nATG---GAA\n>B\nATGTTTGAA\n")
+    (tmp_path / "analysis.fa").write_text(">A\nATGGAA\n>B\nATGGAA\n")
+    command = 'set -eu\n' + panel + '\nprintf "%s" "$gene_structure_alignment"'
+    env = dict(os.environ, input_sequence_mode=mode, file_og_mafft="mafft.fa", panel11_untrimmed_aln="analysis.fa")
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, cwd=tmp_path, env=env, check=True)
+    assert result.stdout == expected

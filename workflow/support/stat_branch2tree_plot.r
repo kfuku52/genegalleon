@@ -45,6 +45,16 @@ read_plot_input = function(path, kind) {
   }
   value = if (kind %in% c('domain', 'ancestral_site_posteriors')) {
     read.table(path, sep='\t', header=TRUE, stringsAsFactors=FALSE, comment.char='', quote='', check.name=FALSE)
+  } else if (kind == 'clipkit_mask' && endsWith(path, '.columns.tsv')) {
+    columns = read.delim(path, header=TRUE, colClasses='integer', na.strings='', fill=FALSE,
+                         quote='', comment.char='')
+    kept = !is.na(columns$final_position)
+    if (!identical(names(columns), c('original_position', 'final_position')) ||
+        !identical(columns$original_position, seq_len(nrow(columns))) ||
+        !any(kept) || !identical(columns$final_position[kept], seq_len(sum(kept)))) {
+      stop('Invalid alignment column map: ', path)
+    }
+    kept
   } else if (kind == 'clipkit_mask') {
     log = read.table(path, header=FALSE, colClasses=c('integer', 'character', 'NULL', 'NULL'),
                      comment.char='', quote='', fill=FALSE)

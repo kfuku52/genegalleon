@@ -348,8 +348,8 @@ def test_gene_level_primary_fasta_does_not_mark_rescue_alternative_as_mismatched
         assert candidate['quality']['representative_eligible'] is admitted
         assert (candidate['quality'].get('representative_admission') == 'conservation_supported') is (mode == 'conservation_supported')
         effective = refinement.finalize(root, value)
-        full = refinement.build_catalog('Species_target', effective / 'species_cds/Species_target.fa',
-                                        effective / 'full_annotation/Species_target.gff3', genome)
+        full = refinement.build_catalog('Species_target', effective / 'species_cds/Species_target.fa.gz',
+                                        effective / 'full_annotation/Species_target.gff3.gz', genome)
         assert len(full['loci'][0]['candidates']) == 2
         assert all(c['quality']['usable'] for c in full['loci'][0]['candidates'])
         assert refinement.verify_inputs(effective / 'inputs.tsv')

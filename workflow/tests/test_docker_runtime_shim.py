@@ -396,3 +396,19 @@ def test_progress_summary_entrypoint_auto_detects_pulled_public_image_without_ru
     assert len(run_calls) == 2
     assert any(FIXTURE_IMAGE_ID in call for call in run_calls)
     assert any("ghcr.io/kfuku52/genegalleon:latest" in call for call in run_calls)
+
+
+@pytest.mark.parametrize("offline", ["0", "1"])
+def test_offline_docker_disables_network_and_pulls(tmp_path, offline):
+    bin_dir = _prepare_stub_docker(tmp_path)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+           "GG_CONTAINER_DOCKER_IMAGE": "fixture", "GG_DOCKER_OFFLINE": offline, "GG_TASK_CPUS": "4"}
+    result = subprocess.run(["bash", str(SHIM_PATH), "exec", "fixture.sif", "true"],
+                            capture_output=True, text=True, env=env, input="", timeout=10)
+    assert result.returncode == 0, result.stderr
+    args = (tmp_path / "call_1.args").read_text().splitlines()
+    for option, value in (("--network", "none"), ("--pull", "never"), ("--cpus", "4")):
+        if offline == "1":
+            assert args[args.index(option) + 1] == value
+        else:
+            assert option not in args

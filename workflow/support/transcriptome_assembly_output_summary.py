@@ -150,7 +150,14 @@ def collect_safely_removed_species_ids(base_dir):
         if not os.path.isdir(entry_path):
             continue
         nested_files = sorted_entries(entry_path)
-        if any(is_amalgkit_safely_removed_flag(name) for name in nested_files):
+        # Current amalgkit stores each library in <species>/<run>/.
+        # Older runs wrote the markers directly under <species>/.
+        if any(is_amalgkit_safely_removed_flag(name) for name in nested_files) or any(
+            is_amalgkit_safely_removed_flag(name)
+            for run in nested_files
+            if os.path.isdir(os.path.join(entry_path, run))
+            for name in sorted_entries(os.path.join(entry_path, run))
+        ):
             safely_removed_species_ids.add(entry)
     return safely_removed_species_ids
 

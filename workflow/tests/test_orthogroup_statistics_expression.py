@@ -7,6 +7,7 @@ from pathlib import Path
 import ete4
 import numpy as np
 import pytest
+from nwkit.branch_features import get_node_label
 
 SCRIPT = Path(__file__).resolve().parents[1] / "support/orthogroup_statistics.py"
 
@@ -17,12 +18,11 @@ def implementation():
     main = next(node for node in parsed.body if isinstance(node, ast.FunctionDef) and node.name == "main")
     functions = [node for node in parsed.body
                  if isinstance(node, ast.FunctionDef) and node.name == "node_is_leaf"]
-    functions.extend(node for node in main.body if isinstance(node, ast.FunctionDef) and node.name in {
-        "get_node_prop", "get_node_label", "compute_min_expression_corr_by_node",
-    })
-    namespace = {"numpy": np}
+    functions.extend(node for node in main.body
+                     if isinstance(node, ast.FunctionDef) and node.name == "compute_min_expression_corr_by_node")
+    namespace = {"numpy": np, "_get_node_label": get_node_label}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(SCRIPT), "exec"), namespace)
-    return namespace["compute_min_expression_corr_by_node"], namespace["get_node_label"]
+    return namespace["compute_min_expression_corr_by_node"], get_node_label
 
 
 def make_tree(newick="((a,b)x,(c,d)y)root;", labels=None):

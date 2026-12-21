@@ -91,12 +91,6 @@ render_definition() {
     -e "s|@@FASTK_REPO_URL@@|$(escape_sed_replacement "${FASTK_REPO_URL}")|g" \
     -e "s|@@FASTK_REPO_REF@@|$(escape_sed_replacement "${FASTK_REPO_REF}")|g" \
     -e "s|@@FASTK_REPO_SHA@@|$(escape_sed_replacement "${FASTK_REPO_SHA}")|g" \
-    -e "s|@@RAPIDNJ_REPO_URL@@|$(escape_sed_replacement "${RAPIDNJ_REPO_URL}")|g" \
-    -e "s|@@RAPIDNJ_REPO_REF@@|$(escape_sed_replacement "${RAPIDNJ_REPO_REF}")|g" \
-    -e "s|@@RAPIDNJ_REPO_SHA@@|$(escape_sed_replacement "${RAPIDNJ_REPO_SHA}")|g" \
-    -e "s|@@RAPIDNJ_ARM_REPO_URL@@|$(escape_sed_replacement "${RAPIDNJ_ARM_REPO_URL}")|g" \
-    -e "s|@@RAPIDNJ_ARM_REPO_REF@@|$(escape_sed_replacement "${RAPIDNJ_ARM_REPO_REF}")|g" \
-    -e "s|@@RAPIDNJ_ARM_REPO_SHA@@|$(escape_sed_replacement "${RAPIDNJ_ARM_REPO_SHA}")|g" \
     -e "s|@@SMUDGEPLOT_REPO_URL@@|$(escape_sed_replacement "${SMUDGEPLOT_REPO_URL}")|g" \
     -e "s|@@KMC_REPO_URL@@|$(escape_sed_replacement "${KMC_REPO_URL}")|g" \
     -e "s|@@GENOMESCOPE_REPO_URL@@|$(escape_sed_replacement "${GENOMESCOPE_REPO_URL}")|g" \
@@ -106,7 +100,6 @@ render_definition() {
     -e "s|@@SMUDGEPLOT_REPO_SHA@@|$(escape_sed_replacement "${SMUDGEPLOT_REPO_SHA}")|g" \
     -e "s|@@KMC_REPO_SHA@@|$(escape_sed_replacement "${KMC_REPO_SHA}")|g" \
     -e "s|@@GENOMESCOPE_REPO_SHA@@|$(escape_sed_replacement "${GENOMESCOPE_REPO_SHA}")|g" \
-    -e "s|@@TESTNH_TARBALL_SHA256@@|$(escape_sed_replacement "${TESTNH_TARBALL_SHA256}")|g" \
     -e "s|@@CAFE5_TARBALL_SHA256@@|$(escape_sed_replacement "${CAFE5_TARBALL_SHA256}")|g" \
     "${template_path}" > "${definition_path}"
 }

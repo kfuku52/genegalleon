@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "seed": 1729,
+  "flank_bp": 2000,
+  "marker_families": 10,
+  "read_pairs": 3000,
+  "tissues": 2,
+  "replicates": 2,
+  "read_species": "Amborella_trichopoda",
+  "species_tree": "(Amborella_trichopoda:100,(Oryza_sativa:82,((Arabidopsis_thaliana:49,Cephalotus_follicularis:49)n3:18,(Spinacia_oleracea:47,(Dionaea_muscipula:31,Nepenthes_gracilis:31)n5:16)n4:20)n2:15)n1:18)n0;",
+  "species": {
+    "Amborella_trichopoda": {
+      "yabby": {
+        "Amborella_trichopoda_AmTr-v1.0-scaffold00004.182": "AmTr_v1.0_scaffold00004.182.v1.0",
+        "Amborella_trichopoda_AmTr-v1.0-scaffold00078.9": "AmTr_v1.0_scaffold00078.9.v1.0"
+      },
+      "source": {
+        "species_cds": "0a478276158ad2e844fd022af30d8300452ac41ff82a8a9bcd7b9b8da00b3bd4",
+        "species_gff": "2d3a4055329b005c1c10fa5ae54d8057b0e4fc86c71a2058ab4daeeadd175372",
+        "species_genome": "0a37b992bc37c6bcb314c07204417e7fe6b428bece2f2830ac870f08f6ce744d"
+      },
+      "aha": {
+        "Amborella_trichopoda_AmTr-v1.0-scaffold00002.442": "AmTr_v1.0_scaffold00002.442.v1.0"
+      },
+      "trait": 0
+    },
+    "Arabidopsis_thaliana": {
+      "yabby": {
+        "Arabidopsis_thaliana_AT2G45190.1": "AT2G45190.1.Araport11.447",
+        "Arabidopsis_thaliana_AT2G26580.1": "AT2G26580.1.Araport11.447"
+      },
+      "source": {
+        "species_cds": "a7b34380a2ee15fc77383e1168578be441957d65a1f35c518aae0195f4153fc7",
+        "species_gff": "3a3234c095f48577cd668c77ec7037d3f975c982db69e591276cc266b9b9054c",
+        "species_genome": "0588f8ead98ca92e9f74ff8208180c4d92cc77217f89c325badd3a9fa386ef6d"
+      },
+      "aha": {
+        "Arabidopsis_thaliana_AT1G17260.1": "AT1G17260.1.Araport11.447"
+      },
+      "trait": 0
+    },
+    "Cephalotus_follicularis": {
+      "yabby": {
+        "Cephalotus_follicularis_Cfol-v3-15267": "Cfol_v3_15267.mRNA1",
+        "Cephalotus_follicularis_Cfol-v3-07401": "Cfol_v3_07401.mRNA1"
+      },
+      "source": {
+        "species_cds": "da9db22d5543288207a8922089c7eb26b5bd7a476a87a65a792dc3da9f22c163",
+        "species_gff": "44ec7e05ff936c000e57b8bca045b02bad668acddadc0fa6d880facb019e1713",
+        "species_genome": "9dd04f83da34593a8b9d228a23a5150e82f5b462db0b3753c47d33e909093bb3"
+      },
+      "aha": {
+        "Cephalotus_follicularis_Cfol-v3-07012": "Cfol_v3_07012.mRNA1"
+      },
+      "trait": 1
+    },
+    "Dionaea_muscipula": {
+      "yabby": {
+        "Dionaea_muscipula_Dm-00009984": "Dm-00009984",
+        "Dionaea_muscipula_Dm-00001133": "Dm-00001133"
+      },
+      "source": {
+        "species_cds": "b7949685cfbc56c9c0a834b6bcab22476632e65f667ed9f3a69d17d084351b88",
+        "species_gff": "5a60d0b2f4be0e7d0bc669bfd765f3fa1ff461083e888638c43ac5f837ff0b63",
+        "species_genome": "8eb8ae4c32b5023234f27633a8fb101973c58b79418a150fef97679ce361c02c"
+      },
+      "aha": {
+        "Dionaea_muscipula_Dm-00000274": "Dm-00000274"
+      },
+      "trait": 1
+    },
+    "Nepenthes_gracilis": {
+      "yabby": {
+        "Nepenthes_gracilis_Nepgr000233": "Nepgr000233.mRNA1",
+        "Nepenthes_gracilis_Nepgr002443": "Nepgr002443.mRNA1"
+      },
+      "source": {
+        "species_cds": "c094ff3100d3e686895c3e1b00063f4d6ccf81c0bb0c405e4a8fb7a1626eb978",
+        "species_gff": "48af9f4a333f9df998ce191980f6423d64721e589672d3226b697c53cf832137",
+        "species_genome": "183df40704bb6454a09e16a471662fc5943591864b72b6b0328c956a1975f765"
+      },
+      "aha": {
+        "Nepenthes_gracilis_Nepgr004999": "Nepgr004999.mRNA1"
+      },
+      "trait": 1
+    },
+    "Oryza_sativa": {
+      "yabby": {
+        "Oryza_sativa_LOC-Os04g45330.1": "LOC_Os04g45330.1.MSUv7.0",
+        "Oryza_sativa_LOC-Os03g44710.2": "LOC_Os03g44710.2.MSUv7.0"
+      },
+      "source": {
+        "species_cds": "a8a0289b606425a55e754ec18d42eb23949bbd3e04c9a5fa81f33969ab5ecfe2",
+        "species_gff": "69d935a7c8ab48119e3514baae3095888dd9310a3d509c4a0b0bfd9234567a17",
+        "species_genome": "0a8ca70cbb4b0cfca3228b125c4082634f2ae0013353c6983771399a24ca1a11"
+      },
+      "aha": {
+        "Oryza_sativa_LOC-Os02g55400.1": "LOC_Os02g55400.1.MSUv7.0"
+      },
+      "trait": 0
+    },
+    "Spinacia_oleracea": {
+      "yabby": {
+        "Spinacia_oleracea_Spo11379": "Spo11379",
+        "Spinacia_oleracea_Spo15561": "Spo15561"
+      },
+      "source": {
+        "species_cds": "762410238ff6386127ba766105004650839919ea627d186a12cdea7a6134627c",
+        "species_gff": "c21b73a8dd973978378176c3393e1c5abb2122f5129593cc9e1e043202e6e6a3",
+        "species_genome": "835050490b27cdad4bcf57c022f8159d8a19e3de0f3e6f6d831078355f4481fc"
+      },
+      "aha": {
+        "Spinacia_oleracea_Spo02007": "Spo02007"
+      },
+      "trait": 0
+    }
+  }
+}

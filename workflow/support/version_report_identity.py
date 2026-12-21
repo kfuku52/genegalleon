@@ -69,7 +69,7 @@ def environment_identity():
 # Only this reviewed inventory script treats managed scratch as disposable
 # storage rather than a software input. Unknown/custom scripts keep literal
 # contexts. Changes to the script require reviewing this contract again.
-MANAGED_SCRATCH_INVENTORY_SHA256 = "cf83779ddc3e0b509517196b88908905ed925970efea31be538a24e8854b328d"
+MANAGED_SCRATCH_INVENTORY_SHA256 = "e66edb981d15d10f071e51c8e56a3f087d6138b8c237d4688a568882dd20255b"
 BIND_CONTEXT_FIELDS = {"GG_CONTAINER_BIND_MOUNTS", "SINGULARITY_BIND", "SINGULARITY_BINDPATH",
                        "APPTAINER_BIND", "APPTAINER_BINDPATH"}
 TEMP_CONTEXT_FIELDS = {"TMP", "TMPDIR", "TEMP", "APPTAINER_TMPDIR", "SINGULARITY_TMPDIR",

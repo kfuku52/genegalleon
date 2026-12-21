@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "support" / "orthogroup_statistics.py"
-TARGET_MODULE_PATH = Path(__file__).resolve().parents[1] / "support" / "prepare_generax_ufboot_target.py"
 
 
 def load_module():
@@ -17,10 +16,8 @@ def load_module():
 
 
 def load_target_module():
-    spec = spec_from_file_location("prepare_generax_ufboot_target_test", TARGET_MODULE_PATH)
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from nwkit import tool_trees
+    return tool_trees
 
 
 @pytest.mark.parametrize("marker", ["[&R]", "[&U]", "  [&r]  ", "[&R][&R]"])
@@ -456,3 +453,35 @@ def test_native_dating_stats_records_actual_method(tmp_path):
     assert stats["dating_uncertainty"] == "conditional-profile"
     path.write_text("legacy-calibrated-node-log\n")
     assert module.read_dating_stats(path) == {"dating_method": "legacy-calibrated-node-log"}
+
+
+def test_mapdnds_maps_surviving_clades_and_literal_names(tmp_path):
+    module = load_module()
+    tree = module._ensure_branch_ids(module.new_tree("((((001:1)Extra:2,NA:1)Mid:2,Z:3)Top:1)Root;"))
+    by_name = {node.name: module._get_node_label(node) for node in tree.traverse()}
+    table = tmp_path / "branches.tsv"
+    table.write_text("branch_id\tnode_name\tdn\tds\tomega\n"
+                     "1\tNA\t0.1\t0\tNA\n0\t001\t0.2\t0.1\t2\n"
+                     "3\tZ\t0.9\t0.3\t3\n2\tMid\t0.4\t0.2\t2\n")
+    result = module.load_mapdnds_branch_table(table, tree).set_index("branch_id")
+    assert result.index.tolist() == [by_name[name] for name in ("001", "NA", "Mid", "Z")]
+    assert result.mapdnds_dn.tolist() == [0.2, 0.1, 0.4, 0.9]
+    assert result.mapdnds_ds.tolist() == [0.1, 0, 0.2, 0.3]
+    assert module.pandas.isna(result.loc[by_name["NA"], "mapdnds_omega"])
+    assert result.loc[by_name["Z"], "mapdnds_omega"] == 3
+
+
+@pytest.mark.parametrize("last_row,reason", [
+    ("", "branch IDs"),
+    ("0\tB", "branch IDs"),
+    ("2\tB", "branch IDs"),
+    ("1\tC", "does not match"),
+])
+def test_mapdnds_rejects_incompatible_branch_table(tmp_path, last_row, reason):
+    module = load_module()
+    tree = module._ensure_branch_ids(module.new_tree("(A:1,B:1)Root;"))
+    table = tmp_path / "branches.tsv"
+    row = last_row + "\t1\t1\t1\n" if last_row else ""
+    table.write_text("branch_id\tnode_name\tdn\tds\tomega\n0\tA\t1\t1\t1\n" + row)
+    with pytest.raises(ValueError, match=reason):
+        module.load_mapdnds_branch_table(table, tree)

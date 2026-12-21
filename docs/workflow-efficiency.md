@@ -1,14 +1,69 @@
 # Workflow helper efficiency
 
-## Complete native ClipKIT runtimes
+## Family sequence and tree processing
 
-`gg_gene_evolution` accepts `clipkit_binary` and an optional
-`clipkit_source_manifest` for a complete external native runtime. Its executable
-and source inventory become hashed ClipKIT-stage inputs, so changing either
-invalidates that stage's cached result. Missing selected files stop before prior
-outputs are removed. Defaults keep using the installed `clipkit` command and
-the existing provenance inputs. Trimming mode, codon handling and cutoffs stay
-unchanged; qualify an external runtime in the actual execution container.
+The FASTA index checks requested IDs and rejects collisions introduced by
+normalization. CDSKIT can translate a mixed family in one read using the
+resolved species genetic codes. Domain search maps ambiguous B, Z and J
+translations to X. Alignment masks stop and ambiguous codons before MAFFT.
+Localization preserves terminal stops during preparation. These operations
+have different sequence contracts.
+
+`cdskit align` handles standard and query-backbone alignment. GeneGalleon
+still assigns query and species priorities. `run_cdskit_trim` controls one
+trimming stage. For CDS, `cdskit trim` applies the gap cutoff, the adaptive
+`hammer --nail 4` occupancy rule and fully missing row removal in order.
+Only protein backbone runs request the protein empty-row report. The
+`clipkit/` and `clipkit_log/` directories retain their historical names.
+Tree plots prefer the final map, since the gap log precedes occupancy filtering.
+
+Alignment statistics, MaxAlign, GFF, expression, summaries and RADTE read
+compressed inputs directly. IQ-TREE uses the alignment directly unless the
+GeneRax model requires a translation. The family task reuses the GeneRax
+input for support estimation while the selected alignment and model agree.
+Old checkpoints can resume when the previous SeqKit formatting gives the
+same alignment digest and the executable and search options still match.
+
+NWKIT labels the selected root, evaluates all candidate subtrees in file
+order, and prunes by literal IDs with rooted event properties retained.
+BUSCO guide trees reuse the three disposable distance matrices and keep only
+the requested nearest tips. The full BioNJ matrix still uses quadratic space.
+
+NWKIT keeps round-trip branch lengths when pruning. The dated tree retains
+the root-to-tip distances needed for native OU analysis. Species-branch
+summaries use the exact tree recorded by the LCA reconciliation step.
+The gene structure panel maps introns on the full MAFFT alignment because
+MaxAlign may already have removed columns from the analysis alignment.
+
+CodeML receives plain FASTA and an explicit PAML tree count, including
+when the alignment is compressed and no names need shortening. Long names
+use one mapping for both files. Foreground marks stay on the corresponding
+internal or terminal branches. The two-ratio fit omits unused ancestral
+reconstruction.
+
+For expression analyses, the species-tree PGLS adapter accepts current
+NWKIT `leaf` rows and older `tip` rows. The comparison table preserves the
+engine's `nwkit_estimand` alongside the workflow's `estimand` description.
+
+The localization command resolves the model in the prediction process.
+For `latest`, GeneGalleon keeps its existing `genegalleon-latest` cache.
+
+## Species-tree processing
+
+NWKIT exports all requested ASTRAL support trees in one call per source
+tree. Forced internal labels replace old names directly. Outgroup rooting
+checks exact tip names in the parsed tree. CDSKIT translation does
+not add SeqKit reading-frame suffixes, so no suffix cleanup is required.
+
+Species-tree alignments use CDSKIT `automated1` with protein scoring and
+projection onto the original triplets in CDS mode. Each worker processes
+up to 32 files per CDSKIT process with one scoring thread. This amortizes
+Python startup for short alignments. Each batch stages all output files
+before publication. The workflow records the stage after every worker succeeds.
+
+Rebuild the runtime with the current NWKIT and CDSKIT APIs before use.
+See [configuration](configuration-and-common-parameters.md) for how to
+migrate previous trimming settings and rebuild tracked outputs.
 
 ## OrthoFinder ZIP publication
 

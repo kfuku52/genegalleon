@@ -99,6 +99,7 @@ gg_entrypoint_name="gg_genome_annotation_entrypoint.sh"
 
 representative_inputs="${GG_COMMON_REPRESENTATIVE_INPUTS:-}" # Optional verified refinement effective/inputs.tsv.
 
+gzip_final_outputs="${GG_COMMON_GZIP_FINAL_OUTPUTS:-1}" # 1: gzip new final data files, 0: write plain files.
 run_transcript_quantification=0 # Set 1 for a CPU-only quantification job using verified refinement transcripts.
 
 # CDS workflow flags
@@ -112,7 +113,7 @@ run_scaffold_taxonomy=1 # Summarize host composition when raw CDS taxonomy and G
 scaffold_host_taxid="" # Explicit NCBI host TaxID for a single-species task when its name is ambiguous.
 run_cds_contamination_removal=0 # Remove CDS sequences assigned outside the expected lineage.
 run_annotation=0 # Combine GFF, UniProt, domain, taxonomy, and sequence-derived signals into per-gene annotation summaries.
-run_wgd_ksd=0 # WGD inference by dS distribution
+run_paralog_ks=0 # Estimate the distribution of Ks between paralogs with CDSKIT and NWKIT.
 
 # Genome workflow flags
 genome_annotation_backend="oriongeno" # none|annevo|oriongeno; predict from species_genome without replacing curated inputs.
@@ -188,10 +189,15 @@ exit_if_running=0 # Exit without main analysis if the same GG_ARRAY_TASK_ID is a
 delete_tmp_dir=1 # After this run, delete tmp directory created for each job. Set 0 when debugging.
 
 source "${gg_support_dir}/gg_util.sh" # loading utility functions
+if [[ -n "${run_wgd_ksd+x}" || -n "${GG_GENOME_ANNOTATION_RUN_WGD_KSD+x}" ]]; then
+  echo "Replace run_wgd_ksd with run_paralog_ks and GG_GENOME_ANNOTATION_RUN_WGD_KSD with GG_GENOME_ANNOTATION_RUN_PARALOG_KS." >&2
+  exit 1
+fi
 # Forward config variables (including external overrides) into container environment.
 gg_apply_registered_env_overrides "${gg_entrypoint_name}" "delete_tmp_dir"
 case "${run_transcript_quantification:-0}" in
   1)
+    export GG_TRANSCRIPTOME_GZIP_FINAL_OUTPUTS="${GG_TRANSCRIPTOME_GZIP_FINAL_OUTPUTS:-${gzip_final_outputs:-1}}"
     export GG_TRANSCRIPTOME_REPRESENTATIVE_INPUTS="${representative_inputs}"
     exec bash "${gg_workflow_dir}/gg_transcriptome_generation_entrypoint.sh" --genome-annotation-quantification
     ;;

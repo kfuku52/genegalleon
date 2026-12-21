@@ -81,8 +81,10 @@ exact clade, with every daughter lineage represented in both copy groups.
 Each family votes at most once per branch. `wgd_min_duplication_score`
 (default `0.01`) is the minimum supporting / eligible fraction. This is
 an exploratory score, not a P-value, and the result depends on family
-selection, taxon coverage, and gene-tree rooting. It does not classify
-terminal events. At least one descendant species in every daughter
+selection, taxon coverage, and gene-tree rooting. The duplication score
+alone does not classify terminal events. See the
+[self-synteny screen](#primary-screen-combining-self-synteny-and-rooted-trees)
+for all branches. At least one descendant species in every daughter
 lineage must have observable synteny for a combined assessment.
 With insufficient synteny opportunity, passing branches
 are labeled `duplication-only-candidate`; with matching synteny, they are
@@ -149,6 +151,629 @@ tips per observed species (cut points 1, 1.25, 1.75, and 2.5). Each metric
 partitions the same families and preserves the branch-specific eligibility
 rule. Large or copy-rich families have more opportunities to generate a
 vote; the strata describe sensitivity, not independent trees or P-values.
+
+### Primary screen combining self-synteny and rooted trees
+
+Set `wgd_gene_trees_file` and provide genome inputs or existing self
+comparisons in `wgd_cross_synteny_file` (the format below accepts self
+rows alone). With a dated species tree and sufficient marker evidence,
+the default [genome-level screen](#hierarchical-age-and-genome-calibration)
+tests each genome separately and requires enrichment in each daughter
+lineage. The model learns the decline in gene-order conservation with
+age and partially pools genome effects. Genome quality is reported
+separately. Set `wgd_block_hierarchy=0` to restore the previous
+[age-weighted score](#age-weighting) as the primary screen. The input archive still selects
+rooted-tree mode. Omitting it keeps gene-count mode.
+
+Use `primary_branch_evidence` and `primary_branch_assessment` in
+`summary.json` to locate the table and decision column. Each non-root
+branch has one row, including tips. `num_primary_supported` counts
+the corresponding candidates. `wgd_self_tree.pdf` and `wgd_self_tree.png`
+show the primary result. In the PDF, a diamond marks each branch with
+a primary call of `supported`, independently of the estimated copy depth.
+The marker position along the branch does not indicate timing.
+The PDF uses a fixed 7.2-inch width, 8 pt
+Helvetica and 9.25 pt per single-line row. The genome screen reports
+clean OGs, the eligible count, the adjusted P value, the fewest block
+components across daughters and the old age-based result. Score
+columns are percentages. Adjusted P values are on the 0 to 1 scale.
+The Ks column becomes a footnote when no pairs could be placed.
+The PNG retains its wider layout. Replotting verifies the saved table hashes.
+The basic `self_tree_branches.tsv` and `num_self_tree_supported` remain
+available for comparison. Existing internal-branch, count-model and
+gene-origin outputs retain their original definitions.
+
+Use exact OrthoFinder membership and tree gene IDs. For a species provided
+twice the native genome takes precedence, with annotation ranks and optional
+Ks. Precomputed self rows use BED order and intervals. Within a genome,
+discard self, same-locus, overlapping and immediately adjacent pairs.
+Each eligible OG has a representative in a sister lineage and at least
+one positioned gene in each daughter lineage, or in the focal tip.
+`complete_families` counts the subset containing every descendant taxon.
+Branches lacking genome coverage on a required side or any eligible
+family have an unavailable score.
+
+For each self pair, compare the species under its common ancestor with
+the branch descendants **present anywhere in this rooted OG tree**.
+Require exact agreement with that intersection. A species present elsewhere
+in the OG cannot be discarded to rescue a match. The original sister and
+each original daughter lineage must still be represented. Require two
+copy groups, each covering every daughter lineage. `matched_families` counts OGs with such
+pairs. A supporting OG also needs pairs from **every** daughter lineage
+at the **same** duplication node. One pair can suffice at a tip.
+`self_tree_pairs.tsv` records matched pairs, this replication flag and
+whether every descendant was observed (`complete_family`). An OG
+contributes at most one vote per branch.
+
+The default matching rule is recorded as `observed_descendants` in
+`summary.json`. The supporting count is the sum of
+`complete_supporting_families` and `partial_supporting_families`.
+For sensitivity analysis, divide the complete votes by the complete OG
+count (`complete_case_score`) or by all eligible OGs (`strict_score`,
+the prior score). Both are unavailable if there are no complete OGs.
+The basic score remains estimable when only partial OGs are eligible.
+Complete OGs may be enriched in conserved or copy-rich families.
+
+`self_tree_score` is supporting OGs divided by eligible OGs. The basic
+screen requires a score of at least `wgd_min_duplication_score` (default
+0.01). The `wgd_min_blocks` setting (default 3) sets the minimum number
+of supporting OGs and the minimum number of block components in each
+daughter lineage or focal tip. Blocks sharing matched loci are joined
+within a genome. `localized` denotes insufficient spread despite meeting
+the OG criteria. `worst_one_component_score` removes the component losing
+the most votes on one side, keeping the denominator fixed. These components
+can still be linked. A passing score is a WGD candidate. Root errors,
+segmental duplications and loss of older copies can mimic terminal events.
+Deep branches with missing taxa or eroded synteny can have low sensitivity.
+
+Ks is supplementary. For replicated pairs the Ks columns count same-branch,
+other-branch and unavailable placements. Only positive, interval-supported
+native Ks measurements contribute to the first two counts. BED-only pairs
+have no native Ks. Neither the Ks results nor a count overlay changes the
+primary screen.
+
+#### Block concordance and ancestor competition
+
+The basic assessment stays available. The accompanying block screen
+asks how much evidence remains if neighbouring OGs must agree on a
+branch. Neither screen uses Ks to accept or reject a pair.
+
+- `self_tree_blocks.tsv` has a row per genome, self block and branch with
+  replicated evidence. Each distinct OG votes once per branch and block.
+  `family_ids` lists these OGs. `ancestor_families` is the union count
+  across all strictly older branches in this block. A unique highest
+  count of at least three gives a `leading_branch_id`. The placement is
+  `concordant` for one represented branch, `mixed` if a leader has
+  competition, `tie` for equal maxima and `sparse` if no count reaches
+  three. A mixed block may contain more than one duplication.
+- In `self_tree_branches.tsv`, `dense_block_families` counts OGs supported
+  in blocks with at least three OGs for the focal branch.
+  `block_supporting_families` adds a second requirement. No **other**
+  OG may support an ancestral branch in that block. A pair can qualify
+  through any one of its blocks. At either step an internal branch must
+  retain pairs from every daughter at the same gene-tree duplication.
+  The main denominator stays fixed. The surviving links determine
+  `block_fewest_components`. `block_score` and `block_assessment` use
+  the same score and spread cutoffs as the basic screen.
+- A basic candidate failing this sensitivity check has
+  `block_sensitive=1` and appears in orange in the basic plot. `block_review`
+  distinguishes failure of the OG count or score under the density rule
+  (`sparse_blocks`), subsequent loss under the ancestor rule
+  (`ancestor_conflict`), and insufficient spread despite a passing count
+  and score (`limited_spread`). Missing genomes remain unassessed.
+  `SelfTreeScan.rows` accepts `min_block_families` and
+  `max_ancestor_families` for sensitivity analyses. Both values are
+  recorded in the branch table. The defaults of three and zero are
+  exploratory. Erosion of ancient blocks, fragmentation and superimposed
+  duplications can all reduce support. No OG or genome is removed.
+
+#### Outgroup synteny depth
+
+GeneGalleon estimates retained synteny depth on supported paths by default
+when the rooted gene trees and self-screen genomes are available. The
+weighted estimate appears in `depth_consensus.tsv` and the self-tree plot.
+Depth leaves WGD calls, Ks, gene origins and count model parameters unchanged.
+
+Set `wgd_depth_reference_mode` (planner option `--depth-reference-mode`)
+to control the inputs and cost.
+
+| Mode | Behavior |
+| --- | --- |
+| `if_available` (default) | Automatically select and weight references for native genomes with rooted trees or an explicit depth genome panel. A stand-alone depth anchor manifest keeps its supplied directions. Count-only runs and tree screens without usable inputs skip depth. |
+| `auto` | Require automatic selection. With native genomes, use this to treat a stand-alone depth anchor manifest as a cache. |
+| `manual` | Use only explicitly supplied directions. With no depth anchors, skip the depth analysis. |
+
+**Automatic selection.** Native self screens use their generated BED and
+protein files directly. For a precomputed self screen, supply
+`wgd_depth_genomes_file` (`--depth-genomes`), with one row per
+available genome. This explicit panel takes precedence over native sources.
+
+```tsv
+species	bed	protein	alignment_bed	risk
+Ref_one	ref.placed.bed	ref.pep	ref.bed	0
+Target_two	target.bed	target.pep		0
+```
+
+Use species-prefixed final locus IDs and plain protein FASTA. The optional
+`alignment_bed` is the full self-screen BED matching the proteins. It defaults
+to `bed`. Use `bed` to restrict depth to whole placed contigs from that BED.
+Optional `risk` is 0 by default. Use 1 to deprioritize a genome with an
+assembly warning such as suspected haplotigs. The selector does not diagnose
+haplotigs from protein sequences.
+
+1. Use the primary calls. For each supported event select one target per
+   available daughter, or the focal tip, with no further supported event.
+   Exclude references inside the clade, across a second supported event on
+   the target path, or with fewer than two contigs supplying full windows.
+2. `depth_genomes.tsv` records the fraction of alignment loci on retained
+   contigs with at least 100 genes, multiplied by the fraction of conserved
+   OGs represented in the BED. Conserved OGs have a single copy in a strict
+   majority of panel genomes. Each contributes at most once per genome.
+   With no such OGs use the contig fraction alone.
+3. Prefer targets with fewer warnings, higher quality and shorter paths.
+   Rank references by the number of intervening supported events plus
+   warnings on the reference path. Warnings include `age_sensitive`,
+   `tree_dominated` and the genome risk flag. Within a tier, prefer a new
+   species split, then minimize reference-to-split distance divided by
+   quality. Break ties by higher quality and species name. The input tree
+   provides branch lengths. `depth_selection.tsv` records eligibility,
+   ranks and exclusions before measuring any depth.
+4. Compare the first two references with each selected target. If any
+   comparison lacks a repeated depth, all show only depth one, or depths
+   disagree, add the pre-ranked third reference if available. Keep the
+   original comparisons. `depth_comparisons.tsv` records direction, round,
+   trigger, source and anchor hash. Several references can share ancestry.
+   A count of comparisons does not imply independent replicates.
+
+Automatic mode uses matching directions from `wgd_depth_synteny_file` when
+supplied. Unselected rows do not vote. Check that supplied anchors use
+the same final proteins and alignment parameters. The workflow validates
+BED agreement and hashes the inputs. For missing pairs it runs DIAMOND
+blastp in ultra-sensitive mode and JCVI ortholog on the full alignment
+set (cscore 0.7, minimum size 4, distance 20). It keeps direct anchors
+under `depth_anchors/` and revisits only requested families in the validated
+archive. Each round needs at most one comparison per reference and target.
+
+Automatic selection can launch additional full-proteome alignments.
+Within the allocated CPU budget (`GG_TASK_CPUS` or `run --cpus`), the depth
+stage uses at most one process per genome for validation, track finding
+and batched tree checks. Each phase runs separately. Missing alignments
+share the CPU budget across up to four concurrent DIAMOND/JCVI jobs,
+allowing at least eight threads per job when splitting. Each needs its
+own working memory and scratch space. Lower the CPU allocation to reduce
+concurrent memory use. Cached comparisons require no new alignments.
+
+**Manual selection.** Set `wgd_depth_synteny_file` (`--depth-synteny`)
+to supply directions. Manual analysis shares the primary gene-tree scan.
+Automatic and manual selection accept the same five
+columns as the cross manifest. Each pair has a direction. Put the reference in `species_a`
+and the target in `species_b`. Use separate species, one BED per species,
+one row per species pair, and direct unquotaed JCVI anchors in BED order
+(a then b, original `###` blocks, plain or gzip). BED coordinates and gene
+IDs must describe the same final representatives used in the OG table.
+Inputs can be absolute or relative to the workspace.
+
+```tsv
+species_a	species_b	bed_a	bed_b	anchors
+Ref_one	Target_two	ref.bed	target.bed	ref.target.anchors
+```
+
+Choose references that diverged before the candidate event, preferably
+with few intervening events and chromosome-scale coordinates. Include
+multiple references for a tip and targets on both sides of an internal
+branch. Reference duplications and loss can create ambiguous comparisons.
+Use placed chromosomes when possible. Separate fragments of a broken
+chromosome can inflate depth and fusions can lower it.
+
+- `depth_tracks.tsv` retains a single longest collinear track per target
+  contig per complete 100-gene reference window. Within each JCVI block
+  use same-OG pairs, select one pair per OG nearest to its median ranks,
+  and require a forward or reverse chain of at least four OGs spanning
+  at least eight rank steps on each genome and straddling reference gene
+  50. Ranks are 1-based and the target endpoints preserve orientation.
+  Ties between blocks favor the first in the file. For each selected pair,
+  count tree support only if the two child clades of its gene-tree MRCA
+  fall on opposite sides of the reference–target species split. Missing
+  trees or copies contribute no votes. The table distinguishes tested and
+  supporting OGs.
+- `depth_windows.tsv` includes uncovered windows, raw depth and counts
+  requiring one, two or three supporting OGs per track. Two is the
+  exploratory primary cutoff. `depth_pairs.tsv` reports the full depth
+  histogram, peak support and the highest depth reached on at least two
+  distinct reference contigs (`repeated_depth`). A single peak cannot set
+  this value. Zero qualifying windows yield `NA` for repeated depth.
+- `depth_branches.tsv` joins by stable clade ID. Attribute a comparison
+  only if exactly one supported branch lies strictly below the species
+  split on the path to the target, including the terminal branch.
+  Paths with no or multiple supported events remain in the pair table.
+  The self-tree plot shows repeated depths of at least two and indicates
+  replication by reference or daughter lineage. Disagreement between
+  informative pairs is flagged as `discordant` and leaves the point
+  estimate unset. In manual mode the plot reports the range and the fraction
+  of informative comparisons at its upper end. `repeated_depth_histogram`
+  gives all depth:pair-count bins. Depth one is unresolved.
+
+#### Reliability weighting in automatic mode
+
+Automatic depth analysis uses the weighted consensus for reporting. This step runs
+after reserve selection and leaves all primary calls, paths, raw tables and
+the manual mode unchanged. No published multiplicity or species identity is
+used to set a weight.
+
+* `depth_weights.tsv` gives one row per selected reference and target.
+  The weight is `Q × C × (1 - 1/k) × S`. Q is the reference quality from
+  `depth_genomes.tsv`, which includes the loss of usable sequence to short
+  contigs. C is the fraction of reference windows with at least one target
+  track at the two-OG cutoff. k counts distinct reference contigs reaching
+  or exceeding the repeated depth. The bounded replication term discounts
+  support limited to few contigs. S is the fraction of the one-, two- and
+  three-OG cutoffs reproducing the two-OG repeated depth. A comparison
+  without a repeated depth gets zero weight. A repeated depth of one still
+  votes, so weak evidence can prevent a higher call.
+* `target_share` normalizes weights separately for each target. The
+  `weighted_distribution` in `depth_consensus.tsv` averages these shares
+  equally over sampled targets. The same depth must exceed half of the
+  weight in **each** target. An uninformative target, a tie or conflicting
+  majorities leaves the branch unresolved. A majority of at least two
+  copies needs support from two distinct references per sampled target
+  for `weighted_depth` to be reported. Inspect the raw `daughters` count
+  for internal events with only one sampled daughter.
+* The tree shows observed depths and the majority with its weight share.
+  `?` marks a leader supported by only one reference in at least one
+  target. `split` marks different target majorities. The share describes
+  agreement among the selected comparisons. Even 100% can come from
+  poorly covered or related references. It is neither a calibrated
+  probability nor a measure of assembly correctness. Older runs replot
+  with their original unweighted columns.
+
+A depth of five supports five retained homologous regions. It does not
+establish a single fivefold event. Successive events, biased fractionation,
+small-scale duplications and assembly artifacts can yield similar patterns.
+Inspect track identities and sensitivity to support thresholds before
+interpreting depth as ancestral multiplicity.
+
+#### Age weighting
+
+The genome-evolution entrypoint forwards `wgd_age_weighting` as
+`--age-weighting` to the WGD planner.
+
+- `auto` writes `age_assessment` in `age_branches.tsv` when calibration
+  succeeds. This is the primary assessment when the genome screen is
+  disabled or its age trend is unavailable. Only `supported` passes. A branch crossing the threshold
+  within its age interval is `age_sensitive` even when the mean passes.
+  In the age-only plot, both this and `tree_dominated` appear in orange. It reports the
+  weighted score, its anchored portion, and the two endpoint scores.
+- If the tree is undated or calibration is unavailable, `auto` reports
+  the reason on stderr and in `summary.json` under `age_weighting`.
+  It uses `assessment` in `self_tree_branches.tsv` when self evidence
+  exists. Invalid inputs still fail validation. A custom ultrametric tree
+  is assumed to have time-scaled branches. The workflow's
+  `undated_species_tree.nwk` is excluded even if ultrametric.
+- `required` fails if age weighting cannot run. Use `off` for the
+  original screen. Archived plans without this setting retain that
+  behavior. The default fits once per dataset. Repeated species
+  exclusion, block masking and simulation are separate validation steps.
+
+Native genomes use full annotation ranks and take precedence over self
+BEDs. Cross-only comparisons do not supply self evidence. For a separate
+BED-based sensitivity run with custom thresholds or neighbourhood width,
+run the following in a GeneGalleon container. Supply the original OrthoFinder
+tables for **all** species, a matching rooted gene-tree archive and a dated
+binary ultrametric tree. The manifest uses the cross-synteny columns
+`species_a`, `species_b`, `bed_a`, `bed_b`, `anchors`. Only self rows are
+used. Paths are absolute or relative to the working directory. Supply a new
+output directory.
+
+```bash
+python workflow/support/wgd_age_weight.py \
+  --tree "$dated_tree" --archive "$rooted_tree_zip" \
+  --members "$og/Orthogroups.tsv" --counts "$og/Orthogroups.GeneCount.tsv" \
+  --pairs "$manifest" --output "$review_dir/age"
+```
+
+This separate analysis leaves the primary screen, count fit, Ks and haplotig
+review unchanged. Compare by `species_event_id` using the same tree and
+input genes. Match `--min-score` and `--min-blocks` to the primary run
+(defaults 0.01 and 3).
+
+**Calibrating the decline.** For each genome pair, use OGs with exactly
+one gene in each genome and both genes in the supplied BEDs. A marker
+has conserved context if at least two other shared markers are within
+`--radius` gene ranks (default 10) on the same contig in each genome
+and both preserve or both reverse their order relative to the focal
+marker. Ranks include all BED genes. `age_pairs.tsv` gives the counts
+and indicates which pairs meet `--min-shared` (default 100).
+
+Fit the log of `(conserved + 0.5) / (shared + 1)` by least squares with
+a separate additive effect per genome and a common slope `-b` on the
+age of the pair's common ancestor. The genome effects absorb systematic
+differences that can include assembly quality and lineage-specific change.
+Only the relative decline `w(t) = exp(-b t)` sets the weights.
+`age_fit.json` reports these effects, the rate, half-life in input time
+units and number of rooted OGs. The tool requires at least four informative
+genomes, residual degrees of freedom, distinguishable age and genome
+effects and a declining trend. Species pairs share ancestry and are
+statistically dependent. The fit is a proxy for WGD block erosion.
+
+**Branch score.** `age_branches.tsv` retains the basic and strict
+assessments. At event age `t`, divide the following sum by the original
+number of eligible OGs.
+
+- Give every strict OG one vote. The block must carry at least three OGs.
+- Give each remaining clean OG a weight of `1 - w(t)`. Clean OGs satisfy
+  the same ancestral-competition rule and replication requirements with
+  no block-density requirement. The two classes together give
+  `density_only_score` after averaging over age.
+- For internal branches, weight each distinct tree-only OG by
+  `(1 - w(t))²`, representing loss of context in both daughter lineages
+  under a working independence assumption. Both copies of the same rooted
+  split must share at least one positioned species in each daughter.
+  The same sister and observed-taxon projection rules apply. Exclude every
+  OG with any self match at that branch, even a partial or conflicted one.
+  `age_tree_only.tsv` identifies these additional votes and the terminal
+  observations, which have `replicated=0` and contribute zero.
+
+`age_score` integrates over a uniform event age along the branch, with
+the two endpoint scores shown separately. `density_weight` is the mean
+of `w(t)` and `tree_weight` is the mean of the squared loss on internal
+branches. At age zero the strict screen applies. At positive ages
+the minimum OG and component counts must still be met by clean anchors
+in each daughter or focal tip. A passing score with too little anchored
+support is labelled `tree_dominated`. By default the anchored part must
+reach one quarter of the score cutoff (0.0025 with the default cutoff).
+This exploratory floor was chosen from 0, 0.1, 0.25, 0.5 and 1 in a
+simulation with shared spurious duplications. Use `--min-anchor-fraction 0`
+to assess sensitivity to this safeguard.
+
+`mean_assessment` uses the integrated score. `age_assessment` flags
+`age_sensitive` if support changes between endpoints. Check both fields,
+vary the neighbourhood radius and review tree rooting and coverage before
+interpreting candidates. The scores are screening statistics. A high
+score cannot establish ploidy, and the anchor floor can miss events with
+extreme erosion. Missing genomes remain unassessed where required.
+
+#### Continuous block scores and conditional association
+
+Set `wgd_block_permutations=9999` in the genome-evolution entrypoint
+(or pass `--block-permutations 9999` to `wgd_ssd.py plan`) for an
+experimental analysis alongside the age screen. Zero disables it.
+It requires rooted gene trees, positioned self-synteny evidence and a
+successful dated-tree calibration. The primary WGD screen, depth panel
+selection, plots and gene classification stay unchanged. The additional
+analysis reuses the same rooted-tree pass and writes four tables.
+
+**Full score.** In `block_weights.tsv`, each row represents one genome,
+self block and focal branch with supporting OGs. The length measure
+`pairs` counts distinct syntelog pairs after coordinate filtering.
+`rank` is the fraction of that genome's blocks with fewer pairs plus
+half the fraction tied. For each block, `n` counts distinct rooted OGs
+containing a self pair whose taxon set permits projection to that branch.
+`k` counts distinct supporting OGs after the ancestral competition filter
+and replication at the same split across daughters. Within a genome
+and branch the background p is (sum of k + 0.5) / (sum of n + 1),
+including blocks with zero hits.
+
+Compare a binomial likelihood at p with the likelihood averaged over
+p + (1 - p) × e for e uniform on [0, 1]. Multiply this likelihood ratio
+by rank / (1 - rank) and convert the odds to a weight u. The final
+weight is 1 - w × (1 - u), where w is mean context survival from the
+age fit. This is a working model. The rank prior and the context proxy
+are assumptions, and the weight has no calibrated WGD probability
+interpretation. There is no minimum supporting OG count in this score.
+
+For each OG, take the best eligible block within each daughter, then
+the minimum across daughters at that split, then the maximum across
+compatible splits. Each OG contributes at most one vote. Add the
+existing age-weighted replicated tree-only votes and divide by the
+original eligible OG count. `block_branches.tsv` reports both `score`
+and `refit_score`. These descriptive scores have no decision cutoff.
+
+**Separate association test.** Searching for the best supported match
+can inflate apparent agreement. The test chooses one pair per daughter
+before examining the split. It prefers the largest self block with a
+pair in the OG and breaks ties by species, gene IDs and block ID.
+Where self pairs are absent it samples a reproducible control pair from
+positioned copies in the selected species. An OG needs an opportunity
+in every daughter. A hit requires the selected pairs to straddle the
+same binary duplication node projecting to the focal branch. This
+test can miss older duplications obscured by later events. Its P and
+adjusted P values test association in this restricted set. They do
+not test the full score or distinguish a WGD from assembly artifacts.
+
+Partition OG IDs into two folds by seeded hash. Filter competing ancestral
+OGs within each fold. Within the fold and branch, condition on each tuple
+of selected species and their exact positioned copy counts. Permute the
+hit labels across OGs within each such group, keeping the same assignment
+across daughters. The null assumes exchangeability within these groups.
+Correlated gene-tree errors or biased genome coverage can violate it.
+Only OGs with a selected block on every side contribute to the statistic.
+`block_test_weights.tsv` uses their block counts and the mean of their
+group-specific smoothed hit rates, including controls in the rates.
+For each daughter sum k times the block weight and remove the strongest
+component of blocks linked by shared loci. Take the minimum across daughters.
+Repeat this calculation for every draw. One isolated region cannot suffice.
+
+**One held-out update.** In the opposite OG fold, select branches with
+disjoint descendant species and initial permutation P at most alpha
+divided by the number of branches. Pool their anchored hits H, count M
+and expected hits E under the conditional permutations. With H > E,
+replace the uniform alternative by e = (H - E) / (M - E + 0.5). The
+half count avoids a probability of one. Otherwise retain the initial
+model. Do this once in both directions. Neither the focal clade nor the
+test OGs supply donor outcomes. The age calibration and block catalogue
+are shared. `block_folds.tsv` records the training branches, e, statistics
+and P values. The two full-score weight columns use the fit for each
+OG's held-out fold.
+
+Each permutation P equals (1 + exceedances including ties) / (1 + draws).
+Use twice the smaller fold P capped at one, then Benjamini–Yekutieli
+adjustment across all branches, separately before and after refitting.
+Unavailable branches enter the correction at one and display NA.
+`assessment` and `refit_assessment` in `block_branches.tsv` flag
+`enriched` at the configured alpha. Examine both analyses and preselect
+the one for inference. Combining their discoveries has no joint FDR
+guarantee. The minimum attainable branch P is 2 / (draws + 1).
+Use more draws for large trees or marginal results. Settings and counts
+are recorded under `block_calibration` in `summary.json`.
+
+#### Hierarchical age and genome calibration
+
+The default `wgd_block_hierarchy="auto"` (`--block-hierarchy auto`)
+runs the genome-level association tests after age calibration. In
+`hierarchy_branches.tsv`, `primary_assessment` is `supported` for
+enrichment at the configured `wgd_alpha` (default 0.05). This column
+drives the tree, the summary count and outgroup depth estimation.
+No duplication score cutoff is used in this test. A branch without
+enough information stays unassessed even if its age score is high.
+
+- `auto` uses the age score if the genome model cannot estimate an age
+  contrast or its fitted trend does not decline. The reason is recorded
+  in `summary.json` under `block_hierarchy` and on stderr. If initial age
+  calibration is unavailable the [age weighting](#age-weighting) settings
+  govern whether to stop or use the basic screen.
+- `0` disables the genome screen. `1` requires the genome model and
+  successful age calibration. `quality` also requests a fixed quality
+  effect, omitted if collinear. The two explicit fit modes require
+  rooted trees, self-synteny and age weighting.
+- The default uses exact conditional tests without permutations.
+  Set `wgd_block_permutations=9999` to add the continuous scores,
+  restricted permutation tests and held-out update for comparison.
+  Saved plans without a hierarchy setting keep their original screen.
+
+**Genome context.** `hierarchy_quality.tsv` reports the fraction of
+marker OGs with a positioned copy times the fraction of flanking gene
+ranks observable on the same sequence within the calibration radius.
+A marker is single-copy in a strict majority of genomes with positions.
+Count each marker once even if duplicated. If there are no markers, the
+table reports zero markers and quality uses flanks alone. This proxy
+can reflect biological loss or rearrangement as well as assembly and
+annotation quality.
+
+For the same eligible genome pairs as the age fit, regress
+log((conserved + 0.5) / (shared - conserved + 0.5)) on divergence age
+with an intercept, one Gaussian random intercept per genome and
+independent pair error. Only the opt-in quality model adds the sum
+of the two centered qualities as a predictor.
+Estimate the variance components by restricted maximum likelihood.
+`hierarchy_fit.json` records the slopes, quality center, variances,
+and partially pooled genome effects. Collinear quality is flagged and
+omitted. Missing genome effects use the population mean of zero.
+To predict context for two copies in
+one genome, use that genome for both terms and average the inverse
+logit over the branch interval. This extrapolation from interspecies
+conservation is a working assumption.
+
+**Optional held-out update.** The same disjoint donor selection and OG folds
+as above give log odds offsets for donors with H > E. Subtract the
+logit of the donor's mean predicted context from
+log((H - E + 0.5) / (M - H + 0.5)). Use the sum of reciprocal corrected
+counts as an approximate variance. Pool offsets with inverse variance
+weights including DerSimonian–Laird between-donor variance. Add this
+offset to the logit of each target context to predict e. With no usable
+donor retain the integrated alternative. `hierarchy_folds.tsv` records
+the selected donors and fitted shifts. `hierarchy_branches.tsv` reports
+the descriptive full scores before and after the update in
+`context_score` and `score`. The replicated tree-only contribution is
+unchanged. Neither score determines significance.
+
+**Association tests.** With permutations enabled, the `restricted_`
+columns repeat the original one-pair-per-daughter permutation test
+with hierarchical weights. The default exact tests keep a
+prespecified pair per genome per OG using
+the same block preference and seeded controls. Each daughter needs
+at least one species with two positioned copies. A hit requires that
+the selected pair spans a binary split projecting to the branch and
+that both halves share a positioned species in each daughter.
+For each genome condition on exact positioned copy count, the number
+of OGs, anchored pairs and hits. Convolve the hypergeometric laws to
+test the total number of hits on anchored pairs. A single connected
+block component cannot establish enrichment. `hierarchy_genomes.tsv`
+reports counts, expectations, contexts, and one-sided P values.
+
+Within each daughter take the smallest P divided by the genome's
+normalized predicted context among genomes with anchored opportunities
+(weighted Bonferroni). The `equal_` comparison uses equal weights.
+Require support in every daughter by taking the largest daughter P,
+capped at one. Also require at least two clean OGs and two components
+in the replicated same-split screen. Genome tests can obtain support
+from different OGs. The unprefixed `p`, `q`, and `assessment` columns
+refer to this context-weighted test. Only the restricted permutation
+test and full scores use the donor update. Apply Benjamini–Yekutieli
+correction over all branches separately for each comparison. A
+missing genome, no testable OGs or no anchored opportunities in a
+daughter yields NA and contributes one to correction.
+
+These are association diagnostics conditional on exchangeability
+of OG hit labels within copy-count strata and fixed marker weights.
+Linked OGs, tree errors, unmodeled species coverage and assembly
+artifacts can violate these assumptions. The tests do not infer
+multiplicity. The genome-level screen was developed using the TP24
+dataset. Evaluate performance on independent data before interpreting
+its adjusted P values as confirmation of a historical event.
+
+#### Optional haplotig review
+
+Use `workflow/support/wgd_haplotig_qc.py` on one species at a time
+after the screen. For example, with the paths set to matching files
+inside the container, run
+
+```bash
+python workflow/support/wgd_haplotig_qc.py \
+  --pairs "$results/self_tree_pairs.tsv" --species "$species" \
+  --bed "$bed" --genome "$genome" --depth "$relative_depth" \
+  --output "$review_dir/$species.tsv"
+```
+
+Use the same genome FASTA (plain or gzipped) and BED coordinates as
+the self anchors. BED columns 1–4 are contig, zero-based start, exclusive
+end and the exact species-prefixed gene ID. Use a new output path.
+Omit `--depth` for sequence-only review. If supplied, the depth TSV
+needs `library`, `gene_id` and `relative_depth` for every tested locus
+in every library of this species, one row per combination. Normalise
+within library, for example by dividing depth around the gene by the
+median around a set of single-copy controls from the same reference.
+A value of one denotes ordinary depth. Record control selection, window
+size and mapping quality with this input.
+
+For each replicated pair, compare the two 5 kb flanks outside the gene
+bodies in both orientations. The score on each side is the shared count
+of distinct ACGT 21-mers divided by the smaller distinct count. Use the
+orientation giving the larger minimum across sides. Overlapping windows
+or fewer than 1,000 distinct words on any flank give `insufficient_flanks`.
+Both sides must share at least 30% to flag a sequence match. This fraction
+is a screening heuristic, not nucleotide identity. A `possible_haplotig`
+also requires both copies to have relative depth 0.3–0.7 in **every**
+library. Without depth, high similarity is labelled `sequence_only`.
+`depth_discordant` indicates a match without consistent half depth.
+Repeats, recent duplications, read mapping ambiguity and coverage bias
+can mislead either diagnostic. Inspect flagged loci before curation.
+This optional check does not modify branch evidence or sequences.
+
+#### Three-copy diagnostics
+
+`self_tree_copy_groups.tsv` reports one row per branch and supporting OG
+with a three-group topology. At the replicated split, one child must
+itself split into two groups, each containing every daughter lineage.
+The other child supplies the third group. Branch-level OG counts are
+in `self_tree_branches.tsv` (`three_group_families` and the following
+flags with suffix `_families`).
+
+- `nested_replicated` requires self pairs at the inner split in every
+  daughter lineage. Species can differ from those at the outer split.
+- `depth_three` requires one gene from each group in the same genome and
+  two distinct blocks linking one focal gene to the other two. The outer
+  loci must also be separate, nonoverlapping and nonadjacent.
+- `triangle` requires all three pairs in three distinct blocks.
+  `replicated_triangle` requires triangles in every daughter lineage for
+  the same three-group split. At a tip both triangle counts coincide.
+
+Each flag records whether any one split passed its own test. A single
+representative triplet with gene and block IDs is retained per OG and
+branch, preferring a closed triangle. An absent third block is `NA`.
+The depth measure describes anchored loci within an OG, not a chromosome
+depth ratio against an outgroup. Later duplications, loss and assembly
+artifacts can affect all four diagnostics. These counts do not establish
+genome triplication or change branch selection.
 
 ### Sparse Cross-Species Synteny
 
@@ -705,6 +1330,54 @@ removal scores. The count JSON reports the final fit and event limit. Use the
 persistent fit checkpoint to resume completed joint fits. With a memory
 target or a large species tree, keep the checkpoint's `.joint.sqlite3`
 companion file alongside the JSON.
+
+Two optional joint settings default to zero. Set `wgd_count_joint_refine=1` to
+revisit positions, neighbouring branches and local two-to-one replacements
+after joint fits. This can be expensive and can miss a global optimum.
+Set `wgd_count_joint_null_draws` to a prespecified positive number to repeat
+the entire search on simulated data under the fitted background. NWKIT
+retains fixed pulses and refits each simulated dataset independently. The
+`joint_selection.null_search` entry in `count_model.json` gives the maximum
+removal cost for each replicate. The tail in `joint_evidence.tsv` uses
+one plus the number of maxima at least as large as the observed removal cost,
+divided by one plus the draw count. This complete-null diagnostic cannot
+control false additions conditional on other inferred pulses. Draws do not
+resume from the observed checkpoint.
+
+**Checking the selected branches against synteny and rooted trees**
+
+Joint count runs write `joint_evidence.tsv` for every selected pulse, including
+terminal branches. Supply `wgd_genomes_file` to evaluate self blocks with Ks.
+For an additional comparison, keep the completed count bundle separately and
+run duplication-score mode with `wgd_gene_trees_file`, `wgd_count_overlay_table`
+and `wgd_count_overlay_model` from the same fitted count scan. Use the same
+species tree, matching gene identifiers and compatible genome coordinates.
+Leave count fitting options at their defaults for this second run.
+Include `wgd_cross_synteny_file` and set `wgd_cross_require_unique_phase=1`
+to require unambiguous four-copy paths for cross-block support. Use
+`wgd_cross_orientation_audit=1` to check the reverse direction. Set
+`wgd_cross_require_both_orientations=1` to require shared paths in both.
+
+The additional table checks tree identity, clades, fitted pulse parameters
+and any simulated maxima. It assesses self blocks separately even when the
+main evidence table uses cross blocks. Internal self support requires
+coverage across daughter groups. The thresholds for coverage and block
+count use `wgd_min_coverage` and `wgd_min_blocks`. Unsampled Ks pairs can
+limit sensitivity, so a shortfall with subsampling is labelled
+`sampling_limited`.
+
+| Assessment | Interpretation |
+| --- | --- |
+| `supported` | Rooted duplication votes agree with unique cross paths or distributed branch-dated self blocks. Terminal branches can qualify through self blocks alone. |
+| `conflicting` | Structural and tree evidence disagree, or a supported parent layer lacks separate branch-dated support for the child despite observable self data. |
+| `candidate` | Further evidence is needed. Missing genomes and unscored tips can fall here. |
+| `unresolved` | Fit diagnostics, nonpositive improvement or evidence below threshold prevent a firm interpretation. |
+
+Read the specific `reason` and availability columns alongside the label.
+These experimental concordance checks share genes and can lose sensitivity
+after fractionation or assembly fragmentation. Conflicting evidence cannot
+establish absence. The table leaves count selection, bootstrap support,
+`wgd_events.tsv` and gene origin assignments unchanged.
 
 For larger relaxed fits, set `wgd_count_memory_gb` to a job memory target in
 GiB and use `wgd_count_scan_workers` as an upper bound on concurrent fits.

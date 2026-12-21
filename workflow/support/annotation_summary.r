@@ -260,7 +260,14 @@ generate_busco_summary = function(dir_busco, outbase, df_out, tr = NA, font_size
     pm = as.character(safe_percent(df3[['Missing']], df3[['Total']]))
     df3[,'Summary'] = paste0('C:',pc,'%[S:',ps,'%,D:',pd,'%],F:',pf,'%,M:',pm,'%,n:',df3[['Total']])
     df3[,'Lineage'] = unname(lineage_by_species[df3[['Species']]])
-    busco_axis_label = gg_busco_axis_label(df3[['Lineage']])
+    separate_lineages = length(unique(df3[['Lineage']])) > 1L
+    if (separate_lineages) {
+        df2[['Lineage']] = unname(lineage_by_species[df2[['label']]])
+        df2[['Lineage']][is.na(df2[['Lineage']])] = 'Unrecorded lineage'
+        cat('Plotting BUSCO counts on separate axes for each lineage.\n')
+    } else {
+        busco_axis_label = gg_busco_axis_label(df3[['Lineage']])
+    }
     df3 = df3[,c('Species','Summary','Single','Duplicated','Fragmented','Missing','Total','Lineage')]
     colnames(df3) = paste0(outbase, '_', tolower(colnames(df3)))
     colnames(df3)[1] = 'Species'
@@ -282,16 +289,21 @@ generate_busco_summary = function(dir_busco, outbase, df_out, tr = NA, font_size
         g = tr
         rel_widths = c(1.0 ,0.7, 1.0)
         df_tip = get_df_tip(g[['tree']])
-        df_tip = merge(df_tip, df2, all.x=TRUE, by='label', sort=FALSE)
+        df_tip = merge(df_tip, df2, all.x=!separate_lineages, by='label', sort=FALSE)
         p = ggplot(df_tip, aes(fill=status, y=label, x=count))
     }
     
     p = p + geom_bar(position='stack', stat='identity')
     p = p + scale_fill_manual(values=colors)
     p = p + theme_linedraw(base_size=font_size)
-    p = p + xlab(busco_axis_label)
     p = p + guides(colour=guide_legend(nrow=6, byrow=FALSE))
-    p = p + scale_x_continuous(limits=c(0, num_busco_gene), sec.axis=sec_axis(trans=~./num_busco_gene*100, name='%'))
+    if (separate_lineages) {
+        p = p + facet_grid(cols=vars(Lineage), scales='free_x') +
+            xlab('Number of BUSCO genes') + scale_y_discrete(drop=FALSE)
+    } else {
+        p = p + xlab(busco_axis_label) +
+            scale_x_continuous(limits=c(0, num_busco_gene), sec.axis=sec_axis(trans=~./num_busco_gene*100, name='%'))
+    }
     p = p + theme(
         axis.text.x=element_text(size=font_size),
         axis.title=element_text(size=font_size),
@@ -513,7 +525,7 @@ generate_annotation_summary <- function(dir_species_annotation, outbase, tr = NA
         cat("Annotation directory not found:", dir_species_annotation, "\n")
         return()
     }
-    files <- list.files(dir_species_annotation)
+    files <- list.files(dir_species_annotation, pattern = "[.]tsv([.]gz)?$")
     cat(paste0("Number of annotation tables: ", length(files), "\n"))
     if (length(files) == 0) {
         cat("Skipping the analysis of annotation tables.\n")

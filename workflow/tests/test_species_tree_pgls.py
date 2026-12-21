@@ -12,6 +12,7 @@ from scipy import sparse
 from workflow.support.species_tree_pgls import (
     _aggregate_values,
     _comparison_table,
+    _gene_species_map,
     _native_status,
     _parse_aggregations,
     _parse_methods,
@@ -436,3 +437,27 @@ def test_native_status_requires_an_estimable_association_not_only_an_intercept()
     assert status[0]["status"] == "not_estimable"
     assert status[0]["n_result_rows"] == 2
     assert status[0]["reason"] == "nwkit_returned_no_usable_association_rows"
+
+
+@pytest.mark.parametrize("tip_class", ["leaf", "tip"])
+def test_gene_species_map_accepts_nwkit_and_legacy_tips(tip_class):
+    rows = pandas.DataFrame({
+        "node_class": ["root", "intnode", tip_class, tip_class, tip_class],
+        "gene_name": ["r", "i", "A_g1", "B_g1", "B_g2"],
+        "species_name": ["anc", "anc2", "A", "B", ""],
+    })
+    assert _gene_species_map(rows) == {"A_g1": "A", "B_g1": "B"}
+
+
+def test_gene_species_map_rejects_reconciliation_without_tips():
+    rows = pandas.DataFrame({"node_class": ["root"], "gene_name": ["r"], "species_name": ["anc"]})
+    with pytest.raises(ValueError, match="no mapped gene tips"):
+        _gene_species_map(rows)
+
+
+def test_comparison_keeps_nwkit_estimand_and_workflow_description(tmp_path):
+    results = tmp_path / "results.tsv"
+    pandas.DataFrame([{"tree_id": "OG1", "estimand": "event-average"}]).to_csv(results, sep="\t", index=False)
+    comparison = _comparison_table(results, pandas.DataFrame())
+    assert comparison.iloc[0].estimand == "gene-lineage expression change per reconciled speciation event"
+    assert comparison.iloc[0].nwkit_estimand == "event-average"

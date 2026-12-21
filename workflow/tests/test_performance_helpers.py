@@ -946,7 +946,7 @@ def test_content_digest_cache_preserves_integer_rows_and_large_logical_sizes(tmp
 def test_batch_busco_extraction_streams_inputs_once_for_both_modes(tmp_path: Path):
     fasta_a = tmp_path / "a.fa"
     fasta_b = tmp_path / "b.fa"
-    fasta_a.write_text(">A_single desc\nAAAA\n>A_dup1\nCCCC\n")
+    fasta_a.write_text(">A_single desc\nAAAA\n>A_dup1 annotation\nCCCC\n")
     fasta_b.write_text(">B_single\nTTTT\n>B_dup1\nGGGG\n>B_dup2\nACAC\n")
     fasta_list = tmp_path / "fastas.txt"
     fasta_list.write_text(f"{fasta_a}\n{fasta_b}\n")
@@ -992,6 +992,7 @@ def test_batch_busco_extraction_streams_inputs_once_for_both_modes(tmp_path: Pat
         ".fa",
         "--report",
         tmp_path / "duplicate.tsv",
+        "--id-only",
         "--mode",
         "duplicate-aware",
         "--require-complete",
@@ -999,7 +1000,8 @@ def test_batch_busco_extraction_streams_inputs_once_for_both_modes(tmp_path: Pat
     assert duplicate.returncode == 0, duplicate.stderr
     duplicate_text = (duplicate_dir / "BUSCO2.fa").read_text()
     assert duplicate_text.count(">") == 3
-    assert ">A_dup1" in duplicate_text
+    assert ">A_dup1\nCCCC\n" in duplicate_text
+    assert "annotation" not in duplicate_text
     assert ">B_dup2" in duplicate_text
 
 
@@ -1246,3 +1248,21 @@ def test_digest_lookup_rechecks_only_candidate_hits(tmp_path, monkeypatch):
         assert lookup("file_sha256", [signature, signature]) == (digest, 3, None)
     finally:
         cache.close()
+
+
+def test_family_fasta_normalizes_ids_and_rejects_collisions(tmp_path):
+    import gzip
+    source = tmp_path / "input.fa"
+    source.write_text(">A_g+1 description\nATG\n>A_g_1\nNNN\n")
+    database, index = tmp_path / "store.db", tmp_path / "index.json"
+    sequence_store_module().build_store(database, index, [(source, "A")], 0, 0)
+    patterns, output = tmp_path / "genes", tmp_path / "out.fa.gz"
+    patterns.write_text("A_g+1\n")
+    args = ["fasta_sequence_store.py", "extract", "--database", database, "--pattern-file", patterns,
+            "--family-ids", "--require-all", "--output", output, "--expected-count"]
+    assert run_helper(*args, "1").returncode == 0
+    assert gzip.decompress(output.read_bytes()) == b">A_g_1\nATG\n"
+    assert run_helper(*args, "2").returncode != 0
+    patterns.write_text("A_g+1\nA_g_1\n")
+    failure = run_helper(*args, "2")
+    assert failure.returncode != 0 and "duplicate normalized FASTA ID" in failure.stderr
