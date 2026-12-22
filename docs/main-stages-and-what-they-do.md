@@ -363,6 +363,12 @@ after checking the run layout, file sizes, and checksums. Verified runs remain
 reusable on retry. Set `GG_TRANSCRIPTOME_AMALGKIT_ALLOW_READ_FORMAT_FALLBACK=no`
 to retain the initial acquisition policy or `yes` to allow broader format
 switching before processing.
+
+When the failure summary lists only interrupted public downloads, GeneGalleon
+retries once with the same settings. If fewer runs fail and every remaining
+failure is a download failure from the original list, it makes one final
+attempt. Prefetched reads are excluded from these retries.
+
 GeneGalleon passes the verified digests to AMALGKIT after freshly binding its
 getfastq outputs or revalidating them on a retry. If publishing the FASTQs
 changes their file identities, GeneGalleon checks the published bytes before

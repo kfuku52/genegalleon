@@ -2348,7 +2348,8 @@ amalgkit_getfastq_log_has_fatal_message() {
 # processing and validation in amalgkit, including per-run resume checks.
 amalgkit_getfastq_download_interrupted() {
   [[ -s "$1" ]] || return 1
-  python - "$1" <<'PY'
+  if [[ $# -eq 2 && ! -s "$2" ]]; then return 1; fi
+  python - "$@" <<'PY'
 import re
 import sys
 
@@ -2359,26 +2360,37 @@ failure = re.compile(
     r"|SRA file download failed for \1\. Expected PATH: [^;\r\n]+\. "
     r"Configured download sources were exhausted\.)"
 )
-seen = False
-with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
-    for line in log:
-        if not line.startswith("ERROR: "):
-            continue
-        match = summary.fullmatch(line.rstrip("\r\n"))
-        if seen or not match:
-            sys.exit(1)
-        failed, total = map(int, match.group(1, 2))
-        entries = match[3].split("; ")
-        if len(entries) != failed or failed > total:
-            sys.exit(1)
-        runs = set()
-        for entry in entries:
-            item = failure.fullmatch(entry)
-            if not item or item[1] in runs:
+
+def download_failures(path):
+    result = None
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if not line.startswith("ERROR: "):
+                continue
+            match = summary.fullmatch(line.rstrip("\r\n"))
+            if result is not None or not match:
                 sys.exit(1)
-            runs.add(item[1])
-        seen = True
-sys.exit(0 if seen else 1)
+            failed, total = map(int, match.group(1, 2))
+            entries = match[3].split("; ")
+            if len(entries) != failed or failed > total:
+                sys.exit(1)
+            runs = set()
+            for entry in entries:
+                item = failure.fullmatch(entry)
+                if not item or item[1] in runs:
+                    sys.exit(1)
+                runs.add(item[1])
+            result = (total, runs)
+    if result is None:
+        sys.exit(1)
+    return result
+
+
+total, runs = download_failures(sys.argv[1])
+if len(sys.argv) == 3:
+    next_total, remaining = download_failures(sys.argv[2])
+    if next_total != total or not remaining < runs:
+        sys.exit(1)
 PY
 }
 
@@ -3657,9 +3669,20 @@ run_amalgkit_getfastq_or_fallback() {
     return 1
   fi
   if [[ ${status_amalgkit} -eq 2 ]] && amalgkit_getfastq_download_interrupted "${initial_log}"; then
-    echo "Retrying interrupted public read acquisition once with unchanged getfastq settings."
-    run_amalgkit_getfastq_attempt "${amalgkit_rrna_filter}" retry_download
-    return $?
+    echo "Retrying interrupted public read acquisition with unchanged getfastq settings."
+    if run_amalgkit_getfastq_attempt "${amalgkit_rrna_filter}" retry_download; then
+      return 0
+    else
+      status_amalgkit=$?
+    fi
+    # One final resume only if the failed RUNs form a strict subset.
+    if [[ ${status_amalgkit} -eq 2 ]] && amalgkit_getfastq_download_interrupted \
+      "${initial_log}" "${dir_tmp}/amalgkit_getfastq.retry_download.log"; then
+      echo "Fewer public read downloads failed. Retrying the remaining downloads once."
+      run_amalgkit_getfastq_attempt "${amalgkit_rrna_filter}" retry_remaining
+      return $?
+    fi
+    return "${status_amalgkit}"
   fi
   if [[ ${status_amalgkit} -eq 2 && "${amalgkit_rrna_filter}" != no ]]; then
     echo "Retrying amalgkit getfastq once with --rrna_filter no because the previous attempt logged a fatal error."

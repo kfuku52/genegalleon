@@ -1692,3 +1692,36 @@ run_amalgkit_getfastq_or_fallback
     assert result.returncode == 2, result.stderr
     attempts = [line for line in result.stdout.splitlines() if line.startswith("attempt:")]
     assert attempts == ["attempt:no:initial"] + (["attempt:no:retry_download"] if retry else [])
+
+
+@pytest.mark.parametrize(("remaining", "extra"), [
+    ("1/3 SRA runs. SRR1: Original FASTQ download failed for SRR1.", True),
+    ("1/3 SRA runs. SRR3: Original FASTQ download failed for SRR3.", False),
+    ("1/2 SRA runs. SRR1: Original FASTQ download failed for SRR1.", False),
+    ("1/3 SRA runs. SRR1: CRC check failed.", False),
+    ("2/3 SRA runs. SRR2: Original FASTQ download failed for SRR2.; "
+     "SRR1: Original FASTQ download failed for SRR1.", False),
+])
+def test_getfastq_final_retry_requires_shrinking_download_failures(tmp_path, remaining, extra):
+    prefix = "ERROR: getfastq failed for "
+    (tmp_path / "amalgkit_getfastq.initial.log").write_text(
+        prefix + "2/3 SRA runs. SRR1: Original FASTQ download failed for SRR1.; "
+        "SRR2: Original FASTQ download failed for SRR2.\n"
+    )
+    (tmp_path / "amalgkit_getfastq.retry_download.log").write_text(prefix + remaining + "\n")
+    script = _source_core() + "\n" + r"""
+set -eu
+dir_tmp=$1
+amalgkit_rrna_filter=yes
+run_amalgkit_getfastq_attempt() {
+    echo "attempt:$1:$2"
+    return 2
+}
+run_amalgkit_getfastq_or_fallback
+"""
+    result = subprocess.run(["bash", "-s", "--", str(tmp_path)], input=script, text=True, capture_output=True)
+    assert result.returncode == 2, result.stderr
+    attempts = [line for line in result.stdout.splitlines() if line.startswith("attempt:")]
+    assert attempts == ["attempt:yes:initial", "attempt:yes:retry_download"] + (
+        ["attempt:yes:retry_remaining"] if extra else []
+    )
