@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import time
 from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from Bio.Data import CodonTable
@@ -275,15 +276,27 @@ def diagnostics(hits, parameters):
             "partial_te_homology": bool(partial)}
 
 
+@contextmanager
+def _cache_connection(path):
+    # flock can be client-local on shared storage. Let SQLite wait for a busy
+    # database, propagate errors and close the handle before releasing flock.
+    with closing(sqlite3.connect(path, timeout=60)) as connection, connection:
+        yield connection
+
+
+def _annotation_signature(prefix, metadata, boundary):
+    return {"files": boundary.read([Path(str(prefix) + ".pep"), metadata]),
+            "implementation": encoded_hash([inspect.getsource(reference_annotations),
+                                             TE_PATTERN.pattern, UNINFORMATIVE.pattern])}
+
+
 def cached_annotations(prefix, metadata, targets, cache, boundary):
-    signature = {"files": boundary.read([Path(str(prefix) + ".pep"), metadata]),
-                 "implementation": encoded_hash([inspect.getsource(reference_annotations),
-                                                  TE_PATTERN.pattern, UNINFORMATIVE.pattern])}
+    signature = _annotation_signature(prefix, metadata, boundary)
     directory = cache / "annotations" / encoded_hash(signature)
     directory.mkdir(parents=True, exist_ok=True)
     wanted = {accession(t) for t in targets}
     result = {}
-    with exclusive_lock(directory / "cache.lock"), sqlite3.connect(directory / "annotations.sqlite3") as connection:
+    with exclusive_lock(directory / "cache.lock"), _cache_connection(directory / "annotations.sqlite3") as connection:
         connection.execute("CREATE TABLE IF NOT EXISTS annotations (accession TEXT PRIMARY KEY, payload TEXT, sha256 TEXT)")
         # One read cursor holds the database lock once. Per-accession SELECTs
         # otherwise cause thousands of network-filesystem lock round trips.
@@ -298,6 +311,7 @@ def cached_annotations(prefix, metadata, targets, cache, boundary):
                     result[identifier] = value
         missing = wanted - set(result)
         if missing:
+            connection.commit()  # Release the read transaction before scanning Swiss-Prot.
             fresh = reference_annotations(prefix, metadata, missing)
             boundary.check()
             for identifier, value in fresh.items():
@@ -322,20 +336,25 @@ def classify(hits, parameters):
     return category, [h["accession"] for h in supported if h["annotation_group"] != "uninformative"]
 
 
-def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, memory_gb, scratch):
+def _alignment_signature(prefix, parameters, tool, boundary):
     db = Path(str(prefix) + ".mmseqs")
     paths = sorted(p for p in db.parent.glob(db.name + "*") if p.is_file() and not p.name.endswith(".ready"))
     if not db.is_file() or not Path(str(db) + ".dbtype").is_file():
         raise ValueError("Swiss-Prot MMseqs2 database is not ready")
-    signature = {"schema": 2, "files": boundary.read([*paths, Path(str(prefix) + ".pep")]),
-                 "parameters": {k: parameters[k] for k in ("search_evalue", "max_hits", "sensitivity")},
-                 "tool": tool, "implementation": encoded_hash(inspect.getsource(read_raw_hits)),
-                 "binary": boundary.read([Path(shutil.which("mmseqs"))])}
+    return {"schema": 2, "files": boundary.read([*paths, Path(str(prefix) + ".pep")]),
+            "parameters": {k: parameters[k] for k in ("search_evalue", "max_hits", "sensitivity")},
+            "tool": tool, "implementation": encoded_hash(inspect.getsource(read_raw_hits)),
+            "binary": boundary.read([Path(shutil.which("mmseqs"))])}
+
+
+def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, memory_gb, scratch):
+    db = Path(str(prefix) + ".mmseqs")
+    signature = _alignment_signature(prefix, parameters, tool, boundary)
     key = encoded_hash(signature)
     directory = cache / key
     directory.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(directory / "cache.lock"):
-        with sqlite3.connect(directory / "queries.sqlite3") as connection:
+        with _cache_connection(directory / "queries.sqlite3") as connection:
             connection.execute("CREATE TABLE IF NOT EXISTS hits (query TEXT PRIMARY KEY, payload TEXT, sha256 TEXT)")
             connection.execute("PRAGMA temp_store=MEMORY")
             connection.execute("CREATE TEMP TABLE wanted (query TEXT PRIMARY KEY)")
@@ -349,6 +368,7 @@ def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, m
                         result[query] = value
             missing = {q: pep for q, pep in queries.items() if q not in result}
             if missing:
+                connection.commit()  # Do not hold a SQLite read lock across MMseqs.
                 with tempfile.TemporaryDirectory(prefix="gg-swissprot-", dir=scratch) as temporary:
                     tmp = Path(temporary)
                     (tmp / "query.fa").write_text("".join(f">{q}\n{pep}\n" for q, pep in sorted(missing.items())))
@@ -372,6 +392,24 @@ def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, m
     targets = {h["target"] for rows in result.values() for h in rows}
     annotations, annotation_signature = cached_annotations(prefix, metadata, targets, cache, boundary)
     return annotate_hits(result, annotations), {"alignment": signature, "annotation": annotation_signature}, len(missing)
+
+
+def _verified_audit(directory, key):
+    """Require a complete receipt and fence all four outputs through verification."""
+    names = ("evidence.json", "loci.tsv", "hits.tsv", "summary.json")
+    receipt_path = directory / "receipt.json"
+    try:
+        if not receipt_path.is_file() or any((directory / name).is_symlink() for name in (*names, "receipt.json")):
+            return False
+        receipt, checksum = read_json_snapshot(receipt_path)
+        if (not isinstance(receipt, dict) or receipt.get("key") != key
+                or not isinstance(receipt.get("files"), dict) or set(receipt["files"]) != set(names)):
+            return False
+        expected = {str(directory / name): receipt["files"][name] for name in names}
+        expected[str(receipt_path)] = checksum
+        return FreshDigestBatch().read(expected) == expected
+    except (OSError, ValueError):
+        return False
 
 
 def audit(args):
@@ -399,15 +437,23 @@ def audit(args):
             or any(not math.isfinite(v) for v in parameters.values())):
         raise ValueError("Invalid Swiss-Prot search/support parameters")
     queries = {r["protein_sha256"]: r["protein"] for r in records if r["protein"] is not None}
+    prefix, metadata = args.db_prefix.resolve(), args.metadata.resolve()
     version = subprocess.check_output(["mmseqs", "version"], text=True).strip()
-    hits, signature, searched = search(queries, args.db_prefix.resolve(), args.metadata.resolve(), args.cache.resolve(),
-                                        parameters, version, boundary, args.cpus, args.memory_gb, args.scratch)
+    signature = {"alignment": _alignment_signature(prefix, parameters, version, boundary),
+                 "annotation": _annotation_signature(prefix, metadata, boundary)}
     key = {"schema": 1, "rescue_plan_sha256": plan_hash, "augmented_receipt_sha256": receipt_hash,
            "inputs": inputs, "species": bindings, "search": signature, "parameters": parameters,
            "implementation": boundary.read([Path(__file__)]), "candidates_sha256": encoded_hash(records)}
     if any(output == Path(p) or output in Path(p).parents for p in boundary.paths):
         raise ValueError("Audit destination would overwrite an input or database")
+    searched = 0
+
     def build(tmp):
+        nonlocal searched
+        hits, observed, searched = search(queries, prefix, metadata, cache, parameters, version, boundary,
+                                          args.cpus, args.memory_gb, args.scratch)
+        if observed != signature:
+            raise ValueError("Swiss-Prot search inputs changed during audit")
         per_gene = defaultdict(list)
         for record in records:
             peptide = record["protein_sha256"]
@@ -464,11 +510,14 @@ def audit(args):
         atomic_json(tmp / "summary.json", {"schema": 1, "species": {n: v["counts"] for n, v in species.items()},
                                            "coding_sequences": len(records), "unique_proteins": len(queries),
                                            "method": METHOD, "sequence_changes": 0})
-    destination = stage(output.parent, output.name, key, build, guard=boundary.check)
+    destination = stage(output.parent, output.name, key, build, guard=boundary.check,
+                        publication_guard=boundary.check, verify=_verified_audit)
+    receipt_sha256 = digest(destination / "receipt.json")
+    boundary.check()
     atomic_json(output.parent / (output.name + ".execution.json"), {"elapsed_seconds": time.monotonic() - started,
                 "searched_unique_proteins": searched, "cached_unique_proteins": len(queries) - searched,
                 "coding_sequences": len(records), "cpus": args.cpus, "memory_gb": args.memory_gb,
-                "receipt_sha256": digest(destination / "receipt.json")})
+                "receipt_sha256": receipt_sha256})
     return destination
 
 

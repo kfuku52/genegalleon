@@ -3,8 +3,10 @@ import gzip
 import inspect
 import io
 import json
+import runpy
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from Bio import Phylo
@@ -13,6 +15,21 @@ from workflow.support import busco_guide_tree as guide
 from workflow.support import busco_reference_quality as quality
 from workflow.support import pairwise_synteny, rescue_gene_models
 from workflow.support.rescue_gene_models import patristic_distances
+
+
+def test_quality_import_does_not_require_guide_tree_implementations(tmp_path, monkeypatch):
+    # The shared quality module still exports patristic_distances.
+    monkeypatch.setitem(sys.modules, "nwkit", None)
+    monkeypatch.setitem(sys.modules, "nwkit.tree_features", SimpleNamespace(patristic_distances=quality.patristic_distances))
+    monkeypatch.syspath_prepend(str(Path(guide.__file__).parent))
+    module = runpy.run_path(guide.__file__)
+    short = tmp_path / "short.txt"
+    short.write_text("BUSCO version is: fixture\nlineage dataset is: test_odb12\n"
+                     "BUSCO was run in mode: proteins\nC:95.0%,n:20\n")
+    assert module["busco_quality"](short)["complete_pct"] == 95
+    assert module["neighbors"](None, ["A"], 0, {}) == {"A": []}
+    with pytest.raises(ImportError, match="nwkit"):
+        module["nj"](None, [], tmp_path, "guide")
 
 
 def test_nearest_species_resolve_distance_and_quality_ties(monkeypatch):
@@ -26,7 +43,7 @@ def test_nearest_species_resolve_distance_and_quality_ties(monkeypatch):
     def unexpected_distance_calculation(_tree):
         pytest.fail("No distances are needed for zero neighbors")
 
-    monkeypatch.setattr(guide, "nearest_tips", unexpected_distance_calculation)
+    monkeypatch.setattr("nwkit.tree_features.nearest_tips", unexpected_distance_calculation)
     assert guide.neighbors(tree, names, 0, qualities) == {name: [] for name in names}
 
 

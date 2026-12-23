@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from Bio.Data import CodonTable
@@ -182,6 +183,62 @@ def test_gapped_alignment_cannot_inflate_paired_coverage(tmp_path):
     assert swiss.classify(rows, swiss.DEFAULTS)[0] == "no_informative_hit"
 
 
+def test_verified_resume_needs_neither_sqlite_cache_nor_scratch(tmp_path):
+    args, _ = fixture(tmp_path)
+    subprocess.run(["mmseqs", "createdb", str(args.db_prefix) + ".pep", str(args.db_prefix) + ".mmseqs"], check=True)
+
+    def publication():
+        return {p.name: p.read_bytes() for p in args.output.iterdir()}
+
+    with (patch.object(swiss, "search", wraps=swiss.search) as searches,
+          patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connections):
+        swiss.audit(args)
+        first = publication()
+        assert (searches.call_count, connections.call_count) == (1, 2)
+        args.cache = tmp_path / "empty"
+        args.scratch = tmp_path / "discarded"
+        for _ in range(3):
+            swiss.audit(args)
+            assert publication() == first
+            assert not args.cache.exists() and not args.scratch.exists()
+            execution = json.loads((tmp_path / "audit.execution.json").read_text())
+            assert execution["searched_unique_proteins"] == 0 and execution["cached_unique_proteins"] == 5
+            assert execution["receipt_sha256"] == digest(args.output / "receipt.json")
+        assert (searches.call_count, connections.call_count) == (1, 2)
+
+        args.scratch = tmp_path
+        (args.output / "hits.tsv").write_text("tampered")
+        swiss.audit(args)
+        assert (searches.call_count, connections.call_count) == (2, 4)
+        assert json.loads((tmp_path / "audit.execution.json").read_text())["searched_unique_proteins"] == 5
+        assert publication() == first
+
+        receipt = json.loads(first["receipt.json"])
+        del receipt["files"]["loci.tsv"]
+        atomic_json(args.output / "receipt.json", receipt)
+        swiss.audit(args)
+        assert (searches.call_count, connections.call_count) == (3, 6)
+        assert publication() == first
+
+
+def test_resume_rechecks_inputs_after_output_verification(tmp_path, monkeypatch):
+    args, _ = fixture(tmp_path)
+    subprocess.run(["mmseqs", "createdb", str(args.db_prefix) + ".pep", str(args.db_prefix) + ".mmseqs"], check=True)
+    swiss.audit(args)
+    verify = swiss._verified_audit
+
+    def replace_after_verification(directory, key):
+        assert verify(directory, key)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(args.metadata.read_bytes())
+        replacement.replace(args.metadata)
+        return True
+
+    monkeypatch.setattr(swiss, "_verified_audit", replace_after_verification)
+    with pytest.raises(OSError, match="File changed"):
+        swiss.audit(args)
+
+
 def test_real_mmseqs_search_cache_and_verified_gene_counts(tmp_path):
     args, _ = fixture(tmp_path)
     subprocess.run(["mmseqs", "createdb", str(args.db_prefix) + ".pep", str(args.db_prefix) + ".mmseqs"], check=True)
@@ -199,6 +256,11 @@ def test_real_mmseqs_search_cache_and_verified_gene_counts(tmp_path):
     cache_db = next(args.cache.glob("*/queries.sqlite3"))
     with sqlite3.connect(cache_db) as connection:
         connection.execute("UPDATE hits SET sha256='corrupted' WHERE query=(SELECT query FROM hits LIMIT 1)")
+    damaged = digest(cache_db)
+    swiss.audit(args)
+    assert digest(cache_db) == damaged
+    # Only a publication miss should consult and repair the damaged cache row.
+    (args.output / "summary.json").unlink()
     swiss.audit(args)
     execution = json.loads((args.output.parent / "audit.execution.json").read_text())
     assert execution["searched_unique_proteins"] == 1 and execution["cached_unique_proteins"] == 4
