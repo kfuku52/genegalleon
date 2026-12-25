@@ -177,9 +177,10 @@ PARAMETERS = ("common_references", "nearest_references", "minimum_busco", "cscor
 
 
 try:
+    import rescue_architecture
     import rescue_diagnostics
 except ImportError:
-    from . import rescue_diagnostics
+    from . import rescue_architecture, rescue_diagnostics
 
 
 def run(command, directory, label, stdout=None):
@@ -263,6 +264,7 @@ def identities():
     versions["search_inputs_implementation"] = digest(sys.modules[local_record.__module__].__file__)
     versions["model_store_implementation"] = digest(sys.modules[write_model_store.__module__].__file__)
     versions["raw_validation_implementation"] = digest(sys.modules[RawValidationMemo.__module__].__file__)
+    versions["architecture_implementation"] = digest(rescue_architecture.__file__)
     versions["rescue_diagnostics_implementation"] = digest(Path(rescue_diagnostics.__file__))
     versions["rescue_checkpoint_storage_implementation"] = digest(Path(__file__).with_name("rescue_checkpoint_storage.py"))
     versions["supervised_pool_implementation"] = digest(Path(__file__).with_name("supervised_pool.py"))
@@ -1875,8 +1877,9 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             atomic_json(tmp / "genome_search_nomination.json", nomination)
         proteins = {donor: {i: seq for i, _, seq in fasta_records(root / "prepared" / donor / "genes.pep")}
                     for donor in donors}
+        architecture_counts = defaultdict(int, state.get('architecture_counts', {}) if checkpoint else {})
         repair_targets = ([] if checkpoint is not None else
-                          [*review_targets, *automatic_model_repair_targets(root, plan, name, proteins, params)])
+                          [*review_targets, *automatic_model_repair_targets(root, plan, name, proteins, params, architecture_counts)])
         empty = (state["empty"] if checkpoint is not None else
                  not candidate_regions and not repair_targets and not plan["request"].get("prediction_cache")
                  and not plan['request'].get('oriongeno_genomewide')
@@ -1909,9 +1912,10 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                             and (f[0] not in lengths or not 0 <= int(f[3]) - 1 < int(f[4]) <= lengths[f[0]])):
                         raise ValueError("Original annotation outside or absent from genome")
             if phase == "predict":
-                atomic_json(tmp / PREDICTION_STATE, {"empty": True})
+                atomic_json(tmp / PREDICTION_STATE, {"empty": True, "architecture_counts": architecture_counts})
                 return
             atomic_json(tmp / "candidates.json", [])
+            atomic_json(tmp / rescue_architecture.PUBLICATION, {"fission_paths": [], "prefilters": architecture_counts})
             atomic_json(tmp / "split_model_candidates.json", [])
             atomic_json(tmp / "model_repair_candidates.json", [])
             if diagnostics != "summary":
@@ -2051,12 +2055,14 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                      tmp / "genome.mpi", tmp / "unresolved.unique.fa"], tmp, "miniprot_genome", tmp / "genome.unique.gff")
             if phase == "predict":
                 targeted = search_model_repair_targets(tmp, repair_targets, existing, placement_ownership, proteins,
-                                                        genome, source["genetic_code"], params, cpus)
+                                                        genome, source["genetic_code"], params, cpus,
+                                                        cached=cached, counts=architecture_counts)
                 atomic_json(tmp / TARGETED_VALIDATED, targeted)
                 with gzip.open(tmp / LOCAL_VALIDATED, "wt", compresslevel=1) as handle:
                     for model in validated:
                         write_record(handle, model)
-                atomic_json(tmp / PREDICTION_STATE, {"empty": False, "searched_local_windows": searched_local_windows,
+                atomic_json(tmp / PREDICTION_STATE, {"empty": False, "architecture_counts": architecture_counts,
+                                                     "searched_local_windows": searched_local_windows,
                                                      "additional_genome_queries": extra_count,
                                                      "local_validation_memo": raw_validation.diagnostics()})
                 (tmp / "genome.mpi").unlink(missing_ok=True)
@@ -2215,17 +2221,15 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 standalone = rescue_oriongeno_admission.admit(
                     request['oriongeno'], name, genome, source['genetic_code'], params, placement_ownership, models)
                 atomic_json(tmp / rescue_oriongeno_admission.AUDIT, standalone)
-            atomic_json(tmp / "split_model_candidates.json", split_model_candidates(
-                models, placement_ownership, name, genome=genome, code=source["genetic_code"],
-                params=params, proteins=proteins))
             if checkpoint is None:
                 targeted = search_model_repair_targets(tmp, repair_targets, existing, placement_ownership, proteins,
-                                                        genome, source["genetic_code"], params, cpus)
+                                                        genome, source["genetic_code"], params, cpus,
+                                                        cached=cached, counts=architecture_counts)
             else:
                 targeted = json.loads((tmp / TARGETED_VALIDATED).read_text())
                 (tmp / TARGETED_VALIDATED).unlink()
-            atomic_json(tmp / "model_repair_candidates.json", model_repair_candidates(
-                chain(models, targeted), placement_ownership, name, source["gff"]))
+            publish_projections(tmp, models, targeted, placement_ownership, name, genome, source,
+                                params, proteins, architecture_counts)
             verify_model_repair_targets(plan)
         # Recheck sources before publication, including the target genome.
         check_sources()
@@ -2616,21 +2620,35 @@ def split_model_splice_support(original, spliced, donor, params):
     return before, after
 
 
+def publish_projections(tmp, models, targeted, ownership, name, genome, source, params, proteins, counts):
+    """The local review search never contributes to missing-gene admission."""
+    joins = split_model_candidates(chain(models, targeted), ownership, name, genome=genome,
+                                   code=source["genetic_code"], params=params, proteins=proteins)
+    pieces = rescue_architecture.fission_paths(chain(models, targeted), name, ownership, counts=counts)
+    rescue_architecture.mark_copy_conflicts([*pieces, *joins])
+    counts['merge_candidates'] = len(joins)
+    counts['fission_paths'] = len(pieces)
+    counts['merge_candidates_below_two_species'] = sum(
+        len({h['donor'] for h in row['support']} - {name}) < 2 for row in joins)
+    atomic_json(tmp / "split_model_candidates.json", joins)
+    atomic_json(tmp / rescue_architecture.PUBLICATION, {"fission_paths": pieces, "prefilters": counts})
+    atomic_json(tmp / "model_repair_candidates.json", model_repair_candidates(
+        chain(models, targeted), ownership, name, source["gff"]))
+
+
 def split_model_candidates(models, ownership, species, *, genome=None, code=1, params=None, proteins=None):
     """Publish reviewed-merge candidates separately from automatic rescue."""
     candidates = {}
     paths = {}
-    placement_flags = {'overlap_existing_annotation', 'unanchored_genome_search',
-                       'outside_expected_synteny_interval'}
     for model in models:
-        if (len(model.get('revision_owner_ids', [])) < 2 or not model.get('sequence')
-                or set(model['problems']) - placement_flags):
+        if len(model.get('revision_owner_ids', [])) < 2 or not model.get('sequence'):
             continue
         evidence = model['evidence']
-        if (not evidence.get('donor') or not evidence.get('query')
-                or any(evidence.get(flag) for flag in ('annevo', 'oriongeno', 'boundary_candidate',
-                                                      'retained_annotation_candidate'))):
+        support = rescue_architecture.projection_support(evidence, model)
+        if not support:
             continue
+        if model.get('search') == 'gemoma':
+            support['predictor'] = 'gemoma'
         shape = coding_shape(model)
         if shape not in paths:
             geometry, gaps = _split_model_geometry(model, ownership)
@@ -2643,8 +2661,6 @@ def split_model_candidates(models, ownership, species, *, genome=None, code=1, p
             continue
         if model['sequence'] != sequence:
             raise ValueError('Inconsistent CDS for split model path: ' + str(shape))
-        support = {'donor': evidence['donor'], 'query': evidence['query'],
-                   'coverage': model['coverage'], 'identity': model['identity'], 'flags': sorted(model['problems'])}
         if spliced is not None:
             donor = proteins[evidence['donor']][evidence['query']]
             if donor not in alignments:
@@ -2702,8 +2718,10 @@ def verify_model_repair_targets(plan):
     return review['by_species']
 
 
-def automatic_model_repair_targets(root, plan, species, proteins, params):
+def automatic_model_repair_targets(root, plan, species, proteins, params, counts=None):
     """Use existing syntenic correspondences to revisit clearly shorter CDSs."""
+    counts = defaultdict(int) if counts is None else counts
+    architecture = defaultdict(dict)
     candidates, terminals = defaultdict(list), defaultdict(list)
     donors = plan['donors'][species]
     if len(donors) < 2:
@@ -2738,6 +2756,11 @@ def automatic_model_repair_targets(root, plan, species, proteins, params):
                                      coverage_a=coverage[0], coverage_b=coverage[1],
                                      terminal_hits=terminal, target_is_a=a == species, anchors=queries_by_target)
         reciprocal = {(x, y) if a == species else (y, x) for x, y, _ in matches}
+        for owners, source, query, ambiguous in rescue_architecture.complementary_targets(
+                root / 'synteny' / job['id'] / 'target.query.last', a == species, target_lengths, donor_lengths,
+                root / 'prepared' / species / 'genes.bed', root / 'prepared' / donor / 'genes.bed',
+                locus_ids, donor, params, counts):
+            architecture[owners][source, query] = ambiguous
         for target, query, side in terminal:
             locus = locus_ids.get(target)
             if locus:
@@ -2765,20 +2788,54 @@ def automatic_model_repair_targets(root, plan, species, proteins, params):
                 candidates[locus].append({'species': species, 'gene_id': locus, 'donor': donor, 'query': query,
                                           **({'internal_gap_locus': locus} if side == 'internal' else
                                              {'terminal_locus': locus, 'terminal_side': side})})
-    return [row for locus in sorted(candidates) if len({r['donor'] for r in candidates[locus]}) >= 2
-            for row in candidates[locus]]
+    targets = [row for locus in sorted(candidates) if len({r['donor'] for r in candidates[locus]}) >= 2
+               for row in candidates[locus]]
+    return rescue_architecture.add_targets(targets, species, architecture, counts)
+
+
+def reuse_repair_search(cached, directory, queries):
+    """Reuse only identical local windows from the verified prediction producer."""
+    if not cached or not cached.local_search_compatible:
+        return False
+    cached.check()
+    receipt = json.loads((cached.directory / 'receipt.json').read_text())
+    old = cached.directory / 'model_repair_search'
+    members = ('targets.json', LOCAL_RECORDS, INTERVAL_ARCHIVE)
+    hashes = {str(old / leaf): receipt['files'].get('model_repair_search/' + leaf) for leaf in members}
+    if not all(hashes.values()):
+        return False
+    if any(not Path(path).resolve(strict=True).is_relative_to(cached.directory.resolve()) for path in hashes):
+        raise ValueError('Model repair search escapes prediction producer')
+    cached.batch.read(hashes, expected=hashes)
+    fields = ('id', 'species', 'gene_id', 'donor', 'query', 'seqid', 'start', 'end')
+    def identity(rows):
+        return [tuple(row[k] for k in fields) for row in rows]
+    if identity(json.loads((old / 'targets.json').read_text())) != identity(queries.values()):
+        return False
+    # Keep the compact archive for subsequent admission replay. The current
+    # nomination metadata and genomic validation are both recomputed.
+    for leaf in members[1:]:
+        shutil.copyfile(old / leaf, directory / leaf)
+        require_same_key(hashes[str(old / leaf)], digest(directory / leaf))
+    cached.check()
+    return True
 
 
 def search_model_repair_targets(tmp, targets, existing, ownership, proteins, genome, code, params, cpus, *,
-                                archive_name='model_repair_search'):
+                                archive_name='model_repair_search', cached=None, counts=None):
     """Project selected donor proteins near specified existing loci for review."""
     if not targets:
         return []
-    target_ids = {row['gene_id'] for row in targets}
+    target_ids = {gene for row in targets for gene in row.get('architecture_owners', [row['gene_id']])}
     owners = {row['gene_id']: row for row in existing if row['gene_id'] in target_ids}
     windows, queries = defaultdict(list), {}
     for index, target in enumerate(targets):
         owner = owners.get(target['gene_id'])
+        members = [owners.get(key) for key in target.get('architecture_owners', [target['gene_id']])]
+        if target.get('architecture_owners') and (not all(members) or any(
+                not m.get('cds') or m['strand'] not in {'+', '-'} or m['seqid'] != owner['seqid']
+                or m['strand'] != owner['strand'] for m in members)):
+            continue
         if not owner or not owner.get('cds') or owner['strand'] not in {'+', '-'}:
             if any(target.get(k) for k in ('syntenic_locus', 'reciprocal_locus', 'internal_gap_locus', 'terminal_locus')):
                 continue
@@ -2786,10 +2843,10 @@ def search_model_repair_targets(tmp, targets, existing, ownership, proteins, gen
         if target['query'] not in proteins[target['donor']]:
             raise ValueError('Unknown prepared model repair donor protein: ' + target['query'])
         padding = max(2000, params['padding'])
-        start = max(0, owner['start'] - padding)
-        end = min(genome.get_reference_length(owner['seqid']), owner['end'] + padding)
+        start = max(0, min(m['start'] for m in members) - padding)
+        end = min(genome.get_reference_length(owner['seqid']), max(m['end'] for m in members) + padding)
         if end - start > params['max_interval']:
-            if any(target.get(k) for k in ('syntenic_locus', 'reciprocal_locus', 'internal_gap_locus', 'terminal_locus')):
+            if target.get('architecture_owners') or any(target.get(k) for k in ('syntenic_locus', 'reciprocal_locus', 'internal_gap_locus', 'terminal_locus')):
                 continue
             raise ValueError('Model repair target exceeds max interval: ' + target['gene_id'])
         identifier = f'review_{index + 1}'
@@ -2801,12 +2858,17 @@ def search_model_repair_targets(tmp, targets, existing, ownership, proteins, gen
     directory = tmp / archive_name
     directory.mkdir(parents=True)
     atomic_json(directory / 'targets.json', list(queries.values()))
+    if reuse_repair_search(cached, directory, queries):
+        if counts is not None:
+            counts['reused_local_queries'] += len(queries)
+        return replay_model_repair_search(directory, targets, ownership, proteins, genome, code, params, counts=counts)
     predictions = search_intervals(directory, windows, proteins, genome, code, params['max_intron'], cpus,
                                    compact=True, deduplicate_queries=True)
-    return validate_model_repair_predictions(predictions, queries, ownership, genome, code, params)
+    return validate_model_repair_predictions(predictions, queries, ownership, genome, code, params, counts=counts)
 
 
-def validate_model_repair_predictions(predictions, queries, ownership, genome, code, params):
+def validate_model_repair_predictions(predictions, queries, ownership, genome, code, params, *, counts=None):
+    counts = defaultdict(int) if counts is None else counts
     checked = []
     for model in predictions:
         target = queries[model['query']]
@@ -2816,18 +2878,24 @@ def validate_model_repair_predictions(predictions, queries, ownership, genome, c
         candidate = validate_model(genomic, genome, code, params)
         if (candidate['problems'] or any(a < target['start'] or b > target['end']
                                          for a, b, _ in candidate['cds'])):
+            for reason in candidate['problems'] or ['outside_projection_window']:
+                counts[reason] += 1
             continue
         candidate['start'] = min(b[0] for b in candidate['cds'])
         candidate['end'] = max(b[1] for b in candidate['cds'])
-        geometry, _ = model_repair_geometry(candidate, ownership)
-        if [row['gene_id'] for row in geometry] != [target['gene_id']]:
+        existing = ownership.overlapping(candidate)
+        identifiers = sorted(row['gene_id'] for row in existing)
+        if (target['gene_id'] not in identifiers or any(row['strand'] != candidate['strand'] for row in existing)
+                or (target.get('architecture_owners') and sorted(target['architecture_owners']) != identifiers)):
+            counts['projection_ownership_mismatch'] += 1
             continue
-        candidate.update(evidence=target, revision_owner_ids=[target['gene_id']], problems=['overlap_existing_annotation'])
+        candidate.update(evidence=target, search='model_repair', revision_owner_ids=identifiers,
+                         problems=['overlap_existing_annotation'])
         checked.append(candidate)
     return checked
 
 
-def replay_model_repair_search(directory, targets, ownership, proteins, genome, code, params):
+def replay_model_repair_search(directory, targets, ownership, proteins, genome, code, params, *, counts=None):
     """Revalidate the old local alignments without invoking a predictor."""
     paths = (directory / 'targets.json', directory / LOCAL_RECORDS, directory / INTERVAL_ARCHIVE)
     old_targets, records_path, archive_path = paths
@@ -2835,15 +2903,15 @@ def replay_model_repair_search(directory, targets, ownership, proteins, genome, 
         return []
     if not all(path.is_file() for path in paths):
         raise ValueError('Incomplete archived model repair search')
-    def identity(row):
-        return tuple(row[k] for k in ('species', 'gene_id', 'donor', 'query'))
+    identity = rescue_architecture.target_identity
     # A current automatic nomination can use the same frozen alignment even
     # when the original query was also requested by an explicit target table.
     current = {identity(row): row for row in targets}
     old = {row['id']: row for row in json.loads(old_targets.read_text())}
     queries = {key: {**row, **current[identity(row)]} for key, row in old.items() if identity(row) in current}
     for key, row in queries.items():
-        for flag in ('syntenic_locus', 'reciprocal_locus', 'internal_gap_locus', 'terminal_locus', 'terminal_side'):
+        for flag in ('syntenic_locus', 'reciprocal_locus', 'internal_gap_locus', 'terminal_locus', 'terminal_side',
+                     'architecture_owners', 'ambiguous_projection'):
             if flag not in current[identity(old[key])]:
                 row.pop(flag, None)
     if not queries:
@@ -2877,7 +2945,7 @@ def replay_model_repair_search(directory, targets, ownership, proteins, genome, 
             raise ValueError('Archived model repair queries lack frozen search inputs')
 
     with zipfile.ZipFile(archive_path) as archive:
-        return validate_model_repair_predictions(predictions(archive), queries, ownership, genome, code, params)
+        return validate_model_repair_predictions(predictions(archive), queries, ownership, genome, code, params, counts=counts)
 
 
 def model_repair_geometry(model, ownership):
@@ -2923,7 +2991,7 @@ def model_repair_candidates(models, ownership, species, source_gff):
     for model in models:
         evidence = model.get('evidence', {})
         if (len(model.get('revision_owner_ids', [])) != 1 or not model.get('sequence')
-                or set(model['problems']) - placement
+                or evidence.get('ambiguous_projection') or set(model['problems']) - placement
                 or not evidence.get('donor') or not evidence.get('query')
                 or any(evidence.get(flag) for flag in ('annevo', 'oriongeno', 'boundary_candidate',
                                                        'retained_annotation_candidate'))):

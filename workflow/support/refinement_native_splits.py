@@ -94,7 +94,7 @@ def nominate(paths, originals, ownership, genome, code, params, species, exclude
                     break
                 geometry.append({'gene_id': fragment['source_gene_id'], 'cds_bases': size, 'overlap_bases': overlap})
             else:
-                assess = comparative and (confirmed and needs_rna or low_retention and not needs_rna)
+                assess = comparative and (confirmed or low_retention and not needs_rna)
                 if (intact_only and not (needs_rna or assess)) or (low_retention and not comparative):
                     continue
                 if shape in candidates:
@@ -227,9 +227,72 @@ def fission_overlaps(candidate, original, blocked):
     return blocked.overlapping(source) or any(blocked.overlapping(path) for path in candidate['paths'])
 
 
-def nominate_fissions(groups, originals, genome, code, params, blocked):
+def projection_votes(row, donors, params):
+    """Collapse duplicate records, withholding ambiguous donor copies."""
+    queries = defaultdict(set)
+    ambiguous = set()
+    for hit in row['support']:
+        donor = hit['donor']
+        if (donor not in donors or not hit.get('query') or hit.get('predictor', 'miniprot') != 'miniprot'
+                or set(hit.get('flags', ())) - {'overlap_existing_annotation', 'unanchored_genome_search',
+                                                'outside_expected_synteny_interval'}
+                or not homology_supported(hit['coverage'], hit['identity'], params)):
+            continue
+        queries[donor].add(hit['query'])
+        if hit.get('ambiguous_projection'):
+            ambiguous.add(donor)
+    ambiguous.update(d for d, ids in queries.items() if len(ids) != 1)
+    return {d: ids for d, ids in queries.items() if d not in ambiguous}, ambiguous
+
+
+def projected_fissions(groups, originals, ownership, genome, code, params, blocked, species, donors, decisions):
+    """Use only verified one-owner CDS paths as alternatives to native predictions."""
+    candidates = {}
+    minimum = max(2, params['min_support'])
+    for owner, rows in sorted(groups.items()):
+        original = originals[owner]
+        record = {'species': species, 'source_gene_id': owner, 'basis': 'miniprot_projection',
+                  'source_transcript_id': original['source_transcript_id']}
+        if not original['quality']['valid_orf'] or len(original['blocks']) < 2:
+            decisions.append({**record, 'reason': 'source_not_complete_spliced_cds'})
+            continue
+        if len(rows) > params['candidate_limit']:
+            decisions.append({**record, 'reason': 'excess_projected_paths', 'count': len(rows)})
+            continue
+        paths = []
+        for row in rows:
+            queries, ambiguous = projection_votes(row, donors, params)
+            path = {**row, 'start': min(b[0] for b in row['cds']), 'end': max(b[1] for b in row['cds']),
+                    'projection_queries': queries, 'ambiguous_projections': ambiguous}
+            existing = ownership.overlapping(path)
+            if len(existing) != 1 or existing[0]['gene_id'] != owner or existing[0]['strand'] != row['strand']:
+                reason = 'changed_projection_ownership'
+            elif len(queries) < minimum:
+                reason = 'insufficient_unambiguous_projections'
+            else:
+                paths.append(path)
+                continue
+            decisions.append({**record, 'reason': reason, 'cds_sha256': row['cds_sha256'],
+                              'ambiguous_donor_species': sorted(ambiguous)})
+        if len(paths) < 2:
+            continue
+        rejected = set()
+        proposed = nominate_fissions({owner: paths}, originals, genome, code, params, blocked, rejected=rejected)
+        if not proposed:
+            decisions.append({**record, 'reason': min(rejected) if rejected else 'noncomplementary_projected_paths',
+                              'prefilter_reasons': sorted(rejected), 'path_count': len(paths)})
+        for key, proposal in proposed.items():
+            proposal['projection_paths'] = [
+                {k: path[k] for k in ('cds', 'cds_sha256', 'support')} for path in proposal['paths']]
+            candidates[key] = proposal
+    return candidates
+
+
+def nominate_fissions(groups, originals, genome, code, params, blocked, *, rejected=None):
     """Find two complete ORFs that reconstruct a source CDS across a splice."""
     candidates = {}
+    if rejected is None:
+        rejected = set()
     for owner, paths in groups.items():
         original = originals.get(owner)
         if not original or not original['quality']['valid_orf'] or len(original['blocks']) < 2:
@@ -237,29 +300,39 @@ def nominate_fissions(groups, originals, genome, code, params, blocked):
         blocks = original['blocks']
         source = {**original, 'cds': blocks, 'start': min(b[0] for b in blocks), 'end': max(b[1] for b in blocks)}
         if blocked.overlapping(source):
+            rejected.add('competing_model_edit')
             continue
         source_size = len(original['cds'])
         pieces = []
         for path in paths:
             size = sum(b - a for a, b, _ in path['cds'])
-            if (size < 303 or path['end'] - path['start'] > params['max_interval']
-                    or blocked.overlapping(path)):
+            if size < 303 or path['end'] - path['start'] > params['max_interval']:
+                rejected.add('projected_path_length')
+                continue
+            if blocked.overlapping(path):
+                rejected.add('competing_model_edit')
                 continue
             _, in_frame = coding_overlap(source, path)
             if in_frame < max(.80 * size, .10 * source_size):
+                rejected.add('insufficient_in_frame_overlap')
                 continue
             checked = validate_model({**path, 'coverage': 1., 'identity': 1., 'frameshift': False},
                                      genome, code, params)
             if checked['problems'] or coding_shape(checked) != coding_shape(path):
+                rejected.update(checked['problems'] or ['changed_projection_path'])
+                continue
+            if 'projection_queries' in path and hashlib.sha256(checked['sequence'].encode()).hexdigest() != path['cds_sha256']:
+                rejected.add('projection_cds_mismatch')
                 continue
             protein = str(Seq(checked['sequence']).translate(table=code)).removesuffix('*')
             pieces.append((checked, in_frame, protein))
         reverse = source['strand'] == '-'
         pieces.sort(key=lambda piece: piece[0]['start'], reverse=reverse)
         for (first, a_size, a_protein), (second, b_size, b_protein) in combinations(pieces, 2):
-            if (first['native_gene_id'] == second['native_gene_id']
+            if (('native_gene_id' in first and first['native_gene_id'] == second['native_gene_id'])
                     or (second['end'] > first['start'] if reverse else first['end'] > second['start'])
                     or a_size + b_size < .85 * source_size):
+                rejected.add('noncomplementary_projected_paths')
                 continue
             bridges = []
             for left, right in pairwise(source['cds']):
@@ -268,6 +341,7 @@ def nominate_fissions(groups, originals, genome, code, params, blocked):
                     continue
                 bridges.append([right[1], left[0]] if reverse else [left[1], right[0]])
             if len(bridges) != 1:
+                rejected.add('missing_unique_fusion_splice')
                 continue
             windows = tuple(_in_frame_codons({'blocks': piece['cds']}, source, len(original['protein']))
                             for piece in (first, second))
@@ -548,6 +622,7 @@ class DonorSearch:
         for shape, candidate in candidates.items():
             queries[candidate['protein']].append((shape, candidate['windows']))
         best = defaultdict(dict)
+        runners_up = defaultdict(dict)
         for protein, hit, traceback, start, length in self.alignments(species, queries, batch=batch):
             coverage, identity = hit['coverage'], hit['identity']
             if identity < .50 or coverage < .90 or not homology_supported(coverage, identity, params):
@@ -564,11 +639,41 @@ class DonorSearch:
                 if shape in guarded and not bridges_paired(windows, paired):
                     continue
                 previous = best[shape].get(donor)
+                if previous and hit['query'] != previous['query'] and 'projected_queries' in candidates[shape]:
+                    other = min(hit['bitscore'], previous['bitscore'])
+                    runners_up[shape][donor] = max(runners_up[shape].get(donor, 0), other)
                 if previous is None or (hit['bitscore'], hit['query']) > (previous['bitscore'], previous['query']):
                     best[shape][donor] = {**hit, 'paired_coverage': paired_coverage,
                                          'fragment_coverage': fragment_coverage, 'flags': []}
+        for shape, candidate in guarded.items():
+            if 'projected_queries' not in candidate:
+                continue
+            record = candidate['decision']
+            tied = {d for d, score in runners_up[shape].items() if score >= .95 * best[shape][d]['bitscore']}
+            record['ambiguous_donor_species'] = sorted(set(record['ambiguous_donor_species']) | tied)
+            for donor, hit in list(best[shape].items()):
+                if (donor in tied or hit['query'] not in candidate['projected_queries'].get(donor, ())
+                        or hit['query'] not in self._positions(donor)
+                        or self.relative_locus(species, donor, candidate['checked'], [hit['query']]) == 'outside'):
+                    del best[shape][donor]
         if guarded:
             self._check_source_architecture(species, guarded, best, batch)
+        for shape, candidate in guarded.items():
+            if 'projected_queries' not in candidate:
+                continue
+            record = candidate['decision']
+            record['support'] = [best[shape][d] for d in sorted(best[shape])]
+            if len(best[shape]) < max(2, params['min_support']):
+                continue
+            levels = self.panel.get('sister_clades', {}).get(species, ())
+            branches = [sorted(set(group) & best[shape].keys()) for level in levels for group in level
+                        if set(group) & best[shape].keys()]
+            record['support_groups'] = branches
+            if len(branches) < 2:
+                record['reason'] = 'merge_support_on_one_sister_branch' if levels else 'species_tree_unavailable'
+                best[shape].clear()
+            else:
+                candidate['review']['support_groups'] = branches
         return {shape: [hits[donor] for donor in sorted(hits)] for shape, hits in best.items()
                 if len(hits) >= max(2, params['min_support'])}
 
@@ -602,6 +707,10 @@ class DonorSearch:
                 spans = [aligned.get((shape, donor, gene)) for gene in genes]
                 if not all(spans) or any(left[1] > right[0] for left, right in pairwise(spans)):
                     del best[shape][donor]
+                else:
+                    best[shape][donor]['fragment_donor_intervals'] = [
+                        {'gene_id': gene, 'start': start, 'end': end}
+                        for gene, (start, end) in zip(genes, spans, strict=True)]
             for donor in self.panel['donors'][species]:
                 ranks = separate.get((shape, donor), {})
                 if not all(gene in ranks for gene in genes):
@@ -627,6 +736,8 @@ class DonorSearch:
                             for d in corroborated:
                                 best[shape][d]['flags'].append('separate_paralogs_outside_flanks:' + donor)
                             continue
+                    if 'decision' in candidate:
+                        candidate['decision'].update(reason='separate_collinear_donor_genes', opposing_donor=donor)
                     best[shape].clear()
                     break
 
@@ -716,6 +827,7 @@ class DonorSearch:
             source_windows[candidate['source_protein']][key] = [
                 (sum(1 << i for i in window), .80 * len(window)) for window in candidate['source_windows']]
         best = defaultdict(dict)
+        runners_up = defaultdict(float)
         spanning = defaultdict(dict)
         spanning_loci = defaultdict(lambda: defaultdict(set))
         spanning_rna_donors = defaultdict(lambda: defaultdict(set))
@@ -744,6 +856,8 @@ class DonorSearch:
                     if previous is None or (hit['bitscore'], hit['query']) > (previous['bitscore'], previous['query']):
                         spanning[key][donor] = {**hit, 'paired_coverage': proportion}
             previous = best[protein].get(donor)
+            if previous and hit['query'] != previous['query']:
+                runners_up[protein, donor] = max(runners_up[protein, donor], min(hit['bitscore'], previous['bitscore']))
             if previous is None or hit['bitscore'] > previous['bitscore']:
                 best[protein][donor] = {**hit, 'paired_coverage': proportion, 'tied': False}
             elif hit['bitscore'] == previous['bitscore'] and hit['query'] != previous['query']:
@@ -757,10 +871,27 @@ class DonorSearch:
             opposed = spanning[key]
             first, second = (best[protein] for protein in candidate['proteins'])
             support, extended = {}, {}
+            projected = candidate.get('projection_paths')
+            ambiguous = set()
+            if projected:
+                left, right = candidate['paths']
+                ambiguous.update(left['ambiguous_projections'] | right['ambiguous_projections'])
             for donor in sorted(first.keys() & second.keys()):
                 a, b = first[donor], second[donor]
                 if a['tied'] or b['tied']:
+                    ambiguous.add(donor)
                     continue
+                if projected:
+                    if any(runners_up[protein, donor] >= .95 * hit['bitscore']
+                           for protein, hit in zip(candidate['proteins'], (a, b), strict=True)):
+                        ambiguous.add(donor)
+                        continue
+                    if (a['query'] not in left['projection_queries'].get(donor, ())
+                            or b['query'] not in right['projection_queries'].get(donor, ())
+                            or not all(homology_supported(h['coverage'], h['identity'], params) for h in (a, b))
+                            or self.relative_locus(species, donor, candidate['source_span'],
+                                                   [a['query'], b['query']]) == 'outside'):
+                        continue
                 positions = self._positions(donor)
                 gap = collinear_gap(positions.get(a['query']), positions.get(b['query']))
                 if gap is None or gap > 100_000:
@@ -849,7 +980,7 @@ class DonorSearch:
                 decision.update(fission_decision(groups, unambiguous, opposed, minimum))
             result[key] = {**decision, 'support': list(unambiguous.values()),
                            'fusion_annotation_support': [opposed[donor] for donor in sorted(opposed)],
-                           'ambiguous_donor_species': sorted(support.keys() & opposed.keys())}
+                           'ambiguous_donor_species': sorted(ambiguous | (support.keys() & opposed.keys()))}
         return result
 
 

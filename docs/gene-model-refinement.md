@@ -227,6 +227,14 @@ first. Refinement takes the same donors and the verified target-to-donor
 synteny comparisons from the rescue publication. The target never serves as
 its own donor, even when it is a member of the panel.
 
+If OrionGeno supplied the initial GFF, leave `--oriongeno-inputs` unset
+unless you have a separate prediction set. In conservative mode the commands
+below can use validated rescue projections to split a fused gene or join
+adjacent fragments. The plan freezes the rescue worker publication, donor
+proteins, coordinates, ID maps, species tree and DIAMOND executable even
+when only split evidence is available. Use a fresh refinement output after
+a change to the implementation or the frozen inputs.
+
 ```bash
 python workflow/support/gene_model_refinement.py plan \
   --rescue-output /path/to/targets/Genus_species/rescue \
@@ -363,9 +371,19 @@ two or more external donor species support the same complete genomic CDS.
 Each fragment must be usable, and the candidate must preserve at least
 two-thirds of each incomplete fragment in frame. If one source model has a
 complete ORF, the merged CDS must preserve it in full and extend it in frame.
-For the external-donor route with a complete source ORF, a frozen OrionGeno
+For the external-donor route with exactly one complete source ORF, a frozen OrionGeno
 transcript must match every CDS boundary and phase. The source fragments must
 align to ordered, disjoint regions of each supporting donor protein.
+
+For a join supported by projections alone, the same donor protein must
+project the validated CDS and align across the join. At least two species
+(or the configured minimum, if higher) on at least two sister branches must
+pass. Tied protein hits, ambiguous projections and copies known to lie
+outside the corresponding flanks cannot supply those votes. The checks
+for paired residues, retained source peptides and separate collinear genes
+below apply to incomplete fragments too. A whole-CDS witness for an original
+fragment or replicated target RNA at a lost splice holds the join. The
+decision records target BAM support for new junctions in genomic order.
 
 A second route uses a complete, independently annotated copy at a different
 locus in the same genome. It applies to two single-exon source models when the
@@ -417,14 +435,28 @@ two distinct target RNA molecules spanning the joined CDS. An observed complete
 original transcript holds the join in either route. Competing paths and protected
 annotations remain unresolved.
 
+`effective/split_model_merge_decisions.json` gives the outcome of each
+automatic rescue merge candidate considered by refinement, including
+ownership, projection, protein, RNA and competing-edit rejections.
 `effective/split_model_merges.json` records the adoption basis and the matching
 OrionGeno transcripts or source reference locus. RNA-supported merges also
 record the whole-CDS witness count.
 
 ### Automatic resolution of fused gene models
 
-With native OrionGeno predictions in conservative mode, refinement can replace
-one selected original CDS with two independently supported genes. Each
+In conservative mode, refinement can replace one selected original CDS
+with two independently supported genes. Candidate pairs come from native
+OrionGeno predictions or from validated Miniprot projections in a completed
+rescue. For older rescues without `architecture_projections.json`, refinement
+checks the verified compact or legacy revision stream for complete pieces.
+If no qualifying projections were saved, refinement cannot infer a split
+from protein alignments alone.
+
+For projected pairs, each voting species must have projected both exact
+CDS paths. The two unambiguous best protein hits must match those two
+donor IDs, pass configured homology checks and satisfy the collinearity
+and branch requirements below. RNA cannot substitute for a missing donor
+or resolve a conflicting donor architecture on this route. Each
 non-overlapping prediction must have a complete ORF of at least 100 amino acids, preserve at least 80% of
 its own coding bases in frame in the source CDS, and explain at least 10% of the
 source CDS. Together the predictions must explain at least 85% of the original
@@ -535,10 +567,14 @@ remain ambiguous. Existing adoption records include the accession transcripts
 and the flanking genes used for these decisions.
 
 The representative CDS, protein, and GFF views publish the two new genes.
-`effective/fused_model_split_decisions.json` records split and fusion support,
-the nearest informative donors, and the decision for each tested candidate.
+`effective/fused_model_split_decisions.json` records projected path prefilter
+failures, split and fusion support, the nearest informative donors and each
+tested candidate's decision.
 `effective/fused_model_splits.json` gives the accepted IDs, source splice
-coordinates (zero-based, half-open), OrionGeno transcripts, and CDS hashes.
+coordinates (zero-based, half-open), projection evidence or OrionGeno
+transcripts, and CDS hashes. For projected models the GFF transcript carries
+`projection_source=miniprot` and the adoption record lists the supporting
+donor genes. No native transcript ID is assigned to a projected split.
 Source views retain the input annotation. The check reuses rescue protein and
 coordinate inputs without rerunning whole-genome Miniprot.
 
@@ -1097,6 +1133,12 @@ repeat overlap and does not establish host function or absence of TE origin.
 The existing BUSCO comparison and Swiss-Prot diagnostic interfaces remain available.
 
 ## Outputs and downstream use
+
+`effective/summary.json` counts changed representatives by final gene ID.
+A representative `repaired_model` counts once. Additional repaired isoforms
+of the same gene contribute no extra representatives. A split contributes
+two new representatives and one `fused_models_split` event. A merge contributes
+one representative. Retired genes remain in the source views.
 
 `effective/inputs.tsv` binds paths, hashes and genetic codes for:
 

@@ -408,6 +408,9 @@ def test_single_locus_repairs_from_real_rescue(tmp_path, case, monkeypatch):
         status = 'conserved' if case == 'existing_transcript' and target == coding_target else 'repaired_model'
         assert mapping[target + f'_g{i}']['status'] == status
     assert mapping[phase_target + '_g11']['source_transcript_id'] == 'g11.t1'
+    changed = {'conserved', 'sequence_repaired', 'merged_split_model', 'repaired_model', 'split_fused_model'}
+    assert json.loads((effective / 'summary.json').read_text())['changed_representatives'] == sum(
+        row['status'] in changed for row in mapping.values())
     def phases(path):
         rows = (line.split('\t') for line in gzip.decompress(path.read_bytes()).decode().splitlines() if not line.startswith('#'))
         return [row[7] for row in rows if row[2] == 'CDS' and 'Parent=g11.t1' in row[8]]
@@ -1664,3 +1667,107 @@ def test_default_and_posthoc_omark_mixed_cohort_reuse_final_proteomes(tmp_path):
     result = genome._run_core(tmp_path, settings)
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(captured.read_text().splitlines()) == len(names) + 3
+
+
+def test_projected_fission_without_native_fixed_panel_pipeline(tmp_path):
+    """An initial OrionGeno annotation is the only target GFF. Use real local projections."""
+    fixture = import_module('test_rescue_gene_models_runtime')
+    data = fixture.hidden_models.__wrapped__(tmp_path)
+    _, names, _ = data
+    target, *donors = names
+    expected, held = {}, {}
+    for index, (locus, strand) in enumerate((('plus', '+'), ('minus', '-'), ('veto', '+'), ('join', '-'))):
+        # GT at the last sense codon makes the intact fusion splice canonical.
+        first = coding(5110 + index, 161)[:-3] + 'GTTTAA'
+        second = coding(6110 + index, 149)
+        if locus == 'join':
+            first, second = first[:-6], 'GCC' + second[3:]
+        spacer = ('GT' if locus == 'join' else '') + 'AC' * 70 + 'AG'
+        dna = 'AC' * 60 + first + spacer + second + 'CA' * 60
+        a = [120, 120 + len(first), 0]
+        b = [a[1] + len(spacer), a[1] + len(spacer) + len(second), 0]
+        head = [a[0], a[1] - (0 if locus == 'join' else 6), 0]
+        if strand == '-':
+            size = len(dna)
+            a, b, head = ([size - y, size - x, 0] for x, y, _ in (a, b, head))
+            dna = str(Seq(dna).reverse_complement())
+        pieces = [(locus + '_a', [a], first), (locus + '_b', [b], second)]
+        joined = [(locus, [head, b], (first if locus == 'join' else first[:-6]) + second)]
+        if locus == 'veto':
+            held = dict(species=target, seqid=locus, strand=strand, count=2, transcript_id='observed',
+                        cds_blocks=json.dumps([head[:2], b[:2]]))
+        else:
+            expected[locus] = (first + second,) if locus == 'join' else (first, second)
+        for name in names:
+            models = joined if (name == target) != (locus == 'join') else pieces
+            with (tmp_path / 'genome' / (name + '.genome.fa')).open('a') as genome:
+                genome.write(f'>{locus}\n{dna}\n')
+            with (tmp_path / 'gff' / (name + '.gff3')).open('a') as gff, \
+                    (tmp_path / 'cds' / (name + '.cds.fa')).open('a') as fasta:
+                for gene, blocks, sequence in models:
+                    text = annotation(locus, gene, gene + '.t1', blocks, strand)
+                    gff.write(text.replace('\tsynthetic\t', '\tOrionGeno\t') if name == target else text)
+                    fasta.write(f'>{name}_{gene}\n{sequence}\n')
+
+    inputs = tmp_path / 'target'
+    for role in ('cds', 'gff', 'genome', 'busco'):
+        directory = inputs / role
+        directory.mkdir(parents=True)
+        source, = (tmp_path / role).glob(target + '.*')
+        source.rename(directory / source.name)
+    panel, _, _ = fixture.make_plan(data, directory_name='panel', model_storage='compact')
+    fixture.cli('prepare', '--output', panel)
+    anchor = tmp_path / 'rescue'
+    fixture.cli('plan', '--cds-dir', inputs / 'cds', '--gff-dir', inputs / 'gff', '--genome-dir', inputs / 'genome',
+                '--busco-dir', inputs / 'busco', '--tree', tmp_path / 'tree.nwk', '--output', anchor,
+                '--donor-plan', panel, '--model-storage', 'compact')
+    fixture.cli('run', '--output', anchor, '--cpus', 2)
+    worker = anchor / 'rescued' / target
+    publication = worker / 'architecture_projections.json'
+    projected = json.loads(publication.read_text())
+    assert projected['prefilters']['fission_queries'] >= 12
+    assert projected['prefilters']['merge_queries'] >= 2
+    assert {row['source_gene_id'] for row in projected['fission_paths']} >= {'plus', 'minus', 'veto'}
+    assert any(r['seqid'] == 'join' for r in json.loads((worker / 'split_model_candidates.json').read_text()))
+    before = (worker / 'receipt.json').read_bytes()
+    rna = tmp_path / 'rna.tsv'
+    write_tsv(rna, list(held), [held])
+    root = tmp_path / 'refinement'
+    cli('plan', '--rescue-output', anchor, '--output', root, '--rna', rna, '--mode', 'conservative')
+    request = refinement.load(root)['request']
+    assert 'oriongeno' not in request and request['native_split_panel']['donors'] == {target: donors}
+    assert request['files'][str(publication)] == refinement.digest(publication)
+    cli('run', '--output', root, '--cpus', 2)
+    cli('qc', '--output', root)
+    effective = root / 'effective'
+    row, = refinement.verify_inputs(effective / 'inputs.tsv')
+    assert row['species'] == target
+    sequences = {gene: seq for gene, _, seq in fasta_records(Path(row['cds']))}
+    splits = json.loads((effective / 'fused_model_splits.json').read_text())
+    assert {item['source_gene_id'] for item in splits} == {'plus', 'minus'}
+    for item in splits:
+        assert item['basis'] == 'miniprot_and_collinear_donor_gene_pairs'
+        assert not item['oriongeno_transcripts'] and len(item['split_support_groups']) >= 2
+        assert tuple(sequences[m['gene_id']] for m in item['models']) == expected[item['source_gene_id']]
+        assert item['replaced_gene_id'] not in sequences
+    decisions = json.loads((effective / 'fused_model_split_decisions.json').read_text())
+    assert any(d['source_gene_id'] == 'veto' and d['reason'] == 'target_fusion_supported_by_rna' for d in decisions)
+    assert target + '_veto' in sequences
+    merge, = json.loads((effective / 'split_model_merges.json').read_text())
+    assert merge['projection_source'] == 'miniprot' and len(merge['support_groups']) >= 2
+    assert sequences[merge['gene_id']] == expected['join'][0]
+    assert all(len(h['fragment_donor_intervals']) == 2 for h in merge['support'])
+    assert not set(merge['replaced_gene_ids']) & sequences.keys()
+    assert 'merge_applied' in {d['reason'] for d in json.loads((effective / 'split_model_merge_decisions.json').read_text())}
+    gff = gzip.decompress(Path(row['gff']).read_bytes()).decode()
+    assert gff.count('projection_source=miniprot') == 5 and 'oriongeno_native_transcripts=' not in gff
+    assert json.loads((effective / 'summary.json').read_text())['changed_representatives'] == 5
+    report = import_module('plot_gene_model_refinement').collect(root)
+    assert report['fused_model_splits'] == splits
+    stamp = (effective / 'receipt.json').stat().st_mtime_ns
+    cli('run', '--output', root, '--cpus', 2)
+    assert (effective / 'receipt.json').stat().st_mtime_ns == stamp
+    assert (worker / 'receipt.json').read_bytes() == before
+    publication.write_bytes(publication.read_bytes() + b'\n')
+    with pytest.raises(ValueError, match='Frozen refinement input changed'):
+        refinement.load(root)

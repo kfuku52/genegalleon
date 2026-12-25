@@ -452,6 +452,44 @@ window with at least 2 kb of flanking sequence on each side where available,
 bounded by `--max-interval`. Results from this targeted search only enter the
 review publication. They never enter the automatic rescue model set.
 
+### Donor projections at existing gene boundaries
+
+Rescue also checks existing pairwise protein alignments for two shorter
+proteins covering distinct, ordered parts of one longer protein. The shorter
+genes must lie on the same chromosome and strand in transcriptional order.
+One target matching two donor genes can nominate a split. Two target
+fragments matching one donor gene can nominate a merge. These relationships
+can be ambiguous in the ordinary reciprocal correspondence table.
+
+Each alignment must cover at least 80% of the shorter protein at or above
+both 50% identity and the configured identity threshold. On the longer protein,
+the second LAST interval must start and end after the first interval's
+respective endpoints. For nomination only, the intervals may share one
+terminal amino acid. Their union counts that residue once and must cover at
+least 85% of a putative target fusion or 75% of a joined donor.
+Groups with more than eight fragment partners are withheld. At least two
+donor species must nominate the same target owner or pair before rescue
+runs local Miniprot in the existing bounded review search. A join window
+includes both fragments. This adds no genome-wide search. Multiple plausible
+pairs and near-tied short-protein matches can nominate a window but cannot
+vote for a change.
+
+`rescued/<species>/architecture_projections.json` stores compact single-owner
+CDS paths, checksums, donor query IDs, alignment measurements and prefilter
+counts. The worker also checks validated paths from the ordinary rescue
+search. Shorter pieces can enter this publication even when neither piece
+alone covers enough of the source to qualify as a single-locus repair.
+Multi-owner paths enter the merge publication below. Both publications
+leave the augmented annotation unchanged. Conservative refinement rechecks
+the genome and donor proteins before [splitting a fused model](gene-model-refinement.md#automatic-resolution-of-fused-gene-models)
+or joining fragments.
+
+Prediction-cache replay can reuse a compatible, verified local archive
+when the ordered donor queries and search windows match exactly. Admission
+replay rechecks archived donor and owner combinations and searches missing
+windows, including wider windows for newly nominated merges. Both routes
+rerun genomic validation and regenerate the candidate publications.
+
 Rescue publishes candidates for
 [split-model merging](gene-model-refinement.md#automatic-split-model-merges)
 in `rescued/<species>/split_model_candidates.json`. A candidate is a validated
