@@ -794,6 +794,41 @@ def test_actual_body_dedup_and_no_large_partial_duplicate(tmp_path):
     assert manifest["counts"]["models"] == 50
 
 
+def test_body_batches_append_in_input_order_and_check_existing_hashes(tmp_path):
+    bodies = {}
+    for i in range(store.BODY_DB_BATCH + 1):
+        body = store._json({"sequence": "ACGT" * i})
+        bodies[hashlib.sha256(body).hexdigest()] = body
+    with closing(store._database(tmp_path / "bodies.sqlite")) as db:
+        store._insert_bodies(db, bodies, store._Bodies(db, "gzip"), 1)
+        # A fresh body cache forces comparison against the stored bytes.
+        store._insert_bodies(db, bodies, store._Bodies(db, "gzip"), 1)
+        assert db.execute("SELECT sha FROM bodies ORDER BY rowid").fetchall() == [(sha,) for sha in bodies]
+        first = next(iter(bodies))
+        with pytest.raises(ValueError, match="body hash collision"):
+            store._insert_bodies(db, {first: b"different"}, store._Bodies(db, "gzip"), 1)
+        for invalid in (None, first):
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO bodies VALUES (?,?)", (invalid, b"data"))
+
+
+def test_without_rowid_body_store_and_overlays_remain_readable(tmp_path, monkeypatch):
+    def legacy_database(path):
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE bodies (sha TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID")
+        return db
+
+    records = [model(0, "accepted"), {**model(1), "sequence": "ATGCCCTAA"}, model(2, "accepted")]
+    revisions = records[::-1]
+    with monkeypatch.context() as writer:
+        writer.setattr(store, "_database", legacy_database)
+        directory, _ = published(tmp_path, records, revisions=revisions)
+    assert list(store.iter_models(directory)) == records
+    assert list(store.iter_accepted_models(directory)) == records[::2]
+    assert list(store.iter_partial_models(directory)) == [records[1]]
+    assert list(store.iter_revision_models(directory)) == revisions
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_all_model_lookup_index_is_ephemeral_or_never_created(tmp_path, explicit, monkeypatch):
     records = [model(i) for i in range(6)]

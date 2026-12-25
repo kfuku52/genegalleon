@@ -294,7 +294,8 @@ def _database(path):
     db = sqlite3.connect(path)
     db.execute("PRAGMA journal_mode=OFF")
     db.execute("PRAGMA synchronous=OFF")
-    db.execute("CREATE TABLE bodies (sha TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID")
+    # Append blobs by rowid so random SHA index splits move only keys and rowids.
+    db.execute("CREATE TABLE bodies (sha TEXT NOT NULL PRIMARY KEY, data BLOB NOT NULL)")
     return db
 
 
@@ -546,6 +547,8 @@ def _build_model_store(tmp, models, partial_models, revisions, shard_bytes, code
     dbs = []
     try:
         body_db = _database(tmp / "bodies.sqlite")
+        # Give only the main writer a 16 MiB page cache for repeated SHA index updates.
+        body_db.execute("PRAGMA cache_size=-16384")
         lookup_db = None
         if partial_models is not None:
             # Needed only to resolve an explicit, possibly reordered legacy
