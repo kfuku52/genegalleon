@@ -25,14 +25,25 @@ def load(data, dest, recipe):
     return dataset.verify(dest)
 
 
+def _input_paths(args):
+    return [path for path in (dataset.SOURCE, args.data, args.resources) if path is not None]
+
+
+def _temporary_parent(args):
+    parent = Path(tempfile.gettempdir()).resolve()
+    for source in _input_paths(args):
+        if parent.is_relative_to(source.resolve()):
+            alternative = "" if args.action == "verify" else " or specify --out"
+            raise ValueError(
+                f"The temporary directory {parent} must be outside the input directory {source}. "
+                f"Set TMPDIR to a different directory{alternative}."
+            )
+    return parent
+
+
 def execute(args, config, rows):
     if args.out:
-        sources = [dataset.SOURCE]
-        if args.data:
-            sources.append(args.data)
-        if args.resources:
-            sources.append(args.resources)
-        dataset.check_destination(args.out, *sources)
+        dataset.check_destination(args.out, *_input_paths(args))
     cases = None
     if args.action == "full":
         from workflow.demo.extended import load_cases, run_extended
@@ -41,7 +52,7 @@ def execute(args, config, rows):
             cases = load_cases(args.cases, config, rows)
 
     # mkdtemp creates the directory immediately, so check and use the same parent.
-    destination = (args.out or Path(tempfile.gettempdir())).resolve()
+    destination = args.out.resolve() if args.out else _temporary_parent(args)
     for i, (_, source, _, _) in enumerate(cases or (), 1):
         if destination.is_relative_to(source.resolve()):
             option = "--out" if args.out else "temporary directory"
@@ -139,7 +150,7 @@ def main():
             print(args.archive, args.archive.stat().st_size, "bytes", dataset.sha256(args.archive))
         print("Built", args.out)
     elif args.action == "verify":
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=_temporary_parent(args)) as td:
             root = Path(td) / "data"
             recipe = load(args.data, root, args.recipe)
             print(

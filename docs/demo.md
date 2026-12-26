@@ -19,6 +19,12 @@ outputs. Paths must be new. The command never runs an entrypoint in your project
 workspace. It reads the original seven-species inputs from this checkout, with the
 [existing example](test-dataset.md) left intact.
 
+`verify` always uses the system temporary directory, as do `run`, `wide` and
+`full` without `--out`. After resolving symlinks, this directory must be outside
+`workspace/input`, any `--data` directory and `--resources`. Set `TMPDIR` to a
+safe sibling or, for the three run modes, choose a new `--out` directory
+outside the inputs.
+
 `GG_TEST_RUNTIME=auto` prefers a local `GENEGALLEON_SIF` (default
 `genegalleon.sif`) with Apptainer or Singularity, then the local Docker image
 `GG_CONTAINER_DOCKER_IMAGE` (default `local/genegalleon:dev`). Set

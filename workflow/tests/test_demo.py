@@ -180,6 +180,73 @@ def tiny_tree(tmp_path):
     return root
 
 
+@pytest.mark.parametrize(
+    "action, options, parent",
+    [
+        ("run", [], "source"),
+        ("wide", ["--data", "data"], "alias/nested"),
+        ("full", ["--resources", "alias"], "data/nested"),
+        ("verify", [], "source"),
+        ("verify", ["--data", "alias"], "data"),
+        ("verify", ["--data", "data"], "source/tmp"),
+    ],
+)
+def test_cli_rejects_temporary_parent_inside_inputs(tmp_path, tiny_tree, monkeypatch, action, options, parent):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "source/tmp").mkdir(parents=True)
+    (tmp_path / "alias").symlink_to(tiny_tree, target_is_directory=True)
+    parent = tmp_path / parent
+    monkeypatch.setattr(sys, "argv", ["demo", action, *options])
+    monkeypatch.setattr(dataset, "SOURCE", tmp_path / "source")
+    monkeypatch.setattr(runner, "schema", lambda: {})
+    monkeypatch.setattr(runner, "coverage", lambda config: [])
+    monkeypatch.setattr(runner, "runtime", lambda: pytest.fail("Unexpected runtime lookup"))
+    monkeypatch.setattr(tempfile, "tempdir", str(parent))
+
+    def unexpected_workspace(*args, **kwargs):
+        pytest.fail("Unexpected workspace creation")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", unexpected_workspace)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", unexpected_workspace)
+
+    with pytest.raises(ValueError) as error:
+        main()
+    message = str(error.value)
+    assert str(parent.resolve()) in message and "TMPDIR" in message
+    assert ("--out" in message) == (action != "verify")
+
+
+@pytest.mark.parametrize("action, explicit", [("run", False), ("verify", False), ("full", True)])
+def test_cli_uses_safe_destination_beside_data(tmp_path, tiny_tree, monkeypatch, action, explicit):
+    from workflow.demo import __main__ as cli
+
+    sibling = tmp_path / "data-results"
+    alias = tmp_path / "alias"
+    argv = ["demo", action, "--data", str(tiny_tree)]
+    if explicit:
+        argv.extend(["--out", str(sibling)])
+        alias.symlink_to(tiny_tree, target_is_directory=True)
+    else:
+        sibling.mkdir()
+        alias.symlink_to(sibling, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(alias))
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(runner, "schema", lambda: {})
+    monkeypatch.setattr(runner, "coverage", lambda config: [dict(entrypoint="test", run_flag="", planned_suite="demo")])
+    monkeypatch.setattr(runner, "runtime", lambda: {})
+
+    def load(data, root, recipe):
+        assert root.parent.is_dir()
+        assert (root.parent if explicit else root.parent.parent) == sibling.resolve()
+        raise RuntimeError("reached load")
+
+    monkeypatch.setattr(cli, "load", load)
+    with pytest.raises(RuntimeError, match="reached load"):
+        main()
+    if action == "verify":
+        assert not list(sibling.iterdir())
+
+
 @pytest.fixture
 def tiny_demo(tmp_path, monkeypatch):
     root = tmp_path / "demo"
