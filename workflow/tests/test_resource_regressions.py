@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -39,6 +40,82 @@ GG_TASK_CPUS=32; GG_MEM_TOOL_GB=28; genome_parallel_jobs=2; genome_parallel_memo
 echo "jobs=${{GG_GENOME_PARALLEL_JOBS}}"
 '''], text=True, capture_output=True, check=True)
     assert 'jobs=2' in result.stdout
+
+
+BUDGET_CHILD = [sys.executable, '-c', 'import sys; print(*sys.argv[1:]); sys.exit(7)',
+                '--cpus', 'child', '--memory-gb', 'nan']
+
+
+def _monitor_cli(tmp_path, flags, defaults):
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GG_')}
+    return subprocess.run([sys.executable, str(ROOT / 'support/resource_metrics.py'),
+                           '--directory', str(tmp_path / 'metrics'), '--runtime-id', 'test',
+                           '--server-id', 'test', *flags, '--', *BUDGET_CHILD],
+                          env={**env, **defaults}, text=True, capture_output=True)
+
+
+@pytest.mark.parametrize('source', ['cli', 'env'])
+@pytest.mark.parametrize('option,value', [
+    ('--cpus', '0'), ('--cpus', '-1'), ('--cpus', '1.5'), ('--cpus', 'bad'),
+    pytest.param('--cpus', str(10**510), id='huge-cpus'),
+    ('--memory-gb', '0'), ('--memory-gb', '-0.5'), ('--memory-gb', 'bad'),
+    ('--memory-gb', 'nan'), ('--memory-gb', 'inf'), ('--memory-gb', '1e400'),
+])
+def test_invalid_monitor_budget_fails_before_execution(tmp_path, source, option, value):
+    variable = {'--cpus': 'GG_TASK_CPUS', '--memory-gb': 'GG_MEM_TOTAL_GB'}[option]
+    flags = [option, value] if source == 'cli' else []
+    defaults = {variable: value} if source == 'env' else {}
+    result = _monitor_cli(tmp_path, flags, defaults)
+    assert result.returncode == 2, result.stderr
+    assert option in result.stderr.partition('error:')[2]
+    assert 'Traceback' not in result.stderr
+    assert result.stdout == ''
+    assert not (tmp_path / 'metrics').exists()
+
+
+@pytest.mark.parametrize('cpus,memory_gb', [
+    (0, 1), (-1, 1), (1.5, 1), (True, 1), ('2', 1), (float('inf'), 1),
+    pytest.param(10**510, 1, id='huge-cpus'),
+    (1, 0), (1, -0.5), (1, True), (1, '2'), (1, float('nan')), (1, float('inf')),
+    pytest.param(1, 10**510, id='huge-memory'),
+])
+def test_run_rejects_invalid_budget_before_execution(tmp_path, capfd, cpus, memory_gb):
+    directory = tmp_path / 'metrics'
+    with pytest.raises(ValueError):
+        run(BUDGET_CHILD, directory, workflow='test', input_sha256=None,
+            cpus=cpus, memory_gb=memory_gb, runtime_id='test')
+    assert capfd.readouterr().out == ''
+    assert not directory.exists()
+
+
+def test_run_avoids_overflow_in_cpu_efficiency(tmp_path):
+    cpus = int(sys.float_info.max)
+    with patch('resource_metrics.time') as clock:
+        clock.time.return_value = 1000.0
+        clock.monotonic.side_effect = [0.0, 2.0]
+        status = run(BUDGET_CHILD, tmp_path, workflow='test', input_sha256=None,
+                     cpus=cpus, memory_gb=0.5, runtime_id='test')
+    assert status == 7
+    record = json.loads(next(tmp_path.glob('attempt-*.json')).read_text())
+    assert record['cpu_seconds'] > 0
+    assert record['cpu_efficiency'] * cpus == pytest.approx(record['cpu_seconds'] / 2)
+
+
+@pytest.mark.parametrize('flags,defaults,cpus,memory_gb', [
+    ([], {}, 1, 1.0),
+    ([], {'GG_TASK_CPUS': '3', 'GG_MEM_TOTAL_GB': '0.5'}, 3, 0.5),
+    (['--cpus', '2', '--memory-gb', '1.25'], {'GG_TASK_CPUS': 'bad', 'GG_MEM_TOTAL_GB': 'bad'}, 2, 1.25),
+    (['--cpus', '4'], {'GG_TASK_CPUS': 'bad', 'GG_MEM_TOTAL_GB': '2.5'}, 4, 2.5),
+])
+def test_valid_monitor_budget_preserves_child_arguments_and_status(tmp_path, flags, defaults, cpus, memory_gb):
+    result = _monitor_cli(tmp_path, flags, defaults)
+    assert result.returncode == 7, result.stderr
+    assert result.stdout == '--cpus child --memory-gb nan\n'
+    directory = tmp_path / 'metrics'
+    attempt, = directory.glob('attempt-*.json')
+    record = json.loads(attempt.read_text())
+    assert (record['cpus'], record['memory_gb'], record['exit_code']) == (cpus, memory_gb, 7)
+    assert not list(directory.glob('*.tmp'))
 
 
 # JSON decoder recursion limits vary with Python version and stack size.
