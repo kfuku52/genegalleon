@@ -252,11 +252,33 @@ def test_older_header_keeps_empty_fields_and_sorts_runs(tmp_path):
     assert second == "2026-02-02\t0\tcafé" + padding
 
 
+def test_quoted_tab_stays_in_one_field(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    infile.write_bytes(b'notes\texit_code\n"one\ttwo"\t1\n')
+    assert summary.read_rows(infile) == [{"notes": "one\ttwo", "exit_code": "1"}]
+
+
+@pytest.mark.parametrize(
+    ("contents", "duplicate"),
+    [
+        (b"started_utc\texit_code\texit_code\n2026-02-01\t1\t0\n", "exit_code"),
+        (b"notes\tprovider\tnotes\n", "notes"),
+    ],
+)
+def test_duplicate_header_rejected_before_output(tmp_path, contents, duplicate):
+    infile = tmp_path / "runs.tsv"
+    infile.write_bytes(contents)
+    completed = run_script("--infile", infile)
+    assert_cli_error(completed, str(infile), "line 1", "duplicate", duplicate)
+
+
 @pytest.mark.parametrize(
     ("bad_row", "reason"),
     [
         (b"2026-02-02\t1", "truncated"),
         (b"2026-02-02\t1\tall", "truncated"),
+        (b"2026-02-02\t0\tall\tok\t1", "extra"),
+        (b"2026-02-02\t0\tall\tok\t", "extra"),
         (b'2026-02-02\t1\tall\t"unfinished', "unexpected end"),
         (b"2026-02-02\t1\tall\t\xff", "UTF-8"),
     ],

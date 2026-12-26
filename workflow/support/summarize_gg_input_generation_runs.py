@@ -73,7 +73,20 @@ def read_rows(path):
     with open(path, "rt", encoding="utf-8", errors="surrogateescape", newline="") as handle:
         reader = csv.DictReader(_checked_lines(handle), delimiter="\t", strict=True)
         try:
+            headers = set()
+            for name in reader.fieldnames or ():
+                if name in headers:
+                    raise ValueError(f"{path}: line {reader.line_num}: duplicate TSV header {name!r}")
+                headers.add(name)
+
             for row in reader:
+                # DictReader stores extra cells under the None key.
+                if None in row:
+                    expected = len(headers)
+                    actual = expected + len(row[None])
+                    raise ValueError(
+                        f"{path}: line {reader.line_num}: extra TSV fields (expected {expected}, got {actual})"
+                    )
                 # DictReader uses None for missing cells and "" for explicit empty cells.
                 if None in row.values():
                     missing = next(key for key, value in row.items() if value is None)
