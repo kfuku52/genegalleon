@@ -138,6 +138,11 @@ python workflow/support/summarize_gg_input_generation_runs.py \
   --last-n 10
 ```
 
+Use `--last-n 0` to keep the totals and header without listing individual runs.
+The CLI rejects negative counts and any `--outfile` that points to the input TSV,
+even through a symbolic link or hard link.
+Truncated rows and invalid UTF-8 are reported before the output file is opened.
+
 ### `gg_transcriptome_generation_entrypoint.sh`
 
 Purpose:

@@ -2,7 +2,9 @@
 
 import argparse
 import csv
+import re
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 DEFAULT_COLUMNS = [
@@ -43,20 +45,38 @@ def build_arg_parser():
         "--last-n",
         type=int,
         default=10,
-        help="Number of most recent runs to show in the detailed section.",
+        help="Number of recent runs to show. Use 0 to omit detail rows.",
     )
     parser.add_argument(
         "--outfile",
         default="-",
-        help="Output path. Use '-' for stdout.",
+        help="Output path, distinct from the input file. Use '-' for stdout.",
     )
     return parser
 
 
+def _checked_lines(handle):
+    # Text streams decode ahead. Locate invalid bytes on the physical line
+    # where they occur, even in a quoted field spanning multiple lines.
+    for number, line in enumerate(handle, 1):
+        if not line.isascii() and re.search(r"[\udc80-\udcff]", line):
+            raise ValueError(f"{handle.name}: line {number}: invalid UTF-8")
+        yield line
+
+
 def read_rows(path):
-    with open(path, "rt", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        rows = [row for row in reader]
+    rows = []
+    with open(path, "rt", encoding="utf-8", errors="surrogateescape", newline="") as handle:
+        reader = csv.DictReader(_checked_lines(handle), delimiter="\t", strict=True)
+        try:
+            for row in reader:
+                # DictReader uses None for missing cells and "" for explicit empty cells.
+                if None in row.values():
+                    missing = next(key for key, value in row.items() if value is None)
+                    raise ValueError(f"{path}: line {reader.line_num}: truncated TSV row, missing {missing!r}")
+                rows.append(row)
+        except csv.Error as exc:
+            raise ValueError(f"{path}: line {reader.reader.line_num}: invalid TSV: {exc}") from exc
     return rows
 
 
@@ -112,9 +132,10 @@ def format_summary(rows, last_n):
     detail_count = max(0, int(last_n))
     lines.append("Recent Runs (n={})".format(detail_count))
     lines.append("\t".join(DEFAULT_COLUMNS))
-    for row in ordered[-detail_count:]:
-        values = [row.get(col, "") for col in DEFAULT_COLUMNS]
-        lines.append("\t".join(values))
+    if detail_count:
+        for row in ordered[-detail_count:]:
+            values = [row.get(col, "") for col in DEFAULT_COLUMNS]
+            lines.append("\t".join(values))
     lines.append("")
     return "\n".join(lines)
 
@@ -122,6 +143,7 @@ def format_summary(rows, last_n):
 def write_output(text, outfile):
     if outfile == "-":
         sys.stdout.write(text)
+        sys.stdout.flush()
         return
     outpath = Path(outfile).expanduser().resolve()
     outpath.parent.mkdir(parents=True, exist_ok=True)
@@ -129,17 +151,39 @@ def write_output(text, outfile):
         handle.write(text)
 
 
+def _same_file(infile, outfile):
+    try:
+        return Path(outfile).expanduser().resolve().samefile(infile)
+    except FileNotFoundError:
+        return False
+
+
 def main():
     parser = build_arg_parser()
     args = parser.parse_args()
+    if args.last_n < 0:
+        parser.error("--last-n must be non-negative")
 
-    infile = Path(args.infile).expanduser().resolve()
-    if not infile.exists():
-        parser.error("Input file not found: {}".format(infile))
+    try:
+        infile = Path(args.infile).expanduser().resolve()
+        rows = read_rows(infile)
+    except FileNotFoundError:
+        parser.error(f"Input file not found: {args.infile}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
 
-    rows = read_rows(infile)
     text = format_summary(rows, args.last_n)
-    write_output(text, args.outfile)
+    try:
+        if args.outfile != "-" and _same_file(infile, args.outfile):
+            parser.error(f"--outfile and --infile refer to the same file: {infile}")
+        write_output(text, args.outfile)
+    except (OSError, RuntimeError, ValueError) as exc:
+        if args.outfile == "-":
+            # Prevent a second failed flush at interpreter shutdown.
+            with suppress(OSError):
+                sys.stdout.close()
+            parser.error(f"Cannot write to stdout: {exc}")
+        parser.error(f"Cannot write to {args.outfile}: {exc}")
     return 0
 
 

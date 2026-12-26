@@ -1,17 +1,30 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "support" / "summarize_gg_input_generation_runs.py"
+LEGACY_PATH = SCRIPT_PATH.with_name("summarize_inputprep_runs.py")
 
 
-def run_script(*args):
+def run_script(*args, script=SCRIPT_PATH):
     return subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), *args],
+        [sys.executable, str(script), *args],
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def assert_cli_error(completed, *messages):
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "Traceback" not in completed.stderr
+    assert "error:" in completed.stderr
+    for message in messages:
+        assert message in completed.stderr
 
 
 def write_summary_tsv(path):
@@ -44,6 +57,7 @@ def test_summarize_inputprep_runs_stdout(tmp_path):
     assert "phycocosm\t1" in text
     assert "ensemblplants\t1" in text
     assert "Recent Runs (n=2)" in text
+    assert "2026-02-19T10:00:00Z" not in text
     assert "2026-02-19T12:00:00Z\t1\tphycocosm" in text
     assert "2026-02-19T13:00:00Z\t0\tensemblplants" in text
 
@@ -51,17 +65,131 @@ def test_summarize_inputprep_runs_stdout(tmp_path):
 def test_summarize_inputprep_runs_outfile(tmp_path):
     infile = tmp_path / "inputprep_runs.tsv"
     write_summary_tsv(infile)
-    outfile = tmp_path / "summary.txt"
+    outfile = tmp_path / "reports" / "summary.txt"
 
     completed = run_script("--infile", str(infile), "--outfile", str(outfile))
     assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == ""
     assert outfile.exists()
     out = outfile.read_text(encoding="utf-8")
     assert "GG Input Generation Run Summary" in out
+    legacy = run_script("--infile", str(infile), script=LEGACY_PATH)
+    assert legacy.returncode == 0, legacy.stderr
+    assert legacy.stdout == out
 
 
 def test_summarize_inputprep_runs_missing_file_fails(tmp_path):
     missing = tmp_path / "no_file.tsv"
     completed = run_script("--infile", str(missing))
+    assert_cli_error(completed, "Input file not found", missing.name)
+
+
+@pytest.mark.parametrize("script", [SCRIPT_PATH, LEGACY_PATH], ids=["current", "legacy"])
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_rejects_output_alias_without_overwriting_history(tmp_path, script, alias):
+    infile = tmp_path / "runs.tsv"
+    write_summary_tsv(infile)
+    original = infile.read_bytes()
+    outfile = tmp_path / "summary.txt"
+    if alias == "symlink":
+        outfile.symlink_to(infile.name)
+    elif alias == "hardlink":
+        os.link(infile, outfile)
+    else:
+        outfile = infile
+
+    completed = run_script("--infile", infile, "--outfile", outfile, script=script)
+    assert infile.read_bytes() == original
+    assert outfile.samefile(infile)
+    assert_cli_error(completed, "--infile", "--outfile", "same file")
+
+
+def test_last_n_zero_keeps_aggregates_and_detail_header_only(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    write_summary_tsv(infile)
+    completed = run_script("--infile", infile, "--last-n", "0")
+    assert completed.returncode == 0, completed.stderr
+    summary, details = completed.stdout.split("Recent Runs (n=0)\n")
+    assert "total_runs\t3" in summary
+    assert "latest_provider\tensemblplants" in summary
+    assert "Runs By Provider\nall\t1\nensemblplants\t1\nphycocosm\t1\n" in summary
+    assert details.startswith("started_utc\texit_code\tprovider\t")
+    assert details.endswith("\tcds_first_sequence_name\n")
+    assert len(details.splitlines()) == 1
+
+
+def test_negative_last_n_leaves_output_untouched(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    write_summary_tsv(infile)
+    outfile = tmp_path / "summary.txt"
+    outfile.write_bytes(b"previous report")
+    completed = run_script("--infile", infile, "--outfile", outfile, "--last-n", "-1")
+    assert_cli_error(completed, "--last-n", "non-negative")
+    assert outfile.read_bytes() == b"previous report"
+
+
+@pytest.mark.parametrize("contents", [b"", b"started_utc\texit_code\n"])
+def test_empty_history(tmp_path, contents):
+    infile = tmp_path / "runs.tsv"
+    infile.write_bytes(contents)
+    completed = run_script("--infile", infile)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "No runs found.\n"
+
+
+def test_older_header_keeps_empty_fields_and_sorts_runs(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    infile.write_text(
+        "started_utc\texit_code\tprovider\n2026-02-02\t0\tcafé\n2026-02-01\tunknown\t\n", encoding="utf-8"
+    )
+    completed = run_script("--infile", infile)
+    assert completed.returncode == 0, completed.stderr
+    assert "successful_runs\t1\nfailed_runs\t1\n" in completed.stdout
+    assert "latest_started_utc\t2026-02-02\n" in completed.stdout
+    header, first, second = completed.stdout.splitlines()[-3:]
+    padding = "\t" * (len(header.split("\t")) - 3)
+    assert first == "2026-02-01\tunknown\t" + padding
+    assert second == "2026-02-02\t0\tcafé" + padding
+
+
+@pytest.mark.parametrize(
+    ("bad_row", "reason"),
+    [
+        (b"2026-02-02\t1", "truncated"),
+        (b"2026-02-02\t1\tall", "truncated"),
+        (b'2026-02-02\t1\tall\t"unfinished', "unexpected end"),
+        (b"2026-02-02\t1\tall\t\xff", "UTF-8"),
+    ],
+)
+def test_bad_history_reports_line_and_preserves_output(tmp_path, bad_row, reason):
+    infile = tmp_path / "runs.tsv"
+    infile.write_bytes(b"started_utc\texit_code\tprovider\tnotes\n2026-02-01\t0\tall\tok\n\n" + bad_row)
+    outfile = tmp_path / "summary.txt"
+    outfile.write_bytes(b"previous report")
+    completed = run_script("--infile", infile, "--outfile", outfile, "--last-n", "0")
+    assert_cli_error(completed, str(infile), "line 4", reason)
+    assert outfile.read_bytes() == b"previous report"
+
+
+def test_directory_input_and_output_are_cli_errors(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    write_summary_tsv(infile)
+    assert_cli_error(run_script("--infile", tmp_path), str(tmp_path))
+    assert_cli_error(run_script("--infile", infile, "--outfile", tmp_path), str(tmp_path))
+
+
+def test_unwritable_stdout_is_a_cli_error(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    write_summary_tsv(infile)
+    with infile.open("rb") as read_only:
+        completed = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--infile", infile],
+            stdout=read_only,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
     assert completed.returncode != 0
-    assert "Input file not found" in completed.stderr
+    assert "Cannot write to stdout" in completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert "Exception ignored" not in completed.stderr
