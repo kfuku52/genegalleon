@@ -278,12 +278,26 @@ def update_owned_lock(lock_path, token, *, release=False):
         return True
 
 
+def _validate_heartbeat_interval(value):
+    try:
+        interval = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Heartbeat interval must be a finite positive number") from exc
+    if not 0 < interval <= threading.TIMEOUT_MAX:
+        raise ValueError(f"Heartbeat interval must be positive and at most {threading.TIMEOUT_MAX} seconds")
+    return interval
+
+
 def start_lock_heartbeat(lock_path, interval_seconds, token):
-    lock_path = Path(lock_path)
+    interval = _validate_heartbeat_interval(interval_seconds)
+    return _start_lock_heartbeat(Path(lock_path), interval, token)
+
+
+def _start_lock_heartbeat(lock_path, interval, token):
     stop_event = threading.Event()
 
     def _heartbeat():
-        while not stop_event.wait(float(interval_seconds)):
+        while not stop_event.wait(interval):
             try:
                 if not update_owned_lock(lock_path, token):
                     return
@@ -295,8 +309,16 @@ def start_lock_heartbeat(lock_path, interval_seconds, token):
         name="shared-lock-heartbeat-{}".format(lock_path.name),
         daemon=True,
     )
-    thread.start()
-    return stop_event, thread
+    try:
+        thread.start()
+        return stop_event, thread
+    except BaseException as startup_error:
+        # An interrupt can arrive after start has launched the worker.
+        try:
+            stop_event.set()
+        except Exception as stop_error:
+            raise startup_error from stop_error
+        raise
 
 
 def acquire_lock(
@@ -309,6 +331,8 @@ def acquire_lock(
     message_label="[shared-lock]",
     heartbeat_interval_seconds=None,
 ):
+    if heartbeat_interval_seconds is not None:
+        heartbeat_interval_seconds = _validate_heartbeat_interval(heartbeat_interval_seconds)
     lock_path = Path(lock_path)
     wait_started = time.monotonic()
     wait_logged = False
@@ -341,10 +365,17 @@ def acquire_lock(
                 ) from None
             time.sleep(float(poll_seconds))
             continue
-        ownership = LockOwnership(token)
-        if heartbeat_interval_seconds is not None:
-            ownership.heartbeat_state = start_lock_heartbeat(lock_path, heartbeat_interval_seconds, token)
-        return ownership
+        try:
+            ownership = LockOwnership(token)
+            if heartbeat_interval_seconds is not None:
+                ownership.heartbeat_state = _start_lock_heartbeat(lock_path, heartbeat_interval_seconds, token)
+            return ownership
+        except BaseException as startup_error:
+            try:
+                update_owned_lock(lock_path, token, release=True)
+            except Exception as rollback_error:
+                raise startup_error from rollback_error
+            raise
 
 
 def release_lock(lock_path, ownership):

@@ -2,7 +2,9 @@ import errno
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -82,6 +84,85 @@ def test_permission_denied_does_not_reclaim_live_owner(tmp_path, monkeypatch):
 
     assert shared_lock.reclaim_if_stale(lock, 86400) is None
     assert shared_lock.read_lock_metadata(lock)["token"] == token
+
+
+@pytest.mark.parametrize("target", ["threading.Thread", "threading.Thread.start"])
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_heartbeat_startup_failure_releases_lease(tmp_path, monkeypatch, target, error):
+    lock = tmp_path / "lease"
+    failure = error("startup failed")
+
+    def fail(*args, **kwargs):
+        assert lock.exists()
+        raise failure
+
+    monkeypatch.setattr(target, fail)
+    with pytest.raises(error) as caught:
+        shared_lock.acquire_lock(lock, 60, 0, 0, "test", heartbeat_interval_seconds=1)
+    assert caught.value is failure
+    assert not lock.exists()
+
+
+def test_heartbeat_startup_failure_preserves_successor(tmp_path, monkeypatch):
+    lock = tmp_path / "lease"
+    replacement = tmp_path / "replacement"
+    successor = shared_lock.acquire_lock(replacement, 60, 0, 0, "successor")
+
+    def replace_and_fail(thread):
+        replacement.replace(lock)
+        raise RuntimeError("startup failed")
+
+    monkeypatch.setattr(threading.Thread, "start", replace_and_fail)
+    with pytest.raises(RuntimeError, match="startup failed"):
+        shared_lock.acquire_lock(lock, 60, 0, 0, "test", heartbeat_interval_seconds=1)
+    assert shared_lock.release_lock(lock, successor)
+
+
+@pytest.mark.parametrize("cleanup", [OSError, SystemExit])
+def test_heartbeat_rollback_failure_is_visible(tmp_path, monkeypatch, cleanup):
+    lock = tmp_path / "lease"
+    startup = KeyboardInterrupt()
+    rollback = cleanup("rollback failed")
+    unlink = Path.unlink
+
+    def fail_release(path, **kwargs):
+        if path == lock:
+            raise rollback
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_release)
+    monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=startup))
+    with pytest.raises((KeyboardInterrupt, SystemExit)) as caught:
+        shared_lock.acquire_lock(lock, 60, 0, 0, "test", heartbeat_interval_seconds=1)
+    if cleanup is OSError:
+        assert caught.value is startup
+        assert startup.__cause__ is rollback
+    else:
+        assert caught.value is rollback
+
+
+@pytest.mark.parametrize("interval", [
+    None, 0, -1, "nan", float("inf"), float("-inf"), threading.TIMEOUT_MAX + 1,
+    pytest.param(10**400, id="float-overflow"), "invalid",
+])
+def test_invalid_heartbeat_interval_fails_before_start(tmp_path, monkeypatch, interval):
+    lock = tmp_path / "new" / "lease"
+    monkeypatch.setattr(threading, "Thread", Mock(side_effect=AssertionError("unexpected heartbeat")))
+    with pytest.raises(ValueError):
+        shared_lock.start_lock_heartbeat(lock, interval, None)
+    if interval is not None:
+        with pytest.raises(ValueError):
+            shared_lock.acquire_lock(lock, 60, 0, 0, "test", heartbeat_interval_seconds=interval)
+    assert not lock.parent.exists()
+
+
+@pytest.mark.parametrize("interval", [None, "60", threading.TIMEOUT_MAX])
+def test_acquire_with_supported_heartbeat_interval(tmp_path, interval):
+    lock = tmp_path / "lease"
+    owner = shared_lock.acquire_lock(lock, 60, 0, 0, "test", heartbeat_interval_seconds=interval)
+    assert (owner.heartbeat_state is None) == (interval is None)
+    assert shared_lock.release_lock(lock, owner)
+    assert not lock.exists()
 
 
 @pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf")])
