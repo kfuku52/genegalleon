@@ -106,13 +106,28 @@ def test_gene_evolution_core_passes_uniprot_metadata_and_synteny_to_summary():
     shared = read_text(REPO_ROOT / "workflow/support/gg_util/10_reference_databases.sh")
     assert '--uniprot_meta_tsv "${uniprot_meta_tsv}"' in shared
     assert '--synteny "${file_og_synteny}"' in text
-    assert 'summary_untrimmed_fasta="${og_id}.summary.untrimmed.fasta"' in text
-    assert (
-        'seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_untrimmed_aln_analysis}" '
-        '--out-file "${summary_untrimmed_fasta}"' in text
-    )
-    assert '--untrimmed_aln "${summary_untrimmed_fasta}"' in text
-    assert '--trimmed_aln "${summary_trimmed_fasta}"' in text
+
+    summary = text.rsplit('task="summary statistics"', 1)[1].split('\ntask=', 1)[0]
+    setup, command = summary.split('python "${gg_support_dir}/orthogroup_statistics.py"', 1)
+    setup = " ".join(setup.split())
+    args = command.replace("\\\n", "").splitlines()[0]
+    assert 'seqkit seq' not in summary
+    for kind, source in (
+        ('untrimmed', '"${file_og_untrimmed_aln_analysis}"'),
+        ('trimmed', '"${file_og_trimmed_aln_analysis}"'),
+        ('promoter', '"${file_og_promoter_fasta}"'),
+    ):
+        target = f'summary_{kind}_fasta'
+        guard = f'if [[ -s {source} ]]; then'
+        assert f'.summary.{kind}.fasta' not in summary
+        assert f'{target}="PLACEHOLDER"' in setup.partition(guard)[0]
+        assert f'{guard} {target}={source} fi' in setup
+        assert setup.count(f'{target}=') == 2
+
+    assert '--untrimmed_aln "${summary_untrimmed_fasta}"' in args
+    assert '--trimmed_aln "${summary_trimmed_fasta}"' in args
+    assert '--promoter_fasta "${summary_promoter_fasta}"' in args
+
     assert 'synteny_source_dir="${dir_sp_cds}"' in text
     assert '--input_sequence_mode "${synteny_sequence_mode}"' in text
     assert 'if [[ ${gene_evolution_plot_only} -ne 1 ]] && [[ ${treevis_synteny} -eq 1 || ${treevis_synteny_similarity} -eq 1 ]] && { [[ ${run_summary} -eq 1 ]] || [[ ${run_tree_plot} -eq 1 ]]; }; then' in text
