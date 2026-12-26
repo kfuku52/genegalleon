@@ -1,4 +1,5 @@
 """Public preview is read-only and agrees with independently authorized maintenance."""
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -35,6 +36,79 @@ def test_plan_rejects_scan_error(tmp_path, monkeypatch, walk, directory):
     with expect_scandir_error(monkeypatch, root / directory, walk):
         planner.plan(root)
     assert snapshot(root) == before
+
+
+def test_plan_stats_selected_and_protected_files_once_then_rechecks_both(tmp_path, monkeypatch):
+    root = tmp_path / "resource_metrics"
+    group = root / "group"
+    group.mkdir(parents=True)
+    selected = group / "metric.json"
+    protected = group / "notes.tsv"
+    selected.write_text("{}")
+    protected.write_text("keep")
+    info = selected.lstat()
+    identity = [info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    evidence = json.dumps([("group/metric.json", "file", identity)], separators=(",", ":"))
+    original = Path.lstat
+    calls = []
+
+    def count(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", count)
+    result = planner.plan(root)
+    assert calls.count(selected) == calls.count(protected) == 2
+    assert result["selected_files"] == result["protected_items"] == 1
+    assert result["latest_source_change_ns"] == max(info.st_mtime_ns, info.st_ctime_ns)
+    assert result["source_identity_sha256"] == hashlib.sha256(evidence.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("name", ["metric.json", "notes.tsv", "empty"])
+def test_plan_rejects_drift_after_first_lstat(tmp_path, monkeypatch, name):
+    root = tmp_path / "resource_metrics"
+    root.mkdir()
+    target = root / name
+    if name == "empty":
+        target.mkdir(mode=0o700)
+    else:
+        target.write_text("{}")
+    original = Path.lstat
+    changed = False
+
+    def change(path):
+        nonlocal changed
+        info = original(path)
+        if path == target and not changed:
+            changed = True
+            if name == "empty":
+                target.chmod(0o750)
+            else:
+                target.write_text('{"changed": true}')
+        return info
+
+    monkeypatch.setattr(Path, "lstat", change)
+    with pytest.raises(ValueError, match="changed"):
+        planner.plan(root)
+    assert changed
+
+
+def test_plan_rejects_selection_without_inventory_evidence(tmp_path, monkeypatch):
+    root = tmp_path / "resource_metrics"
+    root.mkdir()
+    path = root / "metric.json"
+    path.write_text("{}")
+    original = planner._inventory
+
+    def incomplete(root, limit):
+        identities, files, directories = original(root, limit)
+        del identities[path]
+        return identities, files, directories
+
+    monkeypatch.setattr(planner, "_inventory", incomplete)
+    with pytest.raises(ValueError, match="changed"):
+        planner.plan(root)
 
 
 def test_preview_never_creates_controls_and_collection_membership_matches(tmp_path):

@@ -54,8 +54,7 @@ def _check(path, *, directory=False, descriptor=None):
     return info
 
 
-def _identity(path):
-    info = path.lstat()
+def _identity_from_stat(info):
     return [
         info.st_dev,
         info.st_ino,
@@ -67,6 +66,10 @@ def _identity(path):
         info.st_mtime_ns,
         info.st_ctime_ns,
     ]
+
+
+def _identity(path):
+    return _identity_from_stat(path.lstat())
 
 
 def _stable_directory(path, original):
