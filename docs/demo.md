@@ -226,12 +226,26 @@ external services. Continue to use the dedicated
 GPU qualification, multi-task arrays, recovery, failure and numerical tests.
 
 For site-specific cases pass `--cases /path/to/cases.json` to `full`. The
-file is a JSON array. Each entry names a trusted workspace relative to the
-JSON file. It must contain all inputs and prerequisite caches. The runner
-copies each workspace and enables the flags in `expect`. Use exact editable
-parameter names for non-flag `settings`. Each flag needs a fresh nonempty
-output and either a recorded stage name or new producer JSON with a matching
-output digest. Optional `rows` and `sha256` add exact checks.
+runner reads this file once and checks the entire nonempty JSON array before
+creating the run directory or starting the runtime. If the file is missing
+or malformed, a workspace is missing, or any case has an invalid structure,
+the command exits without writing a report. Case errors identify the file,
+case number (starting at 1) and offending field.
+
+Each case names a registered `entrypoint` and an existing trusted `workspace`
+directory. Relative workspace paths start at the directory containing the
+JSON file. Supply all inputs and prerequisite caches there. Optional
+`settings` map exact editable parameter names to strings, numbers or booleans.
+Enable run flags only in `expect`, which must contain at least one flag
+registered for that entrypoint.
+
+Each flag needs an `output` path and a recorded `stage` name, a `producer`
+JSON path, or both. Use paths relative to the case workspace. Optional
+`rows` (a nonnegative integer) and `sha256` (64 lowercase hexadecimal digits)
+add exact checks. Just before copying each fixture, the runner checks for
+symlinks and verifies that the declared files are inside the workspace and
+do not already exist. After execution it checks the nonempty output, any
+named stage and the matching output digest in any declared producer record.
 
 ```json
 [

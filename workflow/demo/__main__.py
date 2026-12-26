@@ -33,6 +33,10 @@ def execute(args, config, rows):
         if args.resources:
             sources.append(args.resources)
         dataset.check_destination(args.out, *sources)
+    if args.action == "full":
+        from workflow.demo.extended import load_cases, run_extended
+
+        cases = load_cases(args.cases, config, rows) if args.cases else None
     folder = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="gg-demo-")).resolve()
     if args.out:
         folder.mkdir(parents=True)
@@ -53,9 +57,7 @@ def execute(args, config, rows):
             runner.run_demo(ws, config, rows, report, args.cpus)
         report["demo_seconds"] = round(time.monotonic() - started, 3)
         if args.action == "full":
-            from workflow.demo.extended import run_extended
-
-            run_extended(folder, config, rows, report, args)
+            run_extended(folder, config, rows, report, args, cases=cases)
         report["status"] = "passed"
     except Exception as exc:
         report["error"] = str(exc)

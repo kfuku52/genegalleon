@@ -1,6 +1,8 @@
 """Additional cases use fresh workspaces and explicitly named reference caches."""
 
 import json
+import math
+import os
 import re
 import shutil
 from pathlib import Path
@@ -324,7 +326,87 @@ def markers(folder, config, rows, report, args):
     complete(result, rows, stage, options)
 
 
-def run_extended(folder, config, rows, report, args):
+def _case_string(value, field):
+    require(isinstance(value, str) and value.strip() and "\0" not in value, f"{field}: expected a nonempty string")
+    return value
+
+
+def _check_file_path(value, field):
+    # Check the spelling only. Resolve against the current fixture just before copying.
+    path = Path(os.path.normpath(_case_string(value, field)))
+    require(
+        path.name and not path.is_absolute() and ".." not in path.parts,
+        f"{field}: expected a relative file path inside the workspace",
+    )
+
+
+def _validate_evidence(evidence, field):
+    require(isinstance(evidence, dict), f"{field}: expected an evidence object")
+    _check_file_path(evidence.get("output"), f"{field}.output")
+    require("stage" in evidence or "producer" in evidence, f"{field}: expected stage or producer")
+    if "stage" in evidence:
+        _case_string(evidence["stage"], f"{field}.stage")
+    if "producer" in evidence:
+        _check_file_path(evidence["producer"], f"{field}.producer")
+    if "rows" in evidence:
+        count = evidence["rows"]
+        require(type(count) is int and count >= 0, f"{field}.rows: expected a nonnegative integer")
+    if "sha256" in evidence:
+        digest = evidence["sha256"]
+        require(
+            isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+            f"{field}.sha256: expected 64 lowercase hexadecimal digits",
+        )
+
+
+def load_cases(path, config, rows):
+    """Read the entire plan before doing any work. Fixtures can still change before copying."""
+    try:
+        cases = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read --cases JSON file {path}: {exc}") from exc
+    require(isinstance(cases, list) and cases, f"{path}: expected a nonempty list of extended cases")
+    prepared = []
+    for i, case in enumerate(cases, 1):
+        where = f"{path}: case {i}"
+        require(isinstance(case, dict), f"{where}: expected an object")
+        stage = _case_string(case.get("entrypoint"), f"{where}.entrypoint")
+        name = f"gg_{stage}_entrypoint.sh"
+        require(stage in runner.SETTINGS and name in config, f"{where}.entrypoint: unknown entrypoint {stage!r}")
+        source = path.parent / _case_string(case.get("workspace"), f"{where}.workspace")
+        try:
+            require(source.is_dir(), f"{where}.workspace: expected an existing directory at {source}")
+        except OSError as exc:
+            raise ValueError(f"{where}.workspace: {exc}") from exc
+
+        options = flags(rows, stage, 0)
+        settings = case.get("settings", {})
+        require(isinstance(settings, dict), f"{where}.settings: expected an object")
+        for key, value in settings.items():
+            field = f"{where}.settings.{key}"
+            require(key not in options, f"{field}: use expect to enable run flags")
+            require(key in config[name]["editable_parameters"], f"{field}: unknown setting for {stage}")
+            require(
+                (isinstance(value, str) and "\0" not in value)
+                or isinstance(value, int)
+                or (isinstance(value, float) and math.isfinite(value)),
+                f"{field}: expected a string, number or boolean",
+            )
+        expect = case.get("expect")
+        require(isinstance(expect, dict) and expect, f"{where}.expect: expected a nonempty object")
+        for flag, evidence in expect.items():
+            field = f"{where}.expect.{flag}"
+            require(flag in options, f"{field}: unknown flag for {stage}")
+            _validate_evidence(evidence, field)
+            options[flag] = 1
+        options.update(settings)
+        prepared.append((stage, source, options, expect))
+    return prepared
+
+
+def run_extended(folder, config, rows, report, args, *, cases=None):
+    if args.cases and cases is None:
+        cases = load_cases(args.cases, config, rows)
     report["extended"] = {}
     ws = folder / "family"
     src = folder / "workspace"
@@ -384,48 +466,30 @@ def run_extended(folder, config, rows, report, args):
     if args.resources and (args.resources / "busco_downloads/lineages/embryophyta_odb12").is_dir():
         markers(folder, config, rows, report, args)
     if args.cases:
-        run_additional_cases(folder, config, rows, report, args)
+        run_additional_cases(folder, config, rows, report, args, cases=cases)
     missing = [r for r in rows if r["planned_suite"] == "extended" and r.get("result") != "passed"]
     if missing:
         report["status"] = "incomplete"
         raise RuntimeError(f"{len(missing)} flags still unverified. See {folder}/coverage.tsv")
 
 
-def run_additional_cases(folder, config, rows, report, args):
+def run_additional_cases(folder, config, rows, report, args, *, cases=None):
     """Run site-supplied fixtures with declared per-flag evidence in fresh copies."""
-    cases = json.loads(args.cases.read_text())
-    require(isinstance(cases, list) and cases, "Expected a list of extended cases")
-    for i, case in enumerate(cases):
-        stage = case["entrypoint"]
-        require(stage in runner.SETTINGS, f"Unknown entrypoint: {stage}")
-        source = (args.cases.parent / case["workspace"]).resolve()
+    if cases is None:
+        cases = load_cases(args.cases, config, rows)
+    for i, (stage, source, options, expect) in enumerate(cases):
+        source = source.resolve()
         ws = folder / f"case-{i:03}"
         require(source.is_dir() and not folder.is_relative_to(source), "Invalid fixture directory")
         require(not any(p.is_symlink() for p in source.rglob("*")), "Case fixtures cannot contain links")
-        options = flags(rows, stage, 0)
-        settings = case.get("settings", {})
-        require(not options.keys() & settings.keys(), "Use expect to enable run flags")
-        expect = case["expect"]
-        require(expect and expect.keys() <= options.keys(), f"Invalid flag for {stage}")
-        options.update(settings)
-        for flag, evidence in expect.items():
+        for evidence in expect.values():
             path = source / evidence["output"]
             require(
-                not Path(evidence["output"]).is_absolute()
-                and path.resolve().is_relative_to(source)
-                and not path.exists(),
-                "Expected a new output in the workspace",
+                path.resolve().is_relative_to(source) and not path.exists(), "Expected a new output in the workspace"
             )
-            require(evidence.get("stage") or evidence.get("producer"), "Expected a stage name or a provenance record")
             if "producer" in evidence:
                 meta = source / evidence["producer"]
-                require(
-                    not Path(evidence["producer"]).is_absolute()
-                    and meta.resolve().is_relative_to(source)
-                    and not meta.exists(),
-                    "Expected new provenance",
-                )
-            options[flag] = 1
+                require(meta.resolve().is_relative_to(source) and not meta.exists(), "Expected new provenance")
         shutil.copytree(source, ws)
         result = run_case(ws, stage, options, config, rows, report, args.cpus)
         result["outputs"] = {}

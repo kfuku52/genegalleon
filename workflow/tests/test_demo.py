@@ -1,6 +1,7 @@
 """Portable checks for the distributable dataset and the deployment entrypoint."""
 
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -527,6 +528,175 @@ def test_extended_execution_failure_is_not_reported_as_unattempted(tmp_path, mon
     with pytest.raises(RuntimeError, match="analysis failed"):
         extended.run_case(tmp_path, stage, options, config, rows, {"extended": {}, "runtime": {}}, 1)
     assert [r["run_flag"] for r in rows if r.get("result") == "failed"] == ["run_wgd_ssd"]
+
+
+@pytest.fixture
+def site_cases(tmp_path, monkeypatch):
+    path = tmp_path / "site/cases.json"
+    (path.parent / "fixture").mkdir(parents=True)
+    stage = "genome_annotation"
+    flags = {"run_collect_gff_info": "demo", "run_scaffold_histogram": "extended"}
+    config = {f"gg_{stage}_entrypoint.sh": {"editable_parameters": [*flags, "genome_annotation_backend"]}}
+    rows = [dict(entrypoint=stage, run_flag=flag, planned_suite=suite) for flag, suite in flags.items()]
+    monkeypatch.setattr(runner, "schema", lambda: config)
+    monkeypatch.setattr(runner, "coverage", lambda config: rows)
+    monkeypatch.setattr(runner, "runtime", lambda: pytest.fail("Unexpected runtime lookup"))
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kwargs: pytest.fail("Unexpected workspace creation"))
+    monkeypatch.setattr(sys, "argv", ["demo", "full", "--cases", str(path)])
+    return path, dict(
+        entrypoint=stage,
+        workspace="fixture",
+        expect={"run_collect_gff_info": dict(output="counts.tsv", stage="Gene trait extraction from gff files")},
+    )
+
+
+@pytest.mark.parametrize("content", [None, b"\xff", b"[{", b"{}", b"[]", b"[null]"])
+def test_full_rejects_invalid_cases_file_before_temporary_workspace(site_cases, content):
+    path, _ = site_cases
+    if content is not None:
+        path.write_bytes(content)
+    with pytest.raises(ValueError) as error:
+        main()
+    assert str(path) in str(error.value)
+    if content == b"[{":
+        assert "line 1 column" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("entrypoint", []),
+        ("entrypoint", "unknown"),
+        ("workspace", " "),
+        ("workspace", "missing"),
+        ("workspace", "cases.json"),
+        ("settings", []),
+        ("settings", {"unknown_setting": 1}),
+        ("settings", {"run_collect_gff_info": 0}),
+        ("settings", {"genome_annotation_backend": {}}),
+        ("expect", {}),
+        ("expect", ["run_collect_gff_info"]),
+        ("expect", {"run_other": {}}),
+        ("expect.run_collect_gff_info", None),
+        ("expect.run_collect_gff_info", {"stage": "only"}),
+        ("expect.run_collect_gff_info", {"output": "out"}),
+        ("expect.run_collect_gff_info.output", ""),
+        ("expect.run_collect_gff_info.output", "/absolute"),
+        ("expect.run_collect_gff_info.stage", " "),
+        ("expect.run_collect_gff_info.producer", 1),
+        ("expect.run_collect_gff_info.producer", "../outside"),
+        ("expect.run_collect_gff_info.rows", True),
+        ("expect.run_collect_gff_info.rows", -1),
+        ("expect.run_collect_gff_info.sha256", "z" * 64),
+    ],
+)
+def test_full_rejects_invalid_later_case_before_output(site_cases, tmp_path, monkeypatch, field, value):
+    from copy import deepcopy
+
+    path, case = site_cases
+    second = deepcopy(case)
+    parent = second
+    *keys, name = field.split(".")
+    for key in keys:
+        parent = parent[key]
+    parent[name] = value
+    path.write_text(json.dumps([case, second]))
+    out = tmp_path / "new/results"
+    sys.argv.extend(["--out", str(out)])
+    monkeypatch.setattr(Path, "rglob", lambda *args: pytest.fail("Unexpected fixture scan"))
+    with pytest.raises(ValueError) as error:
+        main()
+    message = str(error.value)
+    assert str(path) in message and "case 2" in message and field in message
+    assert not out.parent.exists()
+    assert not list((path.parent / "fixture").iterdir())
+
+
+def test_full_reuses_validated_cases_and_checks_copied_outputs(site_cases, tmp_path, monkeypatch):
+    from workflow.demo import __main__ as cli
+    from workflow.demo import extended
+
+    path, first = site_cases
+    first["settings"] = {"genome_annotation_backend": "none"}
+    first["expect"]["run_collect_gff_info"]["rows"] = 1
+    digest = hashlib.sha256(b"plot").hexdigest()
+    second = dict(
+        entrypoint="genome_annotation",
+        workspace="fixture",
+        expect={"run_scaffold_histogram": dict(output="plot.pdf", producer="record.json", sha256=digest)},
+    )
+    path.write_text(json.dumps([first, second]))
+    out = tmp_path / "results"
+    sys.argv.extend(["--out", str(out)])
+    reads = []
+    original_open = Path.open
+
+    def track_open(file, *args, **kwargs):
+        if file == path:
+            assert not out.exists()
+            reads.append(file)
+        return original_open(file, *args, **kwargs)
+
+    def runtime():
+        path.unlink()
+        return {}
+
+    def demo(ws, config, rows, report, cpus):
+        report["steps"]["genome_annotation"] = {"status": "passed"}
+
+    def step(ws, stage, config, rows, container, result, cpus, options):
+        if stage != "genome_annotation":
+            return
+        if ws.name == "case-000":
+            assert options == dict(run_collect_gff_info=1, run_scaffold_histogram=0, genome_annotation_backend="none")
+            (ws / "counts.tsv").write_text("count\n1\n")
+            result["executed"] = ["Gene trait extraction from gff files"]
+        else:
+            assert options == dict(run_collect_gff_info=0, run_scaffold_histogram=1)
+            (ws / "plot.pdf").write_bytes(b"plot")
+            (ws / "record.json").write_text(json.dumps({"outputs": [{"sha256": digest}]}))
+
+    monkeypatch.setattr(Path, "open", track_open)
+    monkeypatch.setattr(runner, "runtime", runtime)
+    monkeypatch.setattr(cli, "load", lambda data, ws, recipe: dataset.write(ws / "manifest.json", "[]"))
+    monkeypatch.setattr(runner, "run_demo", demo)
+    monkeypatch.setattr(runner, "prepare_taxonomy", lambda ws: None)
+    monkeypatch.setattr(runner, "run_step", step)
+    monkeypatch.setattr(extended, "prepare_counts", lambda *args: None)
+    monkeypatch.setattr(extended, "check_taxonomy", lambda ws: None)
+    monkeypatch.setattr(extended, "check_wgd", lambda ws: None)
+    main()
+    assert reads == [path]
+    report = json.loads((out / "report.json").read_text())
+    assert report["passed_flags"] == 2
+    assert report["extended"]["case-000/genome_annotation"]["status"] == "passed"
+    assert report["extended"]["case-001/genome_annotation"]["outputs"] == {"run_scaffold_histogram": digest}
+    assert not list((path.parent / "fixture").iterdir())
+
+
+@pytest.mark.parametrize(
+    "change, message", [("link", "links"), ("counts.tsv", "new output"), ("record.json", "new provenance")]
+)
+def test_additional_cases_recheck_fixture_before_copy(site_cases, tmp_path, change, message):
+    from types import SimpleNamespace
+
+    from workflow.demo import extended
+
+    path, case = site_cases
+    case["expect"]["run_collect_gff_info"]["producer"] = "record.json"
+    path.write_text(json.dumps([case]))
+    config = runner.schema()
+    rows = runner.coverage(config)
+    cases = extended.load_cases(path, config, rows)
+    changed = path.parent / "fixture" / change
+    if change == "link":
+        changed.symlink_to(path)
+    else:
+        changed.touch()
+    out = tmp_path / "results"
+    with pytest.raises(ValueError, match=message):
+        extended.run_additional_cases(out, config, rows, {}, SimpleNamespace(cases=path, cpus=1), cases=cases)
+    assert not out.exists()
 
 
 def test_case_requires_new_outputs_and_an_executed_stage(tmp_path, monkeypatch):
