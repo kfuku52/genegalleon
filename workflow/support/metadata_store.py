@@ -761,8 +761,12 @@ def restore(root, *, writers_stopped=False):
             locks.enter_context(archive_lock(logical.archive_root))
         rows = _query(root, "SELECT path,mode,mtime_ns FROM files ORDER BY path", require_database=True)
         restored = 0
-        for key, _mode, _mtime in rows:
-            _key(root, root / key)
+        for key, mode, mtime in rows:
+            _validate_key(key)
+            if type(mode) is not int or not 0 <= mode <= 0o7777:
+                raise ValueError("Invalid archived metadata mode")
+            if type(mtime) is not int:
+                raise ValueError("Invalid archived metadata mtime_ns")
         for key, mode, mtime in rows:
             path = root / key
             scope(path)  # Reject redirected ancestors before creating anything.
@@ -772,6 +776,8 @@ def restore(root, *, writers_stopped=False):
                 if artifact is None or artifact.metadata_path is None:
                     continue  # Preserve native deletion or a newer ZIP generation.
             raw = archived_bytes(path)
+            if raw is None:
+                raise ValueError(f"Missing archived metadata body: {path}")
             if path.exists() or path.is_symlink():
                 if _read_source(path)[0] != raw:
                     raise ValueError(f"Restoration refuses to overwrite changed metadata: {path}")

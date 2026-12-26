@@ -296,6 +296,50 @@ def test_restore_does_not_overwrite_or_escape(tmp_path):
     assert not (tmp_path / "outside.log").exists()
 
 
+@pytest.mark.parametrize("key,mode,mtime_ns", [
+    ("z//file.log", 0o640, 1),
+    ("z/./file.log", 0o640, 1),
+    ("z/file.log/", 0o640, 1),
+    (b"z/file.log", 0o640, 1),
+    ("z.log", -1, 1),
+    ("z.log", 0o10000, 1),
+    ("z.log", 0.5, 1),
+    ("z.log", 0o640, "invalid"),
+])
+def test_restore_preflights_later_rows_before_creating_files_or_parents(tmp_path, key, mode, mtime_ns):
+    root = tmp_path / "versions"
+    root.mkdir()
+    for name in ("a.log", "z.log"):
+        (root / name).write_bytes(b"exact")
+    assert pack(root)["removed_files"] == 2
+    with sqlite3.connect(root / store.DATABASE) as db:
+        db.execute("UPDATE files SET path=?,mode=?,mtime_ns=? WHERE path='z.log'", (key, mode, mtime_ns))
+    before = set(root.iterdir())
+    with pytest.raises(ValueError):
+        store.restore(root, writers_stopped=True)
+    assert set(root.iterdir()) == before
+
+
+def test_restore_missing_body_leaves_nested_parent_absent_until_retry(tmp_path, monkeypatch):
+    root = tmp_path / "resource_metrics"
+    path = root / "group/metrics.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    path.chmod(0o1640)
+    os.utime(path, ns=(-1_000_000_000, -1_000_000_000))
+    pack(root)
+    path.parent.rmdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "archived_bytes", lambda path: None)
+        with pytest.raises(ValueError, match="Missing archived metadata"):
+            store.restore(root, writers_stopped=True)
+    assert not path.parent.exists()
+    assert store.restore(root, writers_stopped=True)["restored_files"] == 1
+    assert path.read_bytes() == b""
+    assert path.stat().st_mode & 0o7777 == 0o1640
+    assert path.stat().st_mtime_ns == -1_000_000_000
+
+
 def test_symlink_hardlink_and_non_metadata_roots_rejected(tmp_path):
     root = tmp_path / "versions"
     root.mkdir()
