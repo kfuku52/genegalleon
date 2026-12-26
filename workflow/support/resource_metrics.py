@@ -37,6 +37,25 @@ def read_events(path):
         return []
 
 
+def _shell_cpu_seconds(times):
+    """Parse all four user/system times for the shell and its children."""
+    fields = times.split()
+    if len(fields) != 4:
+        raise ValueError("invalid shell times")
+    durations = []
+    for field in fields:
+        match = re.fullmatch(r"([0-9]+)m([0-9]+\.[0-9]+)s", field)
+        if not match:
+            raise ValueError("invalid shell times")
+        minutes, seconds = match.groups()
+        durations.append(int(minutes) * 60 + float(seconds))
+    cpu = sum(durations)
+    # All terms are nonnegative, so this catches overflow in a field or the sum.
+    if not math.isfinite(cpu):
+        raise ValueError("non-finite shell CPU time")
+    return cpu
+
+
 def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
     """Convert the owner shell's private observations to the usual JSONL."""
     try:
@@ -60,9 +79,7 @@ def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
             if not previous <= elapsed <= wall + 0.01 or complete:
                 raise ValueError("inconsistent event order")
             previous = elapsed
-            values = re.findall(r"(\d+)m(\d+\.\d+)s", times)
-            if len(values) != 4:
-                raise ValueError("invalid shell times")
+            cpu = _shell_cpu_seconds(times)
             if kind == "complete" and name == "gg_gene_evolution":
                 complete = True
                 continue
@@ -70,7 +87,6 @@ def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
                 raise ValueError("unmatched stage end")
             if kind not in {"start", "skip", "end"}:
                 raise ValueError("invalid stage observation")
-            cpu = sum(int(minutes) * 60 + float(seconds) for minutes, seconds in values)
             events.append(dict(stage=name, kind=kind, at=start + elapsed, cpu=cpu))
         with event_path.open("x") as stream:
             for row in events:

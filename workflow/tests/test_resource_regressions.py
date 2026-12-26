@@ -46,11 +46,11 @@ BUDGET_CHILD = [sys.executable, '-c', 'import sys; print(*sys.argv[1:]); sys.exi
                 '--cpus', 'child', '--memory-gb', 'nan']
 
 
-def _monitor_cli(tmp_path, flags, defaults):
+def _monitor_cli(tmp_path, flags, defaults, command=BUDGET_CHILD):
     env = {key: value for key, value in os.environ.items() if not key.startswith('GG_')}
     return subprocess.run([sys.executable, str(ROOT / 'support/resource_metrics.py'),
                            '--directory', str(tmp_path / 'metrics'), '--runtime-id', 'test',
-                           '--server-id', 'test', *flags, '--', *BUDGET_CHILD],
+                           '--server-id', 'test', *flags, '--', *command],
                           env={**env, **defaults}, text=True, capture_output=True)
 
 
@@ -251,3 +251,74 @@ def test_incomplete_shell_trace_is_advisory(tmp_path, raw):
     record = json.loads(next(tmp_path.glob("attempt-*.json")).read_text())
     assert not record["learning_eligible"]
     assert not record["stage_boundaries"]
+
+
+SHELL_TIMES = "0m0.001s 0m0.002s\n0m0.003s 0m0.004s\n"
+INFINITE_TIMES = SHELL_TIMES.replace("0m0.001s", "0m" + "9" * 400 + ".000s")
+
+
+def _monitor_shell_trace(tmp_path, status, **timings):
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps(dict(workflow="gg_gene_evolution", input_sha256="a" * 64, stages=["x"])))
+    rows = [("start", "x"), ("end", "x"), ("skip", "other"), ("complete", "gg_gene_evolution")]
+    trace = [(kind, name, timings.get(kind, SHELL_TIMES)) for kind, name in rows]
+    child = r'''
+import json, os, sys, time
+with open(os.environ["GG_RESOURCE_TRACE_FILE"], "w") as stream:
+    for kind, name, times in json.loads(sys.argv[1]):
+        stream.write("\0".join([str(time.time()), kind, name, times, ""]))
+print("child-output")
+sys.exit(int(sys.argv[2]))
+'''
+    result = _monitor_cli(tmp_path, ["--profile", str(profile)], {},
+                          [sys.executable, "-c", child, json.dumps(trace), str(status)])
+    assert result.returncode == status, result.stderr
+    assert result.stdout == "child-output\n"
+    assert "Traceback" not in result.stderr
+    directory = tmp_path / "metrics"
+    attempt, = directory.glob("attempt-*.json")
+    record = json.loads(attempt.read_text())
+    assert record["exit_code"] == status
+    assert not list(directory.rglob("*.tmp"))
+    assert not list(directory.glob("*.trace"))
+    return record
+
+
+@pytest.mark.parametrize("status", [0, 7, 8])
+@pytest.mark.parametrize("kind,times", [
+    pytest.param("start", "-" + SHELL_TIMES, id="signed-start"),
+    pytest.param("end", INFINITE_TIMES, id="infinite-end"),
+    pytest.param("end", f"0m{10**308}.000s " * 4, id="overflowing-sum"),
+    pytest.param("skip", INFINITE_TIMES, id="infinite-skip-after-start"),
+    pytest.param("skip", SHELL_TIMES.replace(" ", ""), id="joined-fields"),
+    pytest.param("complete", INFINITE_TIMES, id="infinite-completion"),
+    pytest.param("complete", SHELL_TIMES + "0m0.000s", id="extra-field"),
+    pytest.param("complete", SHELL_TIMES + "junk", id="trailing-junk"),
+])
+def test_bad_shell_times_discard_batch_and_preserve_status(tmp_path, status, kind, times):
+    record = _monitor_shell_trace(tmp_path, status, **{kind: times})
+    assert record["execution_accepted"] is (status == 0)
+    assert record["learning_eligible"] is False
+    assert record["stage_boundaries"] == []
+    assert record["skipped_stages"] == []
+    directory = tmp_path / "metrics"
+    assert not list(directory.glob("events-*.jsonl"))
+    assert not (directory / "history").exists()
+
+
+def test_valid_shell_times_preserve_explicit_end_and_completion(tmp_path):
+    later = "1m0.010s 0m0.020s\n0m0.030s 0m0.040s\n"
+    record = _monitor_shell_trace(tmp_path, 8, end=later, skip=later, complete=later)
+    assert record["execution_accepted"] is True
+    assert record["learning_eligible"] is True
+    assert record["skipped_stages"] == ["other"]
+    boundary, = record["stage_boundaries"]
+    assert boundary["stage"] == "x"
+    assert boundary["cpu_seconds_reaped"] == pytest.approx(60.09)
+    directory = tmp_path / "metrics"
+    events = directory / f"events-{record['attempt_id']}.jsonl"
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert [row["kind"] for row in rows] == ["start", "skip"]
+    assert [row["cpu"] for row in rows] == pytest.approx([0.01, 60.1])
+    saved, = directory.glob("history/*/cpus-1.json")
+    assert json.loads(saved.read_text()) == record
