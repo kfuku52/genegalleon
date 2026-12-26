@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import zlib
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from io import SEEK_END, BufferedWriter
 from pathlib import Path
 
@@ -320,13 +320,11 @@ def rebuild(dest, recipe=RECIPE, source=SOURCE, *, archive=None):
         check_destination(archive, source, dest)
         require(not dest.resolve().is_relative_to(archive.resolve()), "Archive cannot contain the dataset directory")
     dest.parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as td:
+    with _archive_layer(tempfile.TemporaryDirectory(dir=dest.parent)) as td:
         root = Path(td) / "data"
         generate(root, json.loads(recipe.read_text()), source)
         verified = verify(root)
-        if archive:
-            _write_archive(root, archive)
-        root.rename(dest)
+        _publish_directory(root, dest, archive)
         return verified
 
 
@@ -458,6 +456,12 @@ def _archive_layer(manager):
 
 
 def _write_archive(root, dest):
+    with _stage_archive(root, dest) as staged:
+        os.link(staged, dest)
+
+
+@contextmanager
+def _stage_archive(root, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
     with _archive_layer(tempfile.TemporaryDirectory(dir=dest.parent)) as td:
         staged = Path(td) / "archive"
@@ -472,8 +476,32 @@ def _write_archive(root, dest):
                     member.size = path.stat().st_size
                     with _archive_layer(path.open("rb")) as stream:
                         tar.addfile(member, stream)
-        # Atomically publish the closed file only if the destination is still free.
-        os.link(staged, dest)
+        yield staged
+
+
+def _publish_directory(data, dest, archive=None):
+    with _stage_archive(data, archive) if archive else nullcontext() as staged:
+        # Reserve the name exclusively. A bare rename can replace an empty directory.
+        dest.mkdir()
+        reserved = dest.lstat()
+        linked = False
+        try:
+            if archive:
+                os.link(staged, archive)
+                linked = True
+                if not os.path.samestat(reserved, dest.lstat()):
+                    raise FileExistsError(errno.EEXIST, "File exists", dest)
+            data.rename(dest)
+        except BaseException:
+            # Remove only our own entries and preserve the publication error.
+            if linked:
+                with suppress(OSError):
+                    if os.path.samestat(staged.stat(), archive.lstat()):
+                        archive.unlink()
+            with suppress(OSError):
+                if os.path.samestat(reserved, dest.lstat()):
+                    dest.rmdir()
+            raise
 
 
 def _extract_archive(archive, root):
@@ -499,7 +527,7 @@ def unpack(archive, root):
     """Publish a new demo directory only after extraction and verification succeed."""
     if root.exists() or root.is_symlink():
         raise FileExistsError(errno.EEXIST, "File exists", root)
-    with tempfile.TemporaryDirectory(dir=root.parent) as td:
+    with _archive_layer(tempfile.TemporaryDirectory(dir=root.parent)) as td:
         data = Path(td) / "data"
         data.mkdir()
         try:
@@ -507,11 +535,5 @@ def unpack(archive, root):
         except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ValueError(f"Invalid demo archive {archive}: {exc}") from exc
         recipe = verify(data)
-        # Reserve the name exclusively. A bare rename can replace an empty directory.
-        root.mkdir()
-        try:
-            data.rename(root)
-        except OSError:
-            root.rmdir()
-            raise
+        _publish_directory(data, root)
         return recipe

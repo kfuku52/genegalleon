@@ -179,6 +179,126 @@ def tiny_tree(tmp_path):
     return root
 
 
+@pytest.fixture
+def tiny_recipe(tmp_path, tiny_tree, monkeypatch):
+    import shutil
+
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text("{}")
+
+    def verify(root):
+        assert (root / "nested/file").read_bytes() == b"demo"
+        return {"verified": True}
+
+    monkeypatch.setattr(dataset, "generate", lambda root, recipe, source: shutil.copytree(tiny_tree, root))
+    monkeypatch.setattr(dataset, "verify", verify)
+    return recipe
+
+
+@pytest.mark.parametrize("stage", ["verify", "verify_with_archive", "compress"])
+@pytest.mark.parametrize("kind", ["directory", "file", "symlink"])
+def test_rebuild_preserves_concurrent_destination(tmp_path, tiny_recipe, monkeypatch, stage, kind):
+    dest = tmp_path / "out/data"
+    archive = dest.with_suffix(".tar.gz") if stage != "verify" else None
+    owner, name = (tarfile.TarFile, "addfile") if stage == "compress" else (dataset, "verify")
+    original = getattr(owner, name)
+
+    def competing_writer(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert not dest.exists()
+        if kind == "directory":
+            dest.mkdir()
+        elif kind == "file":
+            dest.write_bytes(b"original")
+        else:
+            dest.symlink_to("missing")
+        return result
+
+    monkeypatch.setattr(owner, name, competing_writer)
+    monkeypatch.setattr(os, "link", lambda *args: pytest.fail("Unexpected archive publication"))
+    with pytest.raises(FileExistsError):
+        dataset.rebuild(dest, tiny_recipe, archive=archive)
+    assert list(dest.parent.iterdir()) == [dest]
+    if kind == "directory":
+        assert not list(dest.iterdir())
+    elif kind == "file":
+        assert dest.read_bytes() == b"original"
+    else:
+        assert dest.readlink() == Path("missing")
+
+
+def test_rebuild_archive_conflict_releases_reservation(tmp_path, tiny_recipe, monkeypatch):
+    dest = tmp_path / "out/data"
+    archive = dest.with_suffix(".tar.gz")
+    link = os.link
+
+    def competing_writer(staged, target):
+        assert not list(dest.iterdir())
+        archive.write_bytes(b"original")
+        link(staged, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", competing_writer)
+        with pytest.raises(FileExistsError):
+            dataset.rebuild(dest, tiny_recipe, archive=archive)
+    assert list(dest.parent.iterdir()) == [archive]
+    assert archive.read_bytes() == b"original"
+
+    retry = dest.with_suffix(".retry.tar.gz")
+    assert dataset.rebuild(dest, tiny_recipe, archive=retry) == {"verified": True}
+    expected = dest.with_suffix(".expected.tar.gz")
+    dataset.pack(dest, expected)
+    assert retry.read_bytes() == expected.read_bytes()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("fail_link", [False, True])
+def test_rebuild_publication_failure_preserves_competing_output(tmp_path, tiny_recipe, monkeypatch, replace, fail_link):
+    dest = tmp_path / "out/data"
+    archive = dest.with_suffix(".tar.gz")
+    link = os.link
+    failure = OSError("archive link failed")
+
+    def competing_writer(staged, target):
+        if replace:
+            dest.rename(tmp_path / "moved")
+            dest.mkdir()
+        else:
+            (dest / "keep").write_bytes(b"original")
+        if fail_link:
+            raise failure
+        link(staged, target)
+
+    monkeypatch.setattr(os, "link", competing_writer)
+    with pytest.raises(OSError) as error:
+        dataset.rebuild(dest, tiny_recipe, archive=archive)
+    if fail_link:
+        assert error.value is failure
+    assert list(dest.parent.iterdir()) == [dest]
+    if replace:
+        assert not list(dest.iterdir())
+    else:
+        assert (dest / "keep").read_bytes() == b"original"
+
+
+def test_rebuild_rename_failure_preserves_replaced_archive(tmp_path, tiny_recipe, monkeypatch):
+    dest = tmp_path / "out/data"
+    archive = dest.with_suffix(".tar.gz")
+    failure = OSError("rename failed")
+
+    def fail_rename(data, target):
+        archive.unlink()
+        archive.write_bytes(b"original")
+        raise failure
+
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    with pytest.raises(OSError) as error:
+        dataset.rebuild(dest, tiny_recipe, archive=archive)
+    assert error.value is failure
+    assert list(dest.parent.iterdir()) == [archive]
+    assert archive.read_bytes() == b"original"
+
+
 @pytest.mark.parametrize("fail_write,fail_close", [(True, False), (False, True), (True, True)])
 def test_archive_failure_cleans_up_and_allows_retry(tmp_path, tiny_tree, monkeypatch, fail_write, fail_close):
     dest = tmp_path / "out/tiny.tar.gz"
