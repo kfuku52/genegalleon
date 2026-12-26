@@ -120,6 +120,34 @@ reads return, and at body completion/failure. Records omit URLs and headers and
 report database, URL hash, bytes, elapsed time and update time. `reading`,
 `body-read` and `body-error` describe transport progress, not artifact validity.
 
+## Troubleshooting `waiting for shared lock`
+
+The Python downloader reports `[download-lock] waiting for shared lock` when
+a destination, archive or cache entry is locked. This message does not
+indicate a slow HTTP response.
+
+The wait warning and `timed out waiting for shared lock` error each show a
+snapshot of `host`, `pid`, `heartbeat_age` and the `lock` path. Warnings may
+be buffered until the worker returns.
+
+Check the owning job on the reported host. If it's active, let it finish.
+Never delete a live lock. After a timeout, retry once the lock is released.
+
+Each lock acquisition has its own timeout. During ordinary contention, the
+downloader sleeps for the shorter of the poll interval and the remaining
+time. When time runs out, it reports a timeout without polling again.
+
+Each heartbeat refreshes the lock file's modification time. The downloader
+can reclaim a lock when `heartbeat_age` reaches the stale threshold, or
+sooner if the owner's PID is dead on the same host and boot.
+
+| Python download setting | Default (seconds) |
+| --- | --- |
+| `GG_DOWNLOAD_LOCK_ACQUIRE_TIMEOUT_SECONDS` | 3600 |
+| `GG_DOWNLOAD_LOCK_POLL_SECONDS` | 5.0 |
+| `GG_DOWNLOAD_LOCK_HEARTBEAT_SECONDS` | 60 |
+| `GG_DOWNLOAD_LOCK_STALE_SECONDS` | 900 |
+
 ## Validation
 
 `workflow/tests/test_download_reliability.py` injects loopback HTTP failures for
