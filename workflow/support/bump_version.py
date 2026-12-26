@@ -10,14 +10,14 @@ import stat
 import tempfile
 from pathlib import Path
 
-SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+SEMVER_RE = re.compile(r"\s*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*", re.ASCII)
 DEFAULT_VERSION_FILE = Path(__file__).resolve().parents[2] / "VERSION"
 
 
 def parse_version(value: str) -> tuple[int, int, int]:
-    match = SEMVER_RE.fullmatch(value.strip())
+    match = SEMVER_RE.fullmatch(value)
     if match is None:
-        raise ValueError(f"VERSION must be MAJOR.MINOR.PATCH, found: {value!r}")
+        raise ValueError("expected ASCII MAJOR.MINOR.PATCH with no leading zeros")
     return tuple(int(part) for part in match.groups())
 
 
@@ -30,14 +30,29 @@ def next_version(current: tuple[int, int, int], component: str) -> tuple[int, in
     return major, minor, patch + 1
 
 
-def write_atomic(path: Path, value: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _marker_stat(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected a regular file (symlinks are not allowed)")
+    return info
+
+
+def _open_marker(path: str, flags: int) -> int:
+    # A FIFO or symlink could appear between lstat and open.
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+
+def write_atomic(path: Path, value: str, *, original: os.stat_result | None = None) -> None:
+    if original is None:
+        original = _marker_stat(path)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(value + "\n")
-            if path.exists():
-                os.fchmod(handle.fileno(), stat.S_IMODE(path.stat().st_mode))
+            handle.flush()
+            os.fchmod(handle.fileno(), stat.S_IMODE(original.st_mode))
+        if not os.path.samestat(original, _marker_stat(path)):
+            raise ValueError("version file changed during update")
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
@@ -53,11 +68,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    args = build_parser().parse_args()
-    current = parse_version(args.version_file.read_text(encoding="utf-8"))
-    updated = ".".join(str(part) for part in next_version(current, args.component))
-    if not args.dry_run:
-        write_atomic(args.version_file, updated)
+    parser = build_parser()
+    args = parser.parse_args()
+    path = args.version_file
+    action = "read"
+    try:
+        original = _marker_stat(path)
+        with open(path, encoding="utf-8", opener=_open_marker) as handle:
+            if not os.path.samestat(original, os.fstat(handle.fileno())):
+                raise ValueError("version file changed before reading")
+            current = parse_version(handle.read())
+        updated = ".".join(str(part) for part in next_version(current, args.component))
+        if not args.dry_run:
+            action = "update"
+            write_atomic(path, updated, original=original)
+    except OSError as exc:
+        parser.error(f"cannot {action} {path}: {exc.strerror or exc}")
+    except UnicodeDecodeError:
+        parser.error(f"{path}: expected UTF-8 text containing ASCII MAJOR.MINOR.PATCH")
+    except ValueError as exc:
+        parser.error(f"{path}: {exc}")
     print(updated)
     return 0
 

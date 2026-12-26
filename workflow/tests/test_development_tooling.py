@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -72,26 +73,139 @@ def test_generated_config_schema_matches_registry_and_effective_defaults():
         assert summary[parameter]["environment"] == "GG_GENE_SUMMARY_" + parameter.upper()
 
 
-def test_dev_bump_previews_and_preserves_version_permissions(tmp_path: Path):
-    dev = tmp_path / "dev"
-    shutil.copy2(REPO_ROOT / "dev", dev)
+@pytest.fixture
+def bump_repo(tmp_path: Path):
+    shutil.copy2(REPO_ROOT / "dev", tmp_path / "dev")
     support = tmp_path / "workflow/support"
     support.mkdir(parents=True)
     shutil.copy2(VERSION_TOOL, support)
-    version_file = tmp_path / "VERSION"
+    return tmp_path
+
+
+def _run_bump(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "./dev", "bump", *args], cwd=repo, capture_output=True, text=True, timeout=5, check=False
+    )
+
+
+@pytest.mark.parametrize(("component", "expected"), [("major", "2.0.0"), ("minor", "1.3.0"), ("patch", "1.2.4")])
+def test_dev_bump_previews_and_preserves_version_permissions(bump_repo, component, expected):
+    version_file = bump_repo / "VERSION"
     version_file.write_text("1.2.3\n", encoding="utf-8")
     version_file.chmod(0o640)
+    original = version_file.stat()
 
-    preview = _run("bash", str(dev), "bump", "minor", "--dry-run")
+    preview = _run_bump(bump_repo, component, "--dry-run")
     assert preview.returncode == 0, preview.stderr
-    assert preview.stdout.strip() == "1.3.0"
+    assert preview.stdout == expected + "\n"
     assert version_file.read_text(encoding="utf-8") == "1.2.3\n"
+    assert os.path.samestat(original, version_file.stat())
 
-    updated = _run("bash", str(dev), "bump", "patch")
+    updated = _run_bump(bump_repo, component)
     assert updated.returncode == 0, updated.stderr
-    assert updated.stdout.strip() == "1.2.4"
-    assert version_file.read_text(encoding="utf-8") == "1.2.4\n"
+    assert updated.stdout == expected + "\n"
+    assert version_file.read_text(encoding="utf-8") == expected + "\n"
+    assert not os.path.samestat(original, version_file.stat())
     assert stat.S_IMODE(version_file.stat().st_mode) == 0o640
+
+
+def test_dev_bump_hidden_version_file(bump_repo):
+    help_result = _run_bump(bump_repo, "--help")
+    assert help_result.returncode == 0, help_result.stderr
+    assert "--version-file" not in help_result.stdout
+    marker = bump_repo / "custom version"
+    marker.write_bytes(b"0.10.99\n")
+    result = _run_bump(bump_repo, "patch", "--version-file", str(marker))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "0.10.100\n"
+    assert marker.read_bytes() == b"0.10.100\n"
+    assert not (bump_repo / "VERSION").exists()
+
+
+def _assert_bump_error(result, marker, reason):
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    assert str(marker) in result.stderr
+    assert reason in result.stderr.lower()
+
+
+@pytest.mark.parametrize("options", [(), ("--dry-run",)], ids=["update", "preview"])
+@pytest.mark.parametrize("data", [
+    b"", b"1.2", b"1.02.3\n", b"1.2.3-rc1\n", b"1.2.3\n4.5.6\n", b"1.2.\xff\n",
+    "1\u0662.2.3".encode(), "1.2\uff13.3".encode(), "1.2.3\u0664".encode(),
+])
+def test_dev_bump_rejects_invalid_contents(bump_repo, data, options):
+    marker = bump_repo / "VERSION"
+    marker.write_bytes(data)
+    original = marker.stat()
+    result = _run_bump(bump_repo, "patch", *options)
+    _assert_bump_error(result, marker, "utf-8" if b"\xff" in data else "major.minor.patch")
+    assert os.path.samestat(original, marker.lstat())
+    assert marker.read_bytes() == data
+    assert not list(bump_repo.glob(".VERSION.*"))
+
+
+@pytest.mark.parametrize("options", [(), ("--dry-run",)], ids=["update", "preview"])
+@pytest.mark.parametrize("kind", ["missing", "directory", "fifo", "symlink", "dangling"])
+def test_dev_bump_requires_regular_file(bump_repo, kind, options):
+    marker = bump_repo / "custom version"
+    target = bump_repo / "target"
+    if kind == "directory":
+        marker.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(marker)
+    elif kind in {"symlink", "dangling"}:
+        if kind == "symlink":
+            target.write_bytes(b"1.2.3\n")
+        marker.symlink_to(target)
+    original = marker.lstat() if kind != "missing" else None
+
+    result = _run_bump(bump_repo, "patch", "--version-file", str(marker), *options)
+    _assert_bump_error(result, marker, "no such file" if kind == "missing" else "regular file")
+    if original is None:
+        assert not os.path.lexists(marker)
+    else:
+        assert os.path.samestat(original, marker.lstat())
+    if kind in {"symlink", "dangling"}:
+        assert marker.readlink() == target
+        if kind == "symlink":
+            assert target.read_bytes() == b"1.2.3\n"
+        else:
+            assert not target.exists()
+
+
+@pytest.mark.parametrize("failure", ["replace", "symlink"])
+def test_dev_bump_reports_failed_replacement_and_cleans_up(bump_repo, monkeypatch, capsys, failure):
+    marker = bump_repo / "VERSION"
+    marker.write_bytes(b"1.2.3\n")
+    target = bump_repo / "original"
+
+    def fail_replace(source, destination):
+        raise PermissionError("replacement denied")
+
+    def swap_marker(fd, mode):
+        marker.rename(target)
+        marker.symlink_to(target)
+
+    if failure == "replace":
+        monkeypatch.setattr(os, "replace", fail_replace)
+    else:
+        monkeypatch.setattr(os, "fchmod", swap_marker)
+    monkeypatch.setattr(sys, "argv", ["bump_version.py", "patch"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(bump_repo / "workflow/support/bump_version.py"), run_name="__main__")
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert captured.out == ""
+    assert str(marker) in captured.err
+    if failure == "replace":
+        assert "replacement denied" in captured.err
+    else:
+        assert "regular file" in captured.err
+        assert marker.readlink() == target
+    assert marker.read_bytes() == b"1.2.3\n"
+    assert not list(bump_repo.glob(".VERSION.*"))
 
 
 @pytest.mark.parametrize("image_id", ["sha256:" + "a" * 64, "", "invalid-id"])

@@ -535,8 +535,12 @@ bash ./dev config-schema json
 bash ./dev config-schema markdown
 ```
 
-Use `bash ./dev bump patch` (or `minor`/`major`) for an atomic Semantic Version
-update. Preview it with `bash ./dev bump patch --dry-run`.
+Use `bash ./dev bump patch` (or `minor`/`major`) to replace `VERSION` atomically
+and preserve its permissions. Add `--dry-run` to print the next version without
+writing. Both modes require an existing regular file containing ASCII
+`MAJOR.MINOR.PATCH` with no leading zeros (for example, `1.2.3`). Missing or
+invalid markers, including symlinks and FIFOs, are left untouched. The command
+reports the path and reason on stderr and exits with status 2.
 
 `gg_gene_evolution_core.sh`, `gg_genome_annotation_core.sh` and `gg_transcriptome_generation_core.sh`
 support `GG_CORE_SOURCE_ONLY=1` when a
