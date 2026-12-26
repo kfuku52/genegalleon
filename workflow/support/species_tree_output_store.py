@@ -183,11 +183,16 @@ def _source_inventory(
     *,
     validate_only: bool = False,
     signatures: dict[Path, _Signature] | None = None,
+    expected_signatures: dict[Path, _Signature] | None = None,
 ) -> tuple[list[Path], list[Path]]:
     directories: list[Path] = [raw_path]
     files: list[Path] = []
+    remaining = expected_signatures.copy() if expected_signatures is not None else None
+    shape_changed = False
+    changed_path: Path | None = None
 
     def check_entry(path: Path, description: str) -> int:
+        nonlocal shape_changed, changed_path
         try:
             entry = path.lstat()
         except (FileNotFoundError, NotADirectoryError) as exc:
@@ -196,6 +201,13 @@ def _source_inventory(
             raise SpeciesTreeArchiveError(f"Symlinked {description} is not supported: {path}")
         if signatures is not None:
             signatures[path] = _stat_signature(entry)
+        if remaining is not None:
+            original = remaining.pop(path, None)
+            if _stat_signature(entry) != original:
+                if original is None or stat.S_IFMT(entry.st_mode) != stat.S_IFMT(original.mode):
+                    shape_changed = True
+                elif changed_path is None:
+                    changed_path = path
         return entry.st_mode
 
     def raise_walk_error(exc: OSError) -> None:
@@ -217,6 +229,13 @@ def _source_inventory(
                 raise SpeciesTreeArchiveError(f"Non-regular source file is not supported: {path}")
             if not validate_only:
                 files.append(path)
+    # Report added or missing names before their parent directory's timestamp change.
+    if remaining or shape_changed:
+        raise SpeciesTreeArchiveError(f"Source inventory changed while {raw_path.name} was being archived")
+    if changed_path is not None:
+        raise SpeciesTreeArchiveError(f"Source changed while archiving: {changed_path}")
+    if validate_only:
+        return directories, files
     return (
         sorted(
             directories,
@@ -312,7 +331,6 @@ def _revalidate_sources(
                 current_digest = _source_digest(source)
         if current_digest != archived_digest:
             raise SpeciesTreeArchiveError(f"Source changed while {name} was being archived: {path}")
-        _check_source(path, original)
         if original.nlink > 1:
             shared_digests[original] = current_digest
 
@@ -741,9 +759,8 @@ def pack_directory(
                     progress_callback=progress_callback,
                 )
             _revalidate_sources(name, signatures, archived_digests)
-            current_directories, current_files = _source_inventory(raw_path)
-            if current_directories != directories or current_files != files:
-                raise SpeciesTreeArchiveError(f"Source inventory changed while {name} was being archived")
+            # Check every name again after all hashing, including earlier files and shared hardlinks.
+            _source_inventory(raw_path, validate_only=True, expected_signatures=signatures)
 
             publish_verified_file(
                 output, archive_path, verified, sync_directory=_fsync_directory, error_type=SpeciesTreeArchiveError

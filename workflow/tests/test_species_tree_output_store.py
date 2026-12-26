@@ -909,6 +909,61 @@ def test_pack_rejects_source_change_at_open_before_reading(tmp_path, monkeypatch
         assert packed.read(f"{raw.name}/marker") == edited
 
 
+@pytest.mark.parametrize("change", ["file", "directory"])
+def test_pack_rechecks_earlier_sources_after_hashing_later_file(tmp_path, monkeypatch, change):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "sub"
+    nested.mkdir(parents=True)
+    first, last = nested / "a", raw / "z"
+    first.write_bytes(b"original")
+    last.write_bytes(b"last")
+    digest = STORE._source_digest
+
+    def change_during_hash(source):
+        if source.name == str(last):
+            if change == "file":
+                first.write_bytes(b"updated in place")
+            else:
+                os.utime(nested, (1, 1))
+        return digest(source)
+
+    monkeypatch.setattr(STORE, "_source_digest", change_during_hash)
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed while archiving") as error:
+        STORE.pack_directory(tmp_path, raw.name)
+
+    assert str(first if change == "file" else nested) in str(error.value)
+    assert first.read_bytes() == (b"updated in place" if change == "file" else b"original")
+    assert last.read_bytes() == b"last"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+
+
+def test_pack_limits_source_path_stats_before_publication(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "sub"
+    nested.mkdir(parents=True)
+    paths = [raw / "a", nested / "b", nested / "c"]
+    paths[0].write_bytes(b"original")
+    paths[1].hardlink_to(paths[0])
+    paths[2].write_bytes(b"other")
+    calls = dict.fromkeys(paths, 0)
+    lstat = Path.lstat
+    publish = STORE.publish_verified_file
+
+    def count_lstat(path):
+        if path in calls:
+            calls[path] += 1
+        return lstat(path)
+
+    def check_and_publish(*args, **kwargs):
+        assert all(0 < count <= 3 for count in calls.values()), calls
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", count_lstat)
+    monkeypatch.setattr(STORE, "publish_verified_file", check_and_publish)
+    assert STORE.pack_directory(tmp_path, raw.name)["files"] == len(paths)
+
+
 @pytest.mark.parametrize("change", ["new-file", "new-directory", "rewrite", "replace"])
 def test_pack_preserves_changes_during_publication_sync(tmp_path, monkeypatch, change):
     raw = tmp_path / "single_copy_mafft"
