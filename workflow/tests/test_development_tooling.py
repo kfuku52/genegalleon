@@ -175,36 +175,53 @@ def test_dev_bump_requires_regular_file(bump_repo, kind, options):
             assert not target.exists()
 
 
-@pytest.mark.parametrize("failure", ["replace", "symlink"])
+@pytest.mark.parametrize("failure", ["replace", "symlink", "rewrite", "chmod"])
 def test_dev_bump_reports_failed_replacement_and_cleans_up(bump_repo, monkeypatch, capsys, failure):
     marker = bump_repo / "VERSION"
     marker.write_bytes(b"1.2.3\n")
+    marker.chmod(0o640)
+    # Make a same-size rewrite visible even on filesystems with coarse timestamps.
+    os.utime(marker, (1_600_000_000, 1_600_000_000))
+    original = marker.stat()
     target = bump_repo / "original"
+    fchmod = os.fchmod
 
     def fail_replace(source, destination):
         raise PermissionError("replacement denied")
 
-    def swap_marker(fd, mode):
-        marker.rename(target)
-        marker.symlink_to(target)
+    def change_marker(fd, mode):
+        fchmod(fd, mode)
+        if failure == "symlink":
+            marker.rename(target)
+            marker.symlink_to(target)
+        elif failure == "rewrite":
+            marker.write_bytes(b"1.2.9\n")
+        elif failure == "chmod":
+            marker.chmod(0o600)
 
     if failure == "replace":
         monkeypatch.setattr(os, "replace", fail_replace)
     else:
-        monkeypatch.setattr(os, "fchmod", swap_marker)
+        monkeypatch.setattr(os, "fchmod", change_marker)
     monkeypatch.setattr(sys, "argv", ["bump_version.py", "patch"])
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(str(bump_repo / "workflow/support/bump_version.py"), run_name="__main__")
     captured = capsys.readouterr()
     assert exc.value.code == 2
     assert captured.out == ""
+    assert "Traceback" not in captured.err
     assert str(marker) in captured.err
     if failure == "replace":
         assert "replacement denied" in captured.err
-    else:
+    elif failure == "symlink":
         assert "regular file" in captured.err
         assert marker.readlink() == target
-    assert marker.read_bytes() == b"1.2.3\n"
+    else:
+        assert "version file changed during update" in captured.err
+        current = marker.lstat()
+        assert os.path.samestat(original, current)
+        assert stat.S_IMODE(current.st_mode) == (0o600 if failure == "chmod" else 0o640)
+    assert marker.read_bytes() == (b"1.2.9\n" if failure == "rewrite" else b"1.2.3\n")
     assert not list(bump_repo.glob(".VERSION.*"))
 
 

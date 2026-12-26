@@ -51,7 +51,14 @@ def write_atomic(path: Path, value: str, *, original: os.stat_result | None = No
             handle.write(value + "\n")
             handle.flush()
             os.fchmod(handle.fileno(), stat.S_IMODE(original.st_mode))
-        if not os.path.samestat(original, _marker_stat(path)):
+        current = _marker_stat(path)
+        if (
+            not os.path.samestat(original, current)
+            or original.st_size != current.st_size
+            or original.st_mode != current.st_mode
+            or original.st_mtime_ns != current.st_mtime_ns
+            or original.st_ctime_ns != current.st_ctime_ns
+        ):
             raise ValueError("version file changed during update")
         os.replace(temporary, path)
     except BaseException:
