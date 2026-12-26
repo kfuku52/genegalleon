@@ -11,6 +11,7 @@ except ImportError:
 
 PUBLICATION = 'architecture_projections.json'
 PLACEMENT = {'overlap_existing_annotation', 'unanchored_genome_search', 'outside_expected_synteny_interval'}
+ORDINARY_SEARCHES = ('synteny_interval', 'genome_fallback', 'model_repair')
 
 
 def _positions(path):
@@ -177,6 +178,17 @@ def projection_support(evidence, metrics):
         return None
     hit = {key: evidence[key] for key in ('donor', 'query', 'ambiguous_projection') if key in evidence}
     return dict(hit, coverage=metrics['coverage'], identity=metrics['identity'], flags=sorted(metrics['problems']))
+
+
+def merge_projection_origin(model):
+    """Derive provenance from the validated search and its actual target, including on replay."""
+    evidence = model['evidence']
+    if 'architecture_owners' in evidence:
+        return 'architecture'
+    search = model.get('search')
+    if search == 'model_repair' and evidence.get('gene_id') not in model['revision_owner_ids']:
+        return 'unknown'
+    return search if search in ORDINARY_SEARCHES else 'unknown'
 
 
 def fission_paths(models, species, ownership=None, *, counts=None):

@@ -501,6 +501,17 @@ one-fifth of the predicted CDS. Source coding spans must be disjoint, and an
 intervening locus on the same or unknown strand blocks the merge.
 The publication records the predicted CDS blocks and phases, all owner IDs,
 overlap counts, the CDS checksum and donor alignment metrics and placement flags.
+Each merge support hit carries its own `projection_origin`. Ordinary Miniprot
+searches use `synteny_interval`, `genome_fallback` or `model_repair` for a
+local search targeted to one original owner. Windows nominated by the
+complementary-fragment search use `architecture`. If both searches recover
+the same CDS, each hit retains its own measurements and origin. Repetition
+cannot add another species vote. Prediction-cache and admission replay derive
+these fields from the validated search and current target when rebuilding
+the publication. An `unknown` or absent origin, including in older publications,
+cannot supply ordinary bridge evidence. Older publications remain readable
+under the strict projection rules.
+
 If a predicted exon retains the entire interval between two fragment CDSs,
 rescue tests the splice at those exact boundaries. It uses a spliced path for
 that donor when genomic checks confirm a complete CDS with canonical splices

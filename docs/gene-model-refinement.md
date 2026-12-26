@@ -375,17 +375,38 @@ For the external-donor route with exactly one complete source ORF, a frozen Orio
 transcript must match every CDS boundary and phase. The source fragments must
 align to ordered, disjoint regions of each supporting donor protein.
 
-For a join supported by projections alone, the same donor protein must
-project the validated CDS and align across the join. At least two species
-(or the configured minimum, if higher) on at least two sister branches must
-pass. Tied protein hits, ambiguous projections and copies known to lie
-outside the corresponding flanks cannot supply those votes. The checks
-for paired residues, retained source peptides and separate collinear genes
-below apply to incomplete fragments too. A whole-CDS witness for an original
-fragment or replicated target RNA at a lost splice holds the join. The
-decision records target BAM support for new junctions in genomic order.
+Refinement evaluates two kinds of Miniprot evidence for a join. In both
+cases the minimum number of external donor species is the greater of two
+and `min_support`. Each species gets at most one vote per evidence set and
+CDS path. Matching translations alone cannot combine votes across different
+coordinates, strands or phases.
 
-A second route uses a complete, independently annotated copy at a different
+- **Ordinary coding bridge.** Every source gene must have a complete ORF.
+  At least the minimum number of species must project the same validated CDS
+  in [ordinary rescue searches](gene-model-rescue.md#donor-projections-at-existing-gene-boundaries).
+  Independently, at least the minimum number must support the joined protein
+  and all original fragments in the shared DIAMOND search. These sets can
+  contain different species and different donor IDs. Support on one sister
+  branch is sufficient, and this route works without a species tree.
+- **Strict projected join.** If the ordinary projections fall short, the same
+  donor protein must project the validated CDS and align across the join.
+  At least the minimum number of species on at least two sister branches must
+  pass. This applies to joins found only in widened windows, projections with
+  unknown search origin and projection-only joins involving incomplete
+  fragments. The requirement for a matching native transcript when exactly
+  one source ORF is complete still applies.
+
+Ambiguous projections and tied or near-tied protein hits abstain. A copy
+known to lie outside the corresponding flanks cannot vote. When the same
+species supplies different IDs for ordinary projection and protein support,
+mapped copies at disjoint loci cannot supply the protein vote. Missing or
+ambiguous evidence in one species leaves the others eligible. Both routes
+use the paired-residue, retained-peptide and separate-gene checks below.
+One whole-CDS RNA witness for any original fragment or two target RNA
+witnesses at a lost splice hold the join. The decision records target BAM
+support for new junctions in genomic order.
+
+Another route uses a complete, independently annotated copy at a different
 locus in the same genome. It applies to two single-exon source models when the
 upstream model lacks a stop codon and the downstream model has a complete ORF.
 One complete genomic CDS must contain both originals in frame. The intervening
@@ -425,9 +446,14 @@ checks. Unique full-length fragment hits to separate collinear genes within
 10 kb in a donor hold the join. Refinement can disregard such a pair when
 all corresponding intervals place both hits elsewhere, at least three species
 project the joined CDS from the same protein that supports both source fragments,
-and two of those proteins lie within conserved flanks. For competing joins
-of exactly the same source genes, these positive checks can identify one path
-when all qualifying projections for every rival come from outside its flanks. The same residue checks apply to joins
+and two of those proteins lie within conserved flanks. For exactly the same
+source genes, one qualifying ordinary bridge takes priority over alternatives
+supported only by widened projections and their protein matches. A second
+ordinary bridge, an alternative native path or conflicting RNA evidence
+prevents that preference. Other overlapping edits still compete. When only
+strict projected joins compete, the flank checks can identify one path
+when all qualifying projections for every rival come from outside its flanks.
+The same residue checks apply to joins
 retaining less than 80% of any source CDS in frame. Every fragment must retain
 at least two-thirds of its coding bases. In the absence of matching projections,
 OrionGeno joins of complete ORFs require at least 80% in-frame retention and
@@ -439,8 +465,13 @@ annotations remain unresolved.
 automatic rescue merge candidate considered by refinement, including
 ownership, projection, protein, RNA and competing-edit rejections.
 `effective/split_model_merges.json` records the adoption basis and the matching
-OrionGeno transcripts or source reference locus. RNA-supported merges also
-record the whole-CDS witness count.
+OrionGeno transcripts or source reference locus. The ordinary basis is
+`conserved_coding_bridge_and_complementary_fragments`. Compare
+`ordinary_projection_donors` with the measured hits in `projection_support`
+and the independently qualified protein hits in `support`. The strict
+`miniprot_and_complementary_donor_proteins` basis requires matching donor
+queries. Both record `support_groups` for the protein votes. RNA-supported
+merges also record the whole-CDS witness count.
 
 ### Automatic resolution of fused gene models
 
@@ -569,7 +600,10 @@ and the flanking genes used for these decisions.
 The representative CDS, protein, and GFF views publish the two new genes.
 `effective/fused_model_split_decisions.json` records projected path prefilter
 failures, split and fusion support, the nearest informative donors and each
-tested candidate's decision.
+tested candidate's decision. For projected pairs with insufficient collinear
+support, `common_projection_donors` lists species projecting both pieces.
+`support_exclusions` counts causes such as missing paired protein hits,
+query mismatches, ambiguous copies, noncollinear pairs and competing fusions.
 `effective/fused_model_splits.json` gives the accepted IDs, source splice
 coordinates (zero-based, half-open), projection evidence or OrionGeno
 transcripts, and CDS hashes. For projected models the GFF transcript carries

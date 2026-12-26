@@ -1669,6 +1669,46 @@ def test_default_and_posthoc_omark_mixed_cohort_reuse_final_proteomes(tmp_path):
     assert len(captured.read_text().splitlines()) == len(names) + 3
 
 
+def test_ordinary_bridge_with_independent_diamond_donors(tmp_path):
+    fixture = import_module('test_projected_refinement')
+    first, second = coding(561, 160)[:-3], coding(562, 150)
+    intron, linker = 'GTTTAA' + 'C' * 60 + 'AG', 'GTTGCTTAC'
+    dna = first + intron + linker + second
+    path = [[0, len(first), 0], [len(first + intron), len(dna), 0]]
+    models = [fixture.source_model('a', [[0, len(first) + 6, 0]], first + 'GTTTAA', '+'),
+              fixture.source_model('b', [[len(dna) - len(second), len(dna), 0]], second, '+')]
+    ownership = fixture.ownership(models)
+    sequence = first + linker + second
+    protein = str(Seq(sequence).translate())[:-1]
+    donors = ['d1', 'd2', 'd3', 'd4']
+    panel = dict(donors={'target': donors}, proteins={}, positions={}, executable={'path': 'diamond'},
+                 sister_clades={'target': [[donors]]})
+    for donor in donors:
+        fasta, bed = tmp_path / (donor + '.fa'), tmp_path / (donor + '.bed')
+        # The shorter proteins can project a CDS but fail the 90% whole-protein check.
+        peptide = protein[:250] if donor in donors[:2] else protein
+        fasta.write_text(f'>q\n{peptide}\n')
+        bed.write_text(f'c\t0\t{3 * len(peptide)}\tq\t0\t+\n')
+        panel['proteins'][donor], panel['positions'][donor] = str(fasta), str(bed)
+    projections = [dict(fixture.projection('q', donor, path, '+', sequence, ['a', 'b']), search='synteny_interval')
+                   for donor in donors[:2]]
+    rows = refinement.rescue.split_model_candidates(projections, ownership, 'target')
+    request = {'automatic_split_merges': {'target': rows}, 'native_split_panel': panel}
+    originals = {m['source_gene_id']: m for m in models}
+    records = {refinement.coding_shape(row): {'source_gene_ids': ['a', 'b']} for row in rows}
+    genome = fixture.Genome(dna)
+    proposals = refinement.nominate_native_models(
+        {}, [], originals, ownership, genome, 1, refinement.DEFAULTS, request, 'target', {}, [], records)
+    search = refinement.refinement_native_splits.DonorSearch(panel, None, tmp_path / 'diamond', 1)
+    (review, checked), = refinement.native_model_choices(
+        proposals, refinement.DEFAULTS, request, 'target', search, genome, {})
+    assert checked['sequence'] == sequence
+    assert review['basis'] == 'conserved_coding_bridge_and_complementary_fragments'
+    assert review['ordinary_projection_donors'] == donors[:2]
+    assert [h['donor'] for h in review['support']] == donors[2:]
+    assert review['support_groups'] == [donors[2:]]
+
+
 def test_projected_fission_without_native_fixed_panel_pipeline(tmp_path):
     """An initial OrionGeno annotation is the only target GFF. Use real local projections."""
     fixture = import_module('test_rescue_gene_models_runtime')
@@ -1728,7 +1768,8 @@ def test_projected_fission_without_native_fixed_panel_pipeline(tmp_path):
     assert projected['prefilters']['fission_queries'] >= 12
     assert projected['prefilters']['merge_queries'] >= 2
     assert {row['source_gene_id'] for row in projected['fission_paths']} >= {'plus', 'minus', 'veto'}
-    assert any(r['seqid'] == 'join' for r in json.loads((worker / 'split_model_candidates.json').read_text()))
+    joins = [r for r in json.loads((worker / 'split_model_candidates.json').read_text()) if r['seqid'] == 'join']
+    assert any(h['projection_origin'] == 'architecture' for r in joins for h in r['support'])
     before = (worker / 'receipt.json').read_bytes()
     rna = tmp_path / 'rna.tsv'
     write_tsv(rna, list(held), [held])
@@ -1755,6 +1796,7 @@ def test_projected_fission_without_native_fixed_panel_pipeline(tmp_path):
     assert target + '_veto' in sequences
     merge, = json.loads((effective / 'split_model_merges.json').read_text())
     assert merge['projection_source'] == 'miniprot' and len(merge['support_groups']) >= 2
+    assert merge['basis'] == 'miniprot_and_complementary_donor_proteins'
     assert sequences[merge['gene_id']] == expected['join'][0]
     assert all(len(h['fragment_donor_intervals']) == 2 for h in merge['support'])
     assert not set(merge['replaced_gene_ids']) & sequences.keys()

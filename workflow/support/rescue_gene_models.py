@@ -2647,6 +2647,7 @@ def split_model_candidates(models, ownership, species, *, genome=None, code=1, p
         support = rescue_architecture.projection_support(evidence, model)
         if not support:
             continue
+        support['projection_origin'] = rescue_architecture.merge_projection_origin(model)
         if model.get('search') == 'gemoma':
             support['predictor'] = 'gemoma'
         shape = coding_shape(model)
@@ -2687,7 +2688,8 @@ def split_model_candidates(models, ownership, species, *, genome=None, code=1, p
     for candidate in candidates.values():
         candidate['support'].sort(key=lambda row: (row['donor'], row['query'], -row['coverage'],
                                                    -row['identity'], row['flags'],
-                                                   row.get('splice_revalidation', {}).get('original_cds', [])))
+                                                   row.get('splice_revalidation', {}).get('original_cds', []),
+                                                   row['projection_origin'], row.get('ambiguous_projection', False)))
     return [candidates[identifier] for identifier in sorted(candidates)]
 
 

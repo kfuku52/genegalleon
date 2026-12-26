@@ -3089,8 +3089,9 @@ def nominate_native_models(extensions, merges, originals, ownership, genome, cod
     existing = {coding_shape(review) for review, _ in automatic}
     extensions = refinement_native_splits.nominate_extensions(
         extensions, originals, genome, code, params, name, rna_available=rna_available)
-    projected, queries = {}, {}
-    donors = request.get('native_split_panel', {}).get('donors', {}).get(name, ())
+    projected, queries, ordinary = {}, {}, {}
+    donors = set(request.get('native_split_panel', {}).get('donors', {}).get(name, ())) - {name}
+    minimum = max(2, params['min_support'])
     for row in projections:
         shape = coding_shape(row)
         record = records[shape]
@@ -3101,11 +3102,18 @@ def nominate_native_models(extensions, merges, originals, ownership, genome, cod
         if not all(g in originals for g in owners):
             continue
         queries[shape], ambiguous = refinement_native_splits.projection_votes(row, donors, params)
-        record.update(ambiguous_donor_species=sorted(ambiguous), projection_donors=sorted(queries[shape]))
-        if len(queries[shape]) < max(2, params['min_support']):
+        record.update(ambiguous_donor_species=sorted(ambiguous), projection_donors=sorted(queries[shape]),
+                      minimum_species=minimum)
+        intact = sum(1 for g in owners if refinement_native_splits.complete_source_orf(originals[g]))
+        if intact == len(owners) and intact >= 2:
+            votes, withheld = refinement_native_splits.projection_votes(row, donors, params, ordinary_only=True)
+            record.update(ordinary_projection_donors=sorted(votes), ambiguous_ordinary_donors=sorted(withheld))
+            if len(votes) >= minimum:
+                ordinary[shape] = votes
+        if shape not in ordinary and len(queries[shape]) < minimum:
             record['reason'] = 'insufficient_unambiguous_projections'
             continue
-        if sum(refinement_native_splits.complete_source_orf(originals[g]) for g in owners) == 1:
+        if intact == 1:
             record['reason'] = 'complete_fragment_requires_matching_native_path'
             continue
         if introduces_short_intron(row, [originals[g] for g in owners], params.get('min_intron', DEFAULT_MIN_INTRON)):
@@ -3135,7 +3143,8 @@ def nominate_native_models(extensions, merges, originals, ownership, genome, cod
             del joined[shape]
         elif joined[shape].get('source_fragments'):
             record['reason'] = 'insufficient_complementary_donor_support'
-            joined[shape].update(projected_queries=queries[shape], decision=record)
+            joined[shape].update(projected_queries=queries[shape], ordinary_queries=ordinary.get(shape, {}),
+                                 decision=record)
             review.update(basis='miniprot_and_complementary_donor_proteins', projection_source='miniprot',
                           projection_support=row['support'])
     return {shape: candidate for shape, candidate in (extensions | joined).items() if shape not in existing}
@@ -3189,9 +3198,9 @@ def native_model_choices(proposals, params, request, name, donor_search, genome,
 
 
 def distinguish_projected_joins(automatic, native, projections, search, name, params):
-    """Resolve competition only when every rival projects exclusively from other loci."""
+    """Rank qualified joins only within an identical group of source genes."""
     preferred = {}
-    if not projections or not search or not search.flanking_blocks:
+    if not projections or not search:
         return preferred
     groups = defaultdict(dict)
     for row, checked in automatic:
@@ -3200,6 +3209,20 @@ def distinguish_projected_joins(automatic, native, projections, search, name, pa
     projected = {coding_shape(row): row for row in projections}
     for members, choices in groups.items():
         if len(choices) < 2 or not choices.keys() <= projected.keys():
+            continue
+        ordinary = {shape for shape in choices if native.get(shape, {}).get('ordinary_bridge')}
+        if ordinary:
+            # Only a projection-only alternative may yield to an ordinary join.
+            # A second ordinary CDS, native path or RNA witness keeps the conflict.
+            rivals = choices.keys() - ordinary
+            if len(ordinary) == 1 and all(projection_only_rival(choices[shape][0], params) for shape in rivals):
+                preferred[members] = ordinary
+                winner = choices[next(iter(ordinary))][0]['candidate_id']
+                for shape in rivals:
+                    native[shape]['decision'].update(reason='superseded_by_ordinary_coding_bridge',
+                                                     preferred_candidate_id=winner)
+            continue
+        if not search.flanking_blocks:
             continue
         localized, elsewhere = [], set()
         for shape, (row, span) in choices.items():
@@ -3223,6 +3246,17 @@ def distinguish_projected_joins(automatic, native, projections, search, name, pa
             preferred[members] = set(localized)
             choices[localized[0]][0]['basis'] = 'syntenic_donor_projections_over_off_locus_alternatives'
     return preferred
+
+
+def projection_only_rival(row, params):
+    """Require positive evidence that a competing join used a widened search."""
+    if (row.get('projection_source') != 'miniprot' or row.get('oriongeno_transcripts')
+            or row.get('whole_cds_rna_witnesses') or row.get('new_junction_witnesses')):
+        return False
+    voters = {(hit['donor'], hit['query']) for hit in row['support']}
+    return any(hit.get('projection_origin') == 'architecture' and (hit['donor'], hit['query']) in voters
+               and homology_supported(hit['coverage'], hit['identity'], params)
+               for hit in row['projection_support'])
 
 
 def accession_repair_candidates(rows, originals, ownership, genome, code, params, species):

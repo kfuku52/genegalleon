@@ -75,6 +75,7 @@ def hit(protein, donor, query, start=0, length=None):
     ('checksum', 'projection_cds_mismatch'), ('rna', 'possible_target_fusion_one_rna_witness'),
     ('junction', 'possible_target_fusion_replicated_junction'), ('strict', 'insufficient_unambiguous_projections'),
     ('short', 'short_coding_intron'), ('near_tie', 'insufficient_collinear_donor_species'),
+    ('missing_hit', 'insufficient_collinear_donor_species'), ('weak_hit', 'insufficient_collinear_donor_species'),
 ])
 def test_projected_fission_without_native(tmp_path, monkeypatch, case, reason):
     strand = '-' if case == 'minus' else '+'
@@ -113,9 +114,13 @@ def test_projected_fission_without_native(tmp_path, monkeypatch, case, reason):
     for donor in ('d1', 'd2'):
         for sequence, query in ((left, 'x'), (right, 'y')):
             protein = str(Seq(sequence).translate())[:-1]
+            if case == 'missing_hit' and donor == 'd1' and query == 'x':
+                continue
             if case == 'wrong_query' and donor == 'd1' and query == 'x':
                 query = 'other'
             alignments.append(hit(protein, donor, query))
+            if case == 'weak_hit' and donor == 'd1' and query == 'x':
+                alignments[-1][1]['identity'] = .47
             if case in ('tie', 'near_tie') and donor == 'd2':
                 alternative = hit(protein, donor, 'alternative')
                 alternative[1]['bitscore'] = 96 if case == 'near_tie' else 100
@@ -141,6 +146,15 @@ def test_projected_fission_without_native(tmp_path, monkeypatch, case, reason):
         request, 'target', None, selected, donor_search=search, genome=Genome(dna), ownership=index,
         fission_decisions=decisions, rna_counts=counts)
     assert [r['reason'] for r in decisions] == [reason] * (2 if case == 'strict' else 1)
+    exclusions = {'fusion': 'competing_fusion', 'tie': 'ambiguous_protein_hit', 'near_tie': 'ambiguous_protein_hit',
+                  'missing_hit': 'missing_paired_protein_hit', 'weak_hit': 'insufficient_homology',
+                  'wrong_query': 'projection_query_mismatch', 'unlinked': 'noncollinear_or_distant_pair',
+                  'same_copy': 'noncollinear_or_distant_pair'}
+    if case in exclusions:
+        assert decisions[0]['support_exclusions'] == {exclusions[case]: 1}
+        assert decisions[0]['common_projection_donors'] == ['d1', 'd2']
+    if case == 'strict':
+        assert all(d['projection_donors'] == ['d1', 'd2'] and d['minimum_species'] == 3 for d in decisions)
     if reason != 'split_applied':
         assert not genes and not audit and len(selected) == 1
         return
@@ -336,6 +350,181 @@ def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
             assert audit[0]['new_junction_witnesses'] == [2]
     else:
         assert not genes and not audit
+
+
+@pytest.mark.parametrize(('case', 'reason'), [
+    ('independent', 'merge_applied'), ('different_queries', 'merge_applied'), ('one_branch', 'merge_applied'),
+    ('no_tree', 'merge_applied'), ('abstain', 'merge_applied'), ('novel_rival', 'merge_applied'),
+    ('ordinary_rival', 'competing_model_edit'), ('rna_rival', 'competing_model_edit'), ('legacy_rival', 'competing_model_edit'),
+    ('mixed_strict', 'merge_applied'), ('mixed', 'merge_support_on_one_sister_branch'),
+    ('architecture', 'merge_support_on_one_sister_branch'), ('legacy', 'merge_support_on_one_sister_branch'),
+    ('incomplete', 'merge_support_on_one_sister_branch'), ('one_intact', 'complete_fragment_requires_matching_native_path'),
+    ('unverified', 'insufficient_complementary_donor_support'), ('duplicate', 'insufficient_unambiguous_projections'),
+    ('different_cds', 'insufficient_unambiguous_projections'), ('ambiguous', 'insufficient_unambiguous_projections'),
+    ('copy_conflict', 'insufficient_unambiguous_projections'), ('weak', 'insufficient_unambiguous_projections'),
+    ('projection_minimum', 'insufficient_unambiguous_projections'), ('protein_minimum', 'insufficient_complementary_donor_support'),
+    ('off_locus', 'insufficient_complementary_donor_support'), ('outside_projection', 'insufficient_complementary_donor_support'),
+    ('disjoint_queries', 'insufficient_complementary_donor_support'), ('ambiguous_protein', 'insufficient_complementary_donor_support'),
+    ('near_tie', 'insufficient_complementary_donor_support'), ('overlap', 'insufficient_complementary_donor_support'),
+    ('unpaired', 'insufficient_complementary_donor_support'), ('separate', 'separate_collinear_donor_genes'),
+    ('checksum', 'changed_projection_cds_or_ownership'), ('ownership', 'changed_projection_ownership'),
+    ('short', 'short_coding_intron'), ('lost_splice', 'replicated_lost_junction'),
+    ('rna', 'original_fragment_supported_by_rna'), ('protected', 'ineligible_or_protected_source'),
+])
+def test_ordinary_bridge_evidence(tmp_path, monkeypatch, case, reason):
+    # Two complete annotated ORFs. The upstream tail and stop lie in the proposed intron.
+    first = 'ATG' + 'GCT' * 119
+    if case == 'lost_splice':
+        first = first[:180] + 'GTT' + 'GCT' * 8 + 'CAG' + first[210:]
+    intron = 'GTTGTTTAA' + 'C' * (0 if case == 'short' else 60) + 'AG'
+    last = ('GCC' if case == 'incomplete' else 'ATG') + 'CAA' * 109 + 'TAA'
+    dna = first + intron + last
+    a, b = [0, 360, 0], [360 + len(intron), len(dna), 0]
+    left = [[0, 369, 0]]
+    if case == 'lost_splice':
+        left = [[0, 180, 0], [210, 369, 0]]
+    if case in ('incomplete', 'one_intact'):
+        left = [a]
+    fragments = [source_model('a', left, ''.join(dna[x:y] for x, y, _ in left), '+'),
+                 source_model('b', [b], last, '+')]
+    if case == 'protected':
+        fragments[0]['quality']['annotated_exception'] = 'protected'
+    index = ownership(fragments)
+
+    def project(donor, *, alternate=False, widened=False, query='xy'):
+        end = 363 if alternate else 360
+        model = projection(query, donor, [[0, end, 0], b], '+', dna[:end] + last, ['a', 'b'])
+        if widened:
+            model['search'] = 'model_repair'
+            model['evidence'].update(gene_id='a', architecture_owners=['a', 'b'])
+        elif case != 'unverified':
+            model['search'] = 'synteny_interval' if donor == 'd1' else 'genome_fallback'
+        return model
+
+    models = [project('d1', widened=case == 'architecture'),
+              project('d2', alternate=case == 'different_cds', widened=case in ('mixed', 'mixed_strict', 'architecture'))]
+    if case == 'duplicate':
+        models = [models[0], models[0], project('d1', widened=True), project('target')]
+    if case == 'weak':
+        models[1]['coverage'] = .69
+    if case == 'ambiguous':
+        models.append(project('d1', query='paralog'))
+    if case == 'abstain':
+        models.extend([project('d1', widened=True, query='other'), project('d5'), project('d5', query='copy')])
+    if case == 'ambiguous_protein':
+        copy = project('d3', widened=True, query='protein')
+        copy['evidence']['ambiguous_projection'] = True
+        models.append(copy)
+    if case == 'protein_minimum':
+        models.append(project('d5'))
+    if case.endswith('_rival'):
+        models.extend(project(d, alternate=True, widened=case != 'ordinary_rival') for d in ('d1', 'd2'))
+    rows = rescue.split_model_candidates(models, index, 'target')
+    if case == 'copy_conflict':
+        architecture.mark_copy_conflicts([*rows, dict(source_gene_id='other', support=[dict(rows[0]['support'][0])])])
+    if case in ('legacy', 'legacy_rival'):
+        for row in rows:
+            if case == 'legacy' or row['cds'][0][1] == 363:
+                for h in row['support']:
+                    del h['projection_origin']
+    if case == 'checksum':
+        rows[0]['cds_sha256'] = '0' * 64
+    if case == 'ownership':
+        rows[0]['owner_overlap'][0]['overlap_bases'] -= 1
+
+    search = setup_search(tmp_path, 'one_branch')
+    search.panel['donors']['target'].extend(['d3', 'd4', 'd5'])
+    if case.endswith('_rival') or case == 'mixed_strict':
+        search.panel['sister_clades']['target'] = [[['d1']], [['d2']], [['d3', 'd4']]]
+    if case == 'no_tree':
+        search.panel.pop('sister_clades')
+    for donor in search.panel['donors']['target']:
+        search.positions[donor] = dict(search.positions['d1'], protein=search.positions['d1']['xy'])
+    if case == 'disjoint_queries':
+        search.positions['d1']['protein'] = ('other', 'c', '+', 900, 1600)
+    if case in ('outside_projection', 'off_locus'):
+        outside = 'd1' if case == 'outside_projection' else 'd3'
+        monkeypatch.setattr(search, 'relative_locus', lambda s, d, span, ids: 'outside' if d == outside else None)
+
+    different_ids = case in ('different_queries', 'disjoint_queries')
+    same = different_ids or case in ('one_branch', 'mixed', 'mixed_strict', 'architecture', 'legacy', 'incomplete')
+    proteins = {d: 'xy' if same and not different_ids else 'protein'
+                for d in (('d1', 'd2') if same else ('d3', 'd4'))}
+    if case == 'abstain':
+        proteins['d5'] = 'protein'
+    joined = str(Seq(first + last).translate())[:-1]
+    alternative = str(Seq(first + 'GTT' + last).translate())[:-1]
+    batches = []
+
+    def alignments(species, queries, *, batch, subject_intervals=False):
+        assert batch is batches[0]
+        if not subject_intervals:
+            for donor, query in proteins.items():
+                record = hit(joined, donor, query)
+                if case == 'unpaired':
+                    record = (*record[:2], '119A-110', *record[3:])
+                yield record
+                if (case, donor) in (('near_tie', 'd3'), ('abstain', 'd5')):
+                    rival = hit(joined, donor, 'rival')
+                    rival[1]['bitscore'] = 95
+                    yield rival
+            if alternative in queries:
+                for donor in ('d1', 'd2'):
+                    yield hit(alternative, donor, 'xy')
+            return
+        for donor, query in proteins.items() | {('d1', 'xy'), ('d2', 'xy')}:
+            for i, fragment in enumerate(fragments):
+                protein = fragment['protein']
+                offset = (110 if case == 'overlap' else 120) if i else 0
+                aligned = min(120, len(protein))
+                record = hit(protein, donor, query, offset, len(joined))
+                record[1].update(subject_end=offset + aligned, query_coverage=aligned / len(protein))
+                yield (*record[:2], str(aligned), *record[3:])
+                if case == 'separate' and donor == 'd1':
+                    yield hit(protein, donor, ('x', 'y')[i])
+
+    def search_once(sequences):
+        batches.append(tuple(sequences))
+        return batches[-1]
+
+    monkeypatch.setattr(search, 'search', search_once)
+    monkeypatch.setattr(search, 'alignments', alignments)
+    monkeypatch.setattr(refine, 'iter_loci', lambda *_: [dict(gene_id=m['source_gene_id'], candidates=[m]) for m in fragments])
+    selected = {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in fragments}
+    params = dict(refine.DEFAULTS, min_support=3 if case.endswith('_minimum') else 2)
+    request = {'sources': {'target': dict(gff='unused', genetic_code=1)}, 'automatic_split_merges': {'target': rows},
+               'parameters': params, 'native_split_panel': search.panel}
+    counts = {refine.rna_candidate_key(fragments[0], 'target'): 1} if case == 'rna' else {}
+    if case == 'rna_rival':
+        counts['target', 'c', '+', ((0, 363), tuple(b[:2]))] = 1
+    if case == 'lost_splice':
+        def evidence(*args, bridge_witnesses=None):
+            bridge_witnesses['c', '+', 180, 210].update(dict.fromkeys(['r1', 'r2']))
+            return {}
+        monkeypatch.setattr(refine, 'native_rna_counts', evidence)
+    decisions = []
+    genes, _, audit, _, _ = refine._prepare_reviewed_models(
+        request, 'target', None, selected, donor_search=search, genome=Genome(dna), ownership=index,
+        merge_decisions=decisions, rna_counts=counts)
+    assert len(batches) <= 1
+    assert {d['reason'] for d in decisions} == ({reason, 'superseded_by_ordinary_coding_bridge'}
+                                               if case == 'novel_rival' else {reason})
+    if reason != 'merge_applied':
+        assert not genes and not audit
+        return
+    assert len(genes) == len(audit) == len(batches) == 1
+    row, = audit
+    assert row['cds'] == [a, b]
+    if case == 'novel_rival':
+        assert [d['preferred_candidate_id'] for d in decisions if 'preferred_candidate_id' in d] == [row['candidate_id']]
+    assert all(len(h['fragment_donor_intervals']) == 2 for h in row['support'])
+    if case == 'mixed_strict':
+        assert row['basis'] == 'miniprot_and_complementary_donor_proteins'
+        assert len(row['support_groups']) == 2
+    else:
+        assert row['basis'] == 'conserved_coding_bridge_and_complementary_fragments'
+        assert row['ordinary_projection_donors'] == ['d1', 'd2']
+        assert [h['donor'] for h in row['support']] == (['d1', 'd2'] if same else ['d3', 'd4'])
 
 
 def test_projection_cache_requires_verified_identical_windows(tmp_path):
