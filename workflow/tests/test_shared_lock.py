@@ -12,6 +12,65 @@ sys.path.insert(0, str(SUPPORT))
 import shared_lock  # noqa: E402
 
 
+@pytest.fixture
+def fifo_path(tmp_path, monkeypatch):
+    fifo = tmp_path / "pipe"
+    real_open = os.open
+
+    def checked_open(path, flags, *args, **kwargs):
+        if Path(path) == fifo:
+            assert flags & os.O_NONBLOCK
+            # Create the pipe here so a regression to Path.open cannot block pytest.
+            if not fifo.exists():
+                os.mkfifo(fifo, 0o600)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    return fifo
+
+
+def test_rejects_fifo_lease(fifo_path):
+    with pytest.raises(OSError, match="not a regular file"):
+        shared_lock.read_lock_metadata(fifo_path)
+    assert fifo_path.is_fifo()
+
+
+def test_heartbeat_rejects_peerless_fifo(tmp_path, fifo_path):
+    with pytest.raises(OSError) as error:
+        shared_lock.run_lock_heartbeat(tmp_path / "lease", None, 1, fifo_path)
+    assert error.value.errno == errno.ENXIO
+    assert fifo_path.is_fifo()
+
+
+def test_heartbeat_rejects_fifo_before_writing(tmp_path, fifo_path):
+    with os.fdopen(os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
+        with pytest.raises(OSError, match="not a regular file"):
+            shared_lock.run_lock_heartbeat(tmp_path / "lease", None, 1, fifo_path)
+        assert reader.read(1) == b""
+    assert fifo_path.is_fifo()
+
+
+@pytest.mark.parametrize("command", ["read-metadata", "reclaim-if-stale"])
+@pytest.mark.parametrize("symlink", [False, True], ids=["direct", "symlink"])
+def test_cli_rejects_peerless_fifo_lease(tmp_path, command, symlink):
+    lock = tmp_path / "lease"
+    fifo = tmp_path / "pipe" if symlink else lock
+    os.mkfifo(fifo, 0o600)
+    if symlink:
+        lock.symlink_to(fifo)
+    args = ("--stale-seconds", "0") if command == "reclaim-if-stale" else ()
+    result = subprocess.run(
+        [sys.executable, str(SUPPORT / "shared_lock.py"), command, lock, *args],
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "Shared lock operation failed" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert fifo.is_fifo()
+    assert lock.is_symlink() == symlink
+
+
 def test_permission_denied_does_not_reclaim_live_owner(tmp_path, monkeypatch):
     lock = tmp_path / "shared.lock"
     token = shared_lock.write_lock_file(lock)

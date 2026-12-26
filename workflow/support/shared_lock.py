@@ -113,12 +113,19 @@ def parse_lock_metadata(raw):
     return metadata
 
 
+def _open_nonblocking(path, flags):
+    # A FIFO can block in open() before fstat() gets a chance to reject it.
+    return os.open(path, flags | os.O_NONBLOCK)
+
+
 def read_lock_snapshot(lock_path):
     """Read metadata and stat from the same open file, including during handoff."""
     try:
-        with Path(lock_path).open(encoding="utf-8") as handle:
-            raw = handle.read().strip()
+        with open(Path(lock_path), encoding="utf-8", opener=_open_nonblocking) as handle:
             stat_result = os.fstat(handle.fileno())
+            if not stat.S_ISREG(stat_result.st_mode):
+                raise OSError(f"Shared lock is not a regular file: {lock_path}")
+            raw = handle.read().strip()
     except FileNotFoundError:
         return parse_lock_metadata(""), None
     return parse_lock_metadata(raw), stat_result
@@ -387,13 +394,14 @@ def run_lock_heartbeat(lock_file, token, interval, control_file, *, poll_seconds
     if parent_pid is not None and parent_pid > 0 and parent != parent_pid:
         return
     control_file = Path(control_file)
-    descriptor = os.open(control_file, os.O_WRONLY | os.O_NOFOLLOW)
+    descriptor = _open_nonblocking(control_file, os.O_WRONLY | os.O_NOFOLLOW)
     accepted = False
     try:
         identity = os.fstat(descriptor)
-        if (not stat.S_ISREG(identity.st_mode) or identity.st_uid != os.getuid()
-                or identity.st_nlink != 1 or identity.st_mode & 0o077):
-            raise ValueError("Heartbeat control is not an owned private file")
+        if not stat.S_ISREG(identity.st_mode):
+            raise OSError(f"Heartbeat control is not a regular file: {control_file}")
+        if identity.st_uid != os.getuid() or identity.st_nlink != 1 or identity.st_mode & 0o077:
+            raise ValueError(f"Heartbeat control is not an owned private file: {control_file}")
         accepted = True
         os.write(descriptor, b"ready\n")
         deadline = time.monotonic() + interval
@@ -421,7 +429,10 @@ def run_lock_heartbeat(lock_file, token, interval, control_file, *, poll_seconds
 
 
 def _cmd_heartbeat_loop(args):
-    run_lock_heartbeat(args.lock_file, args.token, args.interval, args.control_file, parent_pid=args.parent_pid)
+    try:
+        run_lock_heartbeat(args.lock_file, args.token, args.interval, args.control_file, parent_pid=args.parent_pid)
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
     return 0
 
 
