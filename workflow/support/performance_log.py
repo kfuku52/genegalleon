@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat
+from contextlib import suppress
 from pathlib import Path
 
 if __package__:
@@ -22,6 +23,61 @@ else:
 STRIPES = 64
 # A FIFO must not block open before we can check the descriptor.
 _APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def _rollback_stripe(descriptor, path, before, prefix):
+    """Remove only our verified partial row while the stripe is still locked."""
+    end = before.st_size + len(prefix)
+
+    def matches(info):
+        return (
+            os.path.samestat(info, before)
+            and info.st_mode == before.st_mode
+            and info.st_uid == before.st_uid
+            and info.st_nlink == 1
+            and info.st_size == end
+        )
+
+    if not matches(os.fstat(descriptor)) or os.lseek(descriptor, 0, os.SEEK_CUR) != end:
+        return
+    # The append fd is write-only. Verify the bytes through a read-only fd
+    # for the same inode, then recheck the original fd before truncating it.
+    reader = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        tail = os.fstat(reader)
+        if not matches(tail):
+            return
+        # Bound scratch space even for a row near the stripe size limit.
+        block = 64 * 1024
+        for offset in range(0, len(prefix), block):
+            expected = prefix[offset:offset + block]
+            if os.pread(reader, len(expected), before.st_size + offset) != expected:
+                return
+    finally:
+        os.close(reader)
+    current = os.fstat(descriptor)
+    if matches(current) and current.st_mtime_ns == tail.st_mtime_ns and current.st_ctime_ns == tail.st_ctime_ns:
+        os.ftruncate(descriptor, before.st_size)
+
+
+def _write_stripe(descriptor, path, before, raw):
+    written = 0
+    remaining = raw
+    try:
+        while True:
+            count = os.write(descriptor, remaining)
+            if count == len(remaining):
+                return
+            if count <= 0:
+                raise OSError("Incomplete performance log write")
+            written += count
+            remaining = memoryview(raw)[written:]
+    except OSError:
+        if written:
+            # A failed verification or rollback must preserve the write error.
+            with suppress(OSError):
+                _rollback_stripe(descriptor, path, before, memoryview(raw)[:written])
+        raise
 
 
 def append(directory, pid, raw):
@@ -66,9 +122,13 @@ def append(directory, pid, raw):
                     or before.st_size + len(raw) > metadata.body_limit(root)
                 ):
                     raise ValueError("Unsafe or oversized performance stripe")
-                if os.write(descriptor, raw) != len(raw):
-                    raise OSError("Incomplete performance log write")
-            finally:
+                _write_stripe(descriptor, path, before, raw)
+            except BaseException:
+                # A delayed I/O error on close must not mask the first failure.
+                with suppress(OSError):
+                    os.close(descriptor)
+                raise
+            else:
                 os.close(descriptor)
 
 

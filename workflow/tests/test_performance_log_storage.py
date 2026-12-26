@@ -1,5 +1,6 @@
 """Original performance bodies remain readable with bounded live file counts."""
 
+import errno
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -89,6 +91,190 @@ def test_custom_log_appends_with_normal_creation_permissions(tmp_path):
     emit(root, 1)
     assert path.stat().st_mode & 0o777 == 0o664
     assert path.read_bytes() == raw + raw
+
+
+def test_complete_stripe_write_uses_one_write_and_the_existing_safety_check(tmp_path, monkeypatch):
+    root = tmp_path / "versions/performance"
+    path = root / "trace-initial-01.jsonl"
+    calls = Mock(wraps=os)
+    monkeypatch.setattr(log, "os", calls)
+    raw = emit(root, 1)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    calls.open.assert_called_once_with(path, flags, 0o600)
+    calls.write.assert_called_once_with(ANY, raw)
+    calls.fstat.assert_called_once_with(calls.write.call_args.args[0])
+    calls.read.assert_not_called()
+    calls.pread.assert_not_called()
+    calls.ftruncate.assert_not_called()
+    assert path.read_bytes() == raw
+
+
+def test_stripe_completes_repeated_short_writes_under_the_same_guard(tmp_path, monkeypatch):
+    root = tmp_path / "versions/performance"
+    first = emit(root, 1)
+    raw = '{"phase":"測定"}\n'.encode()
+    write = os.write
+    calls = []
+
+    def short_write(fd, data):
+        assert (root / ".gg-performance-01.lock.namespace-v1/gate").is_dir()
+        calls.append((fd, bytes(data)))
+        return write(fd, data[:3])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", short_write)
+        log.append(root, 65, raw)
+    assert calls == [(calls[0][0], raw[i:]) for i in range(0, len(raw), 3)]
+    last = emit(root, 129)
+    assert (root / "trace-initial-01.jsonl").read_bytes() == first + raw + last
+    assert list(log.records(root)) == [frame(1), json.loads(raw), frame(129)]
+
+
+def interrupt_stripe_write(patch, fail):
+    """Write five real bytes in two pieces, then fail. Any retry is a test error."""
+    write = os.write
+    chunks = iter((2, 3, None))
+
+    def interrupted(fd, data):
+        size = next(chunks)
+        if size is None:
+            return fail(fd)
+        return write(fd, data[:size])
+
+    patch.setattr(os, "write", interrupted)
+
+
+@pytest.mark.parametrize("zero", [False, True], ids=["enospc", "zero-progress"])
+def test_failed_stripe_append_preserves_earlier_and_later_rows(tmp_path, monkeypatch, zero):
+    root = tmp_path / "versions/performance"
+    first = emit(root, 1)
+    error = OSError(errno.ENOSPC, "stripe full")
+    truncate = os.ftruncate
+    fail = Mock(return_value=0) if zero else Mock(side_effect=error)
+
+    def rollback(fd, size):
+        assert (root / ".gg-performance-01.lock.namespace-v1/gate").is_dir()
+        fail.assert_called_once_with(fd)
+        assert size == len(first)
+        truncate(fd, size)
+
+    with monkeypatch.context() as patch:
+        interrupt_stripe_write(patch, fail)
+        patch.setattr(os, "ftruncate", rollback)
+        with pytest.raises(OSError) as caught:
+            emit(root, 65)
+    if zero:
+        assert "Incomplete performance log write" in str(caught.value)
+    else:
+        assert caught.value is error
+    last = emit(root, 129)
+    assert (root / "trace-initial-01.jsonl").read_bytes() == first + last
+    assert list(log.records(root)) == [frame(1), frame(129)]
+
+
+@pytest.mark.parametrize("change", ["growth", "growth-during-read", "overwrite", "replace", "link"])
+def test_failed_stripe_append_never_truncates_an_unexpected_tail(tmp_path, monkeypatch, change):
+    root = tmp_path / "versions/performance"
+    path = root / "trace-initial-01.jsonl"
+    first = emit(root, 1)
+    raw = b'{"pid":65}\n'
+    other = tmp_path / "other"
+    error = OSError(errno.EIO, "stripe write failed")
+    foreign = b'{"foreign":true}\n'
+    pread = os.pread
+
+    def grow():
+        with path.open("ab") as handle:
+            handle.write(foreign)
+
+    def grow_after_read(*args):
+        data = pread(*args)
+        grow()
+        return data
+
+    def fail(fd):
+        if change == "growth":
+            grow()
+        elif change == "growth-during-read":
+            monkeypatch.setattr(os, "pread", grow_after_read)
+        elif change == "overwrite":
+            with path.open("r+b") as handle:
+                handle.seek(len(first))
+                handle.write(b"other")
+        elif change == "replace":
+            path.rename(other)
+            path.write_bytes(first + raw[:5])
+        else:
+            os.link(path, other)
+        raise error
+
+    interrupt_stripe_write(monkeypatch, fail)
+    monkeypatch.setattr(os, "ftruncate", lambda *_: pytest.fail("unsafe rollback"))
+    with pytest.raises(OSError) as caught:
+        log.append(root, 65, raw)
+    assert caught.value is error
+    tail = b"other" if change == "overwrite" else raw[:5]
+    if change.startswith("growth"):
+        tail += foreign
+        with pytest.raises(json.JSONDecodeError):
+            list(log.records(root))
+    assert path.read_bytes() == first + tail
+    if change in ("replace", "link"):
+        assert other.read_bytes() == first + raw[:5]
+
+
+@pytest.mark.parametrize("operation", ["pread", "ftruncate", "close"])
+def test_stripe_cleanup_error_does_not_mask_write_failure(tmp_path, monkeypatch, operation):
+    root = tmp_path / "versions/performance"
+    error = OSError(errno.ENOSPC, "stripe full")
+    fail = Mock(side_effect=error)
+    interrupt_stripe_write(monkeypatch, fail)
+    cleanup = Mock(side_effect=OSError(errno.EIO, "cleanup failed"))
+    if operation == "close":
+        close = os.close
+
+        def fail_close(fd):
+            close(fd)
+            if fail.called and fail.call_args.args == (fd,):
+                cleanup(fd)
+
+        monkeypatch.setattr(os, "close", fail_close)
+    else:
+        monkeypatch.setattr(os, operation, cleanup)
+    with pytest.raises(OSError) as caught:
+        emit(root, 1)
+    assert caught.value is error
+    cleanup.assert_called_once()
+
+
+def test_partial_telemetry_write_warns_and_preserves_workload_error(tmp_path, monkeypatch, capsys):
+    import performance_metrics as metrics
+
+    root = tmp_path / "versions/performance"
+    emit(root, os.getpid())
+    monkeypatch.setenv("GG_PERFORMANCE_DIR", str(root))
+    interrupt_stripe_write(monkeypatch, Mock(side_effect=OSError(errno.ENOSPC, "stripe full")))
+    with pytest.raises(RuntimeError, match="workload failed"):
+        with metrics.measure("failure"):
+            raise RuntimeError("workload failed")
+    warning = capsys.readouterr().err
+    assert "Warning: performance telemetry unavailable" in warning and "stripe full" in warning
+    assert list(log.records(root)) == [frame(os.getpid())]
+
+
+@pytest.mark.parametrize(("directory", "size"), [("versions/performance", 0), ("custom", 3)])
+def test_zero_progress_and_unguarded_short_writes_fail_without_retry_or_truncate(tmp_path, monkeypatch, directory, size):
+    root = tmp_path / directory
+    write = os.write
+    sizes = iter([size])
+    fault = Mock(side_effect=lambda fd, data: write(fd, data[:next(sizes)]))
+    monkeypatch.setattr(os, "write", fault)
+    monkeypatch.setattr(os, "ftruncate", lambda *_: pytest.fail("unsafe rollback"))
+    with pytest.raises(OSError, match="Incomplete performance log write"):
+        log.append(root, 1, b'{"pid":1}\n')
+    fault.assert_called_once()
+    if directory == "custom":
+        assert (root / "1.jsonl").read_bytes() == b'{"p'
 
 
 @pytest.mark.parametrize("relative", ["versions/performance/trace-initial-01.jsonl", "custom/1.jsonl"])
