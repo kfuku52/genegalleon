@@ -821,6 +821,10 @@ def main():
     parser.add_argument("--progress-interval", type=float, default=30)
     parser.add_argument("--producer-lock-token", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    try:
+        DIRECTORY.validate_progress_interval(args.progress_interval)
+    except DIRECTORY.SpeciesTreeArchiveError as exc:
+        parser.exit(2, f"{parser.prog}: error: {exc}\n")
     reporter = DIRECTORY.ProgressReporter(args.progress_interval)
     started = time.monotonic()
     if args.operation in ("pack", "materialize"):

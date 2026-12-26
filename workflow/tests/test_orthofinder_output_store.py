@@ -31,6 +31,43 @@ def result(tmp_path):
     return root
 
 
+def _run_with_interval(root, operation, interval):
+    return subprocess.run(
+        [sys.executable, STORE.__file__, operation, "--root", str(root),
+         "--directory", "Orthogroup_Sequences", f"--progress-interval={interval}"],
+        capture_output=True, text=True, timeout=15,
+    )
+
+
+@pytest.mark.parametrize(
+    ("operation", "interval"),
+    [
+        ("pack", "nan"), ("pack", "inf"), ("pack", "-inf"), ("pack", "-0.5"),
+        ("materialize", "nan"), ("verify", "inf"), ("status", "-0.5"),
+    ],
+)
+def test_cli_rejects_invalid_progress_interval(tmp_path, operation, interval):
+    root = result(tmp_path)
+    raw = root / "Orthogroup_Sequences/OG0000001.fa"
+    original = raw.read_bytes()
+    completed = _run_with_interval(root, operation, interval)
+
+    assert completed.returncode == 2
+    assert not completed.stdout
+    assert len(completed.stderr.splitlines()) == 1 and "--progress-interval" in completed.stderr
+    assert raw.read_bytes() == original
+    assert not (root / "Orthogroup_Sequences.zip").exists()
+    assert list(root.parent.iterdir()) == [root]
+
+
+@pytest.mark.parametrize("interval", ["0", "0.25", "1e300"])
+def test_pack_accepts_valid_progress_interval(tmp_path, interval):
+    root = result(tmp_path)
+    completed = _run_with_interval(root, "pack", interval)
+    assert completed.returncode == 0, completed.stderr
+    assert (root / "Orthogroup_Sequences.zip").is_file()
+
+
 @pytest.mark.parametrize("workers", [1, 2, 4])
 def test_lossless_all_og_roundtrip_and_logical_provenance(tmp_path, workers):
     root = result(tmp_path)

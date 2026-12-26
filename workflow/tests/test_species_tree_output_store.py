@@ -407,6 +407,35 @@ def test_corrupt_archive_is_preserved_when_verify_and_materialize_fail(tmp_path:
     assert not list(root.glob(f".{name}.materialize.partial.*"))
 
 
+@pytest.mark.parametrize("interval", ["nan", "inf", "-inf", "-0.5"])
+@pytest.mark.parametrize(
+    "command",
+    [("pack",), ("materialize",), ("verify", "--quick"), ("convert-storage", "--to", "zip", "--dry-run")],
+)
+def test_cli_rejects_invalid_progress_interval(tmp_path: Path, capsys, command, interval):
+    name = "single_copy_mafft"
+    raw = tmp_path / name / "marker.txt"
+    raw.parent.mkdir()
+    raw.write_bytes(b"original")
+    args = [*command, "--root", str(tmp_path), "--directory", name, f"--progress-interval={interval}"]
+
+    assert STORE.main(args) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert len(captured.err.splitlines()) == 1 and "--progress-interval" in captured.err
+    assert raw.read_bytes() == b"original"
+    assert not (tmp_path / f"{name}.zip").exists()
+
+
+@pytest.mark.parametrize("interval", ["0", "0.25", "1e300"])
+def test_pack_accepts_valid_progress_interval(tmp_path: Path, interval):
+    name = "single_copy_mafft"
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "marker.txt").write_bytes(b"original")
+    assert STORE.main(["pack", "--root", str(tmp_path), "--directory", name, f"--progress-interval={interval}"]) == 0
+    assert (tmp_path / f"{name}.zip").is_file()
+
+
 def test_convert_storage_dry_run_reports_space_without_writing(tmp_path: Path):
     root = tmp_path / "species_tree"
     name = "single_copy_iqtree_dna"

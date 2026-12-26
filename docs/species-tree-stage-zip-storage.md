@@ -94,7 +94,10 @@ allocation-block-rounded file bytes, directory overhead, and required inodes.
 The option can also be supplied directly to `materialize`. A failure leaves
 the source ZIP unchanged. `--progress-interval` controls JSON progress records
 written to standard error during packing, materialization, and deep
-verification.
+verification. Both the species-tree and OrthoFinder storage CLIs accept any
+finite, non-negative number of seconds (default 30). Fractions are allowed,
+and `0` reports every update. Validation also applies to `convert-storage --dry-run`.
+
 Species-tree command results are JSON by default and also accept the common
 `--json` flag for command-line symmetry with the gene-family manager.
 

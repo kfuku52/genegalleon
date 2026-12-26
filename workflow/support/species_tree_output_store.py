@@ -9,6 +9,7 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -57,6 +58,11 @@ ALREADY_COMPRESSED_SUFFIXES = {
 
 class SpeciesTreeArchiveError(RuntimeError):
     """Raised when a managed species-tree archive is unsafe or inconsistent."""
+
+
+def validate_progress_interval(interval: float) -> None:
+    if not math.isfinite(interval) or interval < 0:
+        raise SpeciesTreeArchiveError("--progress-interval must be finite and non-negative")
 
 
 class ProgressReporter:
@@ -1007,6 +1013,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_cli(args: argparse.Namespace) -> int:
+    if hasattr(args, "progress_interval"):
+        validate_progress_interval(args.progress_interval)
     root = args.root.resolve()
     if args.command == "count":
         print(count_matching_files(root, args.directory, args.pattern))
@@ -1017,12 +1025,6 @@ def run_cli(args: argparse.Namespace) -> int:
             _validate_options(args.compression, args.compression_level)
         if args.available_bytes is not None and args.available_bytes < 0:
             raise SpeciesTreeArchiveError("--available-bytes must be non-negative")
-        if args.progress_interval < 0:
-            raise SpeciesTreeArchiveError("--progress-interval must be non-negative")
-    if args.command == "verify" and args.progress_interval < 0:
-        raise SpeciesTreeArchiveError("--progress-interval must be non-negative")
-    if args.command == "materialize" and args.progress_interval < 0:
-        raise SpeciesTreeArchiveError("--progress-interval must be non-negative")
     if args.command == "convert-storage" and args.dry_run:
         records = status(root, names)
         filesystem_free_bytes = int(shutil.disk_usage(root).free)
