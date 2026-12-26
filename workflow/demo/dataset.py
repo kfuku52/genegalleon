@@ -3,12 +3,14 @@
 import csv
 import errno
 import gzip
+import hashlib
 import itertools
 import json
 import os
 import random
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 import zlib
@@ -26,6 +28,7 @@ from workflow.support.extend_real_test_dataset import (
     read_records,
     sha256,
 )
+from workflow.support.filesystem_io import strict_descendants
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1] / "workspace/input"
@@ -285,26 +288,62 @@ def generate(root, recipe, source):
     write(root / "manifest.json", json.dumps(inventory(root), indent=2, sort_keys=True) + "\n")
 
 
+def _regular_files(paths):
+    """Check each member just before use, after reads of earlier members."""
+    for path in paths:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("Demo data must not contain symbolic links")
+        if stat.S_ISREG(info.st_mode):
+            yield path, info.st_size
+        elif not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Expected a regular file or directory in demo data: {path}")
+
+
+def _inventory(root, paths, *, read_metadata=False):
+    checksums = {}
+    manifest = recipe = None
+    for path, _ in _regular_files(paths):
+        name = path.relative_to(root).as_posix()
+        if name == "manifest.json":
+            if read_metadata:
+                manifest = path.read_text()
+        elif read_metadata and name == "recipe.json":
+            # Parse the same bytes we hash, without reopening the path later.
+            recipe = path.read_bytes()
+            checksums[name] = hashlib.sha256(recipe).hexdigest()
+        else:
+            checksums[name] = sha256(path)
+    return checksums, manifest, recipe
+
+
 def inventory(root):
-    return {
-        p.relative_to(root).as_posix(): sha256(p)
-        for p in root.rglob("*")
-        if p.is_file() and p != root / "manifest.json"
-    }
+    return _inventory(root, strict_descendants(root))[0]
 
 
 def verify(root):
-    if any(p.is_symlink() for p in root.rglob("*")):
-        raise ValueError("Demo data must not contain symbolic links")
-    allowed = {"assets", "truth", "input", "fractionation", "README.md", "recipe.json", "manifest.json"}
-    require(
-        {p.name for p in root.iterdir()} == allowed
-        and {p.name for p in (root / "fractionation").iterdir()} == {"input"},
-        "Expected fresh demo data",
-    )
-    if inventory(root) != json.loads((root / "manifest.json").read_text()):
+    paths = strict_descendants(root)
+    expected = {
+        "assets",
+        "truth",
+        "input",
+        "fractionation",
+        "fractionation/input",
+        "README.md",
+        "recipe.json",
+        "manifest.json",
+    }
+    parents = {root, root / "fractionation"}
+    if {p.relative_to(root).as_posix() for p in paths if p.parent in parents} != expected:
+        # Preserve specific stat and link errors even for unexpected members.
+        for _ in _regular_files(paths):
+            pass
+        raise ValueError("Expected fresh demo data")
+    checksums, manifest, recipe_data = _inventory(root, paths, read_metadata=True)
+    require(manifest is not None and recipe_data is not None, "Expected fresh demo data")
+    if checksums != json.loads(manifest):
         raise ValueError("Demo file inventory or checksum mismatch")
-    recipe = json.loads((root / "recipe.json").read_text())
+    recipe = json.loads(recipe_data.decode())
     check_inputs(root, recipe)
     return recipe
 
@@ -463,6 +502,7 @@ def _write_archive(root, dest):
 @contextmanager
 def _stage_archive(root, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    paths = strict_descendants(root)
     with _archive_layer(tempfile.TemporaryDirectory(dir=dest.parent)) as td:
         staged = Path(td) / "archive"
         with (
@@ -470,12 +510,11 @@ def _stage_archive(root, dest):
             _archive_layer(gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9)) as zipped,
             _archive_layer(tarfile.open(fileobj=zipped, mode="w|")) as tar,
         ):
-            for path in sorted(root.rglob("*")):
-                if path.is_file():
-                    member = tarfile.TarInfo(path.relative_to(root).as_posix())
-                    member.size = path.stat().st_size
-                    with _archive_layer(path.open("rb")) as stream:
-                        tar.addfile(member, stream)
+            for path, size in _regular_files(paths):
+                member = tarfile.TarInfo(path.relative_to(root).as_posix())
+                member.size = size
+                with _archive_layer(path.open("rb")) as stream:
+                    tar.addfile(member, stream)
         yield staged
 
 

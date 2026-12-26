@@ -181,6 +181,103 @@ def tiny_tree(tmp_path):
 
 
 @pytest.fixture
+def tiny_demo(tmp_path, monkeypatch):
+    root = tmp_path / "demo"
+    for name in ("assets", "truth", "input", "fractionation/input"):
+        (root / name).mkdir(parents=True)
+    files = {"README.md": b"", "recipe.json": b"{}", "truth/manifest.json": b"demo"}
+    for name, content in files.items():
+        (root / name).write_bytes(content)
+    manifest = {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(dataset, "check_inputs", lambda root, recipe: None)
+    return root
+
+
+@pytest.mark.parametrize("member", [".", "truth", "truth/manifest.json"])
+def test_demo_scan_errors_prevent_publication_and_allow_retry(tmp_path, tiny_demo, monkeypatch, member):
+    dest = tmp_path / "out/demo"
+    archive = dest.with_suffix(".tar.gz")
+    target = tiny_demo / member
+    owner, name = (Path, "lstat") if target.is_file() else (os, "scandir")
+    original = getattr(owner, name)
+    failure = PermissionError("denied")
+
+    def denied(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(path) == target:
+            raise failure
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, denied)
+        for operation in (dataset.inventory, dataset.verify):
+            with pytest.raises(PermissionError) as error:
+                operation(tiny_demo)
+            assert error.value is failure
+        with pytest.raises(PermissionError) as error:
+            dataset._publish_directory(tiny_demo, dest, archive)
+        assert error.value is failure
+    assert not list(dest.parent.iterdir())
+
+    dataset._publish_directory(tiny_demo, dest, archive)
+    assert set(dest.parent.iterdir()) == {dest, archive}
+    assert dataset.verify(dest) == {}
+    with tarfile.open(archive, "r:gz") as tar:
+        assert tar.getnames() == ["README.md", "manifest.json", "recipe.json", "truth/manifest.json"]
+        assert tar.extractfile("truth/manifest.json").read() == b"demo"
+
+
+@pytest.mark.parametrize("member", ["truth/extra", "manifest.json", "recipe.json", "truth/link", "link"])
+def test_demo_rejects_special_members_before_open(tmp_path, tiny_demo, monkeypatch, member):
+    target = tiny_demo / member
+    target.unlink(missing_ok=True)
+    if target.name == "link":
+        target.symlink_to(tiny_demo / "README.md")
+        message = "symbolic links"
+    else:
+        os.mkfifo(target)
+        message = "regular file"
+    original = Path.open
+
+    def guarded_open(path, *args, **kwargs):
+        if path == target:
+            pytest.fail(f"Unexpected open of {member}")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    for operation in (dataset.verify, dataset.inventory):
+        with pytest.raises(ValueError, match=message):
+            operation(tiny_demo)
+    dest = tmp_path / "demo.tar.gz"
+    with pytest.raises(ValueError, match=message):
+        dataset._write_archive(tiny_demo, dest)
+    assert list(tmp_path.iterdir()) == [tiny_demo]
+
+
+@pytest.mark.parametrize("operation", [dataset.inventory, dataset.verify, dataset._write_archive])
+def test_demo_rejects_symlink_replacing_a_later_member(tmp_path, tiny_demo, monkeypatch, operation):
+    earlier = tiny_demo / "recipe.json"
+    later = tiny_demo / "truth/manifest.json"
+    original = Path.open
+
+    def replace_on_open(path, *args, **kwargs):
+        if path == earlier:
+            later.unlink()
+            later.symlink_to(earlier)
+        if path == later:
+            pytest.fail("Opened a member replaced by a symbolic link")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", replace_on_open)
+    with pytest.raises(ValueError, match="symbolic links"):
+        if operation is dataset._write_archive:
+            operation(tiny_demo, tmp_path / "demo.tar.gz")
+        else:
+            operation(tiny_demo)
+    assert list(tmp_path.iterdir()) == [tiny_demo]
+
+
+@pytest.fixture
 def tiny_recipe(tmp_path, tiny_tree, monkeypatch):
     import shutil
 
