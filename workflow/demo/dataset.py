@@ -5,6 +5,7 @@ import errno
 import gzip
 import itertools
 import json
+import os
 import random
 import re
 import shutil
@@ -12,7 +13,7 @@ import tarfile
 import tempfile
 import zlib
 from collections import Counter, defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, suppress
 from io import SEEK_END, BufferedWriter
 from pathlib import Path
 
@@ -441,19 +442,38 @@ def pack(root, dest):
     _write_archive(root, dest)
 
 
+@contextmanager
+def _archive_layer(manager):
+    """Report close failures unless an earlier error is already propagating."""
+    resource = manager.__enter__()
+    try:
+        yield resource
+    except BaseException as exc:
+        # A full disk can cause both the write and the final flush to fail.
+        with suppress(Exception):
+            manager.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        manager.__exit__(None, None, None)
+
+
 def _write_archive(root, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with (
-        dest.open("xb") as raw,
-        gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as zipped,
-        tarfile.open(fileobj=zipped, mode="w|") as tar,
-    ):
-        for path in sorted(root.rglob("*")):
-            if path.is_file():
-                member = tarfile.TarInfo(path.relative_to(root).as_posix())
-                member.size = path.stat().st_size
-                with path.open("rb") as stream:
-                    tar.addfile(member, stream)
+    with _archive_layer(tempfile.TemporaryDirectory(dir=dest.parent)) as td:
+        staged = Path(td) / "archive"
+        with (
+            _archive_layer(staged.open("xb")) as raw,
+            _archive_layer(gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9)) as zipped,
+            _archive_layer(tarfile.open(fileobj=zipped, mode="w|")) as tar,
+        ):
+            for path in sorted(root.rglob("*")):
+                if path.is_file():
+                    member = tarfile.TarInfo(path.relative_to(root).as_posix())
+                    member.size = path.stat().st_size
+                    with _archive_layer(path.open("rb")) as stream:
+                        tar.addfile(member, stream)
+        # Atomically publish the closed file only if the destination is still free.
+        os.link(staged, dest)
 
 
 def _extract_archive(archive, root):

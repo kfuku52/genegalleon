@@ -111,6 +111,67 @@ def test_corruption_or_symlinks_fail_verification(data, tmp_path, symlink):
 
 
 @pytest.fixture
+def tiny_tree(tmp_path):
+    root = tmp_path / "data"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested/file").write_bytes(b"demo")
+    return root
+
+
+@pytest.mark.parametrize("fail_write,fail_close", [(True, False), (False, True), (True, True)])
+def test_archive_failure_cleans_up_and_allows_retry(tmp_path, tiny_tree, monkeypatch, fail_write, fail_close):
+    dest = tmp_path / "out/tiny.tar.gz"
+    write_error = OSError("tar write failed")
+    close_error = OSError("gzip close failed")
+    close = gzip.GzipFile.close
+
+    def fail_addfile(*args, **kwargs):
+        raise write_error
+
+    def fail_gzip_close(stream):
+        close(stream)
+        raise close_error
+
+    with monkeypatch.context() as patch:
+        if fail_write:
+            patch.setattr(tarfile.TarFile, "addfile", fail_addfile)
+        if fail_close:
+            patch.setattr(gzip.GzipFile, "close", fail_gzip_close)
+        with pytest.raises(OSError) as error:
+            dataset._write_archive(tiny_tree, dest)
+    assert error.value is (write_error if fail_write else close_error)
+    assert not list(dest.parent.iterdir())
+
+    dataset._write_archive(tiny_tree, dest)
+    assert list(dest.parent.iterdir()) == [dest]
+    assert dest.stat().st_mode == (tiny_tree / "nested/file").stat().st_mode
+    with tarfile.open(dest, "r:gz") as tar:
+        assert tar.getnames() == ["nested/file"]
+        assert tar.extractfile("nested/file").read() == b"demo"
+
+
+@pytest.mark.parametrize("during_write", [False, True])
+def test_archive_preserves_destination(tmp_path, tiny_tree, monkeypatch, during_write):
+    dest = tmp_path / "tiny.tar.gz"
+    if during_write:
+        addfile = tarfile.TarFile.addfile
+
+        def competing_writer(*args, **kwargs):
+            addfile(*args, **kwargs)
+            assert not dest.exists()
+            dest.write_bytes(b"original")
+
+        monkeypatch.setattr(tarfile.TarFile, "addfile", competing_writer)
+    else:
+        dest.write_bytes(b"original")
+
+    with pytest.raises(FileExistsError):
+        dataset._write_archive(tiny_tree, dest)
+    assert dest.read_bytes() == b"original"
+    assert set(tmp_path.iterdir()) == {tiny_tree, dest}
+
+
+@pytest.fixture
 def tiny_archive(tmp_path):
     archive = tmp_path / "tiny.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
