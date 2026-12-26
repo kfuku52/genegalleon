@@ -531,7 +531,7 @@ def test_extended_execution_failure_is_not_reported_as_unattempted(tmp_path, mon
 
 
 @pytest.fixture
-def site_cases(tmp_path, monkeypatch):
+def site_plan(tmp_path, monkeypatch):
     path = tmp_path / "site/cases.json"
     (path.parent / "fixture").mkdir(parents=True)
     stage = "genome_annotation"
@@ -541,13 +541,18 @@ def site_cases(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "schema", lambda: config)
     monkeypatch.setattr(runner, "coverage", lambda config: rows)
     monkeypatch.setattr(runner, "runtime", lambda: pytest.fail("Unexpected runtime lookup"))
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kwargs: pytest.fail("Unexpected workspace creation"))
     monkeypatch.setattr(sys, "argv", ["demo", "full", "--cases", str(path)])
     return path, dict(
         entrypoint=stage,
         workspace="fixture",
         expect={"run_collect_gff_info": dict(output="counts.tsv", stage="Gene trait extraction from gff files")},
     )
+
+
+@pytest.fixture
+def site_cases(site_plan, monkeypatch):
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kwargs: pytest.fail("Unexpected workspace creation"))
+    return site_plan
 
 
 @pytest.mark.parametrize("content", [None, b"\xff", b"[{", b"{}", b"[]", b"[null]"])
@@ -612,7 +617,53 @@ def test_full_rejects_invalid_later_case_before_output(site_cases, tmp_path, mon
     assert not list((path.parent / "fixture").iterdir())
 
 
-def test_full_reuses_validated_cases_and_checks_copied_outputs(site_cases, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "workspace, out, temp_parent",
+    [
+        ("second", "second/new/result", None),
+        ("second", "fixture/../second/new/result", None),
+        ("second", "alias/new/result", None),
+        ("alias", "second/new/result", None),
+        ("second", None, "second"),
+        ("second", None, "alias/tmp"),
+    ],
+)
+def test_full_rejects_destination_inside_later_fixture(site_cases, monkeypatch, workspace, out, temp_parent):
+    path, case = site_cases
+    fixture = path.parent / "second"
+    (fixture / "tmp").mkdir(parents=True)
+    (path.parent / "alias").symlink_to(fixture, target_is_directory=True)
+    path.write_text(json.dumps([case, dict(case, workspace=workspace)]))
+    if out:
+        sys.argv.extend(["--out", str(path.parent / out)])
+    else:
+        monkeypatch.setattr(tempfile, "tempdir", str(path.parent / temp_parent))
+    monkeypatch.setattr(Path, "rglob", lambda *args: pytest.fail("Unexpected fixture scan"))
+    with pytest.raises(ValueError) as error:
+        main()
+    assert str(path) in str(error.value) and "case 2.workspace" in str(error.value)
+    assert list(fixture.iterdir()) == [fixture / "tmp"]
+    assert not list((fixture / "tmp").iterdir())
+
+
+def test_full_allows_temporary_run_beside_fixture(site_plan, monkeypatch):
+    path, case = site_plan
+    path.write_text(json.dumps([case]))
+    monkeypatch.setattr(tempfile, "tempdir", str(path.parent))
+
+    def runtime():
+        raise RuntimeError("startup failed")
+
+    monkeypatch.setattr(runner, "runtime", runtime)
+    with pytest.raises(RuntimeError, match="startup failed"):
+        main()
+    (out,) = path.parent.glob("gg-demo-*")
+    assert (out / "coverage.tsv").is_file()
+    assert json.loads((out / "report.json").read_text())["error"] == "startup failed"
+    assert not list((path.parent / "fixture").iterdir())
+
+
+def test_full_reuses_validated_cases_and_checks_copied_outputs(site_cases, monkeypatch):
     from workflow.demo import __main__ as cli
     from workflow.demo import extended
 
@@ -626,7 +677,7 @@ def test_full_reuses_validated_cases_and_checks_copied_outputs(site_cases, tmp_p
         expect={"run_scaffold_histogram": dict(output="plot.pdf", producer="record.json", sha256=digest)},
     )
     path.write_text(json.dumps([first, second]))
-    out = tmp_path / "results"
+    out = path.parent / "fixture-results"
     sys.argv.extend(["--out", str(out)])
     reads = []
     original_open = Path.open

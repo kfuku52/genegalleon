@@ -33,13 +33,26 @@ def execute(args, config, rows):
         if args.resources:
             sources.append(args.resources)
         dataset.check_destination(args.out, *sources)
+    cases = None
     if args.action == "full":
         from workflow.demo.extended import load_cases, run_extended
 
-        cases = load_cases(args.cases, config, rows) if args.cases else None
-    folder = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="gg-demo-")).resolve()
+        if args.cases:
+            cases = load_cases(args.cases, config, rows)
+
+    # mkdtemp creates the directory immediately, so check and use the same parent.
+    destination = (args.out or Path(tempfile.gettempdir())).resolve()
+    for i, (_, source, _, _) in enumerate(cases or (), 1):
+        if destination.is_relative_to(source.resolve()):
+            option = "--out" if args.out else "temporary directory"
+            raise ValueError(
+                f"{args.cases}: case {i}.workspace: {option} must be outside the fixture {source} (got {destination})"
+            )
     if args.out:
+        folder = destination
         folder.mkdir(parents=True)
+    else:
+        folder = Path(tempfile.mkdtemp(prefix="gg-demo-", dir=destination))
     print("Demo workspace", folder, flush=True)
     started = time.monotonic()
     report = {"status": "failed", "steps": {}, "cpus": args.cpus, "suite": args.action}

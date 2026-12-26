@@ -232,6 +232,10 @@ or malformed, a workspace is missing, or any case has an invalid structure,
 the command exits without writing a report. Case errors identify the file,
 case number (starting at 1) and offending field.
 
+Keep `--out` outside every case workspace. If you omit `--out`, the system
+temporary directory must also be outside every workspace. The runner resolves
+symlinks before checking these paths. A sibling directory is fine.
+
 Each case names a registered `entrypoint` and an existing trusted `workspace`
 directory. Relative workspace paths start at the directory containing the
 JSON file. Supply all inputs and prerequisite caches there. Optional
