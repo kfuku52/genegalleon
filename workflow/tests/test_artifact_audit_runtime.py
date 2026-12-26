@@ -26,6 +26,59 @@ ArchiveStoreError, GeneFamilyOutputStore = store_module.ArchiveStoreError, store
 INDEX_EPOCH_FILE, INDEX_UPDATE_FILE = store_module.INDEX_EPOCH_FILE, store_module.INDEX_UPDATE_FILE
 
 
+@pytest.mark.parametrize(("inventory", "denied"), [
+    (source_identity, "."),
+    (runtime.directory_signature, "."),
+    (runtime.directory_signature, "nested"),
+    (provenance._directory_digest, "."),
+    (provenance._directory_digest, "nested"),
+    (provenance.orthofinder_logical_records, "."),
+    (provenance.orthofinder_logical_records, "nested"),
+])
+def test_inventory_propagates_scan_failure(tmp_path, monkeypatch, inventory, denied):
+    (tmp_path / "top.py").write_bytes(b"top")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested/member").write_bytes(b"member")
+    error = PermissionError("inventory denied")
+    scandir = os.scandir
+
+    def fail_scan(path):
+        if Path(path) == tmp_path / denied:
+            raise error
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fail_scan)
+    with pytest.raises(PermissionError) as caught:
+        inventory(tmp_path)
+    assert caught.value is error
+
+
+@pytest.fixture
+def directory_scans(monkeypatch):
+    scans = Counter()
+    scandir = os.scandir
+
+    def count_scan(path):
+        scans[Path(path)] += 1
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", count_scan)
+    return scans
+
+
+def test_source_identity_only_reads_top_level_python_sources(tmp_path, directory_scans):
+    sources = {".hidden.py": b"hidden", "module.py": b"module"}
+    for name, data in sources.items():
+        (tmp_path / name).write_bytes(data)
+    (tmp_path / "other.txt").write_bytes(b"other")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested/extra.py").write_bytes(b"extra")
+    hashes = {"workflow/support/" + name: hashlib.sha256(data).hexdigest() for name, data in sources.items()}
+    expected = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert source_identity(tmp_path) == expected
+    assert directory_scans == {tmp_path: 1}
+
+
 def test_source_identity_includes_every_module_above_the_old_256_file_limit(tmp_path):
     for index in range(257):
         (tmp_path / f"module_{index:04d}.py").write_text(f"VALUE = {index}\n")
@@ -62,21 +115,40 @@ def test_source_identity_still_rejects_symlinks(tmp_path):
         source_identity(tmp_path)
 
 
-def test_raw_directory_hash_and_count_share_one_walk(tmp_path, monkeypatch):
+def test_directory_signature_includes_all_entries_in_path_order(tmp_path, directory_scans):
+    (tmp_path / "a.tsv").touch()
+    (tmp_path / "a/.empty").mkdir(parents=True)
+    (tmp_path / "a/z").touch()
+    (tmp_path / ".hidden").touch()
+    names = [".hidden", "a", "a/.empty", "a/z", "a.tsv"]
+    assert runtime.directory_signature(tmp_path) == tuple((name, runtime.signature(tmp_path / name)) for name in names)
+    assert directory_scans == {tmp_path: 1, tmp_path / "a": 1, tmp_path / "a/.empty": 1}
+
+
+@pytest.mark.parametrize(("inventory", "error"), [
+    (runtime.directory_signature, ValueError),
+    (provenance._directory_digest, provenance.ProvenanceError),
+])
+def test_inventory_rejects_directory_symlink_without_descending(tmp_path, directory_scans, inventory, error):
+    root = tmp_path / "root"
+    root.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    (root / "link").symlink_to(target, target_is_directory=True)
+    with pytest.raises(error, match="Symlinked"):
+        inventory(root)
+    assert directory_scans == {root: 1}
+
+
+def test_raw_directory_hash_and_count_share_one_walk(tmp_path, directory_scans):
     root = tmp_path / 'alignments'
     (root / 'nested').mkdir(parents=True)
     (root / 'a.fa').write_text('>a\nAA\n')
     (root / 'nested/b.fa').write_text('>b\nBB\n')
     expected = provenance.sha256_path(root)
-    original = Path.rglob
-    walks = []
-    def walk(path, *a, **kw):
-        if path == root:
-            walks.append(path)
-        return original(path, *a, **kw)
-    monkeypatch.setattr(Path, 'rglob', walk)
+    directory_scans.clear()
     assert provenance.raw_or_zip_directory_digest(root) == (*expected[:2], 2)
-    assert len(walks) == 1
+    assert directory_scans == {root: 1, root / 'nested': 1}
 
 
 def test_directory_digest_shapes_share_query_proof_and_final_content_fence(tmp_path, monkeypatch):

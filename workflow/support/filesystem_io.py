@@ -9,6 +9,22 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def strict_descendants(root: Path) -> list[Path]:
+    """List all descendants in Path order without suppressing directory scan errors."""
+    children = []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                child = directory / entry.name
+                children.append(child)
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(child)
+    children.sort()
+    return children
+
+
 def final_path(path):
     """Choose the storage format only when creating a new publication."""
     flag = os.environ.get("gzip_final_outputs", os.environ.get("GG_COMMON_GZIP_FINAL_OUTPUTS", "1"))

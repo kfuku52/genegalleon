@@ -416,6 +416,28 @@ def test_logical_digest_keeps_path_component_order_for_prefix_collisions(tmp_pat
     assert PROVENANCE.sha256_path(root) == before
 
 
+def test_logical_records_scan_once_or_reuse_supplied_children(tmp_path, monkeypatch):
+    root = result(tmp_path)
+    STORE.convert(root, directories=["Orthogroup_Sequences"])
+    children = sorted(root.rglob("*"))
+    directories = [root, *(path for path in children if path.is_dir())]
+    scandir = os.scandir
+    scans = []
+
+    def count_scan(path):
+        scans.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", count_scan)
+    records = STORE.logical_records(root)
+    assert any(name == "Orthogroup_Sequences/OG0000001.fa" for name, _, _ in records)
+    assert sorted(scans) == directories
+    scans.clear()
+    assert STORE.logical_records(root, children=children) == records
+    assert STORE.logical_records(root, children=[]) is None
+    assert scans == []
+
+
 def test_orthofinder_conversion_does_not_require_an_unrelated_selected_catalog(tmp_path):
     root = result(tmp_path)
     (root / "Orthogroups.GeneCount.selected.tsv").write_text("a different selected catalog\n")

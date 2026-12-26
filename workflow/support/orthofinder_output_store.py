@@ -26,10 +26,12 @@ from pathlib import Path, PurePosixPath
 try:
     from . import species_tree_output_store as DIRECTORY
     from .directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
+    from .filesystem_io import strict_descendants
     from .shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 except ImportError:
     import species_tree_output_store as DIRECTORY
     from directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
+    from filesystem_io import strict_descendants
     from shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 
 MANAGED_DIRECTORIES = ORTHOFINDER_DIRECTORIES
@@ -723,7 +725,7 @@ def logical_records(root, *, observe=lambda _path: None, children=None):
     manifest claims alone, prove logical contents. Unmarked ZIPs remain ordinary
     files. This also preserves digests of core/ and ancestor output directories.
     """
-    inventory = children if children is not None else sorted(root.rglob("*"))
+    inventory = children if children is not None else strict_descendants(root)
     archives = {}
     for path in inventory:
         if path.name not in ARCHIVE_BASENAMES:
