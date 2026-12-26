@@ -174,11 +174,66 @@ def test_expected_prefix_rejects_empty_archive_without_publication(tmp_path: Pat
     assert not list(tmp_path.glob(".result.zip.partial.*"))
 
 
+def test_diagnostic_archive_pack_checks_inventory_and_crc_once_on_final_copy(tmp_path, monkeypatch):
+    stage = tmp_path / "result"
+    stage.mkdir()
+    (stage / "a.tsv").write_bytes(b"table")
+    (stage / "notes.txt").write_bytes(b"notes")
+    destination = tmp_path / "result.zip"
+    checks = []
+    validate = PUBLISH.validated_members
+    testzip = zipfile.ZipFile.testzip
+
+    def inventory(archive, archive_path, expected_prefix):
+        checks.append(("inventory", archive))
+        assert expected_prefix == stage.name
+        return validate(archive, archive_path, expected_prefix)
+
+    def crc(archive):
+        checks.append(("crc", archive))
+        return testzip(archive)
+
+    monkeypatch.setattr(diagnostic_archive, "validated_members", inventory)
+    monkeypatch.setattr(f"{diagnostic_archive.publish_zip.__module__}.validated_members", inventory)
+    monkeypatch.setattr(zipfile.ZipFile, "testzip", crc)
+    diagnostic_archive.pack(stage, destination, external=[("a.tsv", "tables/a.tsv")])
+
+    assert [check for check, _ in checks] == ["inventory", "crc"]
+    verified = checks[0][1]
+    assert verified is checks[1][1]
+    assert verified.mode == "r"
+    assert Path(verified.filename).parent == destination.parent
+
+
+@pytest.mark.parametrize("input_name,error,message", [
+    ("nested/sub/notes/item", RuntimeError, "nested below a file"),
+    ("nested", ValueError, "Unexpected external diagnostic member"),
+])
+def test_diagnostic_archive_pack_rejects_conflicting_input_with_references(tmp_path, input_name, error, message):
+    stage = tmp_path / "result"
+    folder = stage / "nested/sub"
+    folder.mkdir(parents=True)
+    (folder / "a.tsv").write_bytes(b"table")
+    (folder / "notes").write_bytes(b"notes")
+    destination = tmp_path / "result.zip"
+    _write_zip(destination)
+    previous = destination.read_bytes()
+
+    with pytest.raises(error, match=message):
+        diagnostic_archive.pack(stage, destination, external=[("nested/sub/a.tsv", "tables/a.tsv")],
+                                inputs=[(input_name, folder / "notes")])
+
+    assert destination.read_bytes() == previous
+    assert not list(tmp_path.glob(".result.zip.partial.*"))
+
+
 @pytest.mark.parametrize("member,logical_path,input_name", [
     ("a.tsv", ".tables/a.tsv", None),
     ("a.tsv", "tables/.a.tsv", None),
     ("a.tsv", "tables/a.tsv", "a.tsv/inside"),
     ("nested/b.tsv", "tables/b.tsv", "nested"),
+    ("a.tsv", "tables/a.tsv", "a.tsv/sub/inside"),
+    ("nested/sub/b.tsv", "tables/b.tsv", "nested"),
     ("external_members.json/inside", "tables/a.tsv", None),
 ])
 def test_diagnostic_archive_pack_preserves_previous_zip_on_invalid_reference(
@@ -293,6 +348,28 @@ def test_diagnostic_archive_materializes_self_contained_zip(tmp_path, manifest):
 _REFERENCE = {"member": "result/tables/a.tsv", "logical_path": "tables/a.tsv", "sha256": "a" * 64}
 
 
+@pytest.mark.parametrize("directory", ["result/tables/", "result/tables/a.tsv/", "result/tables/a.tsv/sub/empty/"])
+def test_diagnostic_archive_materialize_checks_explicit_directories(tmp_path, directory):
+    logical = tmp_path / "logical"
+    (logical / "tables").mkdir(parents=True)
+    payload = b"table"
+    (logical / "tables/a.tsv").write_bytes(payload)
+    row = dict(_REFERENCE, sha256=hashlib.sha256(payload).hexdigest())
+    source, result = tmp_path / "source.zip", tmp_path / "result.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr(directory, b"")
+        archive.writestr("result/external_members.json", json.dumps({"schema": 1, "members": [row]}))
+
+    if directory == "result/tables/":
+        diagnostic_archive.materialize(source, logical, result)
+        with zipfile.ZipFile(result) as archive:
+            assert archive.read(row["member"]) == payload
+    else:
+        with pytest.raises(ValueError, match="Unexpected external diagnostic member"):
+            diagnostic_archive.materialize(source, logical, result)
+        assert not result.exists()
+
+
 @pytest.mark.parametrize("manifest", [
     "null", "{}", '{"schema":true,"members":[]}', '{"schema":1.0,"members":[]}', '{"schema":2,"members":[]}',
     '{"schema":1,"members":{}}', '{"schema":1,"members":""}',
@@ -311,7 +388,7 @@ def test_diagnostic_archive_rejects_malformed_manifest(tmp_path, manifest):
     *[("member", name) for name in (
         "result", "other/a.tsv", "result//b.tsv", "result/b\0.tsv", "result/\ud800",
         "result/external_members.json", "result/value.txt", "result/value.txt/nested",
-        "result/tables", "result/tables/a.tsv",
+        "result/tables", "result/tables/a.tsv", "result/tables/a.tsv/sub/item",
     )],
     *[("logical_path", path) for path in ("b.tsv", "a/b/c", "a/../b", "a/.b", "a/\udfff")],
     *[("sha256", digest) for digest in (None, "A" * 64, "a" * 63, "g" * 64)],

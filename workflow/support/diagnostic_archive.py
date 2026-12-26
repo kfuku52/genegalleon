@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import zipfile
+from itertools import chain
 from pathlib import Path, PurePosixPath
 
 try:
@@ -47,11 +48,12 @@ def pack(root, destination, *, members=None, external=(), inputs=()):
         raise ValueError('Diagnostic archive must be outside its source directory')
     names = sorted(members if members is not None else (
         path.relative_to(root).as_posix() for path in root.rglob('*') if path.is_symlink() or path.is_file()))
+    selected = set(names)
     refs = dict(external)
     additional = {str(relative_name(name)): Path(path).resolve(strict=True) for name, path in inputs}
-    if (len(set(names)) != len(names) or len(refs) != len(external) or refs.keys() - set(names)
-            or len(additional) != len(inputs) or set(names) & additional.keys()
-            or REFERENCES in set(names) | additional.keys()):
+    if (len(selected) != len(names) or len(refs) != len(external) or not selected.issuperset(refs)
+            or len(additional) != len(inputs) or not selected.isdisjoint(additional)
+            or REFERENCES in selected or REFERENCES in additional):
         raise ValueError('Invalid diagnostic archive member inventory')
     paths = list(selected_paths(root, names))
     batch = FreshDigestBatch()
@@ -61,49 +63,63 @@ def pack(root, destination, *, members=None, external=(), inputs=()):
     with tempfile.TemporaryDirectory(prefix='gg-audit-') as work:
         path = Path(work) / 'audit.zip'
         with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-            for source in paths:
-                name = source.relative_to(root).as_posix()
+            for index, name in enumerate(names):
                 if name not in refs:
-                    archive.write(source, root.name + '/' + name)
+                    archive.write(paths[index], root.name + '/' + name)
             for name, source in sorted(additional.items()):
                 archive.write(source, root.name + '/' + name)
             if excluded:
                 manifest = {'schema': 1, 'members': excluded}
                 archive.writestr(root.name + '/' + REFERENCES, json.dumps(manifest) + '\n')
-                files, directories = validated_members(archive, path, root.name)
-                _validated_references(manifest, root.name, files, directories)
+                # Check references against the writer's entries. publish_zip validates
+                # the complete inventory and CRCs on the final copy before replacement.
+                _validated_references(manifest, root.name, archive.infolist())
         batch.check()
         return publish_zip(path, destination, expected_prefix=root.name)
 
 
-def _validated_references(manifest, prefix, files, directories):
+def _parent_names(name):
+    # For an explicit directory, the trailing slash includes the directory itself.
+    while name := name.rpartition('/')[0]:
+        yield name
+
+
+def _validated_references(manifest, prefix, files, directories=()):
     if (not isinstance(manifest, dict) or type(manifest.get('schema')) is not int
             or manifest['schema'] != 1 or not isinstance(manifest.get('members'), list)):
         raise ValueError('Invalid external diagnostic references')
 
-    # A file cannot replace a directory, including one implied by a nested member.
-    file_paths = {PurePosixPath(info.filename) for info in files}
-    dir_paths = {PurePosixPath(info.filename) for info in directories}
-    for path in file_paths | dir_paths:
-        dir_paths.update(path.parents)
+    file_paths, dir_paths = set(), set()
+
+    for info in chain(files, directories):
+        if not info.is_dir():
+            file_paths.add(info.filename)
+        for parent in _parent_names(info.filename):
+            if parent in dir_paths:
+                break  # Its ancestors are already recorded.
+            dir_paths.add(parent)
 
     references = []
     for row in manifest['members']:
         if not isinstance(row, dict) or not all(
                 isinstance(row.get(key), str) for key in ('member', 'logical_path', 'sha256')):
             raise ValueError('Invalid external diagnostic reference row')
-        member = relative_name(row['member'])
-        if (len(member.parts) < 2 or member.parts[0] != prefix or member in file_paths
-                or member in dir_paths or not file_paths.isdisjoint(member.parents)):
-            raise ValueError('Unexpected external diagnostic member: ' + row['member'])
+        name = row['member']
+        member = relative_name(name)
+        if len(member.parts) < 2 or member.parts[0] != prefix or name in file_paths or name in dir_paths:
+            raise ValueError('Unexpected external diagnostic member: ' + name)
+        # Until publication a file may also be an implied directory.
+        for parent in _parent_names(name):
+            if parent in file_paths:
+                raise ValueError('Unexpected external diagnostic member: ' + name)
+            dir_paths.add(parent)
         logical = relative_name(row['logical_path'])
         if len(logical.parts) != 2 or any(part.startswith('.') for part in logical.parts):
             raise ValueError('Invalid external diagnostic logical path: ' + row['logical_path'])
         if not re.fullmatch(r'[0-9a-f]{64}', row['sha256']):
             raise ValueError('Invalid external diagnostic SHA-256')
-        file_paths.add(member)
-        dir_paths.update(member.parents)
-        references.append((row['member'], logical, row['sha256']))
+        file_paths.add(name)
+        references.append((name, logical, row['sha256']))
     return references
 
 
