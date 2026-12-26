@@ -31,12 +31,105 @@ def result(tmp_path):
     return root
 
 
-def _run_with_interval(root, operation, interval):
+def _run_cli(root, operation, *options):
     return subprocess.run(
-        [sys.executable, STORE.__file__, operation, "--root", str(root),
-         "--directory", "Orthogroup_Sequences", f"--progress-interval={interval}"],
+        [sys.executable, STORE.__file__, operation, "--root", str(root), *options],
         capture_output=True, text=True, timeout=15,
     )
+
+
+def _assert_cli_error(completed, message):
+    assert completed.returncode == 1, completed.stderr
+    assert not completed.stdout
+    assert len(completed.stderr.splitlines()) == 1, completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert message in completed.stderr
+
+
+@pytest.mark.parametrize("operation", ["pack", "materialize", "verify", "status"])
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_cli_rejects_invalid_root_without_creating_lock_paths(tmp_path, operation, kind):
+    root = tmp_path / "output" / "orthofinder"
+    if kind == "file":
+        root.parent.mkdir()
+        root.write_bytes(b"unchanged")
+
+    completed = _run_cli(root, operation)
+    _assert_cli_error(completed, str(root))
+    assert "--root" in completed.stderr and "directory" in completed.stderr
+    if kind == "file":
+        assert root.read_bytes() == b"unchanged"
+        assert list(root.parent.iterdir()) == [root]
+    else:
+        assert not root.parent.exists()
+
+
+@pytest.mark.parametrize("operation", ["pack", "materialize", "verify", "status"])
+def test_cli_allows_absent_managed_directories_in_existing_root(tmp_path, operation):
+    root = tmp_path / "orthofinder"
+    root.mkdir()
+    completed = _run_cli(root, operation)
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["elapsed_seconds"] >= 0
+    if operation == "verify":
+        assert report["directories"] == []
+    else:
+        assert [(row["directory"], row["state"]) for row in report["directories"]] == [
+            (name, "absent") for name in STORE.MANAGED_DIRECTORIES
+        ]
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize(("log", "message"), [(b"still running\n", "completed"), (b"\xff", "decode")])
+def test_cli_pack_reports_unusable_log_without_packing(tmp_path, log, message):
+    root = result(tmp_path)
+    (root / "Log.txt").write_bytes(log)
+    raw = root / "Orthogroup_Sequences/OG0000001.fa"
+    original = raw.read_bytes()
+    completed = _run_cli(root, "pack")
+    _assert_cli_error(completed, message)
+    assert str(root / "Log.txt") in completed.stderr
+    assert raw.read_bytes() == original
+    assert not list(root.rglob("*.zip"))
+
+
+@pytest.mark.parametrize(("operation", "workers"), [("pack", "0"), ("materialize", "5")])
+def test_cli_rejects_invalid_worker_count_before_locking(tmp_path, operation, workers):
+    root = result(tmp_path)
+    _assert_cli_error(_run_cli(root, operation, "--workers", workers), "--workers")
+    assert list(root.parent.iterdir()) == [root]
+
+
+@pytest.mark.parametrize("operation", ["pack", "materialize", "verify", "status"])
+def test_cli_reports_corrupt_archive(tmp_path, operation):
+    root = tmp_path / "orthofinder"
+    root.mkdir()
+    archive = root / "Orthogroup_Sequences.zip"
+    archive.write_bytes(b"broken")
+    _assert_cli_error(_run_cli(root, operation), str(archive))
+    assert archive.read_bytes() == b"broken"
+    assert list(root.iterdir()) == [archive]
+
+
+@pytest.mark.parametrize("problem", ["gate", "marker"])
+def test_cli_reports_lock_and_filesystem_errors(tmp_path, problem):
+    root = result(tmp_path)
+    lock = STORE.lock_path(root)
+    if problem == "gate":
+        path = Path(str(lock) + ".namespace-v1") / "gate"
+        path.parent.mkdir()
+        path.touch()
+    else:
+        path = lock
+        path.mkdir()
+    _assert_cli_error(_run_cli(root, "pack"), str(path))
+    assert path.exists()
+    assert not list(root.rglob("*.zip"))
+
+
+def _run_with_interval(root, operation, interval):
+    return _run_cli(root, operation, "--directory", "Orthogroup_Sequences", f"--progress-interval={interval}")
 
 
 @pytest.mark.parametrize(
@@ -429,18 +522,20 @@ def test_empty_raw_directory_still_requires_completed_run_in_dry_run(tmp_path):
     assert code == 1 and "completed" in report["targets"][0]["error"]
 
 
-def test_native_child_can_convert_without_releasing_its_parent_fence(tmp_path):
+@pytest.mark.parametrize("directory", [None, "Orthogroup_Sequences"])
+def test_native_child_can_convert_without_releasing_its_parent_fence(tmp_path, directory):
     root = result(tmp_path)
+    options = ("--directory", directory) if directory else ()
+    expected = (directory,) if directory else STORE.MANAGED_DIRECTORIES
     with STORE.storage_lock(root):
         owner = STORE.inspect_lock(STORE.lock_path(root))["exclusive"]
-        command = [sys.executable, STORE.__file__, "pack", "--root", str(root),
-                   "--directory", "Orthogroup_Sequences", "--producer-lock-token", owner["token"]]
-        child = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        child = _run_cli(root, "pack", *options, "--producer-lock-token", owner["token"])
         assert child.returncode == 0, child.stderr
+        rows = json.loads(child.stdout)["directories"]
+        assert [(row["directory"], row["state"]) for row in rows] == [(name, "archived") for name in expected]
         assert STORE.inspect_lock(STORE.lock_path(root))["exclusive"] == owner
-        command[-1] = "f" * 32
-        child = subprocess.run(command, capture_output=True, text=True, timeout=15)
-        assert child.returncode != 0 and "ownership" in child.stderr
+        child = _run_cli(root, "pack", *options, "--producer-lock-token", "f" * 32)
+        _assert_cli_error(child, "ownership")
         assert STORE.inspect_lock(STORE.lock_path(root))["exclusive"] == owner
         with pytest.raises(STORE.OrthoFinderStorageError, match="ownership"):
             STORE.convert(root, producer_lock_token=owner["token"])

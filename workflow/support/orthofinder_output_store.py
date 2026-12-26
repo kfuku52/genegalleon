@@ -19,17 +19,18 @@ import tempfile
 import time
 import uuid
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 try:
     from . import species_tree_output_store as DIRECTORY
     from .directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
-    from .shared_namespace_lock import inspect_lock, namespace_lock
+    from .shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 except ImportError:
     import species_tree_output_store as DIRECTORY
     from directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
-    from shared_namespace_lock import inspect_lock, namespace_lock
+    from shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 
 MANAGED_DIRECTORIES = ORTHOFINDER_DIRECTORIES
 MANIFEST = "__gg_orthofinder_manifest__.json"
@@ -812,21 +813,27 @@ def open_binary(root, relative, *, namespace="orthofinder"):
         raise FileNotFoundError(path)
 
 
-def main():
+def main(namespace=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("pack", "materialize", "verify", "status"))
-    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--root", required=True, type=Path, help="Existing OrthoFinder result directory")
     parser.add_argument("--directory", choices=MANAGED_DIRECTORIES, action="append")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--progress-interval", type=float, default=30)
     parser.add_argument("--producer-lock-token", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=namespace)
     try:
         DIRECTORY.validate_progress_interval(args.progress_interval)
     except DIRECTORY.SpeciesTreeArchiveError as exc:
         parser.exit(2, f"{parser.prog}: error: {exc}\n")
-    reporter = DIRECTORY.ProgressReporter(args.progress_interval)
+
+    # Acquiring the storage lock can create the root's parent.
+    _require(args.root.is_dir(), f"--root must be an existing directory: {args.root}")
+    if args.operation in ("pack", "materialize"):
+        _require(1 <= args.workers <= 4, "--workers must be between 1 and 4")
+
     started = time.monotonic()
+    reporter = DIRECTORY.ProgressReporter(args.progress_interval)
     if args.operation in ("pack", "materialize"):
         result = convert(
             args.root,
@@ -850,4 +857,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    cli = argparse.Namespace()
+    try:
+        main(cli)
+    except (OrthoFinderStorageError, NamespaceLockError, DIRECTORY.SpeciesTreeArchiveError, OSError) as exc:
+        raise SystemExit(f"error: {exc}") from None
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"error: Cannot decode {cli.root / 'Log.txt'} or lock metadata: {exc}") from None
+    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        raise SystemExit(f"error: Invalid ZIP in {cli.root}: {exc}") from None
