@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-runtime_runner="${repo_root}/workflow/tests/run_in_runtime.sh"
-
 usage() {
   cat <<'EOF'
 Usage: bash ./dev <command> [args...]
@@ -38,6 +35,28 @@ help_only() {
   [[ $# -eq 1 && ( "${1:-}" == "-h" || "${1:-}" == "--help" ) ]]
 }
 
+validate_local_args() {
+  local name="$1"
+  shift
+  if [[ $# -eq 0 ]]; then
+    return 0
+  fi
+
+  local usage_line="Usage: bash ./dev ${name}"
+  if [[ "${name}" == "config-schema" ]]; then
+    if [[ $# -eq 1 && ( "$1" == "json" || "$1" == "markdown" ) ]]; then
+      return 0
+    fi
+    usage_line+=" [json|markdown]"
+  fi
+  if help_only "$@"; then
+    printf '%s\n' "${usage_line}"
+    exit 0
+  fi
+  printf '%s\n' "${usage_line}" >&2
+  exit 2
+}
+
 build_usage() {
   cat <<'EOF'
 Usage: bash ./dev build [-h|--help]
@@ -63,7 +82,15 @@ if [[ -z "${command_name}" ]]; then
   usage >&2
   exit 2
 fi
+
+# Handle local usage before even invoking dirname to locate the repository.
+case "${command_name}" in
+  lint|version|config-check|config-schema) validate_local_args "$@" ;;
+esac
 shift
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+runtime_runner="${repo_root}/workflow/tests/run_in_runtime.sh"
 
 case "${command_name}" in
   demo)

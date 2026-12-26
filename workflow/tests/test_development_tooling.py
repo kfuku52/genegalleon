@@ -217,6 +217,60 @@ def test_dev_local_help_does_not_dispatch(dev_with_stubs, command, flag):
     assert f"Usage: bash ./dev {command}" in result.stdout
 
 
+@pytest.mark.parametrize("command", ["lint", "version", "config-check", "config-schema"])
+@pytest.mark.parametrize("args", [
+    ("-h",), ("--help",), ("",), ("typo",), ("--help", "extra"), ("-h", "--help"),
+    ("json", "extra"), ("markdown", "-h"), ("json", "markdown"),
+])
+def test_dev_local_usage_before_tools(dev_with_stubs, tmp_path, command, args):
+    dev, log = dev_with_stubs
+    for name in ("dirname", "lint-bash", "git", "ruff", "python3", "sed"):
+        tool = tmp_path / name
+        tool.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" >> "$DEV_DISPATCH_LOG"\nexit 1\n')
+        tool.chmod(0o755)
+    env = os.environ | {"PATH": str(tmp_path), "GG_LINT_BASH": str(tmp_path / "lint-bash")}
+    result = _run(shutil.which("bash"), str(dev), command, *args, env=env)
+    assert not log.exists(), log.read_text()
+    usage = f"Usage: bash ./dev {command}"
+    if command == "config-schema":
+        usage += " [json|markdown]"
+    if args in (("-h",), ("--help",)):
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(usage)
+        assert result.stderr == ""
+    else:
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert result.stderr.startswith(usage)
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (("config-check",), ["--check"]),
+    (("config-schema",), ["--format", "json"]),
+    (("config-schema", "json"), ["--format", "json"]),
+    (("config-schema", "markdown"), ["--format", "markdown"]),
+])
+def test_dev_config_dispatch(dev_with_stubs, tmp_path, monkeypatch, args, expected):
+    dev, _ = dev_with_stubs
+    python = tmp_path / "python3"
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    python.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    result = _run("bash", str(dev), *args)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout.splitlines() == [str(tmp_path / "workflow/support/entrypoint_config_schema.py"), *expected]
+
+
+def test_dev_version_prints_only_first_line(dev_with_stubs, tmp_path):
+    dev, _ = dev_with_stubs
+    (tmp_path / "VERSION").write_text("1.2.3\nsecond line\n")
+    result = _run("bash", str(dev), "version")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == "1.2.3\n"
+
+
 @pytest.mark.parametrize("args", [("--dry-run",), ("extra",), ("",), ("--help", "extra")])
 def test_dev_build_rejects_arguments_before_dispatch(dev_with_stubs, args):
     dev, log = dev_with_stubs

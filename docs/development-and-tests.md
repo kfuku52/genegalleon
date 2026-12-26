@@ -13,6 +13,13 @@ The help flag must be the only argument after the command. Plain `bash ./dev bui
 starts the full build. Any other arguments, including `--dry-run`, make `build`
 print a usage error and exit with status 2 before starting work.
 
+Run `lint`, `version` and `config-check` without arguments. `config-schema`
+accepts one optional format, `json` (default) or `markdown`. All four accept
+`-h` or `--help` alone. For example, `bash ./dev lint --help` and
+`bash ./dev config-schema -h` print usage to stdout and exit 0 without
+running tools or reading project inputs. Invalid or extra arguments, as in
+`bash ./dev config-schema json extra`, print usage to stderr and exit 2.
+
 | Changed surface | Minimum relevant verification |
 | --- | --- |
 | Documentation or agent instructions only | Check referenced paths and CLI help, run newly documented bounded commands, and `git diff --check`. No full scientific run is needed. |
