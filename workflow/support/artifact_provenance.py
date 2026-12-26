@@ -442,13 +442,15 @@ def _directory_digest(path: Path) -> tuple[str, int, int]:
             digest.update(child_size.to_bytes(8, "big"))
             total_size += child_size
         return digest.hexdigest(), total_size, len(logical)
+    prefix_len = len(path.parts)
     for child in children:
         observe_path(child)
-        if child.is_symlink():
+        mode = child.lstat().st_mode
+        if stat.S_ISLNK(mode):
             raise ProvenanceError(f"Symlinked directory members are unsupported: {child}")
-        if not child.is_file():
+        if not stat.S_ISREG(mode):
             continue
-        relative = child.relative_to(path).as_posix().encode("utf-8")
+        relative = "/".join(child.parts[prefix_len:]).encode("utf-8")
         child_digest, child_size, _ = sha256_path(child)
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)

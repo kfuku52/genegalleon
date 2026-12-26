@@ -125,6 +125,26 @@ def test_directory_signature_includes_all_entries_in_path_order(tmp_path, direct
     assert directory_scans == {tmp_path: 1, tmp_path / "a": 1, tmp_path / "a/.empty": 1}
 
 
+@pytest.mark.parametrize("root", [Path("."), Path("data/run 1"), Path("data/../data")])
+def test_directory_inventories_keep_relative_spelling_without_relative_to(tmp_path, monkeypatch, root):
+    monkeypatch.chdir(tmp_path)
+    nested = root / "data"
+    nested.mkdir(parents=True)
+    member = nested / ".sample β"
+    member.touch()
+    expected = tuple((str(path.relative_to(root)), runtime.signature(path)) for path in (nested, member))
+    relative = member.relative_to(root).as_posix().encode("utf-8")
+    record = len(relative).to_bytes(8, "big") + relative + hashlib.sha256(b"").digest() + bytes(8)
+
+    def reject_relative_to(*args, **kwargs):
+        pytest.fail("The inventory already supplies descendants of the root")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "relative_to", reject_relative_to)
+        assert runtime.directory_signature(root) == expected
+        assert provenance._directory_digest(root) == (hashlib.sha256(record).hexdigest(), 0, 1)
+
+
 @pytest.mark.parametrize(("inventory", "error"), [
     (runtime.directory_signature, ValueError),
     (provenance._directory_digest, provenance.ProvenanceError),
@@ -149,6 +169,78 @@ def test_raw_directory_hash_and_count_share_one_walk(tmp_path, directory_scans):
     directory_scans.clear()
     assert provenance.raw_or_zip_directory_digest(root) == (*expected[:2], 2)
     assert directory_scans == {root: 1, root / 'nested': 1}
+
+
+def test_raw_directory_propagates_disappearance_after_logical_inventory(tmp_path, monkeypatch):
+    member = tmp_path / "member"
+    member.touch()
+    logical_records = provenance.orthofinder_logical_records
+
+    def remove_member(root, *, observe, children):
+        assert children == [member]
+        assert logical_records(root, observe=observe, children=children) is None
+        member.unlink()
+        return None
+
+    monkeypatch.setattr(provenance, "orthofinder_logical_records", remove_member)
+    with pytest.raises(FileNotFoundError) as caught:
+        provenance._directory_digest(tmp_path)
+    assert caught.value.filename == str(member)
+
+
+def test_raw_directory_propagates_member_lstat_failure(tmp_path, monkeypatch):
+    member = tmp_path / "member"
+    member.touch()
+    denied = PermissionError("member denied")
+    lstat = Path.lstat
+
+    def deny_member(path):
+        if path == member:
+            raise denied
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", deny_member)
+    with pytest.raises(PermissionError) as caught:
+        provenance._directory_digest(tmp_path)
+    assert caught.value is denied
+
+
+def test_raw_directory_classifies_once_before_hashing_only_regular_files(tmp_path, monkeypatch):
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    fifo = nested / "pipe"
+    os.mkfifo(fifo)
+    member = nested / "source"
+    member.write_bytes(b"abc")
+    observed = []
+    probes = []
+    hashed = []
+    original_stat, original_lstat = os.stat, os.lstat
+    sha256_path = provenance.sha256_path
+
+    def count_stat(path, *args, **kwargs):
+        if path in (nested, fifo, member):
+            probes.append((path, kwargs.get("follow_symlinks", True)))
+        return original_stat(path, *args, **kwargs)
+
+    def count_lstat(path, *args, **kwargs):
+        if path in (nested, fifo, member):
+            probes.append((path, False))
+        return original_lstat(path, *args, **kwargs)
+
+    def hash_member(path):
+        assert path == member
+        assert probes == [(nested, False), (fifo, False), (member, False)]
+        hashed.append(path)
+        return sha256_path(path)
+
+    monkeypatch.setattr(os, "stat", count_stat)
+    monkeypatch.setattr(os, "lstat", count_lstat)
+    monkeypatch.setattr(provenance, "observe_path", observed.append)
+    monkeypatch.setattr(provenance, "sha256_path", hash_member)
+    assert provenance._directory_digest(tmp_path)[1:] == (3, 1)
+    assert hashed == [member]
+    assert observed == [tmp_path, nested, fifo, member, member]
 
 
 def test_directory_digest_shapes_share_query_proof_and_final_content_fence(tmp_path, monkeypatch):

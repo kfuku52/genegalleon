@@ -108,7 +108,8 @@ def signature(path):
 
 def directory_signature(path):
     root = Path(path)
-    return tuple((str(child.relative_to(root)), signature(child)) for child in strict_descendants(root))
+    prefix_len = len(root.parts)
+    return tuple((os.sep.join(child.parts[prefix_len:]), signature(child)) for child in strict_descendants(root))
 
 
 def _validation_results(executor, check, values, window):
