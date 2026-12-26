@@ -9,7 +9,8 @@ is sealed. This feature never enlarges a running allocation.
 Run the standard-library profiler once before planning, with the exact inputs
 and scientific settings of the next execution. Do not glob all historical
 workspace artifacts. For an array, describe one representative member and pass
-the array size separately; heterogeneous members require separate profiles.
+the array size with `--task-count` (an integer from 1 to 75,000, default 1).
+Heterogeneous members require separate profiles.
 
 ```bash
 python workflow/support/resource_profile.py \
@@ -20,10 +21,24 @@ python workflow/support/resource_profile.py \
   > workspace/input/resource-profile.json
 ```
 
-Repeated `--fasta`/`--fastq` arguments support gzip. FASTQ currently requires
-four-line records. `--species` overrides the default file count (or sequence
-count for `gg_gene_evolution`). Record the unfinished execution scope using
-repeated `--stage` arguments, using the exact names printed by `gg_step_start`.
+Supply at least one file with `--fasta` or `--fastq`. Repeat either option for
+additional files. Each file must be distinct and contain at least one record.
+Both formats support gzip (`.gz`), and FASTQ requires four-line records.
+
+`--species` accepts a nonnegative integer, including zero. If omitted,
+`gg_gene_evolution` uses the largest sequence count in any one FASTA or FASTQ
+file. Every other workflow counts only FASTA files, so FASTQ-only input
+defaults to zero species.
+
+The profiler validates `--task-count`, explicit `--species` values, and
+`--settings` JSON before scanning sequence contents. All numbers in the
+settings must be finite. For invalid arguments or settings, missing or
+unreadable files, malformed records, or corrupt or truncated gzip streams,
+the CLI reports the error on stderr and exits with status 2. It writes
+nothing to stdout and prints no traceback.
+
+Record the unfinished execution scope with repeated `--stage` arguments.
+Use the exact names printed by `gg_step_start`.
 Without a nonempty explicit scope, timing is inspection-only. Automatic learning
 requires the started stages to match that scope exactly and none of those stages
 to be skipped. No-work and partial retries cannot replace comparable history.
