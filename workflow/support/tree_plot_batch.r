@@ -2,9 +2,12 @@
 # verify each family's declared provenance and exact workflow attempt.
 argv = commandArgs(trailingOnly=TRUE)
 if (length(argv) != 1) stop('Usage: Rscript tree_plot_batch.r PLAN.json')
-if (file.info(argv[[1]])$size > 1024 * 1024) stop('Plot plan exceeds 1 MiB')
+plan_info = file.info(argv[[1]], extra_cols=FALSE)
+if (is.na(plan_info$size) || plan_info$isdir) stop('Plot plan is missing or is a directory: ', argv[[1]])
+if (plan_info$size > 1024 * 1024) stop('Plot plan exceeds 1 MiB')
 jobs = jsonlite::fromJSON(argv[[1]], simplifyVector=FALSE)
-if (!is.list(jobs) || length(jobs) < 1 || length(jobs) > 32) stop('Expected 1..32 plot jobs')
+is_json_array = function(x) is.list(x) && is.null(names(x))
+if (!is_json_array(jobs) || length(jobs) < 1 || length(jobs) > 32) stop('Expected a JSON array of 1..32 plot jobs')
 valid_text = function(x) is.character(x) && length(x) == 1 && !is.na(x) && nzchar(x)
 input_paths = function(args) {
   # stat_branch is always one path. Other comma values can be complete
@@ -20,11 +23,11 @@ input_paths = function(args) {
 jobs = lapply(jobs, function(job) {
   if (!is.list(job) || !all(c('id','cwd','args','output') %in% names(job)) ||
       !all(vapply(job[c('id','cwd','output')], valid_text, logical(1))) ||
-      !is.list(job$args) || length(job$args) > 256 ||
+      !is_json_array(job$args) || length(job$args) > 256 ||
       !all(vapply(job$args, valid_text, logical(1))) ||
       (!is.null(job$check_ggimage) && (!is.logical(job$check_ggimage) || length(job$check_ggimage) != 1 || is.na(job$check_ggimage))) ||
       !startsWith(job$cwd, '/') || !dir.exists(job$cwd) || !startsWith(job$output, '/'))
-    stop('Invalid plot job; cwd/output and all input file arguments must be absolute')
+    stop('Invalid plot job. Expected an args array and absolute paths for cwd, output and input files')
   job$args = as.character(job$args)
   job$inputs = input_paths(unique(job$args))
   job
@@ -33,6 +36,7 @@ if (anyDuplicated(vapply(jobs, function(job) job$id, ''))) stop('Duplicate plot 
 batch_path = normalizePath(sub('^--file=', '', grep('^--file=', commandArgs(), value=TRUE)[[1]]))
 renderer_path = file.path(dirname(batch_path), 'stat_branch2tree_plot.r')
 result_file = paste0(argv[[1]], '.results.json')
+if (dir.exists(result_file)) stop('Plot result path is a directory: ', result_file)
 
 # Resolve each distinct parent once, including for as-yet unwritten files.
 # Normalize the existing prefix before interpreting .. across a directory link.
@@ -71,7 +75,10 @@ path_keys = function(paths) {
 destinations = c(vapply(jobs, function(job) job$output, ''), result_file)
 protected = c(argv[[1]], batch_path, renderer_path, unlist(lapply(jobs, `[[`, 'inputs'), use.names=FALSE))
 keys = path_keys(unique(c(destinations, protected)))
-if (anyDuplicated(keys[destinations]) || any(keys[destinations] %in% keys[protected]))
+destination_keys = keys[destinations]
+is_parent = function(key) any(startsWith(destination_keys, paste0(sub('/$', '', key), '/')))
+if (anyDuplicated(destination_keys) || any(destination_keys %in% keys[protected]) ||
+    any(vapply(destination_keys, is_parent, logical(1))))
   stop('Conflicting plot batch paths')
 
 renderer_bytes = function() {
@@ -146,6 +153,12 @@ render = function(job) {
 }
 results = lapply(jobs, render)
 staged = tempfile('.gg-plot-results-', tmpdir=dirname(result_file))
-jsonlite::write_json(list(schema='genegalleon-plot-batch-result-v1', completion_evidence=FALSE, results=results), staged, auto_unbox=TRUE)
-if (!file.rename(staged, result_file)) stop('Result publication failed')
+tryCatch({
+  jsonlite::write_json(list(schema='genegalleon-plot-batch-result-v1', completion_evidence=FALSE, results=results),
+                       staged, auto_unbox=TRUE)
+  if (!file.rename(staged, result_file)) stop('Result publication failed')
+}, error=function(e) {
+  unlink(staged, expand=FALSE)
+  stop(e)
+})
 if (any(vapply(results, function(result) result$exit_code != 0L, logical(1)))) quit(status=1)

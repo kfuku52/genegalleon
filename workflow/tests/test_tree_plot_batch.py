@@ -143,6 +143,90 @@ def stub_batch(tmp_path):
     return batch
 
 
+@pytest.mark.parametrize('directory', [False, True], ids=['missing', 'directory'])
+def test_batch_requires_plan_file(tmp_path, stub_batch, directory):
+    plan = tmp_path / 'plan.json'
+    if directory:
+        plan.mkdir()
+    result = subprocess.run(['Rscript', stub_batch, plan], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'Plot plan is missing or is a directory' in result.stderr, result.stderr
+    assert not (tmp_path / 'plan.json.results.json').exists()
+
+
+@pytest.mark.parametrize(('problem', 'message'), [
+    ('named-jobs', 'Expected a JSON array'),
+    ('named-args', 'Expected an args array'),
+    ('receipt-directory', 'Plot result path is a directory'),
+])
+def test_batch_rejects_plan_before_any_render(tmp_path, stub_batch, problem, message):
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    jobs = [dict(id=name, cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                 output=str(tmp_path / f'{name}.pdf'), check_ggimage=False) for name in ('first', 'last')]
+    (tmp_path / 'first.pdf').write_text('prior PDF')
+    receipt = tmp_path / 'plan.json.results.json'
+    if problem == 'receipt-directory':
+        receipt.mkdir()
+    else:
+        receipt.write_text('prior receipt')
+    if problem == 'named-jobs':
+        jobs = {job['id']: job for job in jobs}
+    elif problem == 'named-args':
+        jobs[-1]['args'] = {'stat': f'--stat_branch={stat}'}
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and message in result.stderr, result.stderr
+    assert not (tmp_path / 'renders').exists()
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+
+@pytest.mark.parametrize(('first', 'last', 'conflict'), [
+    ('new.pdf', 'plan.json.results.json/family.pdf', True),
+    ('new.pdf', 'new.pdf/sub/child.pdf', True),
+    ('new.pdf/sub/child.pdf', 'new.pdf', True),
+    ('new.pdf', 'new.pdf2/child.pdf', False),
+])
+def test_batch_destination_parents(tmp_path, stub_batch, first, last, conflict):
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    jobs = [dict(id=name, cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                 output=str(tmp_path / name), check_ggimage=False) for name in (first, last)]
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    receipt = tmp_path / 'plan.json.results.json'
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    if conflict:
+        assert result.returncode != 0 and 'Conflicting plot batch paths' in result.stderr, result.stderr
+        assert not (tmp_path / 'renders').exists()
+        assert not receipt.exists() and not (tmp_path / 'new.pdf').exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / first).read_bytes() == (tmp_path / last).read_bytes() == b'pdf\n'
+        assert [row['id'] for row in json.loads(receipt.read_text())['results']] == [first, last]
+
+
+def test_batch_late_receipt_conflict_keeps_pdf_and_cleans_only_its_stage(tmp_path, stub_batch):
+    folder = tmp_path / 'batch[1]'
+    folder.mkdir()
+    plan = folder / 'plan.json'
+    other = folder / '.gg-plot-results-other'
+    other.write_text('unrelated')
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    receipt = folder / 'plan.json.results.json'
+    with (tmp_path / 'stat_branch2tree_plot.r').open('a') as renderer:
+        renderer.write(f'dir.create({json.dumps(str(receipt))})\n')
+    output = tmp_path / 'family.pdf'
+    plan.write_text(json.dumps([dict(id='family', cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                                     output=str(output), check_ggimage=False)]))
+    result = subprocess.run(['Rscript', stub_batch, plan], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'Result publication failed' in result.stderr, result.stderr
+    assert output.read_bytes() == b'pdf\n'
+    assert receipt.is_dir()
+    assert set(folder.iterdir()) == {plan, receipt, other}
+    assert other.read_text() == 'unrelated'
+
+
 @pytest.mark.parametrize(('middle_output', 'last_arg'), [
     ('middle,stat.tsv', None),
     ('last.tsv', None),
