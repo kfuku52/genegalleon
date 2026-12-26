@@ -945,9 +945,10 @@ def _run_each(names: Iterable[str], operation: Callable[[str], dict]) -> tuple[l
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+    root_help = "Existing species_tree directory. Managed directories and ZIPs may be absent."
 
     def add_common(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument("--root", required=True, type=Path)
+        subparser.add_argument("--root", required=True, type=Path, help=root_help)
         subparser.add_argument("--directory", action="append", choices=MANAGED_DIRECTORIES)
         subparser.add_argument(
             "--json",
@@ -1006,13 +1007,15 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser = subparsers.add_parser("status", help="Show raw/ZIP state")
     add_common(status_parser)
     count = subparsers.add_parser("count", help="Count matching top-level files without materializing a ZIP")
-    count.add_argument("--root", required=True, type=Path)
+    count.add_argument("--root", required=True, type=Path, help=root_help)
     count.add_argument("--directory", required=True, choices=MANAGED_DIRECTORIES)
     count.add_argument("--pattern", required=True)
     return parser
 
 
 def run_cli(args: argparse.Namespace) -> int:
+    if not args.root.is_dir():
+        raise SpeciesTreeArchiveError(f"--root must be an existing directory: {args.root}")
     if hasattr(args, "progress_interval"):
         validate_progress_interval(args.progress_interval)
     root = args.root.resolve()

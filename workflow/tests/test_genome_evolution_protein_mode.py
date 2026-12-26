@@ -1778,6 +1778,27 @@ def test_genome_evolution_files_mode_materializes_all_before_later_failure(tmp_p
         assert not (species_tree_dir / f"{name}.zip").exists()
 
 
+@pytest.mark.parametrize("live_stage", [False, True])
+def test_genome_evolution_no_input_archives_only_existing_species_tree(tmp_path: Path, live_stage: bool):
+    root = tmp_path / "workspace" / "output" / "species_tree"
+    raw = root / "single_copy_iqtree_dna"
+    if live_stage:
+        raw.mkdir(parents=True)
+        (raw / "preserved.txt").write_bytes(b"preserved")
+
+    completed = _run_core(tmp_path, {"run_orthofinder": "0"})
+
+    assert completed.returncode == 1
+    assert "protein mode requires either species_protein inputs or species_cds inputs" in completed.stdout
+    assert "--root" not in completed.stderr
+    if live_stage:
+        assert not raw.exists()
+        with zipfile.ZipFile(root / "single_copy_iqtree_dna.zip") as archive:
+            assert archive.read("single_copy_iqtree_dna/preserved.txt") == b"preserved"
+    else:
+        assert not root.exists()
+
+
 @pytest.mark.skipif(
     SYSTEM_BASH_MAJOR < 4, reason="gg_genome_evolution_core.sh requires bash 4+ features such as local -n"
 )

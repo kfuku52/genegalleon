@@ -44,8 +44,8 @@ managed directory immediately before a stage needs it and archives it again
 after its last consumer. This limits the number of simultaneously live stage
 files. Completion checks count matching entries directly from the ZIP central
 directory, so a rerun with no pending work does not expand and recompress
-completed archives. An exit handler also attempts to archive managed raw
-directories after a normal error exit. It deliberately leaves them raw if
+completed archives. If the workflow fails, the exit handler tries to archive
+managed raw directories only when the species-tree root exists and no
 background producers are still active. A non-catchable termination such as
 `SIGKILL` can leave a raw or partial directory; the next managed operation
 removes its own stale partial paths and resumes from the preserved raw files.
@@ -58,6 +58,12 @@ remain raw. Archiving them would save few inodes while forcing unrelated
 workflows to materialize common summary files.
 
 ## Existing workspace conversion
+
+For every command, set `--root` to the existing `workspace/output/species_tree`
+directory. Managed directories and ZIPs may be absent. If the root is missing
+or is not a directory, the command reports the path on standard error and exits
+with status 1. It writes nothing to standard output and makes no filesystem
+changes. This also applies to `convert-storage --dry-run`.
 
 Convert all managed directories to ZIP:
 
@@ -98,8 +104,9 @@ verification. Both the species-tree and OrthoFinder storage CLIs accept any
 finite, non-negative number of seconds (default 30). Fractions are allowed,
 and `0` reports every update. Validation also applies to `convert-storage --dry-run`.
 
-Species-tree command results are JSON by default and also accept the common
-`--json` flag for command-line symmetry with the gene-family manager.
+`count` prints a single integer. The other commands emit JSON by default and
+also accept the common `--json` flag for command-line symmetry with the
+gene-family manager.
 
 To audit or convert gene-family and species-tree storage together, use
 `workflow/gg_workspace_storage.sh` as documented in

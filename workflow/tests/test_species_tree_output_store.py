@@ -407,6 +407,46 @@ def test_corrupt_archive_is_preserved_when_verify_and_materialize_fail(tmp_path:
     assert not list(root.glob(f".{name}.materialize.partial.*"))
 
 
+@pytest.mark.parametrize("root_kind", ["missing", "file"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("status",),
+        ("count", "--pattern", "*.nwk"),
+        ("verify",),
+        ("pack",),
+        ("materialize",),
+        ("convert-storage", "--to", "zip"),
+        ("convert-storage", "--to", "raw", "--dry-run"),
+    ],
+)
+def test_cli_rejects_invalid_root_without_writing(tmp_path: Path, capsys, command, root_kind):
+    root = tmp_path / "output" / "species_tree"
+    if root_kind == "file":
+        root.parent.mkdir()
+        root.write_bytes(b"preserved")
+
+    assert STORE.main([*command, "--root", str(root), "--directory", "single_copy_iqtree_dna"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--root" in captured.err and str(root) in captured.err
+    if root_kind == "file":
+        assert root.read_bytes() == b"preserved"
+        assert list(root.parent.iterdir()) == [root]
+    else:
+        assert not root.parent.exists()
+
+
+def test_cli_accepts_empty_root(tmp_path: Path, capsys):
+    args = ["--root", str(tmp_path), "--directory", "single_copy_iqtree_dna"]
+    for command in ("status", "verify"):
+        assert STORE.main([command, *args]) == 0
+        assert json.loads(capsys.readouterr().out)[0]["state"] == "absent"
+    assert STORE.main(["count", *args, "--pattern", "*.nwk"]) == 0
+    assert capsys.readouterr().out == "0\n"
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("interval", ["nan", "inf", "-inf", "-0.5"])
 @pytest.mark.parametrize(
     "command",

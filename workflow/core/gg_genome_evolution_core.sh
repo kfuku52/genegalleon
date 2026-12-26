@@ -2903,8 +2903,10 @@ cleanup_genome_evolution_on_exit() {
     if [[ -n "${tree_attempt}" ]]; then
       rm -rf -- "${tree_attempt}" || cleanup_status=1
     fi
-    species_tree_archive_managed_directories
-    archive_status=$?
+    if [[ ${exit_status} -eq 0 || -e "${dir_species_tree}" ]]; then
+      species_tree_archive_managed_directories
+      archive_status=$?
+    fi
   fi
   genome_evolution_storage_finish
   cleanup_status=$((cleanup_status + $?))
