@@ -90,6 +90,27 @@ def test_pack_and_materialize_visible_named_archive(tmp_path: Path, monkeypatch)
     assert (raw / "nested" / "BUSCO2.dna.nwk").read_text(encoding="utf-8") == "(A,C);\n"
 
 
+def test_pack_and_materialize_through_root_symlink(tmp_path: Path):
+    root = tmp_path / "species_tree"
+    raw = root / "single_copy_iqtree_dna"
+    raw.mkdir(parents=True)
+    source = raw / "BUSCO1.dna.nwk"
+    source.write_bytes(b"(A,B);\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    archive = root / f"{raw.name}.zip"
+
+    assert STORE.pack_directory(alias, raw.name)["state"] == "archived"
+    assert archive.is_file()
+    assert not raw.exists()
+
+    assert STORE.materialize_directory(alias, raw.name)["state"] == "raw"
+    assert source.read_bytes() == b"(A,B);\n"
+    assert not archive.exists()
+    assert alias.is_symlink()
+    assert alias.samefile(root)
+
+
 def test_materialize_quota_preflight_preserves_archive(tmp_path: Path):
     root = tmp_path / "species_tree"
     name = "single_copy_iqtree_dna"
@@ -557,7 +578,7 @@ def test_next_operation_removes_stale_same_directory_partials(tmp_path: Path):
     assert not (root / ".gg_species_tree_archive.lock").exists()
 
 
-def test_pack_keeps_raw_when_atomic_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_pack_keeps_raw_when_atomic_link_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "species_tree"
     name = "single_copy_iqtree_dna"
     raw = root / name
@@ -565,21 +586,45 @@ def test_pack_keeps_raw_when_atomic_replace_fails(tmp_path: Path, monkeypatch: p
     source = raw / "BUSCO1.dna.nwk"
     source.write_text("(A,B);\n", encoding="utf-8")
     archive_path = root / f"{name}.zip"
-    real_replace = STORE.os.replace
+    real_link = STORE.os.link
 
-    def fail_archive_replace(source_path, destination_path):
+    def fail_archive_link(source_path, destination_path, **kwargs):
         if Path(destination_path) == archive_path:
-            raise OSError("injected replace failure")
-        return real_replace(source_path, destination_path)
+            raise OSError("injected link failure")
+        return real_link(source_path, destination_path, **kwargs)
 
-    monkeypatch.setattr(STORE.os, "replace", fail_archive_replace)
+    monkeypatch.setattr(STORE.os, "link", fail_archive_link)
 
-    with pytest.raises(OSError, match="injected replace failure"):
+    with pytest.raises(OSError, match="injected link failure"):
         STORE.pack_directory(root, name)
 
     assert source.read_text(encoding="utf-8") == "(A,B);\n"
     assert not archive_path.exists()
     assert not list(root.glob(f".{name}.zip.partial.*"))
+
+
+def test_pack_keeps_raw_when_directory_sync_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    raw = tmp_path / "single_copy_iqtree_dna"
+    raw.mkdir()
+    source = raw / "BUSCO1.dna.nwk"
+    source.write_bytes(b"(A,B);")
+    fsync = os.fsync
+
+    def fail_directory_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("injected directory sync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fsync", fail_directory_sync)
+        with pytest.raises(OSError, match="injected directory sync failure"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert source.read_bytes() == b"(A,B);"
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert source.read_bytes() == b"(A,B);"
 
 
 def test_pack_keeps_raw_and_removes_partial_when_archive_write_fails(

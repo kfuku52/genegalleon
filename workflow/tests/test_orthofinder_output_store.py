@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import pytest
 
 from workflow.support import artifact_provenance as PROVENANCE
 from workflow.support import orthofinder_output_store as STORE
+from workflow.support import species_tree_output_store as SPECIES
 from workflow.support import workspace_output_storage as WORKSPACE
 from workflow.support.shared_namespace_lock import namespace_lock
 
@@ -251,6 +253,120 @@ def test_interrupted_deletion_resumes_only_verified_remaining_members(tmp_path, 
         STORE.logical_records(root)
     STORE.convert(root)
     assert PROVENANCE.sha256_path(root) == before
+
+
+@pytest.fixture(params=["orthofinder", "species_tree"])
+def pack_target(request, tmp_path):
+    if request.param == "orthofinder":
+        root = result(tmp_path)
+        raw = root / "Orthogroup_Sequences"
+
+        def pack():
+            STORE.convert(root, directories=[raw.name])
+
+        return raw, pack, STORE.OrthoFinderStorageError
+
+    root = tmp_path / "species_tree"
+    raw = root / "single_copy_iqtree_dna"
+    raw.mkdir(parents=True)
+    (raw / "one.nwk").write_bytes(b"(A,B);")
+    (raw / "two.nwk").write_bytes(b"(C,D);")
+
+    def pack():
+        SPECIES.pack_directory(root, raw.name)
+
+    return raw, pack, SPECIES.SpeciesTreeArchiveError
+
+
+def test_pack_rejects_replaced_partial_at_file_sync(pack_target, monkeypatch):
+    raw, pack, error = pack_target
+    archive = raw.with_suffix(".zip")
+    fsync = os.fsync
+    competing = raw.parent / "competing.zip"
+    competing.write_bytes(b"unrelated")
+    inode = competing.stat().st_ino
+
+    def replace_partial(fd):
+        fsync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            partial, = raw.parent.glob(f".{archive.name}.partial.*")
+            competing.replace(partial)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fsync", replace_partial)
+        with pytest.raises(error, match="changed during publication"):
+            pack()
+
+    partial, = raw.parent.glob(f".{archive.name}.partial.*")
+    assert partial.lstat().st_ino == inode and partial.read_bytes() == b"unrelated"
+    assert raw.is_dir() and not archive.exists()
+    partial.rename(competing)
+    pack()
+    assert archive.is_file() and not raw.exists()
+
+
+@pytest.mark.parametrize("conflict", ["before_link", "after_link", "replace_at_sync", "rewrite_at_sync"])
+def test_pack_preserves_raw_and_competing_archive(pack_target, monkeypatch, conflict):
+    raw, pack, error = pack_target
+    archive = raw.with_suffix(".zip")
+    originals = {p: (STORE._signature(p.lstat()), p.read_bytes()) for p in raw.iterdir() if p.is_file()}
+    competing = raw.parent / "competing.zip"
+    with zipfile.ZipFile(competing, "x") as other:
+        other.writestr("unrelated", b"keep me")
+    expected = competing.read_bytes()
+    inode = competing.stat().st_ino
+    link, fsync = os.link, os.fsync
+
+    def race_link(source, destination, **kwargs):
+        nonlocal expected, inode
+        if Path(destination) == archive and conflict == "before_link":
+            competing.rename(archive)
+        link(source, destination, **kwargs)
+        if Path(destination) == archive and conflict == "after_link":
+            # Even a copy with matching mode, size and mtime is a different inode.
+            shutil.copy2(archive, competing)
+            expected = competing.read_bytes()
+            inode = competing.stat().st_ino
+            competing.replace(archive)
+
+    def race_sync(fd):
+        nonlocal expected, inode
+        fsync(fd)
+        if not stat.S_ISDIR(os.fstat(fd).st_mode) or not archive.exists() or not raw.exists():
+            return
+        if conflict == "replace_at_sync":
+            competing.replace(archive)
+        elif conflict == "rewrite_at_sync":
+            before = archive.stat()
+            inode = before.st_ino
+            expected = b"!" * before.st_size
+            archive.write_bytes(expected)
+            # Advance ctime even on filesystems with coarse clock ticks.
+            for _ in range(200):
+                os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+                if archive.stat().st_ctime_ns != before.st_ctime_ns:
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail("filesystem did not advance ctime")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "link", race_link)
+        scoped.setattr(os, "fsync", race_sync)
+        with pytest.raises(error):
+            pack()
+
+    assert archive.lstat().st_ino == inode and archive.read_bytes() == expected
+    assert not list(raw.parent.glob(f".{archive.name}.partial.*"))
+    for path, (signature, content) in originals.items():
+        assert STORE._signature(path.lstat()) == signature and path.read_bytes() == content
+
+    saved = archive.rename(raw.parent / "saved.zip")
+    pack()
+    assert saved.read_bytes() == expected and not raw.exists()
+    with zipfile.ZipFile(archive) as packed:
+        for path, (_, content) in originals.items():
+            assert packed.read(f"{raw.name}/{path.name}") == content
 
 
 def test_changed_source_after_zip_publication_preserves_raw_and_zip(tmp_path, monkeypatch):

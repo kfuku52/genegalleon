@@ -26,12 +26,14 @@ from pathlib import Path, PurePosixPath
 try:
     from . import species_tree_output_store as DIRECTORY
     from .directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
-    from .filesystem_io import strict_descendants
+    from .filesystem_io import exclusive_partial, publish_verified_file, strict_descendants
+    from .filesystem_io import strict_fsync_directory as _sync_directory
     from .shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 except ImportError:
     import species_tree_output_store as DIRECTORY
     from directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
-    from filesystem_io import strict_descendants
+    from filesystem_io import exclusive_partial, publish_verified_file, strict_descendants
+    from filesystem_io import strict_fsync_directory as _sync_directory
     from shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 
 MANAGED_DIRECTORIES = ORTHOFINDER_DIRECTORIES
@@ -91,15 +93,6 @@ def storage_lock(root, *, exclusive=True, producer_lock_token=None, namespace="o
         return
     with namespace_lock(lock_path(root, namespace), exclusive=exclusive, timeout=300):
         yield
-
-
-def _sync_directory(path):
-    """A failed durability barrier must prevent deletion of the recovery form."""
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 class _StreamingWriter:
@@ -359,10 +352,8 @@ def _pack(
     partial = path.with_name("." + path.name + ".partial." + uuid.uuid4().hex)
     data = dict(schema_version=1, directory=name, files=[], directories=[_metadata(p, s, raw) for p, s in directories])
     DIRECTORY._validate_options(compression, compression_level)
-    try:
-        with partial.open("xb", buffering=CHUNK) as output, zipfile.ZipFile(
-            _StreamingWriter(output), "w", allowZip64=True
-        ) as archive:
+    with exclusive_partial(partial, buffering=CHUNK) as output:
+        with zipfile.ZipFile(_StreamingWriter(output), "w", allowZip64=True) as archive:
             for index, (source, value) in enumerate(files):
                 info = zipfile.ZipInfo.from_file(
                     source, arcname=raw.name + "/" + source.relative_to(raw).as_posix(), strict_timestamps=False
@@ -383,21 +374,19 @@ def _pack(
             archive.writestr(manifest_name, json.dumps(data, sort_keys=True).encode(), compress_type=zipfile.ZIP_DEFLATED)
             archive.comment = marker + name.encode()
         # Reuse the exact public verifier before publication, without changing its scope.
-        with zipfile.ZipFile(partial) as archive:
+        output.flush()
+        verified = os.fstat(output.fileno())
+        with zipfile.ZipFile(output) as archive:
             _manifest(archive, partial, name)
             for record in data["files"]:
                 with archive.open(raw.name + "/" + record["path"]) as handle:
                     _require(_hash(handle) == (record["sha256"], record["size"]), "New ZIP payload mismatch")
         _require(_same_inventory((directories, files), _inventory(raw)), f"Source inventory changed: {raw}")
-        with partial.open("rb") as handle:
-            os.fsync(handle.fileno())
-        _require(not path.exists(), f"Archive appeared during conversion: {path}")
-        os.replace(partial, path)
+        published = publish_verified_file(
+            output, path, verified, sync_directory=_sync_directory, error_type=OrthoFinderStorageError
+        )
+        _retire(raw, data, recovery=(path, _signature(published)), packed_inventory=(directories, files))
         _sync_directory(path.parent)
-        _retire(raw, data, recovery=(path, _signature(path.stat())), packed_inventory=(directories, files))
-        _sync_directory(path.parent)
-    finally:
-        partial.unlink(missing_ok=True)
     return dict(directory=name, state="archived", files=len(files), zip_bytes=path.stat().st_size)
 
 

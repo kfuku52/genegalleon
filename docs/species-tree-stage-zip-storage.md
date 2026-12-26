@@ -139,10 +139,17 @@ during packing, GeneGalleon refuses to replace it; avoiding concurrent manual
 conversion also prevents a producer from recreating a raw directory just after
 packing finishes.
 
-ZIP creation is atomic. GeneGalleon verifies the new archive CRC and confirms
-that the source inventory did not change before replacing an older ZIP and
-removing the raw directory. ZIPs without GeneGalleon archive metadata are not
-modified or extracted by this manager.
+Packing requires hard-link support in the output directory. GeneGalleon checks
+the temporary ZIP's CRCs and the source inventory, syncs the ZIP, then publishes
+it atomically with a hard link. If the ZIP name is already taken, packing
+leaves that entry and the raw directory intact. After removing the temporary
+name, GeneGalleon checks that the published file is the verified regular file
+and stays unchanged through the directory sync before removing the raw files.
+
+If publication or that sync fails, the raw files remain. Inspect any ZIP left
+beside them before retrying. Move an unrelated or damaged ZIP aside, or run
+`materialize` to merge a verified interrupted conversion as described above.
+The manager leaves ZIPs without GeneGalleon archive metadata untouched.
 
 Standard ZIP stores regular files, directory entries, Unix permission bits,
 and modification times (timestamps outside ZIP's 1980–2107 range are clamped).

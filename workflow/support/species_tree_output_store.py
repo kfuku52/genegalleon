@@ -26,9 +26,11 @@ if str(SUPPORT_DIR) not in sys.path:
     sys.path.insert(0, str(SUPPORT_DIR))
 
 try:
-    from .filesystem_io import fsync_directory as _fsync_directory
+    from .filesystem_io import exclusive_partial, fsync_directory, publish_verified_file
+    from .filesystem_io import strict_fsync_directory as _fsync_directory
 except ImportError:  # direct script execution
-    from filesystem_io import fsync_directory as _fsync_directory
+    from filesystem_io import exclusive_partial, fsync_directory, publish_verified_file
+    from filesystem_io import strict_fsync_directory as _fsync_directory
 
 
 SCHEMA_VERSION = 1
@@ -431,6 +433,7 @@ def pack_directory(
 ) -> dict:
     name = _directory_name(name)
     _validate_options(compression, compression_level)
+    root = root.resolve()
     raw_path = _raw_path(root, name)
     archive_path = _archive_path(root, name)
     with _store_lock(root):
@@ -483,9 +486,9 @@ def pack_directory(
                 bytes_completed=0,
                 bytes_total=total_source_bytes,
             )
-        try:
+        with exclusive_partial(partial_path) as output:
             with zipfile.ZipFile(
-                partial_path,
+                output,
                 "w",
                 compression=zipfile.ZIP_DEFLATED,
                 compresslevel=compression_level,
@@ -540,7 +543,9 @@ def pack_directory(
                     completed_files += 1
                 archive.comment = _archive_comment(name, len(files), len(directories))
 
-            with zipfile.ZipFile(partial_path, "r") as archive:
+            output.flush()
+            verified = os.fstat(output.fileno())
+            with zipfile.ZipFile(output, "r") as archive:
                 members, _ = _validated_members(
                     archive,
                     partial_path,
@@ -570,14 +575,11 @@ def pack_directory(
             if current_directories != directories or current_files != files:
                 raise SpeciesTreeArchiveError(f"Source inventory changed while {name} was being archived")
 
-            with partial_path.open("rb") as handle:
-                os.fsync(handle.fileno())
-            os.replace(partial_path, archive_path)
-            _fsync_directory(root)
+            publish_verified_file(
+                output, archive_path, verified, sync_directory=_fsync_directory, error_type=SpeciesTreeArchiveError
+            )
             shutil.rmtree(raw_path)
             _fsync_directory(root)
-        finally:
-            partial_path.unlink(missing_ok=True)
     result = {
         "directory": name,
         "state": "archived",
@@ -799,11 +801,11 @@ def materialize_directory(
                     shutil.copystat(source_directory, destination_directory)
             else:
                 os.replace(extracted, raw_path)
-            _fsync_directory(raw_path)
+            fsync_directory(raw_path)
             if _signature(archive_path) != archive_signature:
                 raise SpeciesTreeArchiveError(f"Archive changed during materialization: {archive_path}")
             archive_path.unlink()
-            _fsync_directory(root)
+            fsync_directory(root)
         except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
             raise SpeciesTreeArchiveError(f"Failed to materialize {archive_path}: {exc}") from exc
     result = {"directory": name, "state": "raw", "files": len(members)}
