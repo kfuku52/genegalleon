@@ -41,9 +41,12 @@ in-place SQLite commit. Read-only connections and the 100-byte SQLite header
 change counters detect same-size commits even when filesystem timestamps have
 only second precision; lookups do not hash the complete database.
 
-Restore before running an older reader. Restoration retains the DB and refuses
-to overwrite changed raw files; native provenance tombstones and newer ZIP
-members remain authoritative.
+Restore before running an older reader. You must own the registered metadata
+root, and it must already contain a valid `.gg-metadata.sqlite3` file. Restore
+can succeed with zero files when the database is empty or the files have
+already been restored. It retains the database and refuses to overwrite
+changed raw files. Native provenance tombstones and newer ZIP members remain
+authoritative.
 
 ```bash
 python workflow/support/metadata_store.py restore \
