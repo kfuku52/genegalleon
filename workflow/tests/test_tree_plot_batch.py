@@ -131,10 +131,36 @@ def test_focused_batch_uses_complete_bundled_package_over_incompatible_installed
     assert not list(tmp_path.glob('treevis-library-*'))
 
 
+def test_batch_failed_publication_cleans_scratch_and_stage_in_bracketed_cwd(tmp_path):
+    import shutil
+    batch = shutil.copy2(SUPPORT / 'tree_plot_batch.r', tmp_path)
+    (tmp_path / 'stat_branch2tree_plot.r').write_text(
+        "sibling = file.path(dirname(dirname(getwd())), 'family1', basename(getwd()))\n"
+        "dir.create(sibling, recursive=TRUE)\n"
+        "writeLines('unrelated', file.path(sibling, 'sentinel'))\n"
+        "writeLines('pdf', 'stat_branch2tree_plot.pdf')\n"
+    )
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    cwd = tmp_path / 'family[1]'
+    output = cwd / 'blocked.pdf'
+    output.mkdir(parents=True)  # A staged PDF cannot replace a directory.
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps([{'id': 'family', 'cwd': str(cwd), 'args': [f'--stat_branch={stat}'],
+                                 'output': str(output), 'check_ggimage': False}]))
+    result = subprocess.run(['Rscript', batch, str(plan)], cwd=tmp_path, capture_output=True)
+    assert result.returncode == 1, result.stderr.decode()
+    receipts = json.loads(Path(str(plan) + '.results.json').read_text())
+    assert receipts['results'][0]['detail'] == 'PDF publication failed'
+    sentinels = (tmp_path / 'family1').glob('gg-plot-*/sentinel')
+    assert [path.read_text() for path in sentinels] == ['unrelated\n']
+    assert list(cwd.iterdir()) == [output]
+
+
 def test_batch_render_matches_cli_and_recovers_from_one_family_error(tmp_path):
     (tmp_path/'identity').write_text('a file named like a scalar option')
     (tmp_path/'tree').mkdir()
-    stat = tmp_path / 'stat.tsv'
+    stat = tmp_path/'stat.tsv'
     stat.write_text('branch_id\tparent\tsister\tchild1\tchild2\tnode_name\tbl_rooted\tso_event\tso_event_parent\n'
         '4\t-999\t-999\t2\t3\troot\t0\tS\tS\n2\t4\t3\t0\t1\tn4\t1\tS\tS\n'
         '0\t2\t1\t\t\tg1\t1\tL\tS\n1\t2\t0\t\t\tg2\t1\tL\tS\n3\t4\t2\t\t\tg3\t2\tL\tS\n')

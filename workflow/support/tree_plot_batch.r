@@ -53,7 +53,7 @@ render = function(job) {
       if (is.na(before_env[[name]])) Sys.unsetenv(name) else do.call(Sys.setenv, setNames(list(before_env[[name]]), name))
     }
     setwd(before_dir)
-    unlink(scratch, recursive=TRUE)
+    unlink(scratch, recursive=TRUE, expand=FALSE)
     env = NULL
     gc(verbose=FALSE)
   })
@@ -87,7 +87,7 @@ render = function(job) {
     if (!file.exists(output) || file.info(output)$size <= 0) stop('Renderer produced no PDF')
     dir.create(dirname(job$output), recursive=TRUE, showWarnings=FALSE)
     staged = tempfile('.gg-plot-', tmpdir=dirname(job$output))
-    on.exit(unlink(staged), add=TRUE)
+    on.exit(unlink(staged, expand=FALSE), add=TRUE)
     if (!file.copy(output, staged) || !file.rename(staged, job$output)) stop('PDF publication failed')
     list(id=job$id, exit_code=0L, output=job$output, size_bytes=unname(file.info(job$output)$size))
   }, error=function(e) list(id=job$id, exit_code=1L, output=job$output, detail=conditionMessage(e)))
