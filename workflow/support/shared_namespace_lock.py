@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import random
 import re
@@ -20,6 +21,7 @@ import stat
 import tempfile
 import time
 import uuid
+from numbers import Real
 from pathlib import Path
 
 
@@ -106,13 +108,25 @@ def _only_parent_reader(root: Path, token: str) -> bool:
     return all(entry == reader for entry in reader.parent.iterdir())
 
 
+def _timeout_seconds(timeout: float) -> float:
+    message = "Lock timeout must be finite and nonnegative"
+    if not isinstance(timeout, Real) or timeout < 0:
+        raise ValueError(message)
+    try:
+        seconds = float(timeout)
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(seconds):
+        raise ValueError(message)
+    return seconds
+
+
 def acquire(path: Path, *, exclusive: bool, nonblocking: bool = False,
             timeout: float = 300, owner_pid: int | None = None,
             parent_reader_token: str | None = None) -> str | None:
     if parent_reader_token is not None and not exclusive:
         raise ValueError("Parent reader requires an exclusive lock")
-    if timeout < 0:
-        raise ValueError("Lock timeout must be nonnegative")
+    timeout = _timeout_seconds(timeout)
     root = _root(Path(path))
     gate = root / "gate"
     token = uuid.uuid4().hex
@@ -212,13 +226,20 @@ def inspect_lock(path: Path) -> dict:
                        if (record := read_owner(entry)) is not None]}
 
 
+def _parse_timeout(value: str) -> float:
+    try:
+        return _timeout_seconds(float(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["acquire-shared", "acquire-exclusive", "release-shared", "release-exclusive", "inspect"])
     parser.add_argument("path", type=Path)
     parser.add_argument("--owner-pid", type=int)
     parser.add_argument("--token")
-    parser.add_argument("--timeout", type=float, default=300)
+    parser.add_argument("--timeout", type=_parse_timeout, default=300)
     parser.add_argument("--nonblocking", action="store_true")
     args = parser.parse_args()
     if args.operation.startswith("acquire-"):
