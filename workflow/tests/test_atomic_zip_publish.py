@@ -30,15 +30,34 @@ def test_publish_zip_verifies_and_atomically_replaces_destination(tmp_path: Path
     assert not list(destination.parent.glob(".result.zip.partial.*"))
 
 
-def test_publish_zip_remove_source_happens_after_success(tmp_path: Path):
+@pytest.mark.parametrize("replace_existing", [True, False])
+def test_publish_zip_remove_source_happens_after_success(tmp_path: Path, replace_existing: bool):
     source = tmp_path / "source.zip"
     destination = tmp_path / "result.zip"
     _write_zip(source)
+    expected = source.read_bytes()
 
-    PUBLISH.publish_zip(source, destination, remove_source=True)
+    PUBLISH.publish_zip(source, destination, remove_source=True, replace_existing=replace_existing)
 
-    assert destination.is_file()
+    assert destination.read_bytes() == expected
     assert not source.exists()
+    assert not list(tmp_path.glob(".result.zip.partial.*"))
+
+
+def test_publish_zip_create_only_preserves_source_and_dangling_symlink(tmp_path: Path):
+    source = tmp_path / "source.zip"
+    destination = tmp_path / "result.zip"
+    _write_zip(source)
+    target = tmp_path / "missing"
+    destination.symlink_to(target)
+
+    with pytest.raises(FileExistsError):
+        PUBLISH.publish_zip(source, destination, remove_source=True, replace_existing=False)
+
+    assert source.is_file()
+    assert destination.readlink() == target
+    assert not target.exists()
+    assert not list(tmp_path.glob(".result.zip.partial.*"))
 
 
 def test_remove_source_preserves_destination_reached_through_symlinked_parent(
@@ -169,6 +188,7 @@ def test_diagnostic_archive_omits_published_payload_and_reconstitutes_exact_byte
     published = logical / member / name
     published.write_bytes(table)
     compact, full = tmp_path / "compact.zip", tmp_path / "full.zip"
+    compact.write_bytes(b"old")
     diagnostic_archive.pack(stage, compact, external=[("sites.tsv", f"{member}/{name}")],
                             inputs=[("inputs/alignment.fa", alignment)])
     assert not (stage / "inputs").exists()
@@ -201,6 +221,32 @@ def test_diagnostic_archive_materializes_self_contained_legacy_zip(tmp_path):
     with zipfile.ZipFile(result) as archive:
         assert archive.read("result/value.txt") == b"payload\n"
     assert not (tmp_path / "not-needed").exists()
+
+
+@pytest.mark.parametrize("operation", ["publish_zip", "materialize"])
+def test_create_only_preserves_destination_created_during_verification(tmp_path, monkeypatch, operation):
+    source, destination = tmp_path / "source.zip", tmp_path / "result.zip"
+    _write_zip(source)
+    original = source.read_bytes()
+    original_testzip = zipfile.ZipFile.testzip
+
+    def competing_writer(archive):
+        with destination.open("xb") as writer:
+            writer.write(b"other writer")
+        return original_testzip(archive)
+
+    monkeypatch.setattr(zipfile.ZipFile, "testzip", competing_writer)
+    with pytest.raises(FileExistsError):
+        if operation == "publish_zip":
+            PUBLISH.publish_zip(source, destination, remove_source=True, replace_existing=False)
+        else:
+            from workflow.support import diagnostic_archive
+
+            diagnostic_archive.materialize(source, tmp_path / "not-needed", destination)
+
+    assert source.read_bytes() == original
+    assert destination.read_bytes() == b"other writer"
+    assert not list(tmp_path.glob(".result.zip.partial.*"))
 
 
 def test_expression_trait_workflow_packs_three_audits_as_one_without_scientific_tables(tmp_path):

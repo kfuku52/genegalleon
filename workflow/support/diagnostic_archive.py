@@ -117,7 +117,7 @@ def materialize(source, logical_root, destination):
                             writer.write(chunk)
                     if checksum.hexdigest() != row['sha256']:
                         raise ValueError('Published output differs from audit: ' + row['logical_path'])
-        return publish_zip(path, destination, expected_prefix=prefix)
+        return publish_zip(path, destination, expected_prefix=prefix, replace_existing=False)
 
 
 def main():

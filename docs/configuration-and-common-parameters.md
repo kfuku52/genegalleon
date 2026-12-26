@@ -928,9 +928,11 @@ foreground bytes. Its `external_members.json` records checksums of the two
 published scan tables. The audit and tables are staged together before scratch
 cleanup, including for empty scans. To export a self-contained archive with
 both tables, use `diagnostic_archive.py materialize --source AUDIT.zip
---logical-root FAMILY_OUTPUT_ROOT --destination COMPLETE.zip`. The command
-reads both ordinary files and the logical gene-family ZIP store and validates
-the table checksums. It also reads historical self-contained scan archives.
+--logical-root FAMILY_OUTPUT_ROOT --destination COMPLETE.zip`. The destination
+must not exist. If another writer creates it first, the command fails and
+leaves that file intact. The command reads both ordinary files and
+the logical gene-family ZIP store and validates the table checksums. It also
+reads historical self-contained scan archives.
 
 Current score/analytical-P/analytical-q/testability/inference marker columns are
 required; optional columns are unioned by header name. Unsupported legacy scan

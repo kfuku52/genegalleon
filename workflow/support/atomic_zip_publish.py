@@ -68,12 +68,15 @@ def publish_zip(
     *,
     remove_source: bool = False,
     expected_prefix: str | None = None,
+    replace_existing: bool = True,
 ) -> Path:
     source = Path(source)
     destination = Path(destination)
     if source.is_symlink() or not source.is_file():
         raise ZipPublishError(f"Source ZIP is not a regular file: {source}")
     if destination.is_symlink():
+        if not replace_existing:
+            raise FileExistsError(destination)
         raise ZipPublishError(f"Symlinked ZIP destinations are unsupported: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     source_location = source.resolve(strict=True)
@@ -123,14 +126,18 @@ def publish_zip(
             copied_digest.hexdigest(),
         ):
             raise ZipPublishError(f"Source ZIP changed while being published: {source}")
-        os.replace(temporary, destination)
-        _fsync_directory(destination.parent)
-        if remove_source and source_location != destination_location:
-            source.unlink()
-            _fsync_directory(source.parent)
-        return destination
+        if replace_existing:
+            os.replace(temporary, destination)
+        else:
+            # Linking the verified sibling fails atomically if another writer won.
+            os.link(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
+    _fsync_directory(destination.parent)
+    if remove_source and source_location != destination_location:
+        source.unlink()
+        _fsync_directory(source.parent)
+    return destination
 
 
 def build_parser() -> argparse.ArgumentParser:
