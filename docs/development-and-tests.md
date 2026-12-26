@@ -32,18 +32,22 @@ For a focused Python test without lane filtering, use:
 bash workflow/tests/run_in_runtime.sh python -m pytest -q workflow/tests/test_validation_runner.py -x
 ```
 
-`dev check fast FILE` filters by file membership in `conftest.py`; selecting a
-runtime file in the fast lane can collect nothing. Inspect the selection before
-an unfamiliar run:
+Explicit paths and node IDs still respect lane membership. For example,
+`dev check fast` deselects tests from a runtime file even when you name it
+explicitly. Preview the command and check collection before an unfamiliar run.
 
 ```bash
 python3 workflow/tests/run_checks.py fast --list workflow/tests/test_validation_runner.py -x
 bash ./dev check fast workflow/tests/test_validation_runner.py --collect-only
 ```
 
-`--list` prints commands only; collection imports test modules but does not run
-tests. Success means the intended tests were collected and then passed, not merely
-that a command printed or tests were skipped. `runtime` and `full` append all R
+`--list` prints commands only. `--collect-only` imports test modules and shows
+the selected tests without running them. After lane and path selection,
+`--gg-shard INDEX/COUNT` assigns each node ID to one shard by stable hash
+(`1 <= INDEX <= COUNT`). An empty shard or a selection with no matching tests
+makes pytest exit nonzero.
+
+Verify that the intended tests ran and passed. `runtime` and `full` append all R
 checks even with an explicit Python path. Suite membership comes from
 `conftest.py` and `validation_manifest.json`, not from this table.
 
@@ -250,13 +254,12 @@ commits remain temporary build metadata, never repository defaults.
 The fast lane also installs Ubuntu's `seqkit` package for the real per-species
 genetic-code translation regression; these tool-dependent assertions remain enabled.
 
-Commit CI uses one four-worker job per complete fast, workflow-integration and
-SIF Python suite, plus a separate download/traits job. This avoids repeated
-collection, dependency installation and SIF setup in many short partitions.
-Local and publication validation retain their existing worker defaults.
-R, extra runtime and real 3Di checks retain their independent execution and
-resource requirements. Fewer concurrent runners favor total Actions minutes;
-the complete SIF Python job may finish later than the former eight-way split.
+Commit CI runs `fast`, `integration-download`, `integration-workflow` and SIF
+`runtime-python` as separate jobs, each with four pytest-xdist workers
+(`-n 4 --dist load`) and one complete shard (`1/1`). This avoids repeated
+collection, dependency installation and SIF setup across smaller shards.
+SIF `runtime-extra`, R and real 3Di checks run independently.
+
 Default-branch and manual runs finish their active validation so a long runtime
 build can populate the exact cache. GitHub keeps one pending run per ref and
 replaces intermediate waiting first attempts with the latest. An explicit rerun
@@ -268,11 +271,7 @@ still cancels. This avoids repeatedly discarding cold builds before they finish.
 Main-branch runtime selection compares against the last ancestor whose complete
 SIF check succeeded, so coalescing cannot hide an intermediate code change behind
 a documentation-only push. If that proof is unavailable, all runtime checks run.
-`--gg-shard INDEX/COUNT`
-assigns each selected pytest node ID to exactly one partition using a stable hash;
-lane selection and explicit paths still apply first. Each job reports slow test
-durations so uneven partitions can be identified. R, extra runtime scenarios, and
-real 3Di predictor checks run independently alongside the SIF Python partitions.
+
 CI prepares the exact SIF once, then shares its runtime-input hash and either the
 validated cache or a one-day artifact. Every consumer verifies that identity.
 The aggregate SIF check fails if any partition fails or is incomplete, and only
@@ -320,12 +319,22 @@ python3 workflow/tests/run_checks.py runtime --list
 `runtime-python` and `runtime-extra` expose the Python portions for CI partitioning;
 they retain strict integration/skip checks but do not append R commands. Use
 `runtime`, `full`, or the complete CI result as evidence for all required checks.
-Local `runtime` and `full` commands keep their existing complete coverage.
 
-When you pass a Python path, node ID, or pytest filter to `dev check runtime`,
-pytest applies it once across the main runtime files and the additional cases
-in the manifest. The declared R checks still follow. Parallel filtered runs group
-tests by file, keeping the HGT cases on one worker.
+Locally, `bash ./dev check` defaults to two workers for `fast`, both integration
+lanes, `runtime-python` and `full`. `runtime` defaults to serial execution.
+Set `GG_PYTEST_WORKERS` to a positive integer or `auto` to choose the worker
+count for these suites. Standalone `runtime-extra` and R checks run serially.
+
+Without extra pytest arguments, `runtime` runs the main Python files and the
+manifest extras in separate passes. Parallel runs use `--dist load` and cap
+the extras at two workers because each HGT case can use two CPUs.
+
+Any forwarded pytest argument, including a path, node ID, `-k`, `-x` or
+`--durations`, switches `runtime` to one `runtime-filtered` Python pass over
+both sets. Parallel runs use `--dist loadfile` to keep the HGT cases on one
+worker. The daily publisher uses this combined pass with four workers in
+both Docker (`-x` and `--durations`) and SIF (`--durations`). The declared R
+checks follow in either mode.
 
 For just the full Python suite, with the same mandatory integration policy:
 
@@ -413,13 +422,6 @@ Keep tests that execute container tools in a separate file registered under
 The commit smoke lane and the GHCR publisher both run the tool-free input
 generation refinement finisher tests. The publisher runs them before resolving
 upstream sources or starting either architecture's build.
-The fast and integration CI lanes use two pytest-xdist workers. The daily
-publisher uses four workers for the main runtime Python lane and two for its
-additional HGT and download checks in Docker and SIF. The combined runtime
-suite defaults to serial execution in `bash ./dev`. Set `GG_PYTEST_WORKERS=N`
-or `GG_PYTEST_WORKERS=auto` to opt in. The additional checks use at most two
-workers because each HGT case can use two CPUs. R checks run serially.
-Other parallel Python lanes default to two workers.
 
 For timing feedback, append `--durations=25 --durations-min=0.5` to a focused
 `dev check` command. Keep regression fixtures small while preserving the failure

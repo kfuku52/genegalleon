@@ -485,7 +485,7 @@ legacy keep/trim log if no final map was recorded.
 To replace tracked outputs from different settings, use
 `artifact_stale_policy=rebuild`. For an alignment without provenance, use
 `artifact_legacy_policy=rebuild` to apply the fixed cutoff. See
-[alignment trimming](workflow-efficiency.md#alignment-trimming).
+[alignment trimming](workflow-efficiency.md#family-sequence-and-tree-processing).
 
 Gene-tree inference and concatenated protein/DNA species-tree inference use
 IQ-TREE's maximum-likelihood `.treefile`, including its UFBoot branch supports
