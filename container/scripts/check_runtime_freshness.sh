@@ -231,11 +231,17 @@ resolution_variables=(
   KMC_REPO_REF
   GENOMESCOPE_REPO_REF
 )
+
+in_resolution_scope() {
+  case "${1%_REPO_*}" in
+    BUSCO|PAML|IQTREE|ASTER|FASTK|KMC|GENOMESCOPE|SMUDGEPLOT) [[ "${scope}" == "all" ]] ;;
+    *) return 0 ;;
+  esac
+}
+
 override_fingerprint="$(
   for variable in "${resolution_variables[@]}"; do
-    if [[ "${scope}" == "owned" && ( "${variable}" == BUSCO_REPO_* || "${variable}" == PAML_REPO_* || "${variable}" == IQTREE_REPO_* || "${variable}" == ASTER_REPO_* || "${variable}" == FASTK_REPO_* || "${variable}" == KMC_REPO_* || "${variable}" == GENOMESCOPE_REPO_* || "${variable}" == SMUDGEPLOT_REPO_* ) ]]; then
-      continue
-    fi
+    in_resolution_scope "${variable}" || continue
     printf '%s=%s\n' "${variable}" "${!variable:-}"
   done | sha256_stream
 )"
@@ -257,30 +263,43 @@ if [[ "${mode}" == "always" || ! -s "${cache_file}" ]]; then
   trap - EXIT HUP INT TERM
 fi
 
-# The resolver has already captured any explicit overrides that belong to the
-# selected scope. Clear inherited values so third-party revisions in owned mode
-# always come from the runtime itself rather than an unrelated caller shell.
+invalid_cache() {
+  echo "Invalid runtime freshness cache for scope ${scope}: $1" >&2
+  echo "Rerun with GG_RUNTIME_FRESHNESS=always to refresh ${cache_file}." >&2
+  exit 1
+}
+
+# The resolver already captured in-scope overrides. Only cache records may
+# satisfy the selected scope, even if the caller or image has the same SHA.
 for variable in "${sha_variables[@]}"; do
   unset "${variable}"
 done
-while IFS='=' read -r variable value; do
-  if [[ ! "${variable}" =~ ^[A-Z0-9_]+_REPO_SHA$ || ! "${value}" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "Invalid runtime freshness cache record: ${variable}=${value}" >&2
-    exit 1
+while IFS= read -r record || [[ -n "${record}" ]]; do
+  if [[ ! "${record}" =~ ^([A-Z0-9_]+_REPO_SHA)=([0-9a-f]{40})$ ]]; then
+    invalid_cache "malformed record: ${record}"
+  fi
+  variable="${BASH_REMATCH[1]}"
+  value="${BASH_REMATCH[2]}"
+  if [[ " ${sha_variables[*]} " != *" ${variable} "* ]]; then
+    invalid_cache "unknown key ${variable}"
+  fi
+  if ! in_resolution_scope "${variable}"; then
+    invalid_cache "out-of-scope key ${variable}"
+  fi
+  if [[ -n "${!variable:-}" ]]; then
+    invalid_cache "duplicate key ${variable}"
   fi
   printf -v "${variable}" '%s' "${value}"
   export "${variable?}"
 done < "${cache_file}"
 
-missing_manifest_revisions=0
 for variable in "${sha_variables[@]}"; do
-  if [[ -z "${!variable:-}" ]]; then
-    missing_manifest_revisions=1
-    break
+  if in_resolution_scope "${variable}" && [[ -z "${!variable:-}" ]]; then
+    invalid_cache "missing key ${variable}"
   fi
 done
 
-if [[ "${missing_manifest_revisions}" == "1" ]]; then
+if [[ "${scope}" == "owned" ]]; then
   if [[ "${runtime_kind}" == "docker" ]]; then
     source_manifest="$(
       docker run --rm --entrypoint cat \

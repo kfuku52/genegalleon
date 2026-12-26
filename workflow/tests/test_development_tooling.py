@@ -449,6 +449,80 @@ def test_docker_runtime_freshness_uses_exact_runtime_hash_and_fails_closed(tmp_p
     assert expected.stdout.strip() in stale.stderr
 
 
+@pytest.mark.parametrize(
+    "scope,problem,key",
+    [
+        ("owned", "missing", "KFU52_NWKIT_REPO_SHA"),
+        ("all", "missing", "BUSCO_REPO_SHA"),
+        ("owned", "duplicate", "LOCUSKIT_REPO_SHA"),
+        ("all", "duplicate", "KMC_REPO_SHA"),
+        ("owned", "out-of-scope", "BUSCO_REPO_SHA"),
+        ("all", "unknown", "UNKNOWN_REPO_SHA"),
+        ("owned", "malformed", "KFU52_NWKIT_REPO_SHA"),
+    ],
+)
+def test_docker_runtime_freshness_rejects_corrupt_daily_cache(tmp_path, scope, problem, key):
+    # Exercise the resolver and runtime hash with a small, offline build context.
+    scripts = tmp_path / "container/scripts"
+    scripts.mkdir(parents=True)
+    resolver = RUNTIME_FRESHNESS_TOOL.with_name("resolve_source_revisions.sh")
+    for tool in (RUNTIME_FRESHNESS_TOOL, resolver, BUILD_HASH_TOOL):
+        shutil.copy2(tool, scripts)
+    shutil.copy2(REPO_ROOT / "container/source_branches.env", scripts.parent)
+    (scripts / "list_build_inputs.py").write_text("print('container/source_branches.env')\n")
+    (scripts / "python3").symlink_to(sys.executable)
+    cache_dir = tmp_path / "cache"
+    manifest_read = tmp_path / "manifest-read"
+    revisions = {name: f"{i:040x}" for i, name in enumerate(SOURCE_SHA_VARS, start=1)}
+    env = os.environ | revisions | {
+        "PATH": f"{scripts}:/usr/bin:/bin",
+        "GG_BUILD_TARGET": "runtime",
+        "GG_RUNTIME_FRESHNESS": "daily",
+        "GG_RUNTIME_FRESHNESS_SCOPE": scope,
+        "GG_RUNTIME_FRESHNESS_CACHE_DIR": str(cache_dir),
+        "MANIFEST_READ": str(manifest_read),
+    }
+    expected = _run("bash", str(scripts / BUILD_HASH_TOOL.name), "--runtime", "2026-08-27", env=env)
+    assert expected.returncode == 0, expected.stderr
+    # Include every source so a mistaken fallback could make the runtime look fresh.
+    manifest = _run("bash", str(scripts / resolver.name), "--format", "tsv", env=env)
+    assert manifest.returncode == 0, manifest.stderr
+    env["MOCK_MANIFEST"] = manifest.stdout
+    docker = scripts / "docker"
+    docker.write_text(
+        "#!/bin/bash\n"
+        'case "$1" in\n'
+        f"  image) echo 'amd64|{expected.stdout.strip()}|2026-08-27|runtime' ;;\n"
+        '  run) touch "$MANIFEST_READ"; printf "%s" "$MOCK_MANIFEST" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    docker.chmod(0o755)
+    if scope == "owned":
+        env["BUSCO_REPO_SHA"] = "f" * 40  # Only the manifest should supply this revision.
+    command = ("bash", str(scripts / RUNTIME_FRESHNESS_TOOL.name), "--docker", "local/test:dev")
+    cold = _run(*command, env=env)
+    assert cold.returncode == 0, cold.stderr
+    assert manifest_read.exists() == (scope == "owned")
+    manifest_read.unlink(missing_ok=True)
+
+    (cache_file,) = cache_dir.glob("*.env")
+    original = cache_file.read_text()
+    row = f"{key}={revisions.get(key, 'a' * 40)}\n"
+    if problem == "malformed":
+        row = f"{key}=abc"  # Interrupted final record with no newline.
+    assert (row in original) == (problem in {"missing", "duplicate"})
+    cache_file.write_text(original.replace(row, "") if problem == "missing" else original + row)
+
+    checked = _run(*command, env=env)
+    assert checked.returncode == 1, checked.stdout + checked.stderr
+    assert "runtime freshness cache" in checked.stderr
+    assert problem in checked.stderr and key in checked.stderr
+    assert str(cache_file) in checked.stderr
+    assert "GG_RUNTIME_FRESHNESS=always" in checked.stderr
+    assert not manifest_read.exists()
+
+
 def test_docker_runtime_freshness_daily_cache_honors_one_off_revision_overrides(
     tmp_path: Path,
 ):
