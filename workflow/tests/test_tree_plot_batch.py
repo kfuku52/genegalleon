@@ -131,6 +131,83 @@ def test_focused_batch_uses_complete_bundled_package_over_incompatible_installed
     assert not list(tmp_path.glob('treevis-library-*'))
 
 
+@pytest.fixture
+def stub_batch(tmp_path):
+    batch = tmp_path / 'tree_plot_batch.r'
+    batch.write_bytes((SUPPORT / batch.name).read_bytes())
+    (tmp_path / 'stat_branch2tree_plot.r').write_text(
+        "cat('ran\\n', file='../renders', append=TRUE)\n"
+        "if ('--change-panel' %in% .gg_tree_plot_args) writeLines('changed', '../panel.tsv')\n"
+        "writeLines('pdf', 'stat_branch2tree_plot.pdf')\n"
+    )
+    return batch
+
+
+@pytest.mark.parametrize(('middle_output', 'last_arg'), [
+    ('middle,stat.tsv', None),
+    ('last.tsv', None),
+    ('panel.tsv', '--panel2=domain,{root}/linked.tsv'),
+    ('panel.tsv', '--panel2=alignment,{root}/last.tsv,{root}/panel.tsv'),
+    ('missing.tsv', '--convergence={root}/panel.tsv,{root}/missing.tsv'),
+    ('plan.json', None),
+    ('tree_plot_batch.r', None),
+    ('stat_branch2tree_plot.r', None),
+    ('plan.json.results.json', None),
+    ('middle.pdf', '--panel2=domain,{root}/plan.json.results.json'),
+    ('./first.pdf', None),
+    ('new/../first.pdf', None),
+    ('new/../alias/first.pdf', None),
+    ('alias/new/last.pdf', None),
+])
+def test_batch_path_conflict_precedes_all_rendering_and_publication(tmp_path, stub_batch, middle_output, last_arg):
+    (tmp_path / 'alias').symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / 'linked.tsv').symlink_to(tmp_path / 'panel.tsv')
+    for name in ('first.pdf', 'first.tsv', 'middle,stat.tsv', 'last.tsv', 'panel.tsv', 'plan.json.results.json'):
+        (tmp_path / name).write_text('original ' + name)
+    jobs = [
+        dict(id=family, cwd=str(tmp_path), args=[f'--stat_branch={tmp_path}/{stat}'],
+             output=f'{tmp_path}/{output}', check_ggimage=False)
+        for family, stat, output in [('first', 'first.tsv', 'first.pdf'), ('middle', 'middle,stat.tsv', middle_output),
+                                     ('last', 'last.tsv', 'new/last.pdf')]
+    ]
+    if last_arg:
+        jobs[-1]['args'].append(last_arg.format(root=tmp_path))
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'Conflicting plot batch paths' in result.stderr, result.stderr
+    assert not (tmp_path / 'renders').exists()
+    assert not (tmp_path / 'new').exists()
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+
+def test_batch_shared_inputs_new_directories_and_panel_change(tmp_path, stub_batch):
+    stat = tmp_path / 'stat,branch.tsv'
+    stat.write_text('shared')
+    (tmp_path / 'panel.tsv').write_text('original panel')
+    prior = tmp_path / 'prior.pdf'
+    prior.write_bytes(b'prior')
+    jobs = [dict(id=family, cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                 output=f'{tmp_path}/{output}', check_ggimage=False)
+            for family, output in [('one', 'new/./one.pdf'), ('bad', 'prior.pdf'), ('two', 'two.pdf')]]
+    jobs[1]['args'].extend([f'--panel2=domain,{tmp_path}/panel.tsv', '--change-panel'])
+    # An existing comma filename is one input. Its prefix can be a distinct PDF.
+    colors = tmp_path / 'two.pdf,colors.tsv'
+    colors.write_text('colors')
+    jobs[2]['args'].append(f'--species_color_table={colors}')
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1, result.stderr
+    report = json.loads((tmp_path / 'plan.json.results.json').read_text())
+    assert report['schema'] == 'genegalleon-plot-batch-result-v1'
+    assert report['completion_evidence'] is False
+    assert [(row['id'], row['output'], row['exit_code']) for row in report['results']] == [
+        (job['id'], job['output'], code) for job, code in zip(jobs, [0, 1, 0], strict=True)]
+    assert report['results'][1]['detail'] == 'Plot input changed before publication'
+    assert prior.read_bytes() == b'prior'
+    assert (tmp_path / 'new/one.pdf').read_bytes() == (tmp_path / 'two.pdf').read_bytes() == b'pdf\n'
+
+
 def test_batch_failed_publication_cleans_scratch_and_stage_in_bracketed_cwd(tmp_path):
     import shutil
     batch = shutil.copy2(SUPPORT / 'tree_plot_batch.r', tmp_path)

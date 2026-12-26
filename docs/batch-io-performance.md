@@ -818,15 +818,21 @@ R process, reusing loaded packages. The plan is a JSON array:
           "--pie_chart_value_transformation=identity","--long_branch_display=no"]}]
 ```
 
-Supply absolute input file paths. Each job uses a fresh environment, input cache
-and scratch directory. Graphics devices, options and the optional species parser
-are reset between jobs; garbage collection bounds retained family data. Input
-file content/signatures (including comma-containing filenames) and the exact
-cached renderer source bytes are fenced
-before atomic PDF publication. An individual render failure preserves its prior
-output and does not contaminate later jobs.
-IDs and output paths must be unique. `PLAN.json.results.json` reports ordered
-per-job exit codes, including 42 for unavailable optional ggimage, with
+Supply absolute input file paths and unique job IDs. Before rendering or writing
+anything, the worker checks all PDF destinations and `PLAN.json.results.json`.
+They must be distinct and cannot overlap the plan, worker or renderer source,
+or any job's declared inputs. The check resolves dot components and existing
+directory symlinks. A conflict rejects the whole plan and leaves prior PDFs
+and receipts untouched. Jobs may share inputs and use new output directories.
+
+Each job uses a fresh environment, input cache and scratch directory. The worker
+resets graphics devices, options and the optional species parser between jobs.
+Garbage collection bounds retained family data. Before publishing a PDF
+atomically, the worker checks that input contents and metadata (including files
+with commas in their names) and the cached renderer source bytes are unchanged.
+An individual render failure preserves its prior output and lets later jobs run.
+`PLAN.json.results.json` reports per-job exit codes in plan order, including
+42 for unavailable optional ggimage, with
 `completion_evidence=false`. The process exits nonzero if any job fails.
 
 A caller must still record and verify each family's provenance and exact attempt
