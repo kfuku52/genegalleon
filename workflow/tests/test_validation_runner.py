@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -13,6 +14,80 @@ import run_checks
 import subprocess_helpers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_validation_cli(tmp_path, *args, **overrides):
+    # Only commands installed by the test can be found, even on a host with R.
+    env = os.environ.copy()
+    env.pop("GG_PYTEST_WORKERS", None)
+    return subprocess.run(
+        [sys.executable, run_checks.__file__, *args], cwd=tmp_path,
+        env=env | {"PATH": str(tmp_path)} | overrides,
+        capture_output=True, text=True, check=False,
+    )
+
+
+@pytest.mark.parametrize("workers", ["0", "-1", "1_0", "²", pytest.param("9" * 641, id="over-int-limit")])
+@pytest.mark.parametrize("source", ["cli", "environment"])
+def test_invalid_workers_fail_before_listing_or_running_commands(tmp_path, workers, source):
+    args = ["--workers", workers] if source == "cli" else []
+    env = {"GG_PYTEST_WORKERS": workers} if source == "environment" else {}
+    for action in (["fast", "--list"], ["r"]):
+        result = _run_validation_cli(tmp_path, *action, *args, PYTHONINTMAXSTRDIGITS="640", **env)
+        assert result.returncode == 2, result.stderr
+        assert result.stdout == ""
+        assert "usage:" in result.stderr
+        assert "--workers must be a positive integer or auto" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("env, args, expected", [
+    ({}, [], "2"),
+    ({"GG_PYTEST_WORKERS": ""}, [], "2"),
+    ({"GG_PYTEST_WORKERS": "03"}, [], "03"),
+    ({"GG_PYTEST_WORKERS": "auto"}, [], "auto"),
+    ({"GG_PYTEST_WORKERS": "²"}, ["--workers", "4"], "4"),
+    ({"GG_PYTEST_WORKERS": "0"}, ["--workers", "auto"], "auto"),
+])
+def test_worker_defaults_and_explicit_override(tmp_path, env, args, expected):
+    result = _run_validation_cli(tmp_path, "fast", "--list", *args, **env)
+    assert result.returncode == 0, result.stderr
+    command, = json.loads(result.stdout)
+    assert command[command.index("-n") + 1] == expected
+
+
+@pytest.mark.parametrize("suite", ["runtime", "full"])
+def test_list_previews_r_checks_even_with_collect_only(tmp_path, suite):
+    result = _run_validation_cli(tmp_path, suite, "--list", "--collect-only")
+    assert result.returncode == 0, result.stderr
+    python, *remaining = json.loads(result.stdout)
+    assert "--gg-strict-runtime" in python
+    assert python[-1] == "--collect-only"
+    assert remaining == run_checks.load_manifest()["r_commands"]
+
+
+@pytest.mark.parametrize("error", [errno.ENOENT, errno.EACCES])
+def test_rscript_launch_error_stops_validation(tmp_path, error):
+    if error == errno.EACCES:
+        script = tmp_path / "Rscript"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o644)
+    result = _run_validation_cli(tmp_path, "r")
+    assert result.returncode == 1
+    assert result.stdout.count("[validation]") == 1
+    assert "Rscript" in result.stderr
+    assert os.strerror(error) in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_child_failure_preserves_status_and_stops_validation(tmp_path):
+    script = tmp_path / "Rscript"
+    script.write_text("#!/bin/sh\necho 'child failed' >&2\nexit 37\n")
+    script.chmod(0o755)
+    result = _run_validation_cli(tmp_path, "r")
+    assert result.returncode == 37
+    assert result.stdout.count("[validation]") == 1
+    assert result.stderr == "child failed\n"
 
 
 def test_focused_validation_keeps_explicit_file_and_pytest_arguments():

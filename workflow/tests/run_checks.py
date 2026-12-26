@@ -73,6 +73,16 @@ def commands_for(suite, workers, extra):
     return commands
 
 
+def _valid_workers(workers):
+    if workers in (None, "auto"):
+        return True
+    try:
+        return workers.isdecimal() and int(workers) > 0
+    except ValueError:
+        # Even decimal strings can exceed Python's integer conversion limit.
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=SUITES)
@@ -80,7 +90,7 @@ def main():
     parser.add_argument("--gg-shard", metavar="INDEX/COUNT", help="Run one partition of the selected Python tests")
     parser.add_argument("--list", action="store_true", help="Print commands without running them")
     args, extra = parser.parse_known_args()
-    if args.workers not in (None, "auto") and (not args.workers.isdigit() or int(args.workers) < 1):
+    if not _valid_workers(args.workers):
         parser.error("--workers must be a positive integer or auto")
     if extra[:1] == ["--"]:
         extra = extra[1:]
@@ -100,7 +110,11 @@ def main():
         env.update(load_manifest()["environment"])
     for command in commands:
         print("[validation] " + shlex.join(command), flush=True)
-        result = subprocess.run(command, cwd=REPO_ROOT, env=env, check=False)
+        try:
+            result = subprocess.run(command, cwd=REPO_ROOT, env=env, check=False)
+        except OSError as error:
+            print(f"[validation] cannot launch {command[0]}: {error.strerror or error}", file=sys.stderr)
+            return 1
         if result.returncode:
             return result.returncode
     return 0

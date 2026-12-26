@@ -34,21 +34,34 @@ bash workflow/tests/run_in_runtime.sh python -m pytest -q workflow/tests/test_va
 
 Explicit paths and node IDs still respect lane membership. For example,
 `dev check fast` deselects tests from a runtime file even when you name it
-explicitly. Preview the command and check collection before an unfamiliar run.
+explicitly. To preview any suite without starting a container or running
+commands, call `run_checks.py` directly with `--list`. It prints the command
+list as JSON, including any R checks.
 
 ```bash
 python3 workflow/tests/run_checks.py fast --list workflow/tests/test_validation_runner.py -x
+python3 workflow/tests/run_checks.py runtime --list --collect-only
+```
+
+**`--collect-only` applies only to pytest.** Both `runtime` and `full` append
+all declared R checks even with `--collect-only` or an explicit Python path.
+Without `--list`, those checks run if pytest succeeds.
+
+To see selected Python tests, use `--collect-only` with a Python-only lane
+such as `fast`, `runtime-python` (main runtime tests), or `runtime-extra`
+(manifest extras). This starts the runtime and imports test modules without
+running the test functions.
+
+```bash
 bash ./dev check fast workflow/tests/test_validation_runner.py --collect-only
 ```
 
-`--list` prints commands only. `--collect-only` imports test modules and shows
-the selected tests without running them. After lane and path selection,
-`--gg-shard INDEX/COUNT` assigns each node ID to one shard by stable hash
+After lane and path selection, `--gg-shard INDEX/COUNT` assigns each node ID
+to one shard by stable hash
 (`1 <= INDEX <= COUNT`). An empty shard or a selection with no matching tests
 makes pytest exit nonzero.
 
-Verify that the intended tests ran and passed. `runtime` and `full` append all R
-checks even with an explicit Python path. Suite membership comes from
+Verify that the intended tests ran and passed. Suite membership comes from
 `conftest.py` and `validation_manifest.json`, not from this table.
 
 Use `bash ./dev check smoke` for the existing small main-path preflight. Freshness
@@ -325,6 +338,12 @@ lanes, `runtime-python` and `full`. `runtime` defaults to serial execution.
 Set `GG_PYTEST_WORKERS` to a positive integer or `auto` to choose the worker
 count for these suites. Standalone `runtime-extra` and R checks run serially.
 
+In `run_checks.py`, an explicit `--workers` overrides `GG_PYTEST_WORKERS`.
+The runner exits with status 2 for an invalid count, even with `--list`.
+If a command cannot start, the runner reports the executable and OS error
+and exits with status 1. If a command starts and exits nonzero, the runner
+stops and returns that command's status.
+
 Without extra pytest arguments, `runtime` runs the main Python files and the
 manifest extras in separate passes. Parallel runs use `--dist load` and cap
 the extras at two workers because each HGT case can use two CPUs.
@@ -386,8 +405,9 @@ bash ./dev check runtime-extra --collect-only workflow/tests/test_format_species
 
 Arguments after the suite are forwarded to pytest, including explicit paths,
 `-k`, `-x`, and `--lf`; no extra test-directory argument expands an explicitly
-selected file back to the full suite. Runtime/full commands still run their
-declared R checks; use a focused Python lane when only Python feedback is needed.
+selected file back to the full suite. Even with `--collect-only`, `runtime` and
+`full` still run their declared R checks after successful Python collection.
+Use a Python-only lane for collection or `run_checks.py SUITE --list` to inspect commands.
 
 ```bash
 bash workflow/tests/run_in_sif.sh python -m pytest -q workflow/tests/test_shell_static_safety.py
