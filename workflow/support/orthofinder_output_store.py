@@ -472,9 +472,10 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
     raw, path = _paths(root, name)
     if not path.exists():
         return dict(directory=name, state="raw" if raw.exists() else "absent")
-    archive_signature = _signature(path.stat())
+    before = path.lstat()
+    archive_signature = _signature(before)
     data = archive_records(root, name, progress_callback=progress_callback)
-    _require(_signature(path.stat()) == archive_signature, "Archive changed during restoration validation")
+    _require(_signature(path.lstat()) == archive_signature, "Archive changed during restoration validation")
     _space(
         root,
         sum(max(4096, ((row["size"] + 4095) // 4096) * 4096) for row in data["files"])
@@ -503,7 +504,7 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
     else:
         raw.mkdir(parents=True)
     with _restore_failure_cleanup(raw, data, was_raw=was_raw):
-        with zipfile.ZipFile(path) as archive:
+        with _read_archive(path, before) as archive:
             _extract_tree(archive, raw, data, private=False)
         # Read every restored byte before removing its recovery ZIP.
         restored_directories, files = _inventory(raw)
@@ -531,7 +532,7 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
             _same_inventory((restored_directories, files), _inventory(raw)),
             "Restored inventory changed before commit",
         )
-        _require(_signature(path.stat()) == archive_signature, "Archive changed before restoration commit")
+        _require(_signature(path.lstat()) == archive_signature, "Archive changed before restoration commit")
     path.unlink()
     _sync_directory(path.parent)
     return dict(directory=name, state="raw", files=len(files))

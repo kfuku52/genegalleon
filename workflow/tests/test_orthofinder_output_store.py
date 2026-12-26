@@ -2,6 +2,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -569,18 +570,21 @@ def _check_fifo_replacement(root, case):
         assert len(rows) == 2 and all(name.startswith("Orthogroup_Sequences/") for name, _, _ in rows)
 
 
-@pytest.mark.parametrize("case", ["source", "archive"])
-def test_fifo_replacement_cannot_block_inspection(tmp_path, case):
-    root = _mixed_result(tmp_path)
-    # A blocking open with no writer must fail the test without hanging pytest.
-    process = multiprocessing.get_context("spawn").Process(target=_check_fifo_replacement, args=(root, case))
+def _run_bounded(target, *args):
+    # A FIFO open can block even a worker thread that convert waits for on exit.
+    process = multiprocessing.get_context("spawn").Process(target=target, args=args)
     process.start()
     process.join(timeout=10)
     if process.is_alive():
         process.kill()
         process.join()
-        pytest.fail(f"Blocked opening a FIFO in {case}")
+        pytest.fail(f"Blocked opening a FIFO in {target.__name__}")
     assert process.exitcode == 0
+
+
+@pytest.mark.parametrize("case", ["source", "archive"])
+def test_fifo_replacement_cannot_block_inspection(tmp_path, case):
+    _run_bounded(_check_fifo_replacement, _mixed_result(tmp_path), case)
 
 
 def test_orthofinder_conversion_does_not_require_an_unrelated_selected_catalog(tmp_path):
@@ -726,6 +730,74 @@ def test_interrupted_restore_resumes_and_keeps_zip_until_full_verification(tmp_p
     assert (raw / "OG0000001.fa").is_file() and raw.with_suffix(".zip").is_file()
     STORE.convert(root, to="raw", directories=[raw.name])
     assert (raw / "OG9999999.fa").is_file() and not raw.with_suffix(".zip").exists()
+
+
+def _check_restore_reopen(raw, replacement):
+    space = STORE._space
+
+    def replace_after_validation(*args):
+        space(*args)
+        replacement.replace(raw.with_suffix(".zip"))
+
+    def unexpected_extraction(*args, **kwargs):
+        pytest.fail("started extraction after the recovery ZIP was replaced")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(STORE, "_space", replace_after_validation)
+        patch.setattr(STORE, "_extract_tree", unexpected_extraction)
+        with pytest.raises((STORE.OrthoFinderStorageError, OSError)):
+            STORE.convert(raw.parent, to="raw", directories=[raw.name])
+
+
+@pytest.mark.parametrize("kind", ["copy", "symlink", "fifo"])
+@pytest.mark.parametrize("partial", [False, True], ids=["absent", "partial"])
+def test_restore_rejects_replacement_before_extraction_and_retries(tmp_path, kind, partial):
+    root = result(tmp_path)
+    raw = root / "Orthogroup_Sequences"
+    first, second = raw / "OG0000001.fa", raw / "OG9999999.fa"
+    expected = {path: path.read_bytes() for path in (first, second)}
+    if partial:
+        shutil.copy2(first, tmp_path / first.name)
+    STORE.convert(root, directories=[raw.name])
+    if partial:
+        raw.mkdir()
+        (tmp_path / first.name).rename(first)
+        existing = STORE._signature(first.lstat())
+
+    archive = raw.with_suffix(".zip")
+    original = tmp_path / "original.zip"
+    original.hardlink_to(archive)
+    payload = archive.read_bytes()
+    replacement = tmp_path / "replacement"
+    if kind == "copy":
+        shutil.copy2(archive, replacement)
+    elif kind == "symlink":
+        replacement.symlink_to(original)
+    else:
+        os.mkfifo(replacement)
+    before = replacement.lstat()
+
+    _run_bounded(_check_restore_reopen, raw, replacement)
+    assert os.path.samestat(before, archive.lstat())
+    if kind == "copy":
+        assert archive.read_bytes() == payload
+    elif kind == "symlink":
+        assert archive.readlink() == original
+    assert original.read_bytes() == payload
+    assert not list(root.glob(f".{raw.name}.restore.*"))
+    if partial:
+        assert list(raw.iterdir()) == [first]
+        assert STORE._signature(first.lstat()) == existing and first.read_bytes() == expected[first]
+    else:
+        assert not raw.exists()
+
+    archive.rename(replacement)
+    original.rename(archive)
+    STORE.convert(root, to="raw", directories=[raw.name])
+    assert {path: path.read_bytes() for path in expected} == expected
+    if partial:
+        assert STORE._signature(first.lstat()) == existing
+    assert (raw / "empty").is_dir() and not archive.exists()
 
 
 def test_recovery_zip_replacement_during_retirement_never_deletes_source(tmp_path, monkeypatch):
