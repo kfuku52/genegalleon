@@ -270,6 +270,24 @@ def _check_source(path: Path, original: _Signature, *, dir_fd: int | None = None
         raise SpeciesTreeArchiveError(f"Source changed while archiving: {path}")
 
 
+def _open_source(path: Path, original: _Signature) -> BinaryIO:
+    def checked_opener(name: str, flags: int) -> int:
+        # Don't wait for a FIFO writer before fstat can reject a replacement.
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if _stat_signature(os.fstat(fd)) != original:
+                raise SpeciesTreeArchiveError(f"Source changed while archiving: {path}")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    try:
+        return open(path, "rb", opener=checked_opener)
+    except OSError as exc:
+        raise SpeciesTreeArchiveError(f"Source changed or inaccessible while archiving: {path}: {exc}") from exc
+
+
 def _source_digest(source: BinaryIO) -> str:
     digest = hashlib.sha256()
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -290,7 +308,7 @@ def _revalidate_sources(
         original = signatures[path]
         current_digest = shared_digests.get(original) if original.nlink > 1 else None
         if current_digest is None:
-            with path.open("rb") as source:
+            with _open_source(path, original) as source:
                 current_digest = _source_digest(source)
         if current_digest != archived_digest:
             raise SpeciesTreeArchiveError(f"Source changed while {name} was being archived: {path}")
@@ -573,6 +591,22 @@ def verify_archive(
     }
 
 
+def _source_zip_info(archive_name: str, original: _Signature) -> zipfile.ZipInfo:
+    # Match ZipInfo.from_file(strict_timestamps=False) without following the path again.
+    date_time = time.localtime(original.mtime_ns / 1_000_000_000)[:6]
+    if date_time[0] < 1980:
+        date_time = (1980, 1, 1, 0, 0, 0)
+    elif date_time[0] > 2107:
+        date_time = (2107, 12, 31, 23, 59, 59)
+    info = zipfile.ZipInfo(archive_name, date_time)
+    info.external_attr = (original.mode & 0xFFFF) << 16
+    if info.is_dir():
+        info.external_attr |= 0x10
+    else:
+        info.file_size = original.size
+    return info
+
+
 def pack_directory(
     root: Path,
     name: str,
@@ -649,19 +683,16 @@ def pack_directory(
                 for path in directories:
                     relative = path.relative_to(raw_path).as_posix()
                     archive_name = f"{name}/" if relative == "." else f"{name}/{relative}/"
-                    info = zipfile.ZipInfo.from_file(path, arcname=archive_name, strict_timestamps=False)
+                    info = _source_zip_info(archive_name, signatures[path])
                     info.compress_type = zipfile.ZIP_STORED
                     archive.writestr(info, b"")
                 for path in files:
                     digest = hashlib.sha256()
                     relative = path.relative_to(raw_path).as_posix()
-                    info = zipfile.ZipInfo.from_file(
-                        path,
-                        arcname=f"{name}/{relative}",
-                        strict_timestamps=False,
-                    )
+                    original = signatures[path]
+                    info = _source_zip_info(f"{name}/{relative}", original)
                     info.compress_type = _compression_for(path, compression)
-                    with path.open("rb") as source, archive.open(info, "w", force_zip64=True) as destination:
+                    with _open_source(path, original) as source, archive.open(info, "w", force_zip64=True) as destination:
 
                         class ProgressDestination:
                             def write(

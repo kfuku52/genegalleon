@@ -844,6 +844,71 @@ def _replace_with_same_size_and_mtime(source: Path, replacement: Path, content: 
     replacement.replace(source)
 
 
+@pytest.mark.parametrize("attempt", [1, 2], ids=["packing", "revalidation"])
+@pytest.mark.parametrize("change", ["fifo", "symlink", "replace", "rewrite"])
+def test_pack_rejects_source_change_at_open_before_reading(tmp_path, monkeypatch, attempt, change):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    source = raw / "marker"
+    source.write_bytes(b"original")
+    edited = b"new data"
+    outside = tmp_path / "outside"
+    archive = tmp_path / f"{raw.name}.zip"
+    real_open = os.open
+    opens = 0
+    changed = None
+
+    def change_at_open(path, flags, *args, **kwargs):
+        nonlocal opens, changed
+        if Path(path) == source:
+            opens += 1
+            if opens == attempt:
+                if change == "fifo":
+                    # Never install a writerless FIFO in front of a blocking open.
+                    assert flags & os.O_NONBLOCK
+                    source.unlink()
+                    os.mkfifo(source)
+                elif change == "symlink":
+                    assert flags & os.O_NOFOLLOW
+                    source.rename(outside)
+                    source.symlink_to(outside)
+                elif change == "replace":
+                    _replace_with_same_size_and_mtime(source, outside, edited)
+                else:
+                    source.write_bytes(edited)
+                    os.utime(source, (1, 1))
+                changed = source.lstat()
+        return real_open(path, flags, *args, **kwargs)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("Changed source reached the content reader")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "open", change_at_open)
+        if attempt == 1:
+            scoped.setattr(STORE.shutil, "copyfileobj", unexpected_read)
+        else:
+            scoped.setattr(STORE, "_source_digest", unexpected_read)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert opens == attempt
+    assert changed is not None and os.path.samestat(source.lstat(), changed)
+    assert not archive.exists()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+    if change == "symlink":
+        assert source.readlink() == outside
+        assert outside.read_bytes() == b"original"
+    if change in {"fifo", "symlink"}:
+        source.unlink()
+        source.write_bytes(edited)
+    assert source.read_bytes() == edited
+    assert STORE.pack_directory(tmp_path, raw.name)["state"] == "archived"
+    assert not raw.exists()
+    with zipfile.ZipFile(archive) as packed:
+        assert packed.read(f"{raw.name}/marker") == edited
+
+
 @pytest.mark.parametrize("change", ["new-file", "new-directory", "rewrite", "replace"])
 def test_pack_preserves_changes_during_publication_sync(tmp_path, monkeypatch, change):
     raw = tmp_path / "single_copy_mafft"
@@ -1269,6 +1334,29 @@ def test_pre_1980_timestamp_is_clamped_to_standard_zip_range(tmp_path: Path):
 
     assert path.read_bytes() == b"old"
     assert time.localtime(path.stat().st_mtime).tm_year == 1980
+
+
+def test_pack_matches_zipfile_metadata_for_files_and_directories(tmp_path):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    source = raw / "marker"
+    source.write_bytes(b"data")
+    os.utime(source, (1_700_000_001, 1_700_000_001))
+    os.utime(raw, (4_500_000_000, 4_500_000_000))  # Beyond ZIP's upper limit.
+    expected = [
+        zipfile.ZipInfo.from_file(path, path.relative_to(tmp_path), strict_timestamps=False)
+        for path in (raw, source)
+    ]
+
+    STORE.pack_directory(tmp_path, raw.name)
+
+    with zipfile.ZipFile(tmp_path / f"{raw.name}.zip") as archive:
+        for original in expected:
+            packed = archive.getinfo(original.filename)
+            assert packed.external_attr == original.external_attr
+            assert packed.file_size == original.file_size
+            # DOS timestamps store whole pairs of seconds.
+            assert packed.date_time == (*original.date_time[:5], original.date_time[5] & ~1)
 
 
 def test_concurrent_pack_and_materialize_are_serialized(tmp_path: Path):
