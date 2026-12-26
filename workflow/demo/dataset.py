@@ -1,6 +1,7 @@
 """Deterministic, standard-library-only plant demo data, built from the curated input."""
 
 import csv
+import errno
 import gzip
 import itertools
 import json
@@ -9,9 +10,10 @@ import re
 import shutil
 import tarfile
 import tempfile
+import zlib
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from io import BufferedWriter
+from io import SEEK_END, BufferedWriter
 from pathlib import Path
 
 from workflow.support.build_minimal_test_dataset import open_text
@@ -454,9 +456,8 @@ def _write_archive(root, dest):
                     tar.addfile(member, stream)
 
 
-def unpack(archive, root):
+def _extract_archive(archive, root):
     """Only unpack regular data files, even on Python versions without tar filters."""
-    root.mkdir()
     with tarfile.open(archive, "r:gz") as tar:
         for member in tar:
             path = Path(member.name)
@@ -466,4 +467,31 @@ def unpack(archive, root):
             target.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as src, target.open("xb") as dest:
                 shutil.copyfileobj(src, dest)
-    return verify(root)
+        # tarfile also stops on a malformed later header, before checking the gzip trailer.
+        tar.fileobj.seek(tar.offset)
+        end = bytes(2 * tarfile.BLOCKSIZE)
+        if tar.fileobj.read(len(end)) != end:
+            raise tarfile.ReadError("invalid or truncated tar end marker")
+        tar.fileobj.seek(0, SEEK_END)
+
+
+def unpack(archive, root):
+    """Publish a new demo directory only after extraction and verification succeed."""
+    if root.exists() or root.is_symlink():
+        raise FileExistsError(errno.EEXIST, "File exists", root)
+    with tempfile.TemporaryDirectory(dir=root.parent) as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        try:
+            _extract_archive(archive, data)
+        except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise ValueError(f"Invalid demo archive {archive}: {exc}") from exc
+        recipe = verify(data)
+        # Reserve the name exclusively. A bare rename can replace an empty directory.
+        root.mkdir()
+        try:
+            data.rename(root)
+        except OSError:
+            root.rmdir()
+            raise
+        return recipe

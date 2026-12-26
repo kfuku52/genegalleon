@@ -110,14 +110,85 @@ def test_corruption_or_symlinks_fail_verification(data, tmp_path, symlink):
         dataset.verify(root)
 
 
+@pytest.fixture
+def tiny_archive(tmp_path):
+    archive = tmp_path / "tiny.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        member = tarfile.TarInfo("nested/file")
+        member.size = 4
+        tar.addfile(member, io.BytesIO(b"demo"))
+    return archive
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(lambda _: b"not gzip", id="bogus"),
+        pytest.param(lambda _: gzip.compress(b"not tar"), id="invalid-tar"),
+        pytest.param(lambda _: gzip.compress(b"")[:10] + b"\x07", id="invalid-deflate"),
+        pytest.param(lambda data: data[:-1], id="truncated-gzip"),
+        pytest.param(lambda data: data[:-8] + bytes(8), id="bad-gzip-trailer"),
+        pytest.param(lambda data: gzip.compress(gzip.decompress(data)[: tarfile.BLOCKSIZE + 1]), id="truncated-member"),
+        pytest.param(lambda data: gzip.compress(gzip.decompress(data)[: 2 * tarfile.BLOCKSIZE]), id="missing-tar-end"),
+        pytest.param(
+            lambda data: gzip.compress(gzip.decompress(data)[: 2 * tarfile.BLOCKSIZE] + b"x" * 2 * tarfile.BLOCKSIZE),
+            id="corrupt-next-header",
+        ),
+    ],
+)
+def test_unpack_reports_invalid_archive_and_cleans_up(tmp_path, tiny_archive, damage):
+    tiny_archive.write_bytes(damage(tiny_archive.read_bytes()))
+    with pytest.raises(ValueError, match="archive") as error:
+        dataset.unpack(tiny_archive, tmp_path / "new")
+    assert str(tiny_archive) in str(error.value)
+    assert list(tmp_path.iterdir()) == [tiny_archive]
+
+
+def test_unpack_cleans_up_after_failed_verification(tmp_path, tiny_archive):
+    with pytest.raises(ValueError, match="Expected fresh demo data"):
+        dataset.unpack(tiny_archive, tmp_path / "new")
+    assert list(tmp_path.iterdir()) == [tiny_archive]
+
+
+def test_unpack_preserves_existing_paths(tmp_path, tiny_archive):
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    marker = existing / "keep"
+    marker.write_bytes(b"original")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "missing")
+    for dest in (existing, marker, link):
+        with pytest.raises(FileExistsError):
+            dataset.unpack(tiny_archive, dest)
+    assert list(existing.iterdir()) == [marker]
+    assert marker.read_bytes() == b"original"
+    assert link.readlink() == tmp_path / "missing"
+
+
+def test_unpack_preserves_destination_created_during_verification(tmp_path, tiny_archive, monkeypatch):
+    dest = tmp_path / "new"
+
+    def verify(root):
+        assert (root / "nested/file").read_bytes() == b"demo"
+        assert not dest.exists()
+        dest.mkdir()
+        return {}
+
+    monkeypatch.setattr(dataset, "verify", verify)
+    with pytest.raises(FileExistsError):
+        dataset.unpack(tiny_archive, dest)
+    assert not list(dest.iterdir())
+
+
 @pytest.mark.parametrize("member", ["../escape", "nested/../../escape", "/absolute"])
 def test_unpack_rejects_nonlocal_paths(tmp_path, member):
     archive = tmp_path / "bad.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
+        tar.addfile(tarfile.TarInfo("safe"))
         tar.addfile(tarfile.TarInfo(member), io.BytesIO())
     with pytest.raises(ValueError, match="archive member"):
         dataset.unpack(archive, tmp_path / "new")
-    assert not (tmp_path / "escape").exists()
+    assert list(tmp_path.iterdir()) == [archive]
 
 
 def test_gff_phase_is_checked_independently_of_manifest(data, tmp_path):
