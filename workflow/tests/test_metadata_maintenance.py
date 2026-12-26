@@ -1,10 +1,13 @@
 """Exact offline selection, recovery and refusal preserve scientific/control data."""
 
+import errno
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -100,6 +103,108 @@ def legacy(root, name):
     readers = root / (marker.name + ".namespace-v1") / "readers"
     readers.mkdir(parents=True)
     return marker, readers.parent, readers
+
+
+@pytest.fixture
+def retired_cache(tmp_path):
+    root, work = tmp_path / "version_inventory", tmp_path / "journal"
+    cache(root)
+    marker, _, _ = legacy(root, "b" * 64)
+    original = marker.stat()
+    maintain(root, work, "retire-version-locks")
+    return root, work, marker, original
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "version_inventory",
+        "unrelated",
+        f"version_inventory/{metadata.DATABASE}",
+        "journal",
+        "journal/intent.json",
+        "journal/source.jsonl.gz",
+    ],
+)
+def test_restore_rejects_invalid_paths_before_locking(tmp_path, retired_cache, monkeypatch, invalid):
+    root, work, _, _ = retired_cache
+    if invalid == "unrelated":
+        root = root.rename(tmp_path / "unrelated")
+    else:
+        (tmp_path / invalid).rename(tmp_path / "moved")
+
+    def unexpected_lock(path, **kwargs):
+        pytest.fail(f"Restore attempted to lock {path}")
+
+    monkeypatch.setattr(maintenance, "namespace_lock", unexpected_lock)
+    with pytest.raises((FileNotFoundError, ValueError)):
+        maintenance.restore(root, work, writers_stopped=True)
+    assert not (work / "restore-intent.json").exists()
+
+
+@pytest.mark.parametrize("action", ["verify", "restore"])
+@pytest.mark.parametrize("replacement", ["fifo", "symlink"])
+def test_recovery_rejects_substituted_database(tmp_path, retired_cache, action, replacement):
+    root, work, marker, _ = retired_cache
+    database = root / metadata.DATABASE
+    moved = database.rename(tmp_path / "moved.sqlite3")
+    if replacement == "fifo":
+        os.mkfifo(database, 0o600)
+    else:
+        database.symlink_to(moved)
+    argv = [sys.executable, str(SUPPORT / "metadata_maintenance.py"), action, str(root), "--journal", str(work)]
+    if action == "restore":
+        argv.append("--writers-stopped")
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+    assert result.returncode != 0
+    assert f"Unsafe maintenance path: {database}" in result.stderr
+    assert not marker.exists() and not (work / "restore-intent.json").exists()
+
+
+def test_verify_rejects_database_replaced_during_open(tmp_path, retired_cache, monkeypatch):
+    root, work, _, _ = retired_cache
+    database = root / metadata.DATABASE
+    replacement = tmp_path / "copy.sqlite3"
+    replacement.write_bytes(database.read_bytes())
+    original_open = os.open
+
+    def swap_database(path, flags, *args, **kwargs):
+        if path == database:
+            assert flags & os.O_NONBLOCK and flags & os.O_NOFOLLOW
+            replacement.replace(database)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_database)
+    with pytest.raises(ValueError, match="changed while opening"):
+        maintenance.verify(root, work)
+
+
+def test_restore_closes_marker_on_fsync_failure_and_retries(retired_cache, monkeypatch):
+    root, work, marker, original = retired_cache
+    fsync = os.fsync
+    failed_fd = None
+
+    def fail_marker_sync(fd):
+        nonlocal failed_fd
+        if marker.exists() and os.path.samestat(marker.stat(), os.fstat(fd)):
+            failed_fd = fd
+            raise OSError("marker fsync failed")
+        fsync(fd)
+
+    monkeypatch.setattr(maintenance, "namespace_lock", partial(maintenance.namespace_lock, timeout=1))
+    with monkeypatch.context() as scope:
+        scope.setattr(os, "fsync", fail_marker_sync)
+        with pytest.raises(OSError, match="marker fsync failed"):
+            maintenance.restore(root, work, writers_stopped=True)
+    assert failed_fd is not None
+    with pytest.raises(OSError) as closed:
+        os.fstat(failed_fd)
+    assert closed.value.errno == errno.EBADF
+    assert marker.read_bytes() == b""
+    intent = (work / "restore-intent.json").read_bytes()
+    assert maintenance.restore(root, work, writers_stopped=True)["restored_entries"] == 3
+    assert (work / "restore-intent.json").read_bytes() == intent
+    assert marker.stat().st_mode == original.st_mode and marker.stat().st_mtime_ns == original.st_mtime_ns
 
 
 def test_legacy_cache_coordination_removal_preserves_bounded_locks_database_and_restore(tmp_path):

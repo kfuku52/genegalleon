@@ -23,18 +23,26 @@ import metadata_store as metadata
 from shared_namespace_lock import namespace_lock
 
 MAX_ENTRIES = 100000
+_ROOT_NAMES = {"prune-observations": "observations", "retire-version-locks": "version_inventory"}
 
 
 def _sha(path):
+    before = _check(path)
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = _check(path, descriptor=descriptor)
+        if not os.path.samestat(before, opened):
+            raise ValueError("Maintenance file changed while opening: " + str(path))
+        while chunk := os.read(descriptor, 1024 * 1024):
             digest.update(chunk)
+    finally:
+        os.close(descriptor)
     return digest.hexdigest()
 
 
-def _check(path, *, directory=False):
-    info = path.lstat()
+def _check(path, *, directory=False, descriptor=None):
+    info = path.lstat() if descriptor is None else os.fstat(descriptor)
     if (
         not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
         or info.st_uid != os.getuid()
@@ -89,13 +97,10 @@ def _save(path, value):
 
 def _root(root, kind):
     root = Path(root).absolute()
-    if root.is_symlink() or kind not in {"prune-observations", "retire-version-locks"}:
+    if root.is_symlink() or kind not in _ROOT_NAMES:
         raise ValueError("Invalid maintenance root/kind")
     root = root.resolve()
-    if (
-        root.name != ("observations" if kind == "prune-observations" else "version_inventory")
-        or metadata.scope(root) != root
-    ):
+    if root.name != _ROOT_NAMES[kind] or metadata.scope(root) != root:
         raise ValueError("Invalid maintenance root")
     _check(root, directory=True)
     _check(root / metadata.DATABASE)
@@ -379,13 +384,22 @@ def restore(root, work, *, writers_stopped=False):
     if writers_stopped is not True:
         raise ValueError("Stop all workspace writers before restoration")
     root, work = Path(root).resolve(), Path(work).resolve()
+    # Namespace locks create persistent directories. Check only fixed paths
+    # here and validate the operation and database under the locks below.
+    if root.name not in _ROOT_NAMES.values():
+        raise ValueError("Invalid maintenance root")
+    _check(root, directory=True)
+    _check(root / metadata.DATABASE)
+    _check(work, directory=True)
+    _check(work / "intent.json")
+    _check(work / "source.jsonl.gz")
     with contextlib.ExitStack() as locks:
         if root.name == "version_inventory":
             locks.enter_context(namespace_lock(root / ".versions-cache.lock", exclusive=True))
         locks.enter_context(namespace_lock(root / ".gg-metadata.guard", exclusive=True))
-        header, rows, _digest = _validate_manifest(root, work)
+        header, rows, digest = _validate_manifest(root, work)
         _root(root, header["kind"])
-        _save(work / "restore-intent.json", {"manifest_sha256": _sha(work / "source.jsonl.gz")})
+        _save(work / "restore-intent.json", {"manifest_sha256": digest})
         children = {}
         for row in rows:
             relative = Path(row["path"])
@@ -402,8 +416,10 @@ def restore(root, work, *, writers_stopped=False):
             else:
                 if not os.path.lexists(path):
                     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-                    os.fsync(descriptor)
-                    os.close(descriptor)
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
                 if _check(path).st_size != 0:
                     raise ValueError("Restoration refuses changed marker")
         for row in sorted(rows, key=lambda item: (-item["path"].count("/"), item["path"])):
