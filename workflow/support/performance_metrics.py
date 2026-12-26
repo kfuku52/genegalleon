@@ -4,6 +4,7 @@ import argparse
 import atexit
 import contextlib
 import json
+import math
 import os
 import resource
 import socket
@@ -52,7 +53,7 @@ def write_row(record):
               "job_id": os.environ.get("GG_JOB_ID", os.environ.get("SLURM_JOB_ID", os.environ.get("JOB_ID", ""))),
               "array_task_id": os.environ.get("GG_ARRAY_TASK_ID", os.environ.get("SLURM_ARRAY_TASK_ID", ""))}
     try:
-        append(Path(directory), os.getpid(), (json.dumps(record, sort_keys=True) + "\n").encode())
+        append(Path(directory), os.getpid(), (json.dumps(record, sort_keys=True, allow_nan=False) + "\n").encode())
     except (OSError, ValueError, NamespaceLockError, sqlite3.Error) as exc:
         # Diagnostics cannot invalidate scientific outputs or certify success.
         print(f"Warning: performance telemetry unavailable: {exc}", file=sys.stderr)
@@ -104,8 +105,11 @@ def main():
     else:
         if args.phase is None or args.started is None:
             parser.error("Elapsed requires --phase and --started")
+        seconds = time.perf_counter() - args.started
+        if not math.isfinite(seconds) or seconds < 0:
+            parser.error("--started must yield a finite, non-negative elapsed time")
         write_row({"schema_version": 1, "phase": args.phase, "pid": os.getppid(),
-                   "seconds": time.perf_counter() - args.started, "status": args.status, "wall_only": True})
+                   "seconds": seconds, "status": args.status, "wall_only": True})
 
     # Only successful timing commands opt into process telemetry.
     if __name__ == "__main__":

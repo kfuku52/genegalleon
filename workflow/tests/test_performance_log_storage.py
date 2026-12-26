@@ -262,6 +262,26 @@ def test_partial_telemetry_write_warns_and_preserves_workload_error(tmp_path, mo
     assert list(log.records(root)) == [frame(os.getpid())]
 
 
+def test_nonfinite_telemetry_warns_and_preserves_workload_and_log(tmp_path, monkeypatch, capsys):
+    import performance_metrics as metrics
+
+    root = tmp_path / "custom"
+    pid = os.getpid()
+    first = emit(root, pid)
+    monkeypatch.setenv("GG_PERFORMANCE_DIR", str(root))
+    monkeypatch.setattr(metrics, "_counters", {})
+
+    metrics.write_row({**frame(pid), "seconds": float("nan")})
+    metrics.write_row({"counters": {"samples": [float("inf")]}})
+    with pytest.raises(RuntimeError, match="workload failed"):
+        with metrics.measure("failure"):
+            metrics.count("invalid", float("-inf"))
+            raise RuntimeError("workload failed")
+
+    assert capsys.readouterr().err.count("Warning: performance telemetry unavailable:") == 3
+    assert (root / f"{pid}.jsonl").read_bytes() == first
+
+
 @pytest.mark.parametrize(("directory", "size"), [("versions/performance", 0), ("custom", 3)])
 def test_zero_progress_and_unguarded_short_writes_fail_without_retry_or_truncate(tmp_path, monkeypatch, directory, size):
     root = tmp_path / directory
@@ -407,6 +427,41 @@ def test_cli_usage_never_writes_telemetry(tmp_path, args):
     assert not ambient.parent.exists()
 
 
+@pytest.mark.parametrize("started", ["nan", "+inf", "-Infinity", "1e500", "1e300"])
+def test_invalid_elapsed_never_writes_wall_or_exit_rows(tmp_path, started):
+    root = tmp_path / "versions/performance"
+    result = run_metrics(root, "elapsed", "--phase", "fixture", f"--started={started}")
+    assert result.returncode == 2 and not result.stdout, result.stderr
+    assert "error: --started" in result.stderr and "Traceback" not in result.stderr
+    assert not root.parent.exists()
+
+
+@pytest.mark.parametrize(("now", "started", "expected"), [
+    (-2.0, -2.0, 0.0),
+    (-2.0, -3.5, 1.5),
+    (1e308, -1e308, None),  # Both readings are finite, but their difference overflows.
+])
+def test_elapsed_checks_the_clock_difference(tmp_path, monkeypatch, capsys, now, started, expected):
+    import performance_metrics as metrics
+
+    root = tmp_path / "custom"
+    monkeypatch.setenv("GG_PERFORMANCE_DIR", str(root))
+    clock = Mock(wraps=metrics.time)
+    clock.perf_counter.return_value = now
+    monkeypatch.setattr(metrics, "time", clock)
+    monkeypatch.setattr(sys, "argv", ["metrics", "elapsed", "--phase", "fixture", f"--started={started}"])
+    if expected is None:
+        with pytest.raises(SystemExit) as error:
+            metrics.main()
+        assert error.value.code == 2 and "error: --started" in capsys.readouterr().err
+        assert not root.exists()
+    else:
+        metrics.main()
+        (row,) = log.records(root)
+        assert row["seconds"] == expected and row["status"] == "ok" and row["wall_only"]
+    clock.perf_counter.assert_called_once_with()
+
+
 @pytest.mark.parametrize("exists", [False, True])
 def test_read_cli_rejects_missing_or_regular_file_targets(tmp_path, exists):
     target = tmp_path / "target"
@@ -434,7 +489,8 @@ def test_start_and_elapsed_still_log_process_exit_and_wall_time(tmp_path):
     assert start.returncode == 0 and not start.stderr and float(start.stdout) >= 0
     assert [row["phase"] for row in log.records(tmp_path)] == ["process"]
     # Older macOS Python versions use a process-local perf_counter origin.
-    elapsed = run_metrics(tmp_path, "elapsed", "--phase", "work", "--started", "0", "--status", "failed")
+    started = start.stdout.strip() if sys.platform == "linux" else "0"
+    elapsed = run_metrics(tmp_path, "elapsed", "--phase", "work", "--started", started, "--status", "failed")
     assert elapsed.returncode == 0 and not elapsed.stderr
     rows = list(log.records(tmp_path))
     assert sorted(row["phase"] for row in rows) == ["process", "process", "work"]
