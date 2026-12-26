@@ -145,8 +145,11 @@ def pytest_collection_modifyitems(config, items):
     deselected = []
     for item in items:
         lane = _test_lane(item.path.name)
+        # Explicit files and node IDs can bypass pytest_ignore_collect.
+        if suite not in {None, "smoke", "runtime-filtered"} and lane != suite:
+            deselected.append(item)
+            continue
         if suite == "runtime-filtered" and lane != "runtime":
-            # Pytest can collect an explicitly named file even if ignore_collect excluded it.
             path = os.path.relpath(item.path, REPO_ROOT)
             name = item.nodeid.partition("::")[2].split("[", 1)[0]
             node = f"{path}::{name}"

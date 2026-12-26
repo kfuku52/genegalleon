@@ -84,16 +84,18 @@ def test_suite_selection_honors_pytest_ignore_options(tmp_path, suite, option):
 
 
 @pytest.mark.parametrize("suite, expected_count", [("fast", 4), ("runtime", 11)])
-def test_promoter_unit_and_tool_checks_are_collected_in_separate_lanes(tmp_path, suite, expected_count):
+@pytest.mark.parametrize("explicit", [False, True], ids=["directory", "files"])
+def test_promoter_unit_and_tool_checks_are_collected_in_separate_lanes(tmp_path, suite, expected_count, explicit):
     test_dir = tmp_path / "workflow/tests"
     test_dir.mkdir(parents=True)
-    for name in ("conftest.py", "validation_manifest.json", "test_get_promoter_fasta.py",
-                 "test_get_promoter_fasta_runtime.py"):
+    files = ("test_get_promoter_fasta.py", "test_get_promoter_fasta_runtime.py")
+    for name in ("conftest.py", "validation_manifest.json", *files):
         shutil.copyfile(REPO_ROOT / "workflow/tests" / name, test_dir / name)
+    targets = [test_dir / name for name in files] if explicit else [test_dir]
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "--collect-only", f"--gg-suite={suite}",
          "-c", str(REPO_ROOT / "pyproject.toml"), "--rootdir", str(tmp_path),
-         "--confcutdir", str(tmp_path), str(test_dir)],
+         "--confcutdir", str(tmp_path), *targets],
         cwd=tmp_path, capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -102,7 +104,16 @@ def test_promoter_unit_and_tool_checks_are_collected_in_separate_lanes(tmp_path,
     for name in ("test_batched_promoters_match_legacy_bytes_and_use_custom_seqkit_once",
                  "test_batched_promoters_reject_source_replacement_before_accepting_output"):
         assert (name in result.stdout) == (suite == "runtime")
-    assert f"{expected_count} tests collected" in result.stdout
+    assert sum("::" in line for line in result.stdout.splitlines()) == expected_count, result.stdout
+
+
+def test_fast_deselects_explicit_runtime_node():
+    node = "workflow/tests/test_get_promoter_fasta_runtime.py::test_promoter_cli_preserves_chromosome_identifiers"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "--collect-only", "--gg-suite=fast", "-p", "no:cacheprovider", node],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("suite", ["fast", "runtime"])
