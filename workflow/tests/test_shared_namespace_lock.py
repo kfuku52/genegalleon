@@ -19,6 +19,36 @@ HELPER = Path(__file__).resolve().parents[1] / "support" / "shared_namespace_loc
 SHELL = HELPER.with_name("gg_shared_lock.sh")
 
 
+@pytest.mark.parametrize("operation", ["acquire-shared", "acquire-exclusive"])
+@pytest.mark.parametrize("with_reader", [False, True])
+def test_fifo_marker_is_rejected_before_ownership(tmp_path, operation, with_reader):
+    path = tmp_path / "family.lock"
+    os.mkfifo(path)
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK) if with_reader else None
+    try:
+        result = subprocess.run(
+            [sys.executable, HELPER, operation, path, "--timeout", "0"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if reader is not None:
+            assert os.read(reader, 1) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)
+    assert result.returncode == 1 and not result.stdout, result.stderr
+    assert ("Invalid lock marker" if with_reader else "OSError:") in result.stderr, result.stderr
+    assert path.is_fifo()
+    assert not (tmp_path / "family.lock.namespace-v1").exists()
+
+
+def test_regular_marker_contents_are_preserved(tmp_path):
+    path = tmp_path / "family.lock"
+    path.write_bytes(b"keep")
+    with namespace_lock(path, exclusive=True, timeout=0) as held:
+        assert held
+    assert path.read_bytes() == b"keep"
+
+
 @pytest.mark.parametrize(("exclusive", "failed_write"), [(True, 1), (False, 2)])
 def test_quota_error_does_not_create_an_owner(tmp_path, monkeypatch, exclusive, failed_write):
     path = tmp_path / "family.lock"

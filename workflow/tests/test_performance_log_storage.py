@@ -78,22 +78,67 @@ def test_legacy_pid_jsonl_and_custom_directories_keep_their_layout_and_bytes(tmp
         metadata.pack(custom, writers_stopped=True)
 
 
-def test_readers_reject_changed_or_invalid_bodies_and_stripe_redirection(tmp_path):
-    root = tmp_path / "versions/performance"
+def test_custom_log_appends_with_normal_creation_permissions(tmp_path):
+    root = tmp_path / "custom"
+    previous = os.umask(0o002)
+    try:
+        raw = emit(root, 1)
+    finally:
+        os.umask(previous)
+    path = root / "1.jsonl"
     emit(root, 1)
-    stripe = root / "trace-initial-01.jsonl"
+    assert path.stat().st_mode & 0o777 == 0o664
+    assert path.read_bytes() == raw + raw
+
+
+@pytest.mark.parametrize("relative", ["versions/performance/trace-initial-01.jsonl", "custom/1.jsonl"])
+def test_readers_reject_changed_or_invalid_bodies_and_stripe_redirection(tmp_path, relative):
+    target = tmp_path / relative
+    root = target.parent
+    emit(root, 1)
     outside = tmp_path / "keep"
     outside.write_bytes(b"keep")
-    stripe.unlink()
-    stripe.symlink_to(outside)
+    target.unlink()
+    target.symlink_to(outside)
     with pytest.raises(OSError):
         emit(root, 1)
     assert outside.read_bytes() == b"keep"
-    stripe.unlink()
-    os.link(outside, stripe)
+    target.unlink()
+    os.link(outside, target)
     with pytest.raises(ValueError, match="Unsafe"):
         emit(root, 1)
     assert outside.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize(("relative", "error"), [
+    ("versions/performance/trace-initial-01.jsonl", "ValueError: Unsafe"),
+    ("custom/1.jsonl", "ValueError: Unsafe"),
+    ("versions/performance/.gg-performance-01.lock", "NamespaceLockError: Invalid lock marker"),
+])
+@pytest.mark.parametrize("with_reader", [False, True])
+def test_append_rejects_fifo_without_writing_or_leaving_ownership(tmp_path, relative, error, with_reader):
+    target = tmp_path / relative
+    root = target.parent
+    root.mkdir(parents=True, mode=0o700)
+    os.mkfifo(target)
+    reader = os.open(target, os.O_RDONLY | os.O_NONBLOCK) if with_reader else None
+    try:
+        code = "import sys, performance_log; performance_log.append(sys.argv[1], 1, b'{}\\n')"
+        result = subprocess.run(
+            [sys.executable, "-c", code, root], cwd=SUPPORT, capture_output=True, text=True, timeout=5,
+        )
+        if reader is not None:
+            assert os.read(reader, 1) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)
+    assert result.returncode == 1, result.stderr
+    assert (error if with_reader else "OSError:") in result.stderr, result.stderr
+    assert target.is_fifo()
+    if target.suffix == ".lock":
+        assert not (root / "trace-initial-01.jsonl").exists()
+    assert not list(root.glob("*.namespace-v1/gate"))
+    assert not list(root.glob("*.namespace-v1/readers/*"))
 
 
 def test_unrelated_performance_directory_is_not_a_registered_metadata_root(tmp_path):

@@ -53,8 +53,12 @@ def _directory(path: Path, *, private: bool = False) -> None:
 def _root(path: Path) -> Path:
     _directory(path.parent)
     # Keep the old regular marker for metadata tooling, not for synchronization.
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NamespaceLockError(f"Invalid lock marker: {path}")
+    finally:
+        os.close(fd)
     root = Path(str(path) + ".namespace-v1")
     _directory(root, private=True)
     _directory(root / "readers", private=True)

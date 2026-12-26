@@ -20,6 +20,8 @@ else:
     from shared_namespace_lock import namespace_lock
 
 STRIPES = 64
+# A FIFO must not block open before we can check the descriptor.
+_APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 def append(directory, pid, raw):
@@ -29,8 +31,15 @@ def append(directory, pid, raw):
     root.mkdir(parents=True, exist_ok=True)
     if root.name != "performance" or root.parent.name != "versions":
         # Preserve the documented override's historical per-process layout.
-        with (root / f"{pid}.jsonl").open("ab") as stream:
-            stream.write(raw)
+        descriptor = os.open(root / f"{pid}.jsonl", _APPEND_FLAGS, 0o666)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unsafe performance log file")
+            if os.write(descriptor, raw) != len(raw):
+                raise OSError("Incomplete performance log write")
+        finally:
+            os.close(descriptor)
         return
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
@@ -46,7 +55,7 @@ def append(directory, pid, raw):
         name = f"trace-{generation}-{stripe:02x}.jsonl"
         with namespace_lock(root / f".gg-performance-{stripe:02x}.lock", exclusive=True):
             path = root / name
-            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            descriptor = os.open(path, _APPEND_FLAGS, 0o600)
             try:
                 before = os.fstat(descriptor)
                 if (
