@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import zipfile
 from pathlib import Path
@@ -7,11 +8,14 @@ from pathlib import Path
 import pytest
 
 from workflow.support import atomic_zip_publish as PUBLISH
+from workflow.support import diagnostic_archive
 
 
-def _write_zip(path: Path, payload: bytes = b"payload\n") -> None:
+def _write_zip(path: Path, payload: bytes = b"payload\n", *, manifest: str | None = None) -> None:
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("result/value.txt", payload)
+        if manifest is not None:
+            archive.writestr("result/external_members.json", manifest)
 
 
 def test_publish_zip_verifies_and_atomically_replaces_destination(tmp_path: Path):
@@ -171,9 +175,6 @@ def test_expected_prefix_rejects_empty_archive_without_publication(tmp_path: Pat
 
 @pytest.mark.parametrize("storage", ["raw", "zip"])
 def test_diagnostic_archive_omits_published_payload_and_reconstitutes_exact_bytes(tmp_path, storage):
-    import json
-
-    from workflow.support import diagnostic_archive
     from workflow.support.gene_family_output_store import convert_storage_to_zip, orthogroup_id_from_name
 
     stage, logical = tmp_path / "scan", tmp_path / "orthogroup"
@@ -212,15 +213,59 @@ def test_diagnostic_archive_omits_published_payload_and_reconstitutes_exact_byte
         assert not (tmp_path / "invalid.zip").exists()
 
 
-def test_diagnostic_archive_materializes_self_contained_legacy_zip(tmp_path):
-    from workflow.support import diagnostic_archive
-
+@pytest.mark.parametrize("manifest", [None, '{"schema":1,"members":[]}'], ids=["legacy", "empty"])
+def test_diagnostic_archive_materializes_self_contained_zip(tmp_path, manifest):
     source, result = tmp_path / "source.zip", tmp_path / "result.zip"
-    _write_zip(source)
+    _write_zip(source, manifest=manifest)
     diagnostic_archive.materialize(source, tmp_path / "not-needed", result)
     with zipfile.ZipFile(result) as archive:
+        assert archive.namelist() == ["result/value.txt"]
         assert archive.read("result/value.txt") == b"payload\n"
     assert not (tmp_path / "not-needed").exists()
+
+
+_REFERENCE = {"member": "result/tables/a.tsv", "logical_path": "tables/a.tsv", "sha256": "a" * 64}
+
+
+@pytest.mark.parametrize("manifest", [
+    "null", "{}", '{"schema":true,"members":[]}', '{"schema":1.0,"members":[]}', '{"schema":2,"members":[]}',
+    '{"schema":1,"members":{}}', '{"schema":1,"members":""}',
+    '{"schema":1,"members":[null]}', '{"schema":1,"members":[{}]}',
+    '{"schema":1,"members":[' + json.dumps(_REFERENCE) + '],"members":[]}',
+])
+def test_diagnostic_archive_rejects_malformed_manifest(tmp_path, manifest):
+    source, result = tmp_path / "source.zip", tmp_path / "result.zip"
+    _write_zip(source, manifest=manifest)
+    with pytest.raises(ValueError):
+        diagnostic_archive.materialize(source, tmp_path / "logical", result)
+    assert not result.exists()
+
+
+@pytest.mark.parametrize("field,value", [
+    *[("member", name) for name in (
+        "result", "other/a.tsv", "result//b.tsv", "result/b\0.tsv", "result/\ud800",
+        "result/external_members.json", "result/value.txt", "result/value.txt/nested",
+        "result/tables", "result/tables/a.tsv",
+    )],
+    *[("logical_path", path) for path in ("b.tsv", "a/b/c", "a/../b", "a/.b", "a/\udfff")],
+    *[("sha256", digest) for digest in (None, "A" * 64, "a" * 63, "g" * 64)],
+])
+def test_diagnostic_archive_validates_all_rows_before_copy_or_store_read(tmp_path, monkeypatch, field, value):
+    from workflow.support.gene_family_output_store import GeneFamilyOutputStore
+
+    source, result = tmp_path / "source.zip", tmp_path / "result.zip"
+    bad_row = dict(_REFERENCE, member="result/b.tsv", logical_path="tables/b.tsv")
+    bad_row[field] = value
+    _write_zip(source, manifest=json.dumps({"schema": 1, "members": [_REFERENCE, bad_row]}))
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("Started materializing before validating the entire manifest")
+
+    monkeypatch.setattr(diagnostic_archive.shutil, "copyfileobj", unexpected_io)
+    monkeypatch.setattr(GeneFamilyOutputStore, "read_snapshot", unexpected_io)
+    with pytest.raises(ValueError):
+        diagnostic_archive.materialize(source, tmp_path / "logical", result)
+    assert not result.exists()
 
 
 @pytest.mark.parametrize("operation", ["publish_zip", "materialize"])
@@ -240,8 +285,6 @@ def test_create_only_preserves_destination_created_during_verification(tmp_path,
         if operation == "publish_zip":
             PUBLISH.publish_zip(source, destination, remove_source=True, replace_existing=False)
         else:
-            from workflow.support import diagnostic_archive
-
             diagnostic_archive.materialize(source, tmp_path / "not-needed", destination)
 
     assert source.read_bytes() == original
