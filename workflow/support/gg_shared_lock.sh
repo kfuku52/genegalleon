@@ -373,6 +373,10 @@ gg_shared_lock_try_create() {
   GG_SHARED_LOCK_OWNER_TOKENS[owner_index]=${owner_token}
   GG_SHARED_LOCK_PENDING_FILE=${lock_file}
   if "${py_exec}" "${helper_script}" try-create "${lock_file}" --pid "${owner_pid}" --token "${owner_token}"; then
+    # Keep the owned slot visible to traps when clearing the pending path.
+    if [[ "${3:-}" == --semaphore-slot ]]; then
+      GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE=${lock_file}
+    fi
     GG_SHARED_LOCK_PENDING_FILE=""
     return 0
   else
@@ -437,19 +441,18 @@ gg_shared_lock_start_heartbeat() {
   # The private job-local inode is both a startup acknowledgement and an
   # explicit lifetime. A lost early TERM must not strand a Bash sleep loop
   # while its publisher waits forever and retains an unrelated output stripe.
-  control_file=$(mktemp "${TMPDIR:-/tmp}/gg-lock-heartbeat.XXXXXXXX") || return 1
-  "${py_exec}" "${helper_script}" heartbeat-loop "${lock_file}" \
-    --token "${owner_token}" --interval "${interval_seconds}" \
-    --control-file "${control_file}" --parent-pid "${heartbeat_parent_pid}" </dev/null >/dev/null &
-  heartbeat_pid=$!
   if ! declare -p GG_SHARED_LOCK_HEARTBEAT_PIDS >/dev/null 2>&1; then
     GG_SHARED_LOCK_HEARTBEAT_PIDS=("")
     GG_SHARED_LOCK_HEARTBEAT_CONTROLS=("")
   fi
   index=${#GG_SHARED_LOCK_HEARTBEAT_PIDS[@]}
-  GG_SHARED_LOCK_HEARTBEAT_PIDS[index]=${heartbeat_pid}
+  control_file=$(mktemp "${TMPDIR:-/tmp}/gg-lock-heartbeat.XXXXXXXX") || return 1
   GG_SHARED_LOCK_HEARTBEAT_CONTROLS[index]=${control_file}
-  GG_SHARED_LOCK_HEARTBEAT_PID=${heartbeat_pid}
+  "${py_exec}" "${helper_script}" heartbeat-loop "${lock_file}" \
+    --token "${owner_token}" --interval "${interval_seconds}" \
+    --control-file "${control_file}" --parent-pid "${heartbeat_parent_pid}" </dev/null >/dev/null &
+  # Publish the PID to traps in the same command that registers it for shutdown.
+  heartbeat_pid=$! GG_SHARED_LOCK_HEARTBEAT_PIDS[index]=$! GG_SHARED_LOCK_HEARTBEAT_PID=$!
   deadline=$((SECONDS + 30))
   while [[ ! -s "${control_file}" ]]; do
     if ! kill -0 "${heartbeat_pid}" 2>/dev/null || (( SECONDS >= deadline )); then
@@ -583,8 +586,7 @@ gg_shared_semaphore_acquire() {
   while true; do
     for (( slot_idx=1; slot_idx<=max_slots; slot_idx++ )); do
       slot_lock="${semaphore_dir}/slot.${slot_idx}.lock"
-      if gg_shared_lock_try_create "${slot_lock}"; then
-        GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE="${slot_lock}"
+      if gg_shared_lock_try_create "${slot_lock}" "$$" --semaphore-slot; then
         GG_SHARED_SEMAPHORE_SLOT_INDEX="${slot_idx}"
         GG_SHARED_SEMAPHORE_MAX_SLOTS="${max_slots}"
         return 0
@@ -593,8 +595,7 @@ gg_shared_semaphore_acquire() {
         [[ ${acquire_status} -eq 1 ]] || return "${acquire_status}"
       fi
       if gg_shared_lock_reclaim_if_stale "${slot_lock}" "${description} slot ${slot_idx}/${max_slots}"; then
-        if gg_shared_lock_try_create "${slot_lock}"; then
-          GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE="${slot_lock}"
+        if gg_shared_lock_try_create "${slot_lock}" "$$" --semaphore-slot; then
           GG_SHARED_SEMAPHORE_SLOT_INDEX="${slot_idx}"
           GG_SHARED_SEMAPHORE_MAX_SLOTS="${max_slots}"
           return 0
@@ -641,14 +642,11 @@ gg_run_with_shared_semaphore() {
   shift 3
   local task_id=${GG_ARRAY_TASK_ID:-1}
   local max_slots
-  local slot_lock=""
-  local heartbeat_pid=""
   local command_exit_code=0
   local saved_exit_trap=""
   local saved_hup_trap=""
   local saved_int_trap=""
   local saved_term_trap=""
-  local initial_slot_lock="${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE:-}"
 
   max_slots=$(gg_shared_semaphore_max_slots "${requested_slots}")
   if (( max_slots < 1 )); then
@@ -659,14 +657,21 @@ gg_run_with_shared_semaphore() {
     fi
   fi
 
+  # Bash traps see the interrupted function's locals, including a candidate
+  # slot_lock or an unset heartbeat_pid. Scope the helpers' results to this
+  # invocation, then save them before the wrapped command can change them.
+  local GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE="" GG_SHARED_SEMAPHORE_SLOT_INDEX="" GG_SHARED_SEMAPHORE_MAX_SLOTS=""
+  local GG_SHARED_LOCK_PENDING_FILE="" GG_SHARED_LOCK_HEARTBEAT_PID=""
+  local semaphore_slot_lock="" semaphore_heartbeat_pid=""
+
   cleanup_shared_semaphore() {
-    local acquired_slot_lock="${slot_lock:-${GG_SHARED_LOCK_PENDING_FILE:-}}"
-    if [[ -z "${acquired_slot_lock}" \
-      && "${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE:-}" != "${initial_slot_lock}" ]]; then
-      acquired_slot_lock="${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE:-}"
+    if [[ -z "${semaphore_slot_lock:-}" ]]; then
+      semaphore_slot_lock="${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE:-${GG_SHARED_LOCK_PENDING_FILE:-}}"
+      semaphore_heartbeat_pid="${GG_SHARED_LOCK_HEARTBEAT_PID:-}"
     fi
-    gg_shared_lock_stop_heartbeat "${heartbeat_pid}"
-    gg_shared_semaphore_release "${acquired_slot_lock}"
+    [[ -n "${semaphore_slot_lock}" ]] || return 0
+    gg_shared_lock_stop_heartbeat "${semaphore_heartbeat_pid:-}"
+    gg_shared_semaphore_release "${semaphore_slot_lock}"
   }
 
   restore_shared_semaphore_traps() {
@@ -699,7 +704,7 @@ gg_run_with_shared_semaphore() {
   saved_hup_trap=$(trap -p HUP || true)
   saved_int_trap=$(trap -p INT || true)
   saved_term_trap=$(trap -p TERM || true)
-  trap 'cleanup_shared_semaphore; restore_shared_semaphore_traps' EXIT
+  trap 'if [[ ${semaphore_slot_lock+x} ]]; then cleanup_shared_semaphore; fi' EXIT
   trap 'shared_semaphore_signal_handler HUP' HUP
   trap 'shared_semaphore_signal_handler INT' INT
   trap 'shared_semaphore_signal_handler TERM' TERM
@@ -708,16 +713,27 @@ gg_run_with_shared_semaphore() {
     restore_shared_semaphore_traps
     return 1
   fi
-  slot_lock="${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE:-}"
-  if [[ -z "${slot_lock}" ]]; then
+  if [[ -z "${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE:-}" ]]; then
     echo "Failed to resolve shared semaphore slot after acquire: ${description}" >&2
     cleanup_shared_semaphore
     restore_shared_semaphore_traps
     return 1
   fi
 
-  gg_shared_lock_start_heartbeat "${slot_lock}"
-  heartbeat_pid=${GG_SHARED_LOCK_HEARTBEAT_PID:-}
+  # Bash 3 can unwind locals before EXIT. Capture only this invocation's
+  # resources in the trap, quoting the path as shell input.
+  local exit_cleanup
+  printf -v exit_cleanup 'gg_shared_semaphore_release %q' "${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE}"
+  trap "${exit_cleanup}" EXIT
+  if ! gg_shared_lock_start_heartbeat "${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE}"; then
+    cleanup_shared_semaphore
+    restore_shared_semaphore_traps
+    return 1
+  fi
+  semaphore_heartbeat_pid=${GG_SHARED_LOCK_HEARTBEAT_PID:-}
+  semaphore_slot_lock=${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE}
+  printf -v exit_cleanup 'gg_shared_lock_stop_heartbeat %q; %s' "${semaphore_heartbeat_pid}" "${exit_cleanup}"
+  trap "${exit_cleanup}" EXIT
   echo "GG_ARRAY_TASK_ID=${task_id}: acquired shared semaphore slot ${GG_SHARED_SEMAPHORE_SLOT_INDEX:-?}/${GG_SHARED_SEMAPHORE_MAX_SLOTS:-${max_slots}}: ${description}" >&2
   if "$@"; then
     command_exit_code=0
