@@ -76,7 +76,7 @@ def execute(args, config, rows):
         )
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(prog="bash ./dev demo", description=__doc__)
     parser.add_argument("action", choices=["run", "verify", "rebuild", "wide", "full"], nargs="?", default="run")
     source = parser.add_mutually_exclusive_group()
@@ -88,24 +88,42 @@ def main():
     parser.add_argument("--cases", type=Path, help="Extended cases JSON for full")
     parser.add_argument("--resources", type=Path, help="Local reference directory for full")
     args = parser.parse_args()
-    if (
-        args.cpus < 1
-        or ((args.cases or args.resources) and args.action != "full")
-        or (args.archive and args.action != "rebuild")
-    ):
-        parser.error("Check --cpus, --resources and --archive")
+    if args.cpus < 1:
+        parser.error("--cpus must be at least 1")
+    if args.cases and args.action != "full":
+        parser.error("--cases requires full")
+    if args.resources and args.action != "full":
+        parser.error("--resources requires full")
+    if args.archive and args.action != "rebuild":
+        parser.error("--archive requires rebuild")
+    if args.action == "rebuild":
+        if args.data:
+            parser.error("rebuild does not accept --data")
+        if not args.out:
+            parser.error("rebuild requires --out")
+    if args.action == "verify" and args.out:
+        parser.error("verify does not accept --out")
+
+    # Even runs with --data use dataset.write() to generate report.json.
+    if sys.version_info < (3, 10) and not (args.action == "verify" and args.data):
+        major, minor = sys.version_info[:2]
+        parser.error(
+            f"Generating demo data or running the demo requires Python 3.10+ (found {major}.{minor}). "
+            "Put the directory containing a compatible python3 first on PATH."
+        )
+    return args
+
+
+def main():
+    args = parse_args()
     config = runner.schema()
     rows = runner.coverage(config)
     if args.action == "rebuild":
-        if not args.out or args.data:
-            parser.error("rebuild requires --out and uses --recipe")
         dataset.rebuild(args.out, args.recipe, archive=args.archive)
         if args.archive:
             print(args.archive, args.archive.stat().st_size, "bytes", dataset.sha256(args.archive))
         print("Built", args.out)
     elif args.action == "verify":
-        if args.out:
-            parser.error("verify uses temporary data. Omit --out")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "data"
             recipe = load(args.data, root, args.recipe)

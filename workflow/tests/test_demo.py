@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,66 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from workflow.demo import checks, dataset, runner  # noqa: E402
+from workflow.demo.__main__ import main  # noqa: E402
+
+
+@pytest.fixture
+def cli_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "version_info", (3, 9, 6))
+    monkeypatch.setattr(runner, "schema", lambda: pytest.fail("Unexpected schema lookup"))
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda *a, **kw: pytest.fail("Unexpected workspace creation"))
+
+    def invoke(command):
+        monkeypatch.setattr(sys, "argv", ["demo", *command.split()])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert not list(tmp_path.iterdir())
+        return capsys.readouterr().err.splitlines()[-1]
+
+    return invoke
+
+
+@pytest.mark.parametrize(
+    "command, message",
+    [
+        ("--cpus 0", "--cpus must be at least 1"),
+        ("wide --cases cases.json", "--cases requires full"),
+        ("--resources refs", "--resources requires full"),
+        ("verify --archive demo.tar.gz", "--archive requires rebuild"),
+        ("rebuild", "rebuild requires --out"),
+        ("rebuild --out new --data old", "rebuild does not accept --data"),
+        ("verify --out new", "verify does not accept --out"),
+    ],
+)
+def test_cli_options_checked_before_python_version(cli_error, command, message):
+    assert f"error: {message}" in cli_error(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["", "verify", "rebuild --out new", "wide", "run --data old", "wide --data old", "full --data old --out new"],
+)
+def test_cli_requires_python_310_before_creating_workspace(cli_error, command):
+    error = cli_error(command)
+    assert all(part in error for part in ("Python 3.10+", "3.9", "python3", "PATH"))
+
+
+def test_cli_python39_allows_help_and_verify_data(monkeypatch, capsys, tiny_archive):
+    monkeypatch.setattr(sys, "version_info", (3, 9, 6))
+    monkeypatch.setattr(sys, "argv", ["demo", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+
+    monkeypatch.setattr(sys, "argv", ["demo", "verify", "--data", str(tiny_archive)])
+    monkeypatch.setattr(runner, "schema", lambda: {})
+    monkeypatch.setattr(runner, "coverage", lambda config: [])
+    monkeypatch.setattr(dataset, "verify", lambda root: {"species": ["Plant_one"]})
+    monkeypatch.setattr(dataset, "table", lambda path: [])
+    main()
+    assert "Verified 1 species" in capsys.readouterr().out
 
 
 @pytest.fixture(scope="module")

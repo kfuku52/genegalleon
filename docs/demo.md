@@ -8,6 +8,12 @@ bash ./dev demo verify
 bash ./dev demo --out /tmp/my-plant-run
 ```
 
+The `dev` script uses the first `python3` on `PATH`. Check `python3 --version`
+and, if needed, put the `bin` directory of a Python 3.10+ installation first
+on `PATH`. Plain `verify` generates fresh inputs and requires Python 3.10+.
+On Python 3.9 you can still use `--help` and check existing inputs with
+`verify --data`.
+
 Omit `--out` for a new temporary directory. Keep the printed path to inspect the
 outputs. Paths must be new. The command never runs an entrypoint in your project
 workspace. It reads the original seven-species inputs from this checkout, with the
@@ -38,6 +44,11 @@ bash ./dev demo rebuild --recipe workflow/demo/recipe.json \
 bash ./dev demo verify --data /tmp/plants.tar.gz
 bash ./dev demo --data /tmp/plants.tar.gz
 ```
+
+`rebuild` requires `--out` to name a directory that does not yet exist.
+For `--archive`, choose a destination directory that supports hard links.
+`rebuild` uses a hard link there to publish the finished archive without
+overwriting an existing file.
 
 Pass the archive or a pristine extracted directory to `--data`. Share the
 archive together with the checkout revision and the SHA-256 printed by
