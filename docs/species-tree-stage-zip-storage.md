@@ -127,9 +127,18 @@ bash workflow/gg_species_tree_archive.sh materialize \
 
 Edit the restored directory and either rerun `gg_genome_evolution` or run the
 conversion command with `--to zip`. Packing refuses an ambiguous state in which
-both the raw directory and its ZIP exist. Materialization can safely merge that
-state after an interrupted extraction; an existing live file wins over the
-older archived copy.
+both the raw directory and its ZIP exist.
+
+When only the ZIP exists, `materialize` renames the whole staged directory
+into place. When both forms exist, it installs missing files with atomic hard
+links. This requires hard-link support and the same filesystem for staging
+and the destination. A live regular file wins even if it appears at the
+instant of installation. A symlink, directory or special file at that name
+stops recovery and stays in place.
+
+In both cases, GeneGalleon syncs the restored raw directory before deleting
+the ZIP. If installation or that sync fails, the ZIP and any files already
+restored remain. Resolve the conflict or I/O error and rerun `materialize`.
 
 Do not run a manual conversion while `gg_genome_evolution` is actively writing
 the same species-tree directory. Archive-manager commands serialize with each

@@ -796,6 +796,14 @@ def _check_materialization_space(
     }
 
 
+def _restore_member_metadata(target: Path, info: zipfile.ZipInfo) -> None:
+    mode = info.external_attr >> 16
+    if mode:
+        target.chmod(stat.S_IMODE(mode))
+    modified = time.mktime((*info.date_time, 0, 0, -1))
+    os.utime(target, (modified, modified))
+
+
 def _extract_members(
     archive: zipfile.ZipFile,
     name: str,
@@ -804,8 +812,10 @@ def _extract_members(
     directory_members: Sequence[zipfile.ZipInfo],
     *,
     progress_callback: Callable[..., None] | None = None,
-) -> None:
-    directory_metadata: list[tuple[Path, int, tuple[int, ...]]] = []
+) -> dict[Path, zipfile.ZipInfo]:
+    # Keep staging directories writable. TemporaryDirectory may otherwise chmod
+    # a staged file during cleanup, changing its live hard link as well.
+    directory_metadata: dict[Path, zipfile.ZipInfo] = {}
     total_bytes = sum(int(info.file_size) for info in members)
     completed_bytes = 0
     completed_files = 0
@@ -825,7 +835,7 @@ def _extract_members(
     ):
         target = _safe_destination(destination, info.filename)
         target.mkdir(parents=True, exist_ok=True)
-        directory_metadata.append((target, info.external_attr >> 16, info.date_time))
+        directory_metadata[target] = info
     for info in members:
         target = _safe_destination(destination, info.filename)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -859,17 +869,9 @@ def _extract_members(
             )
             output.flush()
             os.fsync(output.fileno())
-        mode = info.external_attr >> 16
-        if mode:
-            target.chmod(stat.S_IMODE(mode))
-        modified = time.mktime((*info.date_time, 0, 0, -1))
-        os.utime(target, (modified, modified))
+        _restore_member_metadata(target, info)
         completed_files += 1
-    for target, mode, date_time in reversed(directory_metadata):
-        if mode:
-            target.chmod(stat.S_IMODE(mode))
-        modified = time.mktime((*date_time, 0, 0, -1))
-        os.utime(target, (modified, modified))
+    return directory_metadata
 
 
 def materialize_directory(
@@ -911,7 +913,9 @@ def materialize_directory(
                 temporary = Path(cleanup.enter_context(staging))
                 extracted = temporary / name
                 extracted.mkdir()
-                _extract_members(archive, name, temporary, members, directory_members, progress_callback=progress_callback)
+                directory_metadata = _extract_members(
+                    archive, name, temporary, members, directory_members, progress_callback=progress_callback
+                )
             if _signature(archive_path) != archive_signature:
                 raise SpeciesTreeArchiveError(f"Archive changed during materialization: {archive_path}")
             if raw_path.exists():
@@ -935,15 +939,25 @@ def materialize_directory(
                     relative = source.relative_to(extracted)
                     destination = raw_path / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
-                        raise SpeciesTreeArchiveError(f"Live path conflicts with an archived file: {destination}")
-                    if not destination.exists():
-                        os.replace(source, destination)
+                    try:
+                        # Claim only a missing name. Staging cleanup drops the temporary link.
+                        os.link(source, destination, follow_symlinks=False)
+                    except FileExistsError as exc:
+                        if not stat.S_ISREG(destination.lstat().st_mode):
+                            raise SpeciesTreeArchiveError(
+                                f"Live path conflicts with an archived file: {destination}"
+                            ) from exc
                 for source_directory, destination_directory in reversed(new_directories):
-                    shutil.copystat(source_directory, destination_directory)
+                    info = directory_metadata.get(source_directory)
+                    if info is None:
+                        shutil.copystat(source_directory, destination_directory)
+                    else:
+                        _restore_member_metadata(destination_directory, info)
             else:
+                for target, info in reversed(directory_metadata.items()):
+                    _restore_member_metadata(target, info)
                 os.replace(extracted, raw_path)
-            fsync_directory(raw_path)
+            _fsync_directory(raw_path)
             if _signature(archive_path) != archive_signature:
                 raise SpeciesTreeArchiveError(f"Archive changed during materialization: {archive_path}")
             archive_path.unlink()

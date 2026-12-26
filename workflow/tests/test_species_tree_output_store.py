@@ -352,6 +352,137 @@ def test_materialize_keeps_live_file_when_recovering_mixed_state(tmp_path: Path)
     assert not (root / "single_copy_cds_fasta.zip").exists()
 
 
+@pytest.mark.parametrize("kind", ["regular", "symlink", "fifo", "directory"])
+def test_materialize_preserves_leaf_created_at_install(tmp_path, monkeypatch, kind):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    leaf = raw / "nested" / "file"
+    archive = _write_marked_archive(tmp_path, raw.name, [(f"{raw.name}/nested/file", b"archived")])
+    arrival = tmp_path / "arrival"
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+    if kind == "regular":
+        arrival.write_bytes(b"live")
+    elif kind == "symlink":
+        arrival.symlink_to(outside)
+    elif kind == "fifo":
+        os.mkfifo(arrival)
+    else:
+        arrival.mkdir()
+    original = arrival.lstat()
+
+    def race(install):
+        def install_after_arrival(source, destination, **kwargs):
+            if destination == leaf:
+                arrival.rename(leaf)
+            return install(source, destination, **kwargs)
+
+        return install_after_arrival
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "replace", race(os.replace))
+        scoped.setattr(os, "link", race(os.link))
+        if kind == "regular":
+            STORE.materialize_directory(tmp_path, raw.name)
+        else:
+            with pytest.raises(STORE.SpeciesTreeArchiveError, match="conflicts with an archived file"):
+                STORE.materialize_directory(tmp_path, raw.name)
+
+    assert os.path.samestat(leaf.lstat(), original)
+    assert outside.read_bytes() == b"outside"
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+    if kind == "regular":
+        assert leaf.read_bytes() == b"live"
+    else:
+        assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+        leaf.rename(arrival)
+        STORE.materialize_directory(tmp_path, raw.name)
+        assert leaf.read_bytes() == b"archived"
+    assert not archive.exists()
+
+
+def test_materialize_mixed_preserves_metadata_under_read_only_directory(tmp_path):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    timestamp = (2022, 5, 6, 12, 30, 0)
+    directory = zipfile.ZipInfo(f"{raw.name}/nested/", timestamp)
+    directory.external_attr = (stat.S_IFDIR | 0o550) << 16
+    member = zipfile.ZipInfo(f"{raw.name}/nested/file", timestamp)
+    member.external_attr = (stat.S_IFREG | 0o640) << 16
+    _write_marked_archive(tmp_path, raw.name, [(directory, b""), (member, b"payload")])
+
+    STORE.materialize_directory(tmp_path, raw.name)
+
+    nested = raw / "nested"
+    try:
+        for path, mode in [(nested, 0o550), (nested / "file", 0o640)]:
+            entry = path.stat()
+            assert stat.S_IMODE(entry.st_mode) == mode
+            assert time.localtime(entry.st_mtime)[:6] == timestamp
+    finally:
+        nested.chmod(0o700)
+
+
+def test_materialize_retries_partial_merge_after_link_failure(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    archive = _write_marked_archive(tmp_path, raw.name, [(f"{raw.name}/a", b"first"), (f"{raw.name}/b", b"second")])
+    link = os.link
+
+    def fail_second_link(source, destination, **kwargs):
+        if destination == raw / "b":
+            raise OSError("injected link failure")
+        return link(source, destination, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "link", fail_second_link)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="injected link failure"):
+            STORE.materialize_directory(tmp_path, raw.name)
+
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 2
+    assert (raw / "a").read_bytes() == b"first"
+    assert (raw / "a").stat().st_nlink == 1
+    assert not (raw / "b").exists()
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+    (raw / "a").write_bytes(b"edited")
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert (raw / "a").read_bytes() == b"edited"
+    assert (raw / "b").read_bytes() == b"second"
+    assert not archive.exists()
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_materialize_keeps_zip_when_raw_directory_sync_fails(tmp_path, monkeypatch, mixed):
+    raw = tmp_path / "single_copy_mafft"
+    if mixed:
+        raw.mkdir()
+    archive = _write_marked_archive(tmp_path, raw.name, [(f"{raw.name}/file", b"archived")])
+    fsync = os.fsync
+
+    def fail_raw_sync(fd):
+        entry = os.fstat(fd)
+        if stat.S_ISDIR(entry.st_mode) and os.path.samestat(entry, raw.stat()):
+            raise OSError("injected raw directory sync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fsync", fail_raw_sync)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="injected raw directory sync failure"):
+            STORE.materialize_directory(tmp_path, raw.name)
+
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    assert (raw / "file").read_bytes() == b"archived"
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+    (raw / "file").write_bytes(b"edited")
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert (raw / "file").read_bytes() == b"edited"
+    assert not archive.exists()
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+
 def test_verify_rejects_unmarked_zip(tmp_path: Path):
     root = tmp_path / "species_tree"
     root.mkdir()
