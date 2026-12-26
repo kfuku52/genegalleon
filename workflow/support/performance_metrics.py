@@ -7,18 +7,20 @@ import json
 import os
 import resource
 import socket
+import sqlite3
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 # The first write can run at shutdown, after registration of new thread
 # finalizers is closed. Load the logging stack while Python is still active.
 if __package__:
-    from .performance_log import append
+    from .performance_log import append, records
     from .shared_namespace_lock import NamespaceLockError
 else:
-    from performance_log import append
+    from performance_log import append, records
     from shared_namespace_lock import NamespaceLockError
 
 _started = time.perf_counter()
@@ -51,7 +53,7 @@ def write_row(record):
               "array_task_id": os.environ.get("GG_ARRAY_TASK_ID", os.environ.get("SLURM_ARRAY_TASK_ID", ""))}
     try:
         append(Path(directory), os.getpid(), (json.dumps(record, sort_keys=True) + "\n").encode())
-    except (OSError, ValueError, NamespaceLockError) as exc:
+    except (OSError, ValueError, NamespaceLockError, sqlite3.Error) as exc:
         # Diagnostics cannot invalidate scientific outputs or certify success.
         print(f"Warning: performance telemetry unavailable: {exc}", file=sys.stderr)
 
@@ -75,27 +77,29 @@ def _finish():
     emit("process", _started, dict(_counters), "exit")
 
 
-atexit.register(_finish)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start", "elapsed", "read"))
-    parser.add_argument("--directory", type=Path)
+    parser.add_argument("--directory")
     parser.add_argument("--phase")
     parser.add_argument("--started", type=float)
     parser.add_argument("--status", choices=("ok", "failed"), default="ok")
     args = parser.parse_args()
     if args.action == "read":
-        if args.directory is None:
+        if not args.directory:
             parser.error("--directory is required")
-        if __package__:
-            from .performance_log import records
-        else:
-            from performance_log import records
-        for record in records(args.directory):
-            print(json.dumps(record, sort_keys=True))
-    elif args.action == "start":
+        try:
+            directory = Path(args.directory).absolute()
+            # Path.glob can silently treat inaccessible directories as empty.
+            if not directory.is_dir() or not os.access(directory, os.R_OK | os.X_OK):
+                parser.error(f"--directory must name an existing readable directory: {directory}")
+            for record in records(directory):
+                print(json.dumps(record, sort_keys=True))
+        except (OSError, ValueError, RecursionError, sqlite3.Error, zlib.error) as exc:
+            parser.exit(1, f"{parser.prog}: cannot read performance logs in {args.directory}: {exc}\n")
+        return
+
+    if args.action == "start":
         print(time.perf_counter())
     else:
         if args.phase is None or args.started is None:
@@ -103,6 +107,12 @@ def main():
         write_row({"schema_version": 1, "phase": args.phase, "pid": os.getppid(),
                    "seconds": time.perf_counter() - args.started, "status": args.status, "wall_only": True})
 
+    # Only successful timing commands opt into process telemetry.
+    if __name__ == "__main__":
+        atexit.register(_finish)
+
 
 if __name__ == "__main__":
     main()
+else:
+    atexit.register(_finish)

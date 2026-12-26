@@ -2,7 +2,10 @@
 
 import json
 import os
+import sqlite3
+import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -112,9 +115,6 @@ def test_same_stripe_concurrent_writers_preserve_complete_json_records(tmp_path)
 
 
 def test_package_import_and_enabled_telemetry_preserve_the_public_import_boundary(tmp_path):
-    import os
-    import subprocess
-
     root = tmp_path / "versions" / "performance"
     code = (
         "from workflow.support.performance_metrics import write_row;"
@@ -133,8 +133,6 @@ def test_package_import_and_enabled_telemetry_preserve_the_public_import_boundar
 
 
 def test_first_telemetry_write_can_happen_at_process_exit(tmp_path):
-    import subprocess
-
     root = tmp_path / "versions" / "performance"
     result = subprocess.run(
         [sys.executable, "-c", "from workflow.support import performance_metrics"],
@@ -143,3 +141,95 @@ def test_first_telemetry_write_can_happen_at_process_exit(tmp_path):
     )
     assert result.returncode == 0 and not result.stderr, result.stderr
     assert [row["phase"] for row in log.records(root)] == ["process"]
+
+
+def run_metrics(ambient, *args):
+    return subprocess.run(
+        [sys.executable, SUPPORT / "performance_metrics.py", *args],
+        env={**os.environ, "GG_PERFORMANCE_DIR": str(ambient)},
+        capture_output=True, text=True,
+    )
+
+
+def test_read_cli_leaves_target_and_inherited_directory_untouched(tmp_path):
+    root = tmp_path / "versions/performance"
+    root.mkdir(parents=True)
+    other = tmp_path / "other/versions/performance"
+    empty = run_metrics(other, "read", "--directory", root)
+    assert empty.returncode == 0 and not empty.stdout and not empty.stderr
+    assert not other.parent.exists()
+
+    source = root / "1.jsonl"
+    raw = json.dumps(frame(1)) + "\n"
+    source.write_text(raw)
+    result = run_metrics(root, "read", "--directory", root)
+    assert result.returncode == 0 and not result.stderr, result.stderr
+    assert json.loads(result.stdout) == frame(1)
+    assert list(root.iterdir()) == [source] and source.read_text() == raw
+
+
+@pytest.mark.parametrize("args", [("--help",), ("read",), ("elapsed",), ("invalid",)])
+def test_cli_usage_never_writes_telemetry(tmp_path, args):
+    ambient = tmp_path / "versions/performance"
+    result = run_metrics(ambient, *args)
+    assert result.returncode == (0 if args == ("--help",) else 2)
+    assert not ambient.parent.exists()
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_read_cli_rejects_missing_or_regular_file_targets(tmp_path, exists):
+    target = tmp_path / "target"
+    if exists:
+        target.touch()
+    result = run_metrics(tmp_path / "ambient", "read", "--directory", target)
+    assert result.returncode != 0 and not result.stdout
+    assert "directory" in result.stderr and str(target) in result.stderr and "Traceback" not in result.stderr
+    assert not (tmp_path / "ambient").exists()
+
+
+@pytest.mark.parametrize("invalid", ["[]", "{", "[" * 2000], ids=["non-object", "malformed", "deeply-nested"])
+def test_read_cli_streams_until_invalid_record_then_fails(tmp_path, invalid):
+    (tmp_path / "1.jsonl").write_text('{"pid": 1}\n' + invalid + "\n")
+    with pytest.raises((ValueError, RecursionError)) as error:
+        list(log.records(tmp_path))
+    result = run_metrics(tmp_path / "ambient", "read", "--directory", tmp_path)
+    assert result.returncode != 0 and json.loads(result.stdout) == {"pid": 1}
+    assert str(error.value) in result.stderr and "Traceback" not in result.stderr
+    assert not (tmp_path / "ambient").exists()
+
+
+def test_start_and_elapsed_still_log_process_exit_and_wall_time(tmp_path):
+    start = run_metrics(tmp_path, "start")
+    assert start.returncode == 0 and not start.stderr and float(start.stdout) >= 0
+    assert [row["phase"] for row in log.records(tmp_path)] == ["process"]
+    # Older macOS Python versions use a process-local perf_counter origin.
+    elapsed = run_metrics(tmp_path, "elapsed", "--phase", "work", "--started", "0", "--status", "failed")
+    assert elapsed.returncode == 0 and not elapsed.stderr
+    rows = list(log.records(tmp_path))
+    assert sorted(row["phase"] for row in rows) == ["process", "process", "work"]
+    wall = next(row for row in rows if row["phase"] == "work")
+    assert wall["status"] == "failed" and wall["wall_only"] and wall["seconds"] >= 0
+    assert wall["pid"] == os.getpid()
+
+
+def test_sqlite_failure_is_advisory_only_for_telemetry_writes(tmp_path, monkeypatch, capsys):
+    import performance_metrics as metrics
+
+    root = tmp_path / "versions/performance"
+    root.mkdir(parents=True)
+    with closing(sqlite3.connect(root / metadata.DATABASE)) as db:
+        db.execute(f"PRAGMA application_id={metadata.APPLICATION_ID}")
+        db.execute(f"PRAGMA user_version={metadata.SCHEMA_VERSION}")
+
+    monkeypatch.setenv("GG_PERFORMANCE_DIR", str(root))
+    with metrics.measure("success"):
+        pass
+    with pytest.raises(RuntimeError, match="workload failed"):
+        with metrics.measure("failure"):
+            raise RuntimeError("workload failed")
+    assert capsys.readouterr().err.count("Warning: performance telemetry unavailable: no such table: metadata") == 2
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        list(log.records(root))
+    result = run_metrics(tmp_path / "ambient", "read", "--directory", root)
+    assert result.returncode != 0 and "no such table" in result.stderr and "Traceback" not in result.stderr
+    assert not (tmp_path / "ambient").exists()
