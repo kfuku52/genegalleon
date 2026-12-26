@@ -90,6 +90,84 @@ def test_pack_and_materialize_visible_named_archive(tmp_path: Path, monkeypatch)
     assert (raw / "nested" / "BUSCO2.dna.nwk").read_text(encoding="utf-8") == "(A,C);\n"
 
 
+@pytest.mark.parametrize("outside_link", [False, True])
+def test_pack_and_materialize_hardlinks_across_directories(tmp_path: Path, outside_link: bool):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "sub"
+    nested.mkdir(parents=True)
+    paths = [raw / "a", nested / "first", nested / "second"]
+    paths[0].write_bytes(b"original")
+    for path in paths[1:]:
+        path.hardlink_to(paths[0])
+    outside = tmp_path / "outside"
+    if outside_link:
+        outside.hardlink_to(paths[0])
+    original = paths[0].stat()
+
+    result = STORE.pack_directory(tmp_path, raw.name)
+    assert result == {"directory": raw.name, "state": "archived", "files": 3}
+    assert not raw.exists()
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 3
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+    for path in paths:
+        assert path.read_bytes() == b"original"
+    if outside_link:
+        assert os.path.samestat(outside.stat(), original)
+        assert outside.stat().st_nlink == 1
+        assert outside.read_bytes() == b"original"
+
+
+def test_pack_hashes_twice_the_logical_bytes_with_hardlinks(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    paths = [raw / name for name in ("a", "b", "c")]
+    payload = b"before"
+    paths[0].write_bytes(payload)
+    for path in paths[1:]:
+        path.hardlink_to(paths[0])
+
+    sha256 = STORE.hashlib.sha256
+    hashed_bytes = 0
+
+    def counted_sha256():
+        digest = sha256()
+
+        def update(chunk):
+            nonlocal hashed_bytes
+            hashed_bytes += len(chunk)
+            digest.update(chunk)
+
+        return SimpleNamespace(update=update, hexdigest=digest.hexdigest)
+
+    monkeypatch.setattr(STORE, "hashlib", SimpleNamespace(sha256=counted_sha256))
+    STORE.pack_directory(tmp_path, raw.name)
+    assert hashed_bytes == 2 * len(paths) * len(payload)
+
+
+def test_pack_compares_each_hardlink_archive_digest(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    first, second = raw / "a", raw / "b"
+    first.write_bytes(b"before")
+    second.hardlink_to(first)
+    copy = STORE.shutil.copyfileobj
+
+    def copy_different_bytes_for_second(source, destination, length):
+        if source.name == str(second):
+            destination.write(b"edited")
+        else:
+            copy(source, destination, length)
+
+    monkeypatch.setattr(STORE.shutil, "copyfileobj", copy_different_bytes_for_second)
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed"):
+        STORE.pack_directory(tmp_path, raw.name)
+
+    assert first.read_bytes() == second.read_bytes() == b"before"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+
+
 def test_pack_and_materialize_through_root_symlink(tmp_path: Path):
     root = tmp_path / "species_tree"
     raw = root / "single_copy_iqtree_dna"
@@ -627,6 +705,198 @@ def test_pack_keeps_raw_when_directory_sync_fails(tmp_path: Path, monkeypatch: p
     assert source.read_bytes() == b"(A,B);"
 
 
+def _replace_with_same_size_and_mtime(source: Path, replacement: Path, content: bytes):
+    original = source.stat()
+    assert len(content) == original.st_size
+    replacement.write_bytes(content)
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(source)
+
+
+@pytest.mark.parametrize("change", ["new-file", "new-directory", "rewrite", "replace"])
+def test_pack_preserves_changes_during_publication_sync(tmp_path, monkeypatch, change):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "marker"
+    source.write_bytes(b"original")
+    late = nested / "late"
+    archive_path = tmp_path / f"{raw.name}.zip"
+    sync = STORE._fsync_directory
+
+    def change_during_sync(root):
+        sync(root)
+        if not raw.exists():  # The final sync follows successful removal.
+            return
+        assert archive_path.is_file()
+        if change == "new-directory":
+            late.mkdir()
+        elif change == "new-file":
+            late.write_bytes(b"new")
+        elif change == "rewrite":
+            source.write_bytes(b"updated in place")
+        else:
+            _replace_with_same_size_and_mtime(source, root / "replacement", b"replaced")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(STORE, "_fsync_directory", change_during_sync)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained") as error:
+            STORE.pack_directory(tmp_path, raw.name)
+        assert str(archive_path.resolve()) in str(error.value)
+
+    def check_live_change():
+        if change == "new-directory":
+            assert late.is_dir()
+        elif change == "new-file":
+            assert late.read_bytes() == b"new"
+        else:
+            assert source.read_bytes() == (b"replaced" if change == "replace" else b"updated in place")
+
+    check_live_change()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.read(f"{raw.name}/nested/marker") == b"original"
+    STORE.materialize_directory(tmp_path, raw.name)
+    check_live_change()
+    assert source.is_file()
+    assert not archive_path.exists()
+
+
+def test_pack_rejects_managed_directory_symlink_after_publication(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    (raw / "marker").write_bytes(b"original")
+    moved = tmp_path / "moved"
+    sync = STORE._fsync_directory
+
+    def substitute_directory(root):
+        sync(root)
+        raw.rename(moved)
+        raw.symlink_to(moved, target_is_directory=True)
+
+    monkeypatch.setattr(STORE, "_fsync_directory", substitute_directory)
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed"):
+        STORE.pack_directory(tmp_path, raw.name)
+    assert raw.is_symlink()
+    assert (moved / "marker").read_bytes() == b"original"
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+
+
+@pytest.mark.parametrize("change", ["new-file", "new-in-sibling", "rewrite", "replace"])
+def test_pack_preserves_changes_during_raw_removal(tmp_path, monkeypatch, change):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "nested"
+    nested.mkdir(parents=True)
+    first = nested / "a"
+    second = nested / "b"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    late = nested / "late"
+    if change == "new-in-sibling":
+        late = raw / "pending" / "late"
+        late.parent.mkdir()
+    unlink = os.unlink
+
+    def change_after_unlink(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
+        if path != first.name:
+            return
+        if change == "rewrite":
+            second.write_bytes(b"edited")
+            os.utime(second, (1, 1))
+        elif change == "replace":
+            _replace_with_same_size_and_mtime(second, tmp_path / "replacement", b"edited")
+        else:
+            late.write_bytes(b"live")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", change_after_unlink)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert not first.exists()
+    changed_file = change in {"rewrite", "replace"}
+    if changed_file:
+        assert second.read_bytes() == b"edited"
+    else:
+        assert late.read_bytes() == b"live"
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 2
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == (b"edited" if changed_file else b"second")
+    if not changed_file:
+        assert late.read_bytes() == b"live"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+
+
+@pytest.mark.parametrize("hardlinked", [False, True])
+def test_pack_keeps_same_size_edit_with_restored_mtime_during_cleanup(tmp_path, monkeypatch, hardlinked):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    first = raw / "a"
+    remaining = raw / "b"
+    first.write_bytes(b"before")
+    if hardlinked:
+        remaining.hardlink_to(first)
+    else:
+        remaining.write_bytes(b"before")
+    original = remaining.stat()
+    unlink = os.unlink
+
+    def edit_after_unlink(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
+        if path == first.name:
+            remaining.write_bytes(b"edited")
+            # Some filesystems reuse ctime within one clock tick.
+            if remaining.stat().st_ctime_ns == original.st_ctime_ns:
+                time.sleep(0.02)
+            os.utime(remaining, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", edit_after_unlink)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert not first.exists()
+    assert remaining.stat().st_mtime_ns == original.st_mtime_ns
+    assert remaining.read_bytes() == b"edited"
+    archive_path = tmp_path / f"{raw.name}.zip"
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.read(f"{raw.name}/b") == b"before"
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert first.read_bytes() == b"before"
+    assert remaining.read_bytes() == b"edited"
+    assert not archive_path.exists()
+
+
+def test_pack_rechecks_empty_directory_before_rmdir(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "marker"
+    source.write_bytes(b"original")
+    moved = tmp_path / "moved"
+    unlink = os.unlink
+
+    def substitute_after_unlink(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
+        if path == source.name:
+            nested.rename(moved)
+            nested.mkdir()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", substitute_after_unlink)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert nested.is_dir() and moved.is_dir()
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert source.read_bytes() == b"original"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+
+
 def test_pack_keeps_raw_and_removes_partial_when_archive_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -689,22 +959,25 @@ def test_failed_raw_removal_leaves_recoverable_mixed_state(
     raw.mkdir(parents=True)
     source = raw / "BUSCO1.dna.nwk"
     source.write_text("(A,B);\n", encoding="utf-8")
-    real_rmtree = STORE.shutil.rmtree
+    real_unlink = os.unlink
 
-    def fail_raw_removal(path, *args, **kwargs):
-        if Path(path) == raw:
+    def fail_raw_removal(path, *, dir_fd=None):
+        if path == source.name and os.path.samestat(os.fstat(dir_fd), raw.stat()):
             raise OSError("injected removal failure")
-        return real_rmtree(path, *args, **kwargs)
+        return real_unlink(path, dir_fd=dir_fd)
 
-    monkeypatch.setattr(STORE.shutil, "rmtree", fail_raw_removal)
-    with pytest.raises(OSError, match="injected removal failure"):
-        STORE.pack_directory(root, name)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", fail_raw_removal)
+        with pytest.raises(OSError, match="injected removal failure"):
+            STORE.pack_directory(root, name)
 
     archive_path = root / f"{name}.zip"
     assert archive_path.is_file()
     assert source.is_file()
+    assert source.read_text(encoding="utf-8") == "(A,B);\n"
+    assert STORE.verify_archive(root, name)["files"] == 1
+    assert not list(root.glob(f".{name}.zip.partial.*"))
 
-    monkeypatch.setattr(STORE.shutil, "rmtree", real_rmtree)
     STORE.materialize_directory(root, name)
     assert source.read_text(encoding="utf-8") == "(A,B);\n"
     assert not archive_path.exists()

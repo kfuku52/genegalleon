@@ -134,22 +134,37 @@ older archived copy.
 Do not run a manual conversion while `gg_genome_evolution` is actively writing
 the same species-tree directory. Archive-manager commands serialize with each
 other, and the workflow waits for all producers in a stage before packing, but
-an unrelated process cannot participate in that lock. If a source changes
-during packing, GeneGalleon refuses to replace it; avoiding concurrent manual
-conversion also prevents a producer from recreating a raw directory just after
-packing finishes.
+an unrelated writer can still change a name between a check and an unlink or
+recreate a raw directory just after packing finishes.
 
-Packing requires hard-link support in the output directory. GeneGalleon checks
-the temporary ZIP's CRCs and the source inventory, syncs the ZIP, then publishes
-it atomically with a hard link. If the ZIP name is already taken, packing
-leaves that entry and the raw directory intact. After removing the temporary
-name, GeneGalleon checks that the published file is the verified regular file
-and stays unchanged through the directory sync before removing the raw files.
+Packing requires hard-link support in the output directory. Before publication,
+GeneGalleon checks the temporary ZIP's CRCs and revalidates the source inventory
+and contents. For hard links with identical source signatures, this pass reads
+the shared file once. It still checks every path's metadata and compares the
+fresh digest with the digest recorded for each archived copy.
+
+GeneGalleon then syncs the ZIP and publishes it atomically with a hard link.
+If the ZIP name is already taken, packing leaves that entry and the raw
+directory intact. After removing the temporary name, GeneGalleon checks that
+the published file is the verified regular file and stays unchanged through
+the directory sync before removing the raw files.
 
 If publication or that sync fails, the raw files remain. Inspect any ZIP left
 beside them before retrying. Move an unrelated or damaged ZIP aside, or run
 `materialize` to merge a verified interrupted conversion as described above.
 The manager leaves ZIPs without GeneGalleon archive metadata untouched.
+
+Cleanup visits only archived names and removes only empty directories. It
+checks each directory's identity and rechecks each file's identity, size and
+timestamps just before unlinking it. Removing a hard link can change the
+inode's change time (ctime). For each remaining archived name of that inode,
+cleanup checks the expected link count and compares the file's contents with
+the archived digest before rechecking its metadata.
+
+If a source has changed or an unexpected entry keeps a directory nonempty,
+packing reports an error and leaves the ZIP and remaining live entries in
+place. Once writers have stopped, inspect any conflicting paths and run
+`materialize` to restore missing files while keeping live edits.
 
 Standard ZIP stores regular files, directory entries, Unix permission bits,
 and modification times (timestamps outside ZIP's 1980–2107 range are clamped).
