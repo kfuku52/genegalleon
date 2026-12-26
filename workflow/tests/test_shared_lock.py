@@ -4,7 +4,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -84,6 +84,80 @@ def test_permission_denied_does_not_reclaim_live_owner(tmp_path, monkeypatch):
 
     assert shared_lock.reclaim_if_stale(lock, 86400) is None
     assert shared_lock.read_lock_metadata(lock)["token"] == token
+
+
+@pytest.mark.parametrize("parameter", ["timeout_seconds", "poll_seconds"])
+@pytest.mark.parametrize("invalid", [
+    None, "invalid", -1, "nan", float("inf"), float("-inf"), threading.TIMEOUT_MAX + 1,
+    pytest.param(10**400, id="float-overflow"),
+])
+def test_invalid_wait_fails_before_creating_directory(tmp_path, parameter, invalid):
+    lock = tmp_path / "new" / "lease"
+    waits = {"timeout_seconds": 0, "poll_seconds": 0}
+    waits[parameter] = invalid
+    with pytest.raises(ValueError):
+        shared_lock.acquire_lock(lock, 60, context="test", **waits)
+    assert not lock.parent.exists()
+
+
+@pytest.fixture
+def lock_clock(monkeypatch):
+    clock = Mock(time=shared_lock.time.time)
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(shared_lock, "time", clock)
+    return clock
+
+
+@pytest.mark.parametrize("poll, waits, overshoot", [
+    ("50", [2], 0),
+    ("1.5", [1.5, 0.5], 0),
+    ("0.5", [0.5], 2),
+])
+def test_acquire_does_not_claim_lock_at_or_after_deadline(tmp_path, lock_clock, poll, waits, overshoot):
+    lock = tmp_path / "lease"
+    owner = shared_lock.acquire_lock(lock, 60, 0, 0, "owner")
+    warnings = []
+
+    def wait(seconds):
+        lock_clock.monotonic.return_value += seconds
+        if lock_clock.sleep.call_count == len(waits):
+            lock_clock.monotonic.return_value += overshoot
+            assert shared_lock.release_lock(lock, owner)
+
+    lock_clock.sleep.side_effect = wait
+    with pytest.raises(RuntimeError, match=r"\[test\] timed out waiting for shared lock for reader") as error:
+        shared_lock.acquire_lock(lock, 60, "2", poll, "reader", warnings.append, message_label="[test]")
+    assert lock_clock.sleep.call_args_list == [call(seconds) for seconds in waits]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("[test] waiting for shared lock for reader")
+    for message in (warnings[0], str(error.value)):
+        assert f"pid={os.getpid()}," in message
+        assert f"lock={lock}" in message
+    assert not lock.exists()
+
+
+def test_zero_poll_can_acquire_before_deadline(tmp_path, lock_clock):
+    lock = tmp_path / "lease"
+    owner = shared_lock.acquire_lock(lock, 60, 0, 0, "owner")
+    lock_clock.sleep.side_effect = lambda seconds: shared_lock.release_lock(lock, owner)
+    successor = shared_lock.acquire_lock(lock, 60, "2", "0", "reader")
+    lock_clock.sleep.assert_called_once_with(0)
+    assert shared_lock.release_lock(lock, successor)
+
+
+def test_zero_timeout_allows_stale_recovery_without_waiting(tmp_path, lock_clock):
+    lock = tmp_path / "lease"
+    lock_clock.sleep.side_effect = AssertionError("unexpected wait")
+    owner = shared_lock.acquire_lock(lock, 60, 0, 0, "owner")
+    with pytest.raises(RuntimeError, match="timed out waiting for shared lock"):
+        shared_lock.acquire_lock(lock, 60, 0, 50, "reader")
+    os.utime(lock, (0, 0))
+    warnings = []
+    successor = shared_lock.acquire_lock(lock, 60, "0", "0", "reader", warnings.append)
+    assert len(warnings) == 1
+    assert "recovered stale lock for reader" in warnings[0]
+    assert not shared_lock.release_lock(lock, owner)
+    assert shared_lock.release_lock(lock, successor)
 
 
 @pytest.mark.parametrize("target", ["threading.Thread", "threading.Thread.start"])

@@ -251,17 +251,21 @@ def try_create_lock(lock_path, pid=None, hostname=None, boot_id=None, token=None
         return None
 
 
-def reclaim_if_stale(lock_path, stale_seconds):
+def _reclaim_and_describe(lock_path, stale_seconds):
+    """Report the owner from the same snapshot used to decide whether to reclaim."""
     lock_path = Path(lock_path)
     with lock_mutation_guard(lock_path):
         metadata, stat_result = read_lock_snapshot(lock_path)
         reason = stale_lock_reason(lock_path, stale_seconds, metadata, stat_result)
-        if reason == "":
-            return None
         owner_summary = format_lock_owner_summary(lock_path, metadata, stat_result)
-        if _remove_lock_if_unchanged(lock_path, stat_result):
-            return reason, owner_summary
-    return None
+        if reason and not _remove_lock_if_unchanged(lock_path, stat_result):
+            reason = ""
+        return reason, owner_summary
+
+
+def reclaim_if_stale(lock_path, stale_seconds):
+    reason, owner_summary = _reclaim_and_describe(lock_path, stale_seconds)
+    return (reason, owner_summary) if reason else None
 
 
 def update_owned_lock(lock_path, token, *, release=False):
@@ -321,6 +325,17 @@ def _start_lock_heartbeat(lock_path, interval, token):
         raise
 
 
+def _validate_wait_seconds(value, name):
+    message = f"{name} must be finite and between 0 and {threading.TIMEOUT_MAX} seconds"
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not 0 <= seconds <= threading.TIMEOUT_MAX:
+        raise ValueError(message)
+    return seconds
+
+
 def acquire_lock(
     lock_path,
     stale_seconds,
@@ -331,10 +346,12 @@ def acquire_lock(
     message_label="[shared-lock]",
     heartbeat_interval_seconds=None,
 ):
+    timeout_seconds = _validate_wait_seconds(timeout_seconds, "timeout_seconds")
+    poll_seconds = _validate_wait_seconds(poll_seconds, "poll_seconds")
     if heartbeat_interval_seconds is not None:
         heartbeat_interval_seconds = _validate_heartbeat_interval(heartbeat_interval_seconds)
     lock_path = Path(lock_path)
-    wait_started = time.monotonic()
+    deadline = time.monotonic() + timeout_seconds
     wait_logged = False
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -346,25 +363,25 @@ def acquire_lock(
         try:
             token = write_lock_file(lock_path)
         except FileExistsError:
-            recovered = reclaim_if_stale(lock_path, stale_seconds)
-            if recovered is not None:
-                reason, owner_summary = recovered
+            reason, owner_summary = _reclaim_and_describe(lock_path, stale_seconds)
+            if reason:
                 warn(
                     "{} recovered stale lock for {}: {} ({}; {})".format(
                         message_label, context, lock_path, reason, owner_summary
                     )
                 )
                 continue
-            owner_summary = format_lock_owner_summary(lock_path)
             if not wait_logged:
                 warn("{} waiting for shared lock for {} ({})".format(message_label, context, owner_summary))
                 wait_logged = True
-            if time.monotonic() - wait_started >= float(timeout_seconds):
-                raise RuntimeError(
-                    "{} timed out waiting for shared lock for {} ({})".format(message_label, context, owner_summary)
-                ) from None
-            time.sleep(float(poll_seconds))
-            continue
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(poll_seconds, remaining))
+                if time.monotonic() < deadline:
+                    continue
+            raise RuntimeError(
+                "{} timed out waiting for shared lock for {} ({})".format(message_label, context, owner_summary)
+            ) from None
         try:
             ownership = LockOwnership(token)
             if heartbeat_interval_seconds is not None:
