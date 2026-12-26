@@ -63,6 +63,9 @@ def _checked_lines(handle):
     # Text streams decode ahead. Locate invalid bytes on the physical line
     # where they occur, even in a quoted field spanning multiple lines.
     for number, line in enumerate(handle, 1):
+        if number == 1:
+            # The utf-8-sig decoder can silently drop an incomplete BOM at EOF.
+            line = line.removeprefix("\ufeff")
         if not line.isascii() and re.search(r"[\udc80-\udcff]", line):
             raise ValueError(f"{handle.name}: line {number}: invalid UTF-8")
         yield line

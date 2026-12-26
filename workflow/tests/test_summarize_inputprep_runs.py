@@ -3,6 +3,7 @@ import os
 import stat
 import subprocess
 import sys
+from codecs import BOM_UTF8
 from pathlib import Path
 
 import pytest
@@ -251,6 +252,11 @@ def test_older_header_keeps_empty_fields_and_sorts_runs(tmp_path):
     assert first == "2026-02-01\tunknown\t" + padding
     assert second == "2026-02-02\t0\tcafé" + padding
 
+    infile.write_bytes(BOM_UTF8 + infile.read_bytes())
+    with_bom = run_script("--infile", infile)
+    assert with_bom.returncode == 0, with_bom.stderr
+    assert with_bom.stdout == completed.stdout
+
 
 def test_quoted_tab_stays_in_one_field(tmp_path):
     infile = tmp_path / "runs.tsv"
@@ -263,6 +269,7 @@ def test_quoted_tab_stays_in_one_field(tmp_path):
     [
         (b"started_utc\texit_code\texit_code\n2026-02-01\t1\t0\n", "exit_code"),
         (b"notes\tprovider\tnotes\n", "notes"),
+        (BOM_UTF8 + b'"started_utc"\tstarted_utc\n', "started_utc"),
     ],
 )
 def test_duplicate_header_rejected_before_output(tmp_path, contents, duplicate):
@@ -270,6 +277,13 @@ def test_duplicate_header_rejected_before_output(tmp_path, contents, duplicate):
     infile.write_bytes(contents)
     completed = run_script("--infile", infile)
     assert_cli_error(completed, str(infile), "line 1", "duplicate", duplicate)
+
+
+@pytest.mark.parametrize("prefix", [BOM_UTF8[:1], BOM_UTF8[:2]])
+def test_incomplete_bom_is_invalid_utf8(tmp_path, prefix):
+    infile = tmp_path / "runs.tsv"
+    infile.write_bytes(prefix)
+    assert_cli_error(run_script("--infile", infile), str(infile), "line 1", "invalid UTF-8")
 
 
 @pytest.mark.parametrize(
