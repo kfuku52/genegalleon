@@ -22,9 +22,22 @@ def load_manifest():
     return manifest
 
 
+def _only_duration_options(extra):
+    # SIF CI adds timing reports to the complete runtime-extra check.
+    args = iter(extra)
+    for arg in args:
+        option, equals, _ = arg.partition("=")
+        if option not in {"--durations", "--durations-min"}:
+            return False
+        if not equals:
+            next(args, None)  # pytest validates the separate option value.
+    return True
+
+
 def commands_for(suite, workers, extra):
     manifest = load_manifest()
     filtered_runtime = suite == "runtime" and bool(extra)
+    explicit_extras = suite == "runtime-extra" and _only_duration_options(extra)
     commands = []
     if suite != "r":
         command = [sys.executable, "-m", "pytest", "-q"]
@@ -33,7 +46,7 @@ def commands_for(suite, workers, extra):
         ):
             # Keep all HGT cases on one worker in the combined selection.
             command += ["-n", workers or "2", "--dist", "loadfile" if filtered_runtime else "load"]
-        if suite not in {"full", "runtime-extra"}:
+        if suite != "full" and not explicit_extras:
             # This option is defined in the test-directory conftest. Keeping
             # its value attached prevents pytest's initial parse from treating
             # it as a path before that conftest has been loaded via testpaths.
@@ -43,7 +56,8 @@ def commands_for(suite, workers, extra):
             command += [f"--gg-suite={lane}"]
         if suite in {"runtime", "runtime-python", "runtime-extra", "full"}:
             command += ["--gg-strict-runtime"]
-        if suite == "runtime-extra":
+        if explicit_extras:
+            # Name every required target so pytest fails if any have disappeared.
             command += manifest["runtime_extra_python"]
         # pytest's configured testpaths supplies the default; explicit file
         # paths and -k/-x/--lf retain their native meaning without a second root.

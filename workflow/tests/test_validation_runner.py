@@ -196,6 +196,8 @@ def test_split_runtime_commands_preserve_the_complete_validation_contract():
     python = run_checks.commands_for("runtime-python", "2", [])
     extra = run_checks.commands_for("runtime-extra", "2", [])
     r = run_checks.commands_for("r", "2", [])
+    assert extra == [[sys.executable, "-m", "pytest", "-q", "--gg-strict-runtime",
+                      *run_checks.load_manifest()["runtime_extra_python"]]]
     worker_index = python[0].index("-n")
     assert python[0][worker_index:worker_index + 4] == ["-n", "2", "--dist", "load"]
     extra_parallel = extra[0][:5] + ["-n", "2", "--dist", "load"] + extra[0][5:]
@@ -209,8 +211,8 @@ def test_split_runtime_commands_preserve_the_complete_validation_contract():
     )
 
 
-@pytest.mark.parametrize("focused", [False, True])
-def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, focused):
+@pytest.fixture
+def runtime_targets(tmp_path):
     test_dir = tmp_path / "workflow/tests"
     test_dir.mkdir(parents=True)
     for filename in ("conftest.py", "validation_manifest.json"):
@@ -227,6 +229,13 @@ def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, foc
     )
     unrelated = "workflow/tests/test_unrelated.py"
     (tmp_path / unrelated).write_text("def test_unrelated(): pass\n")
+    return main, extra_file, extra_node, unrelated
+
+
+@pytest.mark.parametrize("focused", [False, True])
+def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, runtime_targets, focused):
+    main, extra_file, extra_node, unrelated = runtime_targets
+    extra_path = extra_node.partition("::")[0]
     args = ["--collect-only"]
     if focused:
         args += [main + "::test_main"]
@@ -243,6 +252,68 @@ def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, foc
     if not focused:
         expected.extend([extra_file + "::test_hgt", extra_node + "[1]", extra_node + "[2]"])
     assert sorted(line for line in result.stdout.splitlines() if "::" in line) == sorted(expected)
+
+
+def _check_runtime_extra_collection(tmp_path, args, expected):
+    extra = [*args, "--collect-only"]
+    command, = run_checks.commands_for("runtime-extra", "4", extra)
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    code = pytest.ExitCode.OK if expected else pytest.ExitCode.NO_TESTS_COLLECTED
+    assert result.returncode == code, result.stdout + result.stderr
+    assert sorted(line for line in result.stdout.splitlines() if "::" in line) == sorted(expected)
+    assert command == [sys.executable, "-m", "pytest", "-q", "--gg-suite=runtime-extra", "--gg-strict-runtime", *extra]
+
+
+def test_runtime_extra_limits_explicit_files_to_manifest_cases(tmp_path, runtime_targets):
+    main, extra_file, extra_node, unrelated = runtime_targets
+    extra_path = extra_node.partition("::")[0]
+    _check_runtime_extra_collection(tmp_path, [extra_file], [extra_file + "::test_hgt"])
+    _check_runtime_extra_collection(tmp_path, [main, extra_path, unrelated], [extra_node + "[1]", extra_node + "[2]"])
+
+
+def test_runtime_extra_respects_explicit_parameterized_nodes(tmp_path, runtime_targets):
+    _, _, extra_node, _ = runtime_targets
+    _check_runtime_extra_collection(tmp_path, [extra_node], [extra_node + "[1]", extra_node + "[2]"])
+    _check_runtime_extra_collection(tmp_path, [extra_node + "[2]"], [extra_node + "[2]"])
+    _check_runtime_extra_collection(tmp_path, ["--durations=25", extra_node + "[2]"], [extra_node + "[2]"])
+
+
+def test_runtime_extra_deselects_unrelated_nodes(tmp_path, runtime_targets):
+    main, _, extra_node, unrelated = runtime_targets
+    other = extra_node.partition("::")[0] + "::test_other"
+    _check_runtime_extra_collection(tmp_path, [main + "::test_main", other, unrelated + "::test_unrelated"], [])
+
+
+def test_runtime_extra_flags_only_select_manifest_cases(tmp_path, runtime_targets):
+    main, extra_file, extra_node, unrelated = runtime_targets
+    for path in (main, unrelated):
+        (tmp_path / path).write_text('raise RuntimeError("wrong lane imported")\n')
+    cases = [extra_node + "[1]", extra_node + "[2]"]
+    _check_runtime_extra_collection(tmp_path, [], [extra_file + "::test_hgt", *cases])
+    _check_runtime_extra_collection(tmp_path, ["-k", "test_hgt"], [extra_file + "::test_hgt"])
+    (tmp_path / extra_file).write_text('raise RuntimeError("ignored module imported")\n')
+    _check_runtime_extra_collection(tmp_path, ["--ignore", extra_file], cases)
+
+
+@pytest.mark.parametrize("args", [
+    [],
+    ["--durations=25", "--durations-min=0.5"],
+    ["--durations", "25", "--durations-min", "0.5"],
+])
+@pytest.mark.parametrize("missing", ["file", "node"])
+def test_runtime_extra_requires_every_manifest_target(tmp_path, runtime_targets, args, missing):
+    _, extra_file, extra_node, _ = runtime_targets
+    if missing == "file":
+        (tmp_path / extra_file).unlink()
+        expected = extra_file
+    else:
+        extra_path, expected = extra_node.split("::")
+        (tmp_path / extra_path).write_text("def test_other(): pass\n")
+    command, = run_checks.commands_for("runtime-extra", None, args)
+    assert command == [sys.executable, "-m", "pytest", "-q", "--gg-strict-runtime", extra_file, extra_node, *args]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
+    assert expected in result.stderr
 
 
 def test_shards_partition_the_selected_lane_without_missing_or_repeating_cases(tmp_path):

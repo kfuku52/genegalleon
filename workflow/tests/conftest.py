@@ -67,6 +67,7 @@ def pytest_addoption(parser):
             "integration-download",
             "integration-workflow",
             "runtime",
+            "runtime-extra",
             "runtime-filtered",
             "smoke",
             "static",
@@ -114,7 +115,9 @@ def pytest_configure(config):
         except ValueError as error:
             raise pytest.UsageError("--gg-shard must be INDEX/COUNT with 1 <= INDEX <= COUNT") from error
         config.gg_shard = (index - 1, count)
-    if config.getoption("--gg-strict-runtime") or config.getoption("--gg-suite") in {"runtime", "runtime-filtered"}:
+    if config.getoption("--gg-strict-runtime") or config.getoption("--gg-suite") in {
+        "runtime", "runtime-extra", "runtime-filtered"
+    }:
         os.environ.update(VALIDATION_MANIFEST["environment"])
         # Docker validation runs as the host UID, whose default HOME may not be
         # writable. Share model downloads across workers and repeated checks.
@@ -131,12 +134,21 @@ def pytest_ignore_collect(collection_path: Path, config):
         return None
     if suite == "smoke":
         excluded = filename not in SMOKE_FILES
+    elif suite == "runtime-extra":
+        excluded = filename not in RUNTIME_EXTRA_FILES
     elif suite == "runtime-filtered":
         excluded = filename not in RUNTIME_FILES and filename not in RUNTIME_EXTRA_FILES
     else:
         excluded = _test_lane(filename) != suite
     # False would stop this first-result hook before pytest applies --ignore.
     return True if excluded else None
+
+
+def _is_runtime_extra(item):
+    path = os.path.relpath(item.path, REPO_ROOT)
+    name = item.nodeid.partition("::")[2].split("[", 1)[0]
+    node = f"{path}::{name}"
+    return any(node == target or node.startswith(target + "::") for target in RUNTIME_EXTRA_TARGETS)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -146,16 +158,15 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         lane = _test_lane(item.path.name)
         # Explicit files and node IDs can bypass pytest_ignore_collect.
-        if suite not in {None, "smoke", "runtime-filtered"} and lane != suite:
+        if suite == "runtime-extra":
+            included = _is_runtime_extra(item)
+        elif suite == "runtime-filtered":
+            included = lane == "runtime" or _is_runtime_extra(item)
+        else:
+            included = suite in {None, "smoke", lane}
+        if not included:
             deselected.append(item)
             continue
-        if suite == "runtime-filtered" and lane != "runtime":
-            path = os.path.relpath(item.path, REPO_ROOT)
-            name = item.nodeid.partition("::")[2].split("[", 1)[0]
-            node = f"{path}::{name}"
-            if not any(node == target or node.startswith(target + "::") for target in RUNTIME_EXTRA_TARGETS):
-                deselected.append(item)
-                continue
         if lane.startswith("integration-"):
             item.add_marker(pytest.mark.integration)
             item.add_marker(pytest.mark.slow)

@@ -373,6 +373,17 @@ Use `runtime-python` for a file in the main runtime Python lane. For example:
 bash ./dev check runtime-python workflow/tests/test_iqtree_ml_outputs.py::test_summary_contract_invalidates_older_statistics
 ```
 
+Use `runtime-extra` to focus on the extra cases in `validation_manifest.json`.
+With no pytest arguments or only `--durations` and `--durations-min` timing
+options, pytest receives every declared target explicitly. A missing file or
+renamed node therefore fails validation, including in SIF CI. With other pytest
+arguments, paths, node IDs and filters such as `--ignore` and `-k` narrow the
+selection to matching manifest extras.
+
+```bash
+bash ./dev check runtime-extra --collect-only workflow/tests/test_format_species_inputs_provider_pages.py
+```
+
 Arguments after the suite are forwarded to pytest, including explicit paths,
 `-k`, `-x`, and `--lf`; no extra test-directory argument expands an explicitly
 selected file back to the full suite. Runtime/full commands still run their
