@@ -7,6 +7,12 @@ no separate CONTRIBUTING guide or standalone type-check command is configured.
 Read the affected test before executing it: lane names describe selection, not a
 guarantee of duration or lack of network activity.
 
+Use `bash ./dev build --help` or `bash ./dev check --help` to see usage locally
+without starting a build or selecting a runtime. Both accept `-h` as well.
+The help flag must be the only argument after the command. Plain `bash ./dev build`
+starts the full build. Any other arguments, including `--dry-run`, make `build`
+print a usage error and exit with status 2 before starting work.
+
 | Changed surface | Minimum relevant verification |
 | --- | --- |
 | Documentation or agent instructions only | Check referenced paths and CLI help, run newly documented bounded commands, and `git diff --check`. No full scientific run is needed. |

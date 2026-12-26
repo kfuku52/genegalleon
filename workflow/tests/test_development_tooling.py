@@ -194,6 +194,53 @@ def test_runtime_runner_executes_the_image_checked_before_a_tag_replacement(tmp_
     assert executed.read_text().strip() == original
 
 
+@pytest.fixture
+def dev_with_stubs(tmp_path, monkeypatch):
+    dev = tmp_path / "dev"
+    shutil.copy2(REPO_ROOT / "dev", dev)
+    runner = tmp_path / "workflow" / "tests" / "run_in_runtime.sh"
+    runner.parent.mkdir(parents=True)
+    log = tmp_path / "dispatch"
+    monkeypatch.setenv("DEV_DISPATCH_LOG", str(log))
+    for script in (tmp_path / "gg_container_build_entrypoint.sh", runner):
+        script.write_text('printf "%s\\n" "$0" "$@" > "$DEV_DISPATCH_LOG"\n')
+    return dev, log
+
+
+@pytest.mark.parametrize("command", ["build", "check"])
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_dev_local_help_does_not_dispatch(dev_with_stubs, command, flag):
+    dev, log = dev_with_stubs
+    result = _run("bash", str(dev), command, flag)
+    assert not log.exists()
+    assert result.returncode == 0, result.stderr
+    assert f"Usage: bash ./dev {command}" in result.stdout
+
+
+@pytest.mark.parametrize("args", [("--dry-run",), ("extra",), ("",), ("--help", "extra")])
+def test_dev_build_rejects_arguments_before_dispatch(dev_with_stubs, args):
+    dev, log = dev_with_stubs
+    result = _run("bash", str(dev), "build", *args)
+    assert not log.exists()
+    assert result.returncode == 2
+    assert "Usage: bash ./dev build" in result.stderr
+
+
+@pytest.mark.parametrize(("args", "workers", "expected"), [
+    ([], "", ["fast"]),
+    (["--help", "extra"], "", ["--help", "extra"]),
+    (["static", "-k", "one or two", "--help"], "3", ["static", "--workers", "3", "-k", "one or two", "--help"]),
+])
+def test_dev_check_forwards_suite_and_pytest_args(dev_with_stubs, args, workers, expected):
+    dev, log = dev_with_stubs
+    result = _run("bash", str(dev), "check", *args, env=os.environ | {"GG_PYTEST_WORKERS": workers})
+    assert result.returncode == 0, result.stderr
+    tests = dev.parent / "workflow" / "tests"
+    assert log.read_text().splitlines() == [
+        str(tests / "run_in_runtime.sh"), "python", str(tests / "run_checks.py"), *expected
+    ]
+
+
 @pytest.mark.parametrize("target", [None, "runtime"])
 def test_dev_build_selects_development_unless_overridden(tmp_path, target):
     shutil.copy2(REPO_ROOT / "dev", tmp_path / "dev")
