@@ -458,7 +458,15 @@ storage_reports/
   gg_storage_20260805T123456Z_12345.tsv
 ```
 
-Use `--report-dir` and `--report-prefix` to control their location/name.
+Use `--report-dir` to choose a directory and `--report-prefix` to set a filename
+stem such as `migration`. Before scanning targets, the command rejects stems
+such as `bad/name`, files blocking the directory path, and directories at either
+report destination. It then tries to create and remove a temporary file for
+each report without overwriting any existing file. Cleanup checks that each
+new directory is still the one preflight created and removes it only if empty.
+If preflight fails, targets and existing reports stay unchanged even with
+`--continue-on-error`. For a permission error, choose a writable directory.
+If a temporary filename is too long, shorten `--report-prefix`.
 
 The JSON report is the authoritative audit record. It contains workspace,
 output, and input roots; the GeneGalleon Git commit and dirty-worktree flag; command options;
@@ -474,9 +482,10 @@ before columns are logical managed contents; its after columns are physical
 managed storage. Unchanged shared/unmatched files are deliberately excluded
 from those comparison columns and remain described in JSON.
 
-Reports are written atomically. A nonzero exit status means at least one target
-failed or was not run. The terminal output always prints the report paths when
-a report could be completed.
+Each report is written atomically and can replace an existing regular file.
+Preflight cannot rule out later I/O errors. After writing both reports, the
+command prints their paths. A nonzero exit status indicates a reporting error
+or a target marked `failed` or `not-run`.
 
 ## Scheduler example
 

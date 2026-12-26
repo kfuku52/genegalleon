@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import workflow.support.gene_family_output_store as FAMILY
 import workflow.support.workspace_output_storage as WORKSPACE
 
@@ -43,6 +45,50 @@ def _workspace(tmp_path: Path, *, include_query: bool = True) -> Path:
 
 def _parse(*values: str):
     return WORKSPACE.build_parser().parse_args(list(values))
+
+
+@pytest.mark.parametrize("case", ["bad-prefix", "file", "ancestor", "json", "tsv", "long-prefix"])
+def test_invalid_report_paths_leave_workspace_unchanged(tmp_path: Path, case: str):
+    workspace = _workspace(tmp_path)
+    report_dir = tmp_path / "reports"
+    prefix = "run"
+    if case == "bad-prefix":
+        prefix = "bad/name"
+    elif case == "long-prefix":
+        prefix = "x" * 260
+    elif case in {"file", "ancestor"}:
+        report_dir.write_bytes(b"regular file")
+        if case == "ancestor":
+            report_dir = report_dir / "nested"
+    else:
+        (report_dir / f"{prefix}.{case}").mkdir(parents=True)
+        if case == "tsv":
+            (report_dir / f"{prefix}.json").write_bytes(b'{"old": true}')
+
+    def snapshot():
+        return {
+            path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+            for path in tmp_path.rglob("*")
+        }
+
+    before = snapshot()
+    exit_code = WORKSPACE.main(
+        [
+            "convert",
+            "--workspace",
+            str(workspace),
+            "--to",
+            "zip",
+            "--continue-on-error",
+            "--report-dir",
+            str(report_dir),
+            "--report-prefix",
+            prefix,
+        ]
+    )
+
+    assert exit_code != 0
+    assert snapshot() == before
 
 
 def test_workspace_dry_run_reports_all_targets_without_conversion(tmp_path: Path):
