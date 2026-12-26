@@ -1452,14 +1452,36 @@ def test_related_views_share_one_family_and_match_separate_publication(
     shutil.copyfile(fixture['query_dir'] / 'FAM', fixture['query_dir'] / 'FAM2')
     mod = load_module('query_gene_orthologs.py')
     bases = ('reference_species', 'query_gene')
-    expected = [batch_arguments(fixture, tmp_path / ('separate_' + basis), basis) for basis in bases]
     mapping_tree = fixture["species_tree"]
     if numeric_support:
         mapping_tree.write_text(mapping_tree.read_text().replace(")n0;", ")100;"))
-        for args in expected:
+
+    def view_arguments(prefix, basis):
+        out_dir = tmp_path / f'{prefix}_{basis}'
+        args = batch_arguments(fixture, out_dir, basis)
+        if basis == 'query_gene':
+            args.out_overlap = str(out_dir / 'overlap.tsv')
+        if numeric_support:
             args.species_mapping_tree = str(mapping_tree)
-    for args in expected:
-        mod.run(args)
+        return args
+
+    expected = [view_arguments('separate', basis) for basis in bases]
+    reference, query = expected
+    mod.run(reference)
+    overlap_warning = r'^23 genes occur in multiple plot blocks; do not sum blocks as independent counts\Z'
+    with pytest.warns(UserWarning, match=overlap_warning) as separate_warnings:
+        mod.run(query)
+    assert len(separate_warnings) == 1
+
+    overlaps = pandas.read_csv(query.out_overlap, sep='\t', index_col=['species', 'cds_fasta_id'])
+    branches = pandas.read_csv(fixture['output_root'] / 'stat_branch/FAM_stat.branch.tsv', sep='\t')
+    tips = branches.loc[branches.so_event == 'L']
+    assert len(overlaps) == 23
+    assert overlaps.index.is_unique
+    assert set(overlaps.index) == set(zip(tips.spnode_coverage, tips.node_name, strict=True))
+    assert set(overlaps.family_ids) == {'FAM;FAM2'}
+    assert set(overlaps.family_count) == {2}
+
     counts = {}
     for name in ('_read_stat_branch', '_read_family_cds_fasta_ids', '_build_tree_index'):
         original = getattr(mod, name)
@@ -1469,11 +1491,10 @@ def test_related_views_share_one_family_and_match_separate_publication(
             return _original(*args, **kwargs)
 
         monkeypatch.setattr(mod, name, counted)
-    actual = [batch_arguments(fixture, tmp_path / ('batch_' + basis), basis) for basis in bases]
-    if numeric_support:
-        for args in actual:
-            args.species_mapping_tree = str(mapping_tree)
-    mod.run_many(actual)
+    actual = [view_arguments('batch', basis) for basis in bases]
+    with pytest.warns(UserWarning, match=overlap_warning) as batch_warnings:
+        mod.run_many(actual)
+    assert len(batch_warnings) == 1
     assert counts == dict.fromkeys(counts, 2)
     assert mod._FAMILY_INPUTS.get() is None
     if numeric_support:
