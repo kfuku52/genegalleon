@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import zipfile
@@ -171,6 +172,71 @@ def test_expected_prefix_rejects_empty_archive_without_publication(tmp_path: Pat
     assert source.is_file()
     assert destination.read_bytes() == b"old"
     assert not list(tmp_path.glob(".result.zip.partial.*"))
+
+
+@pytest.mark.parametrize("member,logical_path,input_name", [
+    ("a.tsv", ".tables/a.tsv", None),
+    ("a.tsv", "tables/.a.tsv", None),
+    ("a.tsv", "tables/a.tsv", "a.tsv/inside"),
+    ("nested/b.tsv", "tables/b.tsv", "nested"),
+    ("external_members.json/inside", "tables/a.tsv", None),
+])
+def test_diagnostic_archive_pack_preserves_previous_zip_on_invalid_reference(
+    tmp_path, member, logical_path, input_name,
+):
+    stage = tmp_path / "result"
+    table = stage / member
+    table.parent.mkdir(parents=True)
+    table.write_bytes(b"data\n")
+    inputs = []
+    if input_name:
+        notes = tmp_path / "notes.txt"
+        notes.write_bytes(b"notes\n")
+        inputs.append((input_name, notes))
+    destination = tmp_path / "result.zip"
+    _write_zip(destination)
+    previous = destination.read_bytes()
+
+    with pytest.raises(ValueError):
+        diagnostic_archive.pack(stage, destination, external=[(member, logical_path)], inputs=inputs)
+
+    assert destination.read_bytes() == previous
+    assert not list(tmp_path.glob(".result.zip.partial.*"))
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_diagnostic_archive_pack_replaces_zip_and_round_trips_siblings(tmp_path, external):
+    stage, logical = tmp_path / "result", tmp_path / "logical"
+    (stage / "nested").mkdir(parents=True)
+    table = b"column\n123\n"
+    (stage / "nested/b.tsv").write_bytes(table)
+    notes = tmp_path / "notes.txt"
+    notes.write_bytes(b"notes\n")
+    compact, full = tmp_path / "result.zip", tmp_path / "full.zip"
+    _write_zip(compact)
+    refs = []
+    if external:
+        (logical / "tables").mkdir(parents=True)
+        (logical / "tables/b.tsv").write_bytes(table)
+        refs.append(("nested/b.tsv", "tables/b.tsv"))
+
+    diagnostic_archive.pack(stage, compact, external=refs, inputs=[("nested/notes.txt", notes)])
+    with zipfile.ZipFile(compact) as archive:
+        if external:
+            assert "result/nested/b.tsv" not in archive.namelist()
+            assert json.loads(archive.read("result/external_members.json")) == {
+                "schema": 1,
+                "members": [{"member": "result/nested/b.tsv", "logical_path": "tables/b.tsv",
+                             "sha256": hashlib.sha256(table).hexdigest()}],
+            }
+        else:
+            assert "result/external_members.json" not in archive.namelist()
+
+    diagnostic_archive.materialize(compact, logical, full)
+    with zipfile.ZipFile(full) as archive:
+        assert set(archive.namelist()) == {"result/nested/b.tsv", "result/nested/notes.txt"}
+        assert archive.read("result/nested/b.tsv") == table
+        assert archive.read("result/nested/notes.txt") == notes.read_bytes()
 
 
 @pytest.mark.parametrize("storage", ["raw", "zip"])

@@ -53,9 +53,6 @@ def pack(root, destination, *, members=None, external=(), inputs=()):
             or len(additional) != len(inputs) or set(names) & additional.keys()
             or REFERENCES in set(names) | additional.keys()):
         raise ValueError('Invalid diagnostic archive member inventory')
-    for location in refs.values():
-        if len(relative_name(location).parts) != 2:
-            raise ValueError('External diagnostic members require a logical subdirectory and filename')
     paths = list(selected_paths(root, names))
     batch = FreshDigestBatch()
     hashes = batch.read([*(root / name for name in refs), *additional.values()])
@@ -71,7 +68,10 @@ def pack(root, destination, *, members=None, external=(), inputs=()):
             for name, source in sorted(additional.items()):
                 archive.write(source, root.name + '/' + name)
             if excluded:
-                archive.writestr(root.name + '/' + REFERENCES, json.dumps({'schema': 1, 'members': excluded}) + '\n')
+                manifest = {'schema': 1, 'members': excluded}
+                archive.writestr(root.name + '/' + REFERENCES, json.dumps(manifest) + '\n')
+                files, directories = validated_members(archive, path, root.name)
+                _validated_references(manifest, root.name, files, directories)
         batch.check()
         return publish_zip(path, destination, expected_prefix=root.name)
 
