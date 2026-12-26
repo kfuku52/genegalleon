@@ -809,7 +809,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--progress-interval",
             type=float,
             default=30.0,
-            help="Minimum seconds between periodic progress messages; 0 is unthrottled",
+            help=(
+                "Finite, non-negative seconds between updates, up to threading.TIMEOUT_MAX minus 1. "
+                "Zero disables gene-family heartbeats and leaves other updates unthrottled."
+            ),
         )
         subparser.add_argument(
             "--workers",
@@ -916,8 +919,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
-    if args.progress_interval < 0:
-        raise WorkspaceStorageError("--progress-interval must be non-negative")
+    try:
+        FAMILY.validate_progress_interval(args.progress_interval)
+    except ValueError as exc:
+        raise WorkspaceStorageError(str(exc)) from exc
     if not 1 <= args.workers <= 4:
         raise WorkspaceStorageError("--workers must be between 1 and 4")
     for name in ("large_zip_warning_bytes", "max_final_zip_bytes", "available_bytes"):

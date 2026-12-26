@@ -18,6 +18,7 @@ from workflow.support.gene_family_output_store import (
     ArchiveStoreError,
     Artifact,
     GeneFamilyOutputStore,
+    ProgressReporter,
     _verify_zip_crc,
     _zip_to_raw_requirements,
     archive_completed_outputs,
@@ -2823,6 +2824,52 @@ def test_finalize_and_repair_report_detailed_progress(tmp_path: Path):
     assert repair_progress[-1]["repair_zip_files_total"] == 4
     assert repair_progress[-1]["repair_members_verified"] == 4
     assert repair_progress[-1]["repair_bytes_verified"] > 0
+
+
+@pytest.mark.parametrize(
+    "interval",
+    [
+        -1.0, float("nan"), float("-inf"), float("inf"), 1e300,
+        threading.TIMEOUT_MAX, threading.TIMEOUT_MAX - 0.5,
+        pytest.param(10**400, id="float-overflow"),
+    ],
+)
+def test_progress_reporter_rejects_invalid_interval(interval):
+    with pytest.raises(ValueError, match="--progress-interval"):
+        ProgressReporter(interval)
+
+
+@pytest.mark.parametrize("interval", [0.0, 0.25, threading.TIMEOUT_MAX - 1.0])
+def test_progress_reporter_accepts_safe_intervals(interval):
+    reporter = ProgressReporter(interval)
+    assert reporter.interval_seconds == interval
+    reporter.start()
+    reporter.close()
+
+
+@pytest.mark.parametrize("command", ["archive-completed", "convert-storage", "finalize", "repair", "verify"])
+@pytest.mark.parametrize("interval", ["nan", "inf", "1e300", str(threading.TIMEOUT_MAX)])
+def test_cli_rejects_invalid_progress_interval_before_archive_work(tmp_path: Path, capsys, command, interval):
+    root = tmp_path / "query2family"
+    _write_family_outputs(root, "A")
+    values = [command, "--root", str(root), "--progress-interval", interval]
+    if command in {"archive-completed", "convert-storage", "finalize"}:
+        query_dir = tmp_path / "query_gene"
+        query_dir.mkdir()
+        (query_dir / "A").write_text("geneA\n", encoding="utf-8")
+        values.extend(["--query-dir", str(query_dir)])
+    if command == "convert-storage":
+        values.extend(["--to", "zip"])
+    args = build_parser().parse_args(values)
+
+    def snapshot():
+        return {path: path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="--progress-interval"):
+        run_cli(args)
+    assert snapshot() == before
+    assert capsys.readouterr() == ("", "")
 
 
 def test_archive_completed_and_repair_cli_expose_long_operation_progress(

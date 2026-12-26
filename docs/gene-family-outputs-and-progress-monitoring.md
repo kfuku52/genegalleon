@@ -750,9 +750,11 @@ command report completed/total ZIP, member, and logical-byte counts under
 `total_subdirs`. Interrupted conversions use the explicit
 `phase=repairing-index` phase with verified ZIP/member/byte counts instead of
 remaining at `phase=starting`. Each line includes elapsed seconds and the
-latest phase/counts. Use
-`--progress-interval 10` for more frequent heartbeats or `0` for transition
-lines only. Conversion writes its current phase, heartbeat, completed
+latest phase/counts. Use `--progress-interval 10` for more frequent heartbeats
+or `0` for transition lines only. The interval must be finite and between
+`0` and `threading.TIMEOUT_MAX - 1` seconds, inclusive. Fractional seconds
+are allowed. The upper bound reserves one second for the heartbeat thread
+to stop. Conversion writes its current phase, heartbeat, completed
 subdirectories, and committed counts into the durable conversion marker.
 
 Compression and bounded parallel writing can also be selected per conversion:

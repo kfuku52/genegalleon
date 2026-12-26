@@ -32,6 +32,11 @@ Review the dry-run JSON report before running the third command. The sections
 below explain catalog overrides, unmatched files, quota estimates, target
 selection, rollback, and verification in detail.
 
+Both `audit` and `convert` accept `--progress-interval` in seconds (default
+`30`). Use a finite value from `0` through Python's `threading.TIMEOUT_MAX - 1`
+on the current platform. Fractions are allowed. Zero disables periodic
+gene-family heartbeats and leaves species-tree updates unthrottled.
+
 ## Compact diagnostic publications
 
 Routine gene-family database preparation audits every provenance contract.
