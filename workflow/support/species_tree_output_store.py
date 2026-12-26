@@ -787,10 +787,12 @@ def pack_directory(
     return result
 
 
-def _safe_destination(base: Path, member_name: str) -> Path:
+def _safe_destination(base: Path, member_name: str, *, resolved_base: Path | None = None) -> Path:
     destination = base.joinpath(*PurePosixPath(member_name).parts)
     try:
-        destination.resolve().relative_to(base.resolve())
+        if resolved_base is None:
+            resolved_base = base.resolve()
+        destination.resolve().relative_to(resolved_base)
     except ValueError as exc:
         raise SpeciesTreeArchiveError(f"ZIP member escapes its extraction root: {member_name!r}") from exc
     return destination
@@ -861,6 +863,10 @@ def _extract_members(
     *,
     progress_callback: Callable[..., None] | None = None,
 ) -> dict[Path, zipfile.ZipInfo]:
+    # Fix the containment boundary before callbacks can redirect the staging path.
+    # Keep lexical paths for writes and directory metadata lookups.
+    resolved_base = destination.resolve()
+
     # Keep staging directories writable. TemporaryDirectory may otherwise chmod
     # a staged file during cleanup, changing its live hard link as well.
     directory_metadata: dict[Path, zipfile.ZipInfo] = {}
@@ -881,11 +887,11 @@ def _extract_members(
         directory_members,
         key=lambda item: len(PurePosixPath(item.filename).parts),
     ):
-        target = _safe_destination(destination, info.filename)
+        target = _safe_destination(destination, info.filename, resolved_base=resolved_base)
         target.mkdir(parents=True, exist_ok=True)
         directory_metadata[target] = info
     for info in members:
-        target = _safe_destination(destination, info.filename)
+        target = _safe_destination(destination, info.filename, resolved_base=resolved_base)
         target.parent.mkdir(parents=True, exist_ok=True)
         with archive.open(info, "r") as source, target.open("wb") as output:
 

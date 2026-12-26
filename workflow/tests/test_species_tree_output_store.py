@@ -189,6 +189,90 @@ def test_pack_and_materialize_through_root_symlink(tmp_path: Path):
     assert alias.samefile(root)
 
 
+def test_materialize_resolves_staging_root_once_and_checks_every_member(tmp_path, monkeypatch):
+    name = "single_copy_mafft"
+    members = [(f"{name}/", b""), (f"{name}/nested/", b"")]
+    members.extend((f"{name}/nested/{index}", b"payload") for index in range(60))
+    _write_marked_archive(tmp_path, name, members)
+    calls = []
+    resolve = Path.resolve
+
+    def track_resolve(path, *args, **kwargs):
+        calls.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", track_resolve)
+    assert STORE.materialize_directory(tmp_path, name)["files"] == 60
+    roots = [path for path in calls if path.name.startswith(f".{name}.materialize.partial.")]
+    assert len(roots) == 1
+    assert {roots[0] / member for member, _ in members} <= set(calls)
+
+
+def test_extract_rejects_staging_root_redirected_by_initial_progress(tmp_path):
+    name = "single_copy_mafft"
+    archive = _write_marked_archive(tmp_path, name, [(f"{name}/nested/", b"")])
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def redirect_root(**progress):
+        assert progress["files_completed"] == progress["bytes_completed"] == 0
+        staging.rmdir()
+        staging.symlink_to(outside, target_is_directory=True)
+
+    with zipfile.ZipFile(archive) as source:
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="escapes its extraction root"):
+            STORE._extract_members(source, name, staging, [], source.infolist(), progress_callback=redirect_root)
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("redirect", ["directory", "file"])
+def test_materialize_rechecks_destination_after_progress_and_retries(tmp_path, redirect):
+    name = "single_copy_mafft"
+    root = tmp_path / "species_tree"
+    raw = root / name
+    raw.mkdir(parents=True)
+    (raw / "first").write_bytes(b"live")
+    nested = zipfile.ZipInfo(f"{name}/nested/", (2022, 5, 6, 12, 30, 0))
+    nested.external_attr = (stat.S_IFDIR | 0o750) << 16
+    archive = _write_marked_archive(
+        root, name, [(nested, b""), (f"{name}/first", b"one"), (f"{name}/nested/second", b"two")]
+    )
+    original = archive.read_bytes()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+
+    def redirect_second(**progress):
+        if progress["bytes_completed"] == len(b"one"):
+            (staging,) = root.glob(f".{name}.materialize.partial.*")
+            target = staging / name / "nested"
+            if redirect == "directory":
+                target.rmdir()
+                target.symlink_to(outside, target_is_directory=True)
+            else:
+                (target / "second").symlink_to(outside / "second")
+
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="escapes its extraction root"):
+        STORE.materialize_directory(alias, name, progress_callback=redirect_second)
+    assert not list(outside.iterdir())
+    assert archive.read_bytes() == original
+    assert not list(root.glob(f".{name}.materialize.partial.*"))
+    assert (raw / "first").read_bytes() == b"live"
+    assert not (raw / "nested").exists()
+
+    assert STORE.materialize_directory(alias, name)["files"] == 2
+    assert (raw / "first").read_bytes() == b"live"
+    assert (raw / "nested" / "second").read_bytes() == b"two"
+    restored = (raw / "nested").stat()
+    assert stat.S_IMODE(restored.st_mode) == 0o750
+    assert time.localtime(restored.st_mtime)[:6] == nested.date_time
+    assert not archive.exists()
+    assert not list(root.glob(f".{name}.materialize.partial.*"))
+
+
 def test_materialize_quota_preflight_preserves_archive(tmp_path: Path):
     root = tmp_path / "species_tree"
     name = "single_copy_iqtree_dna"
