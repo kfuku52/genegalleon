@@ -1,4 +1,6 @@
+import hashlib
 import json
+import multiprocessing
 import os
 import stat
 import subprocess
@@ -436,6 +438,149 @@ def test_logical_records_scan_once_or_reuse_supplied_children(tmp_path, monkeypa
     assert STORE.logical_records(root, children=children) == records
     assert STORE.logical_records(root, children=[]) is None
     assert scans == []
+
+
+def _mixed_result(tmp_path):
+    root = result(tmp_path)
+    STORE.convert(root, directories=["Orthogroup_Sequences"])
+    return root
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_logical_records_propagates_ordinary_stat_failure(tmp_path, monkeypatch, error):
+    root = _mixed_result(tmp_path)
+    children = STORE.strict_descendants(root)
+    ordinary = root / "Log.txt"
+    if error is FileNotFoundError:
+        ordinary.unlink()
+    else:
+        original_lstat = Path.lstat
+
+        def denied(path):
+            if path == ordinary:
+                raise PermissionError(str(path))
+            return original_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", denied)
+
+    with pytest.raises(error, match="Log.txt"):
+        STORE.logical_records(root, children=children)
+
+
+def test_logical_records_checks_ordinary_members_once_after_observation(tmp_path, monkeypatch):
+    root = _mixed_result(tmp_path)
+    archive = root / "Orthogroup_Sequences.zip"
+    ordinary = root / "Log.txt"
+    directory = root / "core"
+    children = [ordinary, directory, archive]
+    visits, stats, opens = [], [], []
+    original_open = os.open
+
+    def observe(path):
+        visits.append(path)
+        if path == ordinary:
+            path.write_bytes(b"fresh")
+
+    def count_stat(operation, *, follows_links):
+        def tracked(path, *args, **kwargs):
+            if path in (ordinary, directory):
+                stats.append((path, kwargs.get("follow_symlinks", follows_links)))
+            return operation(path, *args, **kwargs)
+
+        return tracked
+
+    def record_open(path, flags, *args, **kwargs):
+        if path in (ordinary, archive):
+            opens.append((path, flags))
+        return original_open(path, flags, *args, **kwargs)
+
+    # Path.lstat uses either os.lstat or os.stat(follow_symlinks=False) across Python versions.
+    monkeypatch.setattr(os, "lstat", count_stat(os.lstat, follows_links=False))
+    monkeypatch.setattr(os, "stat", count_stat(os.stat, follows_links=True))
+    monkeypatch.setattr(os, "open", record_open)
+    rows = STORE.logical_records(root, children=children, observe=observe)
+    assert visits == [archive, *children]
+    assert stats == [(ordinary, False), (directory, False)]
+    assert [path for path, _ in opens] == [archive, ordinary, archive]
+    assert all(flags & os.O_NONBLOCK and flags & os.O_NOFOLLOW for _, flags in opens)
+    assert rows[0] == ("Log.txt", hashlib.sha256(b"fresh").hexdigest(), 5)
+    assert len(rows) == 3
+
+
+def test_logical_records_preserves_unmarked_zips_and_rejects_symlinks(tmp_path):
+    root = _mixed_result(tmp_path)
+    invalid = root / "Gene_Trees.zip"
+    invalid.write_bytes(b"not a zip")
+    unmarked = root / "Orthologues.zip"
+    with zipfile.ZipFile(unmarked, "w") as archive:
+        archive.writestr("ordinary", b"contents")
+    rows = STORE.logical_records(root)
+    for path in (invalid, unmarked):
+        payload = path.read_bytes()
+        assert (path.name, hashlib.sha256(payload).hexdigest(), len(payload)) in rows
+    (root / "link").symlink_to(invalid)
+    with pytest.raises(STORE.OrthoFinderStorageError, match="Symlinked provenance member"):
+        STORE.logical_records(root)
+
+
+def test_logical_records_rejects_archive_replaced_during_read(tmp_path, monkeypatch):
+    root = _mixed_result(tmp_path)
+    read_members = STORE._logical_members
+
+    def replace_after_read(archive, path, name):
+        rows = read_members(archive, path, name)
+        (root / "Log.txt").replace(path)
+        return rows
+
+    monkeypatch.setattr(STORE, "_logical_members", replace_after_read)
+    with pytest.raises(STORE.OrthoFinderStorageError, match="changed"):
+        STORE.logical_records(root, children=[root / "Orthogroup_Sequences.zip"])
+
+
+def _check_fifo_replacement(root, case):
+    archive = root / "Orthogroup_Sequences.zip"
+    ordinary = root / "Log.txt"
+    if case == "archive":
+        visits = []
+
+        def replace_on_second_visit(path):
+            visits.append(path)
+            if visits == [archive, archive]:
+                path.unlink()
+                os.mkfifo(path)
+
+        with pytest.raises(STORE.OrthoFinderStorageError):
+            STORE.logical_records(root, children=[archive, ordinary], observe=replace_on_second_visit)
+        assert visits == [archive, archive]
+        with pytest.raises(STORE.OrthoFinderStorageError):
+            with STORE.open_binary(root, "Orthogroup_Sequences/OG0000001.fa"):
+                pytest.fail("opened an archive replaced by a FIFO")
+    else:
+        before = ordinary.lstat()
+        ordinary.unlink()
+        os.mkfifo(ordinary)
+        with pytest.raises(STORE.OrthoFinderStorageError):
+            with STORE._source(ordinary, before):
+                pytest.fail("exposed a FIFO replacing a regular source")
+        with pytest.raises(STORE.OrthoFinderStorageError):
+            with STORE._source(ordinary, ordinary.lstat()):
+                pytest.fail("accepted a nonregular expected source")
+        rows = STORE.logical_records(root, children=[ordinary, archive])
+        assert len(rows) == 2 and all(name.startswith("Orthogroup_Sequences/") for name, _, _ in rows)
+
+
+@pytest.mark.parametrize("case", ["source", "archive"])
+def test_fifo_replacement_cannot_block_inspection(tmp_path, case):
+    root = _mixed_result(tmp_path)
+    # A blocking open with no writer must fail the test without hanging pytest.
+    process = multiprocessing.get_context("spawn").Process(target=_check_fifo_replacement, args=(root, case))
+    process.start()
+    process.join(timeout=10)
+    if process.is_alive():
+        process.kill()
+        process.join()
+        pytest.fail(f"Blocked opening a FIFO in {case}")
+    assert process.exitcode == 0
 
 
 def test_orthofinder_conversion_does_not_require_an_unrelated_selected_catalog(tmp_path):

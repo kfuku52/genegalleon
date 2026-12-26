@@ -169,11 +169,21 @@ def _same_inventory(first, second):
 
 @contextlib.contextmanager
 def _source(path, expected):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    _require(stat.S_ISREG(expected.st_mode), f"Non-regular source: {path}")
+    # A replacement FIFO must not block open before fstat can detect the swap.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         _require(_signature(os.fstat(handle.fileno())) == _signature(expected), f"Source changed: {path}")
         yield handle
         _require(_signature(os.fstat(handle.fileno())) == _signature(expected), f"Source changed: {path}")
+
+
+@contextlib.contextmanager
+def _read_archive(path, expected):
+    with _source(path, expected) as handle, zipfile.ZipFile(handle) as archive:
+        yield archive
+    # A rename can replace the path while the open descriptor still refers to the original ZIP.
+    _require(_signature(path.lstat()) == _signature(expected), f"Archive changed during read: {path}")
 
 
 def _metadata(path, value, raw):
@@ -267,9 +277,9 @@ def _manifest(archive, path, name):
 def archive_records(root, name, *, deep=False, progress_callback=None):
     _, path = _paths(root, name)
     _require(path.is_file(), f"Archive is not a regular file: {path}")
-    before = _signature(path.stat())
+    before = path.lstat()
     try:
-        with zipfile.ZipFile(path) as archive:
+        with _read_archive(path, before) as archive:
             data = _manifest(archive, path, name)
             if deep or progress_callback is not None:
                 prefix = Path(name).name + "/"
@@ -286,7 +296,6 @@ def archive_records(root, name, *, deep=False, progress_callback=None):
                         )
     except (KeyError, ValueError, TypeError, OSError, zipfile.BadZipFile) as exc:
         raise OrthoFinderStorageError(f"Invalid OrthoFinder archive {path}: {exc}") from exc
-    _require(before == _signature(path.stat()), f"Archive changed during read: {path}")
     return data
 
 
@@ -677,14 +686,12 @@ def _logical_members(archive, path, name):
 
 def _logical_archive_records(root, name):
     _, path = _paths(root, name)
-    before = _signature(path.stat())
+    before = path.lstat()
     try:
-        with zipfile.ZipFile(path) as archive:
-            rows = _logical_members(archive, path, name)
+        with _read_archive(path, before) as archive:
+            return _logical_members(archive, path, name)
     except (KeyError, ValueError, TypeError, OSError, zipfile.BadZipFile) as exc:
         raise OrthoFinderStorageError(f"Invalid logical directory archive {path}: {exc}") from exc
-    _require(_signature(path.stat()) == before, f"Archive changed during read: {path}")
-    return rows
 
 
 def _marked_name(archive):
@@ -701,10 +708,14 @@ def _archive_location(path, *, observe=lambda _path: None):
         return None
     observe(path)
     _physical(path)
-    if not path.is_file():
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return None  # A logical lookup may probe an absent sibling ZIP.
+    if not stat.S_ISREG(before.st_mode):
         return None
     try:
-        with zipfile.ZipFile(path) as archive:
+        with _read_archive(path, before) as archive:
             name = _marked_name(archive)
             if name is None:
                 return None
@@ -743,13 +754,14 @@ def logical_records(root, *, observe=lambda _path: None, children=None):
     rows = []
     for path in inventory:
         observe(path)
-        _require(not path.is_symlink(), f"Symlinked provenance member: {path}")
         if path in archives:
             base, name, prefix = archives[path]
             records = _logical_archive_records(base, name)
             rows.extend((prefix + "/" + row["path"], row["sha256"], row["size"]) for row in records)
-        elif path.is_file():
-            before = path.stat()
+            continue
+        before = path.lstat()
+        _require(not stat.S_ISLNK(before.st_mode), f"Symlinked provenance member: {path}")
+        if stat.S_ISREG(before.st_mode):
             with _source(path, before) as handle:
                 digest, size = _hash(handle)
             rows.append((path.relative_to(root).as_posix(), digest, size))
@@ -770,17 +782,16 @@ def materialized_directory(root, name, scratch, *, namespace="orthofinder"):
             return
         _require(not raw.exists(), f"Incomplete conversion: {raw}")
         _require(path.is_file(), f"Archive is not a regular file: {path}")
-        before = _signature(path.stat())
+        before = path.lstat()
         with tempfile.TemporaryDirectory(prefix="gg-orthofinder-", dir=scratch) as temporary:
             native = Path(temporary) / name
             _physical(native)
             try:
-                with zipfile.ZipFile(path) as archive:
+                with _read_archive(path, before) as archive:
                     data = _manifest(archive, path, name)
                     _extract_tree(archive, native, data, private=True)
             except (KeyError, ValueError, TypeError, zipfile.BadZipFile) as exc:
                 raise OrthoFinderStorageError(f"Invalid OrthoFinder archive {path}: {exc}") from exc
-            _require(before == _signature(path.stat()), f"Archive changed during read: {path}")
             yield native
 
 
@@ -805,12 +816,10 @@ def open_binary(root, relative, *, namespace="orthofinder"):
             prefix = PurePosixPath(name)
             if prefix in relative.parents:
                 _, archive_path = _paths(root, name)
-                before = _signature(archive_path.stat())
-                with zipfile.ZipFile(archive_path) as archive:
+                with _read_archive(archive_path, archive_path.lstat()) as archive:
                     _manifest(archive, archive_path, name)
                     with archive.open(Path(name).name + "/" + relative.relative_to(prefix).as_posix()) as handle:
                         yield handle
-                _require(before == _signature(archive_path.stat()), f"Archive changed during read: {archive_path}")
                 return
         raise FileNotFoundError(path)
 
