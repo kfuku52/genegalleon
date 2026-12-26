@@ -455,7 +455,7 @@ def test_cached_zip_family_rejects_replaced_archive(weak_duplication_fixture, tm
     artifact = store.artifact('stat_branch', 'FAM_stat.branch.tsv')
     assert artifact.zip_path is not None
     with pytest.raises(ValueError, match='changed'):
-        with mod.read_only_observation(), mod.FamilyInputs(store, 'FAM'):
+        with mod.read_only_observation(), store.read_snapshot(), mod.FamilyInputs(store, 'FAM'):
             assert mod.read_stat_branch(store, 'FAM')
             replacement = tmp_path / 'replacement.zip'
             replacement.write_bytes(artifact.zip_path.read_bytes())
