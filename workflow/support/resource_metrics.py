@@ -28,12 +28,12 @@ def read_events(path):
         events = [json.loads(line) for line in path.read_text().splitlines()]
         for row in events:
             if (not isinstance(row, dict) or not isinstance(row.get("stage"), str)
-                    or row.get("kind") not in {"start", "skip"}
+                    or row.get("kind") not in ("start", "skip")
                     or any(type(row.get(key)) not in (int, float)
                            or not math.isfinite(row[key]) or row[key] < 0 for key in ("at", "cpu"))):
                 return []
         return events
-    except (ValueError, OSError):
+    except (ValueError, OverflowError, RecursionError, OSError):
         return []
 
 
@@ -214,7 +214,7 @@ def main():
                     or any(not isinstance(s, str) or not s for s in candidate["stages"])):
                 raise ValueError("invalid resource profile shape or workflow")
             value = candidate
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             if args.profile:
                 raise
             print(f"Resource profile unavailable; recording unclassified timing: {exc}", file=sys.stderr)

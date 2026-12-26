@@ -41,25 +41,60 @@ echo "jobs=${{GG_GENOME_PARALLEL_JOBS}}"
     assert 'jobs=2' in result.stdout
 
 
-@pytest.mark.parametrize('profile', [{}, [], {'workflow': 'gg_genome_evolution'}, None])
-def test_optional_bad_profile_preserves_command_status(tmp_path, profile):
+# JSON decoder recursion limits vary with Python version and stack size.
+DEEP_JSON = pytest.param('[' * 200_000 + ']' * 200_000, id='deeply-nested')
+
+
+@pytest.mark.parametrize('profile', ['{}', '[]', '{"workflow":"gg_genome_evolution"}', 'null', DEEP_JSON])
+@pytest.mark.parametrize('explicit', [False, True])
+def test_bad_profile_is_fatal_only_when_explicit(tmp_path, profile, explicit):
     path = tmp_path / 'profile.json'
-    path.write_text(json.dumps(profile))
+    path.write_text(profile)
+    profile_args = ['--profile', str(path)] if explicit else []
     result = subprocess.run([sys.executable, str(ROOT / 'support/resource_metrics.py'),
         '--directory', str(tmp_path / 'metrics'), '--workflow', 'gg_genome_evolution',
-        '--runtime-id', 'test', '--server-id', 'test', '--', sys.executable, '-c',
+        '--runtime-id', 'test', '--server-id', 'test', *profile_args, '--', sys.executable, '-c',
         "print('science-started'); raise SystemExit(7)"],
         env={**os.environ, 'GG_RESOURCE_PROFILE': str(path)}, text=True, capture_output=True)
+    attempts = list((tmp_path / 'metrics').glob('attempt-*.json'))
+    if explicit:
+        assert result.returncode != 0
+        assert 'science-started' not in result.stdout
+        assert not attempts
+        return
     assert result.returncode == 7
     assert 'science-started' in result.stdout
+    attempt, = attempts
+    record = json.loads(attempt.read_text())
+    assert record['exit_code'] == 7
+    assert record['input_sha256'] is None
+    assert not record['learning_eligible']
 
 
-@pytest.mark.parametrize('event', ['{}', '[]', '{"stage":"x","kind":"start","at":"bad","cpu":0}'])
-def test_bad_event_does_not_fail_successful_command(tmp_path, event):
-    command = [sys.executable, '-c', f"import os; open(os.environ['GG_RESOURCE_EVENT_FILE'],'w').write({event!r}+'\\n')"]
+@pytest.mark.parametrize('event', [
+    '{}', '[]', '{"stage":"x","kind":"start","at":"bad","cpu":0}',
+    '{"stage":"x","kind":[],"at":1,"cpu":0}',
+    '{"stage":"x","kind":{},"at":1,"cpu":0}',
+    pytest.param(json.dumps(dict(stage='x', kind='start', at=10**510, cpu=0)), id='huge-at'),
+    pytest.param(json.dumps(dict(stage='x', kind='start', at=1, cpu=10**510)), id='huge-cpu'),
+    DEEP_JSON,
+])
+@pytest.mark.parametrize('status', [0, 7])
+def test_bad_event_discards_batch_and_preserves_status(tmp_path, event, status):
+    batch = tmp_path / 'batch.jsonl'
+    batch.write_text('{"stage":"x","kind":"start","at":1,"cpu":0}\n'
+                     '{"stage":"other","kind":"skip","at":2,"cpu":0}\n'
+                     f'{event}\n')
+    command = [sys.executable, '-c', "import os, sys; os.rename(sys.argv[1], os.environ['GG_RESOURCE_EVENT_FILE']); "
+               f"sys.exit({status})", str(batch)]
     assert run(command, tmp_path, workflow='gg_genome_evolution', input_sha256='a'*64,
-               cpus=4, memory_gb=32, runtime_id='test', server_id='test', expected_stages=['x']) == 0
-    record = json.loads(next(tmp_path.glob('attempt-*.json')).read_text())
+               cpus=4, memory_gb=32, runtime_id='test', server_id='test', expected_stages=['x']) == status
+    attempt, = tmp_path.glob('attempt-*.json')
+    record = json.loads(attempt.read_text())
+    assert record['exit_code'] == status
+    assert record['execution_accepted'] is (status == 0)
+    assert record['stage_boundaries'] == []
+    assert record['skipped_stages'] == []
     assert record['learning_eligible'] is False
     assert not list(tmp_path.glob('history/*/*.json'))
 
