@@ -2,10 +2,14 @@
 
 import argparse
 import csv
+import errno
+import os
 import re
+import stat
 import sys
 from contextlib import suppress
 from pathlib import Path
+from shutil import SameFileError
 
 DEFAULT_COLUMNS = [
     "started_utc",
@@ -140,22 +144,51 @@ def format_summary(rows, last_n):
     return "\n".join(lines)
 
 
-def write_output(text, outfile):
+def _publish_report(text, outpath, mode):
+    temporary = outpath.with_name(f".gg-summary-{os.urandom(8).hex()}.tmp")
+    # Let the umask govern new reports. Stage replacements privately until
+    # we can apply the old report's permissions independently of the umask.
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            if mode is not None:
+                os.fchmod(fd, mode)
+        # Closing the text stream can still fail while flushing buffered data.
+        os.replace(temporary, outpath)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _write_output(text, outfile, infile):
     if outfile == "-":
         sys.stdout.write(text)
         sys.stdout.flush()
         return
     outpath = Path(outfile).expanduser().resolve()
-    outpath.parent.mkdir(parents=True, exist_ok=True)
-    with open(outpath, "wt", encoding="utf-8") as handle:
-        handle.write(text)
-
-
-def _same_file(infile, outfile):
     try:
-        return Path(outfile).expanduser().resolve().samefile(infile)
+        existing = outpath.stat()
     except FileNotFoundError:
-        return False
+        outpath.parent.mkdir(parents=True, exist_ok=True)
+        mode = None
+    else:
+        if infile is not None and os.path.samestat(existing, infile.stat()):
+            raise SameFileError(f"--outfile and --infile refer to the same file: {infile}")
+        if not stat.S_ISREG(existing.st_mode):
+            # Keep stream semantics for devices and FIFOs. Never rename over them.
+            with open(outpath, "wt", encoding="utf-8") as handle:
+                handle.write(text)
+            return
+        mode = existing.st_mode & 0o777
+        # A writable parent alone would allow replacing a read-only report.
+        if not mode & 0o222 or not os.access(outpath, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(outpath))
+    _publish_report(text, outpath, mode)
+
+
+def write_output(text, outfile):
+    _write_output(text, outfile, infile=None)
 
 
 def main():
@@ -174,9 +207,9 @@ def main():
 
     text = format_summary(rows, args.last_n)
     try:
-        if args.outfile != "-" and _same_file(infile, args.outfile):
-            parser.error(f"--outfile and --infile refer to the same file: {infile}")
-        write_output(text, args.outfile)
+        _write_output(text, args.outfile, infile)
+    except SameFileError as exc:
+        parser.error(str(exc))
     except (OSError, RuntimeError, ValueError) as exc:
         if args.outfile == "-":
             # Prevent a second failed flush at interpreter shutdown.

@@ -143,6 +143,14 @@ The CLI rejects negative counts and any `--outfile` that points to the input TSV
 even through a symbolic link or hard link.
 Truncated rows and invalid UTF-8 are reported before the output file is opened.
 
+For a regular file, `--outfile` writes and closes a temporary file in the target
+directory before atomically replacing the report. If writing, closing or replacing
+fails, the previous report stays intact or the new report stays absent. The target
+directory must allow file creation and replacement. Existing reports must be
+writable and keep their ordinary permission bits. New reports follow the umask.
+Output symlinks are followed. Other hard links still point to the previous report.
+Standard output and special files such as named pipes are written directly.
+
 ### `gg_transcriptome_generation_entrypoint.sh`
 
 Purpose:

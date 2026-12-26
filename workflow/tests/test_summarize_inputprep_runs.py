@@ -1,20 +1,26 @@
+import errno
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from workflow.support import summarize_gg_input_generation_runs as summary
+
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "support" / "summarize_gg_input_generation_runs.py"
 LEGACY_PATH = SCRIPT_PATH.with_name("summarize_inputprep_runs.py")
 
 
-def run_script(*args, script=SCRIPT_PATH):
+def run_script(*args, script=SCRIPT_PATH, umask=-1):
     return subprocess.run(
         [sys.executable, str(script), *args],
         capture_output=True,
         text=True,
         check=False,
+        timeout=10,
+        umask=umask,
     )
 
 
@@ -76,6 +82,100 @@ def test_summarize_inputprep_runs_outfile(tmp_path):
     legacy = run_script("--infile", str(infile), script=LEGACY_PATH)
     assert legacy.returncode == 0, legacy.stderr
     assert legacy.stdout == out
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
+@pytest.mark.parametrize("symlink", [False, True], ids=["direct", "symlink"])
+def test_partial_write_preserves_report_and_allows_retry(tmp_path, existing, symlink):
+    infile = tmp_path / "runs.tsv"
+    write_summary_tsv(infile)
+    target = tmp_path / "reports" / "summary.txt"
+    target.parent.mkdir()
+    if existing:
+        target.write_bytes(b"previous report")
+        target.chmod(0o640)
+    outfile = target
+    if symlink:
+        outfile = tmp_path / "latest"
+        outfile.symlink_to(target.relative_to(tmp_path))
+    before = set(tmp_path.rglob("*"))
+    args = ["--infile", infile, "--outfile", outfile]
+
+    # Limit only the child. This report exceeds 64 bytes but fits in the text buffer.
+    limited = """
+import resource, runpy, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    failed = subprocess.run(
+        [sys.executable, "-B", "-c", limited, SCRIPT_PATH, *args], capture_output=True, text=True, timeout=10
+    )
+    assert failed.returncode == 2
+    assert_cli_error(failed, f"Cannot write to {outfile}", os.strerror(errno.EFBIG))
+    assert set(tmp_path.rglob("*")) == before
+    if existing:
+        assert target.read_bytes() == b"previous report"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+    # A restrictive umask must not strip the previous report's group read bit.
+    retry = run_script(*args, umask=0o077 if existing else 0o007)
+    assert retry.returncode == 0, retry.stderr
+    assert retry.stdout == ""
+    assert outfile.is_symlink() == symlink
+    assert target.read_text(encoding="utf-8") == summary.format_summary(summary.read_rows(infile), 10)
+    assert stat.S_IMODE(target.stat().st_mode) == (0o640 if existing else 0o660)
+    assert set(tmp_path.rglob("*")) == before | {target}
+
+
+def test_failed_replacement_cleans_up_complete_temporary_report(tmp_path, monkeypatch):
+    target = tmp_path / "summary.txt"
+    target.write_bytes(b"previous report")
+
+    def fail_replace(source, destination):
+        assert Path(source).parent == target.parent
+        assert Path(destination) == target
+        assert Path(source).read_bytes() == b"complete report"
+        assert target.read_bytes() == b"previous report"
+        raise PermissionError("replacement denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(PermissionError, match="replacement denied"):
+            summary.write_output("complete report", target)
+    assert target.read_bytes() == b"previous report"
+    assert set(tmp_path.iterdir()) == {target}
+    other_link = tmp_path / "previous.txt"
+    os.link(target, other_link)
+    summary.write_output("retry", target)
+    assert target.read_bytes() == b"retry"
+    assert other_link.read_bytes() == b"previous report"
+    assert set(tmp_path.iterdir()) == {target, other_link}
+
+
+def test_read_only_report_is_not_replaced(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    infile.write_bytes(b"")
+    target = tmp_path / "summary.txt"
+    target.write_bytes(b"previous report")
+    target.chmod(0o444)
+    completed = run_script("--infile", infile, "--outfile", target)
+    assert_cli_error(completed, f"Cannot write to {target}")
+    assert target.read_bytes() == b"previous report"
+    assert set(tmp_path.iterdir()) == {infile, target}
+
+
+def test_fifo_output_remains_a_stream(tmp_path):
+    infile = tmp_path / "runs.tsv"
+    infile.write_bytes(b"")
+    fifo = tmp_path / "stream"
+    os.mkfifo(fifo)
+    with os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
+        completed = run_script("--infile", infile, "--outfile", fifo)
+        assert completed.returncode == 0, completed.stderr
+        assert fifo.is_fifo()
+        assert reader.read() == b"No runs found.\n"
 
 
 def test_summarize_inputprep_runs_missing_file_fails(tmp_path):
