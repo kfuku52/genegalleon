@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -34,10 +35,24 @@ def relative_name(value):
     return path
 
 
+def _discover_members(root):
+    # rglob can silently omit unreadable directories from the archive.
+    pending = [Path()]
+    while pending:
+        parent = pending.pop()
+        with os.scandir(root / parent) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    # Keep links in the inventory so selected_paths rejects them.
+                    yield (parent / entry.name).as_posix()
+                elif entry.is_dir(follow_symlinks=False):
+                    pending.append(parent / entry.name)
+
+
 def selected_paths(root, names):
     for name in names:
         path = root / relative_name(name)
-        if not path.is_file() or path.is_symlink() or path.resolve() != path:
+        if path.is_symlink() or not path.is_file() or path.resolve() != path:
             raise ValueError('Expected a regular diagnostic file: ' + str(path))
         yield path
 
@@ -46,8 +61,7 @@ def pack(root, destination, *, members=None, external=(), inputs=()):
     root, destination = Path(root).resolve(strict=True), Path(destination).absolute()
     if not root.is_dir() or destination.resolve().is_relative_to(root):
         raise ValueError('Diagnostic archive must be outside its source directory')
-    names = sorted(members if members is not None else (
-        path.relative_to(root).as_posix() for path in root.rglob('*') if path.is_symlink() or path.is_file()))
+    names = sorted(members if members is not None else _discover_members(root))
     selected = set(names)
     refs = dict(external)
     additional = {str(relative_name(name)): Path(path).resolve(strict=True) for name, path in inputs}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -172,6 +173,109 @@ def test_expected_prefix_rejects_empty_archive_without_publication(tmp_path: Pat
     assert source.is_file()
     assert destination.read_bytes() == b"old"
     assert not list(tmp_path.glob(".result.zip.partial.*"))
+
+
+def _block_scan(monkeypatch, directory, error):
+    scandir = os.scandir
+
+    def guarded(path):
+        # Temporary directory cleanup may scan by file descriptor.
+        if not isinstance(path, int) and Path(path).is_relative_to(directory):
+            raise error
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guarded)
+
+
+@pytest.mark.parametrize("subdir,code", [
+    (".", errno.EACCES),
+    ("nested/private", errno.EACCES),
+    ("nested/private", errno.EIO),
+])
+def test_diagnostic_archive_pack_preserves_zip_on_scan_error(tmp_path, monkeypatch, subdir, code):
+    stage = tmp_path / "result"
+    blocked = stage / subdir
+    blocked.mkdir(parents=True)
+    (stage / "visible.txt").write_bytes(b"visible")
+    (blocked / "details.txt").write_bytes(b"details")
+    notes = tmp_path / "notes.txt"
+    notes.write_bytes(b"notes")
+    destination = tmp_path / "result.zip"
+    _write_zip(destination)
+    previous = destination.read_bytes()
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("Started reading or publishing before discovery completed")
+
+    error = OSError(code, os.strerror(code), str(blocked))
+    _block_scan(monkeypatch, blocked, error)
+    monkeypatch.setattr(diagnostic_archive.FreshDigestBatch, "read", unexpected_io)
+    monkeypatch.setattr(zipfile.ZipFile, "write", unexpected_io)
+    monkeypatch.setattr(diagnostic_archive, "publish_zip", unexpected_io)
+    with pytest.raises(type(error)) as caught:
+        diagnostic_archive.pack(stage, destination, inputs=[("notes.txt", notes)])
+
+    assert caught.value.errno == code
+    assert caught.value.filename == str(blocked)
+    assert destination.read_bytes() == previous
+    assert not list(tmp_path.glob(".result.zip.partial.*"))
+
+
+def test_diagnostic_archive_explicit_member_needs_no_directory_scan(tmp_path, monkeypatch):
+    stage = tmp_path / "result"
+    (stage / "nested").mkdir(parents=True)
+    (stage / "nested/selected.txt").write_bytes(b"chosen")
+    (stage / "unrelated").mkdir()
+    (stage / "unrelated/other.txt").write_bytes(b"other")
+    destination = tmp_path / "result.zip"
+    _block_scan(monkeypatch, stage, AssertionError("Enumerated the source tree for --member"))
+    monkeypatch.setattr("sys.argv", [
+        "diagnostic_archive.py", "pack", "--root", str(stage),
+        "--destination", str(destination), "--member", "nested/selected.txt",
+    ])
+
+    diagnostic_archive.main()
+
+    with zipfile.ZipFile(destination) as archive:
+        assert archive.namelist() == ["result/nested/selected.txt"]
+        assert archive.read("result/nested/selected.txt") == b"chosen"
+
+
+def test_diagnostic_archive_discovery_sorts_hidden_files_and_ignores_fifo(tmp_path):
+    stage = tmp_path / "result"
+    names = ["z.txt", "a/.notes", ".hidden/details", "a.txt", ".log"]
+    for name in names:
+        path = stage / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    os.mkfifo(stage / "pipe")
+    destination = tmp_path / "result.zip"
+
+    diagnostic_archive.pack(stage, destination)
+
+    with zipfile.ZipFile(destination) as archive:
+        assert archive.namelist() == ["result/" + name for name in sorted(names)]
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "dangling"])
+def test_diagnostic_archive_discovery_rejects_links_without_descent(tmp_path, monkeypatch, kind):
+    stage = tmp_path / "result"
+    stage.mkdir()
+    (stage / "visible.txt").write_bytes(b"visible")
+    target = tmp_path / "target"
+    if kind == "file":
+        target.write_bytes(b"outside")
+    elif kind == "directory":
+        target.mkdir()
+        (target / "outside.txt").write_bytes(b"outside")
+    link = stage / "link"
+    link.symlink_to(target, target_is_directory=kind == "directory")
+    _block_scan(monkeypatch, link, AssertionError("Descended into a symlink"))
+    destination = tmp_path / "result.zip"
+
+    with pytest.raises(ValueError, match="Expected a regular diagnostic file"):
+        diagnostic_archive.pack(stage, destination)
+    assert not destination.exists()
 
 
 def test_diagnostic_archive_pack_checks_inventory_and_crc_once_on_final_copy(tmp_path, monkeypatch):
