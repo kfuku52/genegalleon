@@ -260,7 +260,18 @@ def test_shards_partition_the_selected_lane_without_missing_or_repeating_cases(t
     assert collect(["--gg-shard", "2/4"]) == partitions[1]
 
 
-@pytest.mark.parametrize("shard", ["0/8", "9/8", "1/0", "bad"])
+@pytest.mark.parametrize("shard", ["3/8", ""])
+def test_validation_runner_forwards_explicit_shard_to_pytest(shard):
+    result = subprocess.run(
+        [sys.executable, run_checks.__file__, "fast", "--list", "--gg-shard", shard],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    command, = json.loads(result.stdout)
+    assert f"--gg-shard={shard}" in command
+
+
+@pytest.mark.parametrize("shard", ["", "0/8", "9/8", "1/0", "bad"])
 def test_invalid_shard_cannot_silently_run_partial_validation(tmp_path, shard):
     test_dir = tmp_path / "workflow/tests"
     test_dir.mkdir(parents=True)
@@ -268,7 +279,7 @@ def test_invalid_shard_cannot_silently_run_partial_validation(tmp_path, shard):
         shutil.copyfile(REPO_ROOT / "workflow/tests" / name, test_dir / name)
     (test_dir / "test_sentinel.py").write_text("def test_sentinel(): pass\n")
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--gg-shard", shard,
+        [sys.executable, "-m", "pytest", "-q", f"--gg-shard={shard}",
          "-c", str(REPO_ROOT / "pyproject.toml"), "--rootdir", str(tmp_path),
          "--confcutdir", str(tmp_path), str(test_dir)],
         cwd=tmp_path, capture_output=True, text=True, check=False,

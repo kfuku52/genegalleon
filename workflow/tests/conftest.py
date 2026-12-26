@@ -106,7 +106,7 @@ class RuntimeSkipGuard:
 def pytest_configure(config):
     shard = config.getoption("--gg-shard")
     config.gg_shard = None
-    if shard:
+    if shard is not None:
         try:
             index, count = map(int, shard.split("/"))
             if not 1 <= index <= count:
