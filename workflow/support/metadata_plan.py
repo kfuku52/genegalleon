@@ -42,7 +42,7 @@ def _inventory(root, limit):
     """Fence every visible source directory, including ineligible live attempts."""
     identities = {}
     files = directories = 0
-    for directory, dirs, names in os.walk(root, followlinks=False):
+    for directory, dirs, names in os.walk(root, onerror=metadata._raise_walk_error, followlinks=False):
         parent = Path(directory)
         identities[parent] = _directory(parent)
         dirs[:] = sorted(name for name in dirs if not name.startswith("."))

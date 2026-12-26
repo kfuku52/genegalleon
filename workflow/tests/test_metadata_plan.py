@@ -14,12 +14,27 @@ import metadata_plan as planner  # noqa: E402
 import metadata_store as metadata  # noqa: E402
 from shared_namespace_lock import acquire, release  # noqa: E402
 from test_metadata_maintenance import cache, collected, legacy, observation  # noqa: E402
+from test_metadata_store import expect_scandir_error  # noqa: E402
 
 
 def snapshot(root):
     return {str(p.relative_to(root)): (p.lstat().st_mode, p.lstat().st_mtime_ns,
                                      p.lstat().st_ctime_ns, p.read_bytes() if p.is_file() else None)
             for p in [root, *root.rglob("*")]}
+
+
+@pytest.mark.parametrize("walk", [1, 2], ids=["physical", "selection"])
+@pytest.mark.parametrize("directory", [".", "group", "empty"])
+def test_plan_rejects_scan_error(tmp_path, monkeypatch, walk, directory):
+    root = tmp_path / "resource_metrics"
+    (root / "group").mkdir(parents=True)
+    (root / "empty").mkdir()
+    (root / "metric.json").write_text("{}")
+    (root / "group" / "metric.json").write_text("{}")
+    before = snapshot(root)
+    with expect_scandir_error(monkeypatch, root / directory, walk):
+        planner.plan(root)
+    assert snapshot(root) == before
 
 
 def test_preview_never_creates_controls_and_collection_membership_matches(tmp_path):

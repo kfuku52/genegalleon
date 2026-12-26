@@ -1,5 +1,6 @@
 """Lossless metadata retirement and public read/restart compatibility."""
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -37,6 +38,51 @@ def closed_attempt(root, number=1, state="exited"):
 
 def pack(root, **kwargs):
     return store.pack(root, writers_stopped=True, delete_originals=True, **kwargs)
+
+
+@contextlib.contextmanager
+def expect_scandir_error(monkeypatch, target, walk):
+    scandir = os.scandir
+    error = OSError(errno.EIO, "injected scan failure", str(target))
+    visits = 0
+
+    def fail_scan(path):
+        nonlocal visits
+        if str(path) == str(target):
+            visits += 1
+            if visits >= walk:
+                raise error
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", fail_scan)
+        with pytest.raises(OSError) as caught:
+            yield
+    assert caught.value is error
+    assert (caught.value.errno, caught.value.filename) == (errno.EIO, str(target))
+    assert visits == walk
+
+
+@pytest.mark.parametrize("walk", [1, 2], ids=["initial", "final"])
+@pytest.mark.parametrize("directory", [".", "group", "empty"])
+def test_pack_scan_error_preserves_database_and_sources(tmp_path, monkeypatch, walk, directory):
+    root = tmp_path / "resource_metrics"
+    root.mkdir()
+    (root / "prior.json").write_text("{}")
+    pack(root)
+    (root / "group").mkdir()
+    (root / "empty").mkdir()
+    (root / "metric.json").write_text('{"cpus": 1}')
+    (root / "group" / "metric.json").write_text('{"cpus": 2}')
+
+    def files():
+        return {p: (store.signature(p), p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+
+    before = files()
+    assert root / store.DATABASE in before
+    with expect_scandir_error(monkeypatch, root / directory, walk):
+        pack(root)
+    assert files() == before
 
 
 def test_pack_restore_and_idempotent_reimport(tmp_path):

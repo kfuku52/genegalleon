@@ -400,10 +400,15 @@ def _closed_observations(root):
     return closed
 
 
+def _raise_walk_error(error):
+    """An unreadable subtree must never count as an empty one."""
+    raise error
+
+
 def _inventory(root, max_files):
     selected = []
     closed = _closed_observations(root) if root.name == "observations" else {}
-    for directory, dirs, files in os.walk(root, followlinks=False):
+    for directory, dirs, files in os.walk(root, onerror=_raise_walk_error, followlinks=False):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in dirs:
             if (Path(directory) / name).is_symlink():
