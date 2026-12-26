@@ -961,6 +961,82 @@ def test_wide_accepts_only_observed_extensions(tmp_path, monkeypatch, data):
     assert not any(result == "passed" for result in by_key.values())
 
 
+@pytest.mark.parametrize(
+    "scenario, shared, summary",
+    [
+        ("first_only", "passed", "not_run"),
+        ("self_comparison", "failed", "not_run"),
+        ("self_summary", "failed", "failed"),
+        ("success", "passed", "passed"),
+    ],
+)
+def test_wide_fractionation_coverage(tmp_path, monkeypatch, scenario, shared, summary):
+    from unittest.mock import Mock
+
+    from workflow.demo import wide
+
+    src = tmp_path / "workspace"
+    src.mkdir()
+    (src / "recipe.json").write_bytes(dataset.RECIPE.read_bytes())
+    rows = dataset.table(dataset.HERE / "coverage.tsv")
+    report = {"runtime": {}, "steps": {}}
+    events = []
+
+    def comparisons(cpus, *jobs):
+        jobs_by_name = {job.__name__: job for _, job, *_ in jobs}
+        jobs_by_name["regions"](cpus)
+        if scenario != "first_only":
+            jobs_by_name["additional"](cpus)
+
+    def run_step(ws, stage, config, run_rows, runtime, record, budget, options):
+        if stage == "fractionation_bias":
+            flag = next(r for r in run_rows if r["run_flag"] == "run_kffractbias")
+            events.append(flag["required_stage"])
+            if ws == tmp_path / "self" and scenario == "self_comparison":
+                raise RuntimeError("self_comparison")
+
+    def check_self(ws, species):
+        assert report["steps"]["self_comparison"]["status"] == "failed"
+        if scenario == "self_summary":
+            raise ValueError("self_summary")
+        return {"pairs": 8}
+
+    monkeypatch.setattr(wide, "batch", comparisons)
+    monkeypatch.setattr(wide, "build_references", lambda *args: None)
+    monkeypatch.setattr(runner, "run_step", run_step)
+    monkeypatch.setattr(checks, "fractionation_bias", lambda *args: {})
+    monkeypatch.setattr(wide.blocks, "synteny", lambda *args: {"run_pairwise_synteny": 1})
+    monkeypatch.setattr(wide.blocks, "check_synteny", lambda *args: {})
+    monkeypatch.setattr(wide.blocks, "self_comparison", lambda *args: None)
+    monkeypatch.setattr(wide.blocks, "check_self", check_self)
+    # The additional lane continues with unrelated CDS and dotplot cases.
+    monkeypatch.setattr(wide, "shutil", Mock(spec=["copytree", "copyfile"]))
+    monkeypatch.setattr(wide, "check_cds", lambda *args: {})
+    monkeypatch.setattr(wide.blocks, "jcvi", lambda *args: None)
+    monkeypatch.setattr(wide.blocks, "check_dotplot", lambda *args: {})
+
+    if shared == "failed":
+        with pytest.raises((RuntimeError, ValueError), match=scenario):
+            wide.run_wide(tmp_path, {}, rows, report, 1)
+    else:
+        wide.run_wide(tmp_path, {}, rows, report, 1)
+
+    steps = report["steps"]
+    assert steps["fractionation_bias"]["status"] == "passed"
+    expected = ["LOCUSKIT Target_species vs Query_species (1:2)"]
+    if scenario == "first_only":
+        assert "self_comparison" not in steps
+    else:
+        expected.append("LOCUSKIT self-synteny retention for Query_species (1:1)")
+        assert steps["self_comparison"]["status"] == shared
+    assert events == expected
+    assert steps.get("self_summary", {}).get("status", "not_run") == summary
+    by_key = {(r["entrypoint"], r["run_flag"]): r["result"] for r in rows}
+    assert by_key["fractionation_bias", "run_kffractbias"] == shared
+    assert by_key["genome_evolution", "run_self_fractionation_bias"] == summary
+    assert by_key["genome_evolution", "run_wgd_ssd"] == "not_run"
+
+
 def test_wide_does_not_wait_for_unrelated_lane():
     from threading import Event
 

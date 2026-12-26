@@ -215,7 +215,7 @@ def run_wide(folder, config, rows, report, cpus):
     for row in rows:
         row["result"] = "not_run"
 
-    def step(ws, stage, budget, options, verify=None, *, case=None, lineage=None):
+    def attempt(ws, stage, budget, options, *, case=None, lineage=None, run_rows=rows):
         runtime = dict(report["runtime"])
         if lineage:
             runtime["GG_COMMON_BUSCO_LINEAGE"] = lineage
@@ -223,13 +223,17 @@ def run_wide(folder, config, rows, report, cpus):
         report["steps"][case or stage] = result
         selected = [
             r
-            for r in rows
+            for r in run_rows
             if r["entrypoint"] == stage
             and (not r["run_flag"] or options.get(r["run_flag"], r["planned_suite"] == "demo"))
         ]
         for row in selected:
             attempts.setdefault((stage, row["run_flag"]), []).append(result)
-        runner.run_step(ws, stage, config, rows, runtime, result, budget, options)
+        runner.run_step(ws, stage, config, run_rows, runtime, result, budget, options)
+        return result
+
+    def step(ws, stage, budget, options, verify=None, *, case=None, lineage=None):
+        result = attempt(ws, stage, budget, options, case=case, lineage=lineage)
         values = {} if case else getattr(checks, stage)(ws, recipe)
         if verify:
             values.update(verify(ws, species) or {})
@@ -389,14 +393,12 @@ def run_wide(folder, config, rows, report, cpus):
         root = folder / "self"
         ws = root / "fractionation"
         blocks.self_comparison(src, ws)
-        record = {"status": "failed", "workspace": root.name}
-        report["steps"]["self_comparison"] = record
         self_rows = [
             dict(r, required_stage="LOCUSKIT self-synteny retention for Query_species (1:1)")
             for r in rows
             if r["entrypoint"] == "fractionation_bias"
         ]
-        runner.run_step(root, "fractionation_bias", config, self_rows, report["runtime"], record, n, {})
+        record = attempt(root, "fractionation_bias", n, {}, case="self_comparison", run_rows=self_rows)
         step(
             ws,
             "genome_evolution",
