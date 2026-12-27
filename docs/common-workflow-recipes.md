@@ -237,6 +237,31 @@ The flags do not automatically exclude candidates. See
 [BUSCO quality diagnostics](copy-number-quality-diagnostics.md) for inputs,
 interpretation, outputs and standalone plotting.
 
+### Find a change shared by some foreground lineages
+
+With the prepared matrix, rooted species tree and a complete binary trait,
+run the [directional convergence search](copy-number-convergence.md#five-or-six-out-of-ten)
+from the checkout root. To [prefer full support with automatic fallback](copy-number-convergence.md#prefer-full-support-with-automatic-fallback),
+use `--support-sizes auto`. For each OG it searches both directions from
+two through all maximal foreground clades and reports the largest size
+passing the joint search calibration and catalog BH cutoff (default 0.05).
+Use `--support-sizes auto --min-support 5` to start at five. A blank size
+means no component passed. See `selected_p` and the flagged components for
+the selected evidence, and `p`, `bh` and `by` for global OG inference.
+
+For minimum-P winners, use `--support-sizes 5,6` to compare the strongest
+five and six clades per direction or `--min-support 5` alone to include
+every larger size. Both modes preserve tied lineages. Treat the reported
+memberships as exploratory. The size gives no confidence bound on the
+number of evolutionary changes.
+
+For mixed genome and transcriptome data, add [`--quality quality.tsv`](copy-number-convergence.md#condition-on-data-source)
+to the standalone command to hold positive tip counts fixed within each
+source. Put species in the first column and provide `source_type` as
+`genome` or `transcriptome`. This leaves the branch scores unchanged and
+does not adjust for BUSCO or expression. The [synthetic example](copy-number-convergence.md#try-a-synthetic-panel)
+shows both comparisons.
+
 ## 6. Run gene-family analyses in query2family mode
 
 This is the default mode of `gg_gene_evolution_entrypoint.sh`.

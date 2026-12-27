@@ -57,6 +57,42 @@ def write_table(path, header, rows):
         writer.writerows(rows)
 
 
+def convergence_panel(dest):
+    """Ten dispersed positive tips, including six source-confounded losses."""
+    check_destination(dest, SOURCE)
+    dest.mkdir(parents=True)
+    species = [f"{letter}{i:02d}" for i in range(1, 11) for letter in "FBCD"]
+
+    def subtree(tips):
+        if len(tips) == 1:
+            return tips[0] + ":1"
+        # Split between quartets wherever possible. F and B are always sisters.
+        middle = 4 * (len(tips) // 8) if len(tips) > 4 else len(tips) // 2
+        return f"({subtree(tips[:middle])},{subtree(tips[middle:])}):0.1"
+
+    write(dest / "tree.nwk", subtree(species).rsplit(":", 1)[0] + ";\n")
+    write_table(dest / "traits.tsv", ["species", "status"], [[s, int(s[0] == "F")] for s in reversed(species)])
+    up = {"F01", "F03", "F06", "F07", "F10"}
+    down = {"F02", "F03", "F04", "F06", "F08", "F09"}
+    # OG 1 has zero recorded copies in exactly the six transcriptomes.
+    write_table(
+        dest / "quality.tsv",
+        ["species", "source_type"],
+        [[s, "transcriptome" if s in down else "genome"] for s in species],
+    )
+    rows = [
+        ["five gains", "001", *(15 if s in up else 3 for s in species)],
+        ["six losses", "1", *(0 if s in down else 3 for s in species)],
+        ["all gains", "full", *(15 if s[0] == "F" else 3 for s in species)],
+        ["opposing", "mixed", *(15 if s in up else 0 if s[0] == "F" else 3 for s in species)],
+        ["constant", "NA", *([3] * len(species))],
+        ["single gain", "NULL", *(255 if s == "F05" else 3 for s in species)],
+        ["background", "nan", *(15 if s[0] == "C" else 3 for s in species)],
+        ["one ancestral shift", "neutral", *(15 if int(s[1:]) <= 5 else 3 for s in species)],
+    ]
+    write_table(dest / "orthogroup_copy_number.tsv", ["besthit_0.95", "Orthogroup", *species], rows)
+
+
 def real_loci(source, recipe, species):
     """Select one explicit isoform, preserving exon coordinates and strand."""
     settings = recipe["species"][species]

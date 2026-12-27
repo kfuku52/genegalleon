@@ -14,6 +14,14 @@ on `PATH`. Plain `verify` generates fresh inputs and requires Python 3.10+.
 On Python 3.9 you can still use `--help` and check existing inputs with
 `verify --data`.
 
+For the standalone [copy-number convergence example](copy-number-convergence.md#try-a-synthetic-panel),
+`workflow.demo.dataset.convergence_panel` creates a separate synthetic tree,
+trait table, copy matrix and `quality.tsv` with ten foreground clades and
+known subsets. All six transcriptomes have zero copies of OG `1`. Compare
+the ordinary search with `--quality` to see why that signal disappears when
+the positive counts by source are fixed. The panel needs no curated inputs.
+The CLI runtime tests check it separately from entrypoint flag coverage.
+
 Omit `--out` for a new temporary directory. Keep the printed path to inspect the
 outputs. Paths must be new. The command never runs an entrypoint in your project
 workspace. It reads the original seven-species inputs from this checkout, with the
