@@ -5,6 +5,7 @@ import random
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import permutations
+from operator import index
 from statistics import NormalDist
 
 
@@ -40,13 +41,35 @@ class Region:
 
 def evaluate(match, orders, chrom):
     """Condition on training, complete within-daughter profiles and observability."""
+    return _evaluate(match, orders, chrom, generated=False)
+
+
+def _evaluate(match, orders, chrom, *, generated):
     grid = match.grid
     k = len(grid)
     if not match.ogs or k < 2:
         return None
-    obs = statistic(grid, range(k))
-    draws = [statistic(grid, order) for order in orders]
-    support = [statistic(grid, p) for p in permutations(range(k))] if k <= 6 else [obs, *draws]
+    # Score each enumerated assignment once. Keep ties in the support
+    # and look up draws in their original order, including repeats.
+    scores = {p: statistic(grid, p) for p in permutations(range(k))} if k <= 6 else {}
+    if scores and all(map(math.isfinite, scores.values())):
+        obs = scores[tuple(range(k))]
+        if generated:
+            # Calibration constructs each order by sorting range(k).
+            draws = [scores[tuple(order)] for order in orders]
+        else:
+            draws = []
+            for order in orders:
+                # Direct calls must still reject floats and support negative indices.
+                key = tuple(map(index, order))
+                score = scores.get(key)
+                draws.append(score if score is not None else statistic(grid, key))
+    else:
+        # Evaluate nonfinite scores separately as before. Reusing a NaN
+        # object would change dictionary lookups in the likelihood ratios.
+        obs = statistic(grid, range(k))
+        draws = [statistic(grid, order) for order in orders]
+    support = scores.values() if scores else [obs, *draws]
     if min(support) == max(support):
         return None
     ratios = tilt(support, match.quality)
@@ -58,15 +81,49 @@ def loglik(ratios, fraction):
     return math.fsum(math.log((1 - fraction) + fraction * r) if fraction < 1 or r else -math.inf for r in ratios)
 
 
-def fit(ratios):
-    """Concave profile in shared fraction. Return NA for a flat likelihood."""
+def _grid_fraction(diffs, at_zero):
+    # After 35 bisections the endpoints are adjacent multiples of 2**-35.
+    # The reference returns their midpoint (step 36), even for an exact tie.
+    scale = 1 << 35
+    lo, hi = 0, scale
+    previous, previous_score = 0, at_zero
+    probe = scale // 2
+    attempts = 0
+    while True:
+        mid = probe / scale
+        score = math.fsum(d / (1.0 + mid * d) for d in diffs)
+        if score > 0:
+            lo = probe
+        else:
+            hi = probe
+        if hi - lo == 1:
+            return (lo + hi) / (2 * scale)
+
+        # A secant step only proposes a grid point. The same monotone
+        # score test above certifies both ends. Fall back to bisection.
+        next_probe = (lo + hi) // 2
+        if attempts < 12 and score != previous_score:
+            guess = probe + round((probe - previous) * score / (previous_score - score))
+            if lo <= guess <= hi:
+                next_probe = min(hi - 1, max(lo + 1, guess))
+        previous, previous_score = probe, score
+        probe = next_probe
+        attempts += 1
+
+
+def _fraction(ratios):
     diffs = [r - 1 for r in ratios if r != 1]
     if not diffs:
-        return None, 0.0
-    if math.fsum(diffs) <= 0:
-        return 0.0, 0.0
-    if min(ratios) > 0 and math.fsum(1 - 1 / r for r in ratios) >= 0:
-        return 1.0, loglik(ratios, 1)
+        return None
+    at_zero = math.fsum(diffs)
+    if at_zero <= 0:
+        return 0.0
+    minimum = min(ratios)
+    if minimum > 0 and math.fsum(1 - 1 / r for r in ratios) >= 0:
+        return 1.0
+    if minimum >= 0 and math.isfinite(at_zero):
+        return _grid_fraction(diffs, at_zero)
+    # Retain the original evaluation order outside the finite ratio domain.
     lo, hi = 0.0, 1.0
     for _ in range(36):
         mid = (lo + hi) / 2
@@ -74,7 +131,18 @@ def fit(ratios):
             lo = mid
         else:
             hi = mid
-    return mid, loglik(ratios, mid)
+    # Invalid ratios can make the logarithm fail even in a bootstrap
+    # resample that only needs the fraction.
+    loglik(ratios, mid)
+    return mid
+
+
+def fit(ratios):
+    """Concave profile in shared fraction. Return NA for a flat likelihood."""
+    fraction = _fraction(ratios)
+    if fraction == 1:
+        return 1.0, loglik(ratios, 1)
+    return fraction, loglik(ratios, fraction) if fraction else 0.0
 
 
 def interval(ratios, estimate, peak):
@@ -98,11 +166,17 @@ def interval(ratios, estimate, peak):
 
 
 def evidence(chroms, ratios):
-    fraction, peak = fit(ratios)
+    fraction = _fraction(ratios)
+    if not fraction:
+        return fraction, 0.0, 0
+    # Reuse the terms, preserving fsum for the peak and the original
+    # left-to-right additions within each chromosome.
+    base = 1 - fraction
+    terms = [math.log(base + fraction * r) for r in ratios]
+    peak = math.fsum(terms)
     by_chrom = defaultdict(float)
-    if fraction:
-        for chrom, r in zip(chroms, ratios, strict=True):
-            by_chrom[chrom] += math.log((1 - fraction) + fraction * r)
+    for chrom, term in zip(chroms, terms, strict=True):
+        by_chrom[chrom] += term
     # Evaluate at the common fit after subtracting the strongest chromosome.
     trimmed = max(0, peak - max(by_chrom.values(), default=0))
     return fraction, peak, trimmed
@@ -120,7 +194,7 @@ def cluster_interval(regions, seed, draws):
     bounds = []
     for _ in range(draws):
         resample = rng.choices(blocks, k=len(blocks))
-        p, _ = fit([r for block in resample for r in block])
+        p = _fraction([r for block in resample for r in block])
         bounds.append((0, 1) if p is None else (p, p))
     lower, upper = zip(*bounds, strict=True)
     tail = int(draws * 0.025)
@@ -146,7 +220,7 @@ class Calibration:
             self.orders[chrom, k] = [
                 sorted(range(k), key=[rng.random() for rng in streams].__getitem__) for _ in range(self.permutations)
             ]
-        region = evaluate(match, self.orders[chrom, k], chrom)
+        region = _evaluate(match, self.orders[chrom, k], chrom, generated=True)
         if region:
             self.regions.append(region)
         return region

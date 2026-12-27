@@ -22,7 +22,12 @@ def identifier(value):
     if (
         value in {"", ".", ".."}
         or not value.isprintable()
-        or any(c.isspace() or c in ',/\\"' for c in value)
+        # ASCII space is the only whitespace that isprintable() allows.
+        or " " in value
+        or "," in value
+        or "/" in value
+        or "\\" in value
+        or '"' in value
     ):
         raise ValueError(f"invalid identifier {value!r}")
     return value

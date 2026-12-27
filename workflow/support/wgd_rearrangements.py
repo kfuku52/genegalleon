@@ -88,7 +88,18 @@ def extended(x, genome):
     genes = genome.train[x.chrom]
     i = bisect_left(genes, (x.start,))
     j = bisect_left(genes, (x.end,))
-    return len({g.og for g in genes[:i] + genes[j:] if g.og not in x.train}) >= 2
+    train = x.train
+    first = None
+    for flank in (range(i), range(j, len(genes))):
+        for k in flank:
+            og = genes[k].og
+            if og in train:
+                continue
+            if first is None:
+                first = og
+            elif og != first:
+                return True
+    return False
 
 
 def state(arms, joins, genome):
