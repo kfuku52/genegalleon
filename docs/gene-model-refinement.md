@@ -582,8 +582,13 @@ must preserve all three source bases in sequence and frame, including
 across introns. Consecutive retained codons bracket each change in either
 sequence and the join between sources. This also checks a skipped exon
 that adds no residues. Every voter must pair each entire interval, including
-both flanks, in the same DIAMOND BTOP alignment. Gaps on either side,
-masked or ambiguous residues and incomplete coverage fail the proof.
+both flanks, in the same DIAMOND BTOP alignment. Within these intervals,
+gaps on either side, masked or ambiguous residues and incomplete coverage
+fail the proof. DIAMOND subject masking (`X`) is allowed only outside the
+checked intervals and edges, including those of a replacement terminus.
+In BTOP, `SX` advances both sequences and `-X` advances only the subject.
+Neither counts as a match. A query `X` or any other ambiguous symbol
+anywhere in the trace fails the proof.
 A strict majority must match each new amino acid. Each adjacent pair
 must match together in at least one voter, as must a new split codon with
 both neighbors.

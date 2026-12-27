@@ -1300,6 +1300,30 @@ def test_compound_join_proves_all_changes_in_one_search(tmp_path, monkeypatch, s
     assert [h['compound_check']['substitutions'] for h in event['support']] == [[], [], [[61, 'W']]]
 
 
+@pytest.mark.parametrize('terminal', [False, True])
+def test_compound_remote_mask(terminal):
+    paired, edges = {3, 4, 5}, {4, 5}
+    if terminal:
+        paired.update((8, 9, 10))
+        edges.update((9, 10))
+
+    def replay(trace, protein='MSACDEFGHIK'):
+        return splits._compound_trace(protein, paired, edges, trace, (0, 11, 11, 2, 14, 14), terminal=terminal)
+
+    proof = replay('1SX-X2DW4IR1')
+    assert proof and proof['subject_interval'] == [2, 14]
+    assert proof['substitutions'] == ([[4, 'W'], [9, 'R']] if terminal else [[4, 'W']])
+    assert replay('1XA-X9', 'MXACDEFGHIK') is None
+    assert replay('1SB-X9') is None
+    assert replay('1SX-X1CX7') is None  # Internal flank
+    assert replay('1SX-X2DX6') is None  # Disputed residue
+    assert replay('1SX2-X7') is None  # Insertion on a challenged edge
+    if terminal:
+        assert replay('1SX-X6HX2') is None  # Terminal flank
+        assert replay('1SX-X8KX') is None
+        assert replay('1SX9-X') is None
+
+
 @pytest.mark.parametrize('strand', ['+', '-'])
 def test_compound_terminal_extension(tmp_path, monkeypatch, strand):
     data = compound_join(tmp_path, strand, phase=1, terminal=('GTTGCTAAATGA', 'CAATTTTAA'))

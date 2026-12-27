@@ -793,7 +793,7 @@ def _compound_trace(protein, paired, edges, traceback, bounds, *, terminal=False
     if not bounds:
         return
     start, end, size, left, right, length = bounds
-    tokens = re.findall(r'\d+|[ACDEFGHIKLMNPQRSTVWY-]{2}', traceback)
+    tokens = re.findall(r'\d+|[ACDEFGHIKLMNPQRSTVWXY-]{2}', traceback)
     if terminal and (end != size or right != length):
         return
     if (size != len(protein) or not 0 <= start <= min(paired) <= max(paired) < end <= size
@@ -806,6 +806,9 @@ def _compound_trace(protein, paired, edges, traceback, bounds, *, terminal=False
             s += int(token)
             continue
         a, b = token
+        # DIAMOND can mask remote subject residues. Replay them only for coordinates.
+        if a == 'X' or (b == 'X' and q in paired):
+            return
         if a == b or (a != '-' and protein[q:q+1] != a):
             return
         if (a == '-' and (q in edges or terminal and q == size)) or (b == '-' and q in paired):
