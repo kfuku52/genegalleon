@@ -724,6 +724,7 @@ gg_run_with_shared_semaphore() {
   # resources in the trap, quoting the path as shell input.
   local exit_cleanup
   printf -v exit_cleanup 'gg_shared_semaphore_release %q' "${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE}"
+  # shellcheck disable=SC2064
   trap "${exit_cleanup}" EXIT
   if ! gg_shared_lock_start_heartbeat "${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE}"; then
     cleanup_shared_semaphore
@@ -733,6 +734,8 @@ gg_run_with_shared_semaphore() {
   semaphore_heartbeat_pid=${GG_SHARED_LOCK_HEARTBEAT_PID:-}
   semaphore_slot_lock=${GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE}
   printf -v exit_cleanup 'gg_shared_lock_stop_heartbeat %q; %s' "${semaphore_heartbeat_pid}" "${exit_cleanup}"
+  # Capture the heartbeat PID now too, before Bash 3 unwinds the locals.
+  # shellcheck disable=SC2064
   trap "${exit_cleanup}" EXIT
   echo "GG_ARRAY_TASK_ID=${task_id}: acquired shared semaphore slot ${GG_SHARED_SEMAPHORE_SLOT_INDEX:-?}/${GG_SHARED_SEMAPHORE_MAX_SLOTS:-${max_slots}}: ${description}" >&2
   if "$@"; then

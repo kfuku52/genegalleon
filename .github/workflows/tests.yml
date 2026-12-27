@@ -234,8 +234,9 @@ jobs:
       - name: Install required sequence tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y seqkit
+          sudo apt-get install -y seqkit paml
           seqkit version
+          command -v codeml
 
       - name: Run fast Python tests
         env:

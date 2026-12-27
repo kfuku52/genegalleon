@@ -2,6 +2,8 @@
 
 ![GeneGalleon banner](logo/banner.png)
 
+[![Tests](https://github.com/kfuku52/genegalleon/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/kfuku52/genegalleon/actions/workflows/tests.yml)
+
 GeneGalleon is a container-first comparative genomics and phylogenomics workflow suite.
 It provides scheduler-ready staged pipelines for:
 
