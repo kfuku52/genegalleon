@@ -53,6 +53,12 @@ def test_nwkit_required_excel_reader_is_declared_for_both_builds():
         assert "python -m pip check" in build
 
 
+def test_shared_reference_omark_requires_min_species_support_on_x86_64():
+    requirements = (REPO_ROOT / "container/pip-compatibility.requirements.txt").read_text().splitlines()
+    omark = [line.strip() for line in requirements if re.match(r"^omark\b", line.strip(), re.I)]
+    assert omark == ['omark>=0.4.1 ; platform_machine == "x86_64"']
+
+
 def test_source_wheels_keep_dependency_resolution_off_and_final_check_on():
     installer = (REPO_ROOT / "container/scripts/install_source_artifacts.sh").read_text()
     assert "--no-index --no-deps --force-reinstall" in installer

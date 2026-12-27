@@ -715,8 +715,13 @@ Notable defaults:
 - species-tree substeps are enabled in the unified wrapper by default, including BUSCO extraction, ASTRAL tree inference, and the IQ2MC/mcmctree dating steps,
 - the same multi-species BUSCO run also feeds the BUSCO-based genome-evolution branch; BUSCO-based genome-evolution steps reuse the BUSCO outputs driven by `run_species_busco` and `run_build_species_busco_summary`,
 - OMArk is optional (`run_species_omark=0` by default) and runs after
-  OrthoFinder on the current effective proteins. Matching species results from the
-  [input-generation OMArk comparison](gene-model-refinement.md#comparing-representative-proteomes-with-omark) are reused automatically,
+  OrthoFinder on the current effective proteins. All species share the deepest
+  common ancestor of their default OMArk clades and the same conserved HOG
+  count. Matching OMAmer searches from the
+  [input-generation OMArk comparison](gene-model-refinement.md#comparing-representative-proteomes-with-omark)
+  are reused even when the reference changes. The summary stage reads the
+  selected native results through the saved genome selection. Standalone
+  summaries of existing local files retain their original clades.
 - shared defaults such as `busco_lineage` and `genetic_code` are loaded from `workflow/gg_common_params.sh`,
 - duplicated BUSCOs are excluded from each species by default;
   [`species_tree_busco_duplicate_policy=best_score`](configuration-and-common-parameters.md#busco-duplicate-representatives-for-species-trees)

@@ -1380,21 +1380,38 @@ CDS-only targets have input and refined rows. The refined stage uses the exact
 published representative proteins, including the mixed cohort in
 `effective/sequence/inputs.tsv`.
 
+Each comparison uses one reference clade across all species and all nonempty
+stages. GeneGalleon starts with OMArk's default clade for each protein set,
+including any cached input results from the baseline array. If these clades
+differ, it finds their deepest common ancestor in the OMAmer database. For
+each set needing a broader reference, GeneGalleon reruns OMArk on the saved
+hits with `-n` set to the number of database species under that ancestor.
+OMArk still infers the query taxon and reports protein consistency for each
+proteome. GeneGalleon checks the actual selected clade and conserved HOG
+count in every native summary before replacing the comparison. A mismatch
+stops the run and leaves the previous table in place.
+
 The table reports protein counts, taxonomically consistent full-length proteins
 (count and percentage), fragment and partial counts across placements, the
 selected clade, conserved HOGs and missing HOGs. The missing-HOG delta is
-relative to input and is populated only for a matching clade and HOG
-denominator. A stage with zero admitted proteins has empty HOG fields.
+relative to input and is populated when both stages have proteins.
+A stage with zero admitted proteins has empty HOG fields.
 Each evaluated row links to OMArk's native summary.
 
 Both workflows use `output/species_omark_cache` in their shared workspace.
 To share results across workspaces, set `omark_cache_dir` to the same absolute
 directory in both. Select the same database with `omark_db_path` (default
-`auto`). With `run_species_omark=1`, genome evolution reuses matching results
-and exposes the usual paths under `genome_evolution/omamer_search` and
+`auto`). With `run_species_omark=1`, genome evolution chooses the reference
+for its own set of effective proteins. This can differ from the refinement
+reference. Both workflows reuse the original OMAmer searches and cache native
+OMArk results separately by reference. Genome evolution exposes the usual
+paths under `genome_evolution/omamer_search` and
 `genome_evolution/omark` as links. Keep the shared cache accessible while using
-these outputs. Previously generated local results retain the legacy workflow's
-reuse policy.
+these outputs. Genome evolution can reuse pre-cache local outputs for a single
+species or when the selected clade and conserved HOG count agree across species.
+If they disagree, move the local `omark` and `omamer_search` directories aside
+and rerun with `run_species_omark=1`. Those older searches lack the database
+and tool identities needed for safe reuse in the shared cache.
 
 Reuse matches species, protein IDs and amino-acid sequences, OMAmer database
 content, the ETE taxonomy database used to select the clade, and tool versions

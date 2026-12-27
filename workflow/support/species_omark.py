@@ -9,12 +9,14 @@ import os
 import shutil
 import subprocess
 import tempfile
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from content_digest_cache import ContentDigestCache, cache, cached_sha256_file, configure
 from fasta_sequence_store import exclusive_lock, fasta_records, write_json_atomic
 from input_generation_array_state import safe_component
+from omark_reference import common_ancestor
+from summarize_omark import read_profile
 
 EMPTY_QUERY = hashlib.sha256(b"").hexdigest()
 
@@ -70,6 +72,7 @@ class SpeciesOMArk:
             self.db_sha256 = cached_sha256_file(self.db)[0]
             self.bind_taxonomy()
         self.searches = 0
+        self.omark_runs = set()
         self.threads = threads
         self.scratch = scratch
         self.keep_query = keep_query
@@ -92,13 +95,23 @@ class SpeciesOMArk:
     def result(self, name, key):
         return result_directory(self.directory, name, self.contract, key)
 
-    def available(self, name, key):
-        result = self.result(name, key)
+    def has_hits(self, name, key):
         try:
-            return ((result / f"{name}.omamer").stat().st_size > 0
-                    and (result / "omark" / f"{name}.sum").stat().st_size > 0)
+            return (self.result(name, key) / f"{name}.omamer").stat().st_size > 0
         except FileNotFoundError:
             return False
+
+    def available(self, name, key):
+        summary = self.result(name, key) / "omark" / f"{name}.sum"
+        return self.has_hits(name, key) and summary.is_file() and summary.stat().st_size > 0
+
+    def run_omark(self, hits, out, minimum=None):
+        command = ["omark", "-f", hits, "-d", self.db, "-o", out]
+        if self.taxonomy_stat:
+            command.extend(["-e", self.taxonomy])
+        if minimum is not None:
+            command.extend(["-n", str(minimum)])
+        subprocess.run(command, check=True)
 
     def evaluate(self, name, data):
         key = hashlib.sha256(data).hexdigest()
@@ -111,6 +124,9 @@ class SpeciesOMArk:
             if self.taxonomy_stat is None and self.taxonomy.is_file():
                 self.bind_taxonomy()
             if self.available(name, key):
+                return key
+            if self.has_hits(name, key):
+                self.profile(name, key)
                 return key
             self.scratch.mkdir(parents=True, exist_ok=True)
             query = self.scratch / f"{name}.query.fa"
@@ -132,14 +148,11 @@ class SpeciesOMArk:
                 with exclusive_lock(self.directory / ".database.lock") if initialising else nullcontext():
                     if initialising:
                         self.bind_taxonomy()
-                    command = ["omark", "-f", hits, "-d", self.db, "-o", out]
-                    if self.taxonomy_stat:
-                        command.extend(["-e", self.taxonomy])
-                    subprocess.run(command, check=True)
+                    self.run_omark(hits, out)
+                    self.omark_runs.add((name, key))
                     if self.taxonomy_stat is None:
                         self.bind_taxonomy()
-                if not (out / f"{name}.sum").stat().st_size:
-                    raise ValueError(f"Empty OMArk summary for {name}")
+                read_profile(out / f"{name}.sum")
                 self.check_database()
                 result = self.result(name, key)
                 if not self.available(name, key):
@@ -150,6 +163,70 @@ class SpeciesOMArk:
             if not self.keep_query:
                 query.unlink()
         return key
+
+    def profile(self, name, key, clade=None, minimum=None, hogs=None):
+        """Keep the v1 search and default summary intact when changing reference."""
+        result = self.result(name, key)
+        folder = "omark" if minimum is None else "omark-" + fingerprint([clade, minimum])
+        output = result / folder
+        summary = output / f"{name}.sum"
+        if summary.is_file() and summary.stat().st_size:
+            return read_profile(summary, clade, hogs)
+        with exclusive_lock(result / ".profile.lock"):
+            if summary.is_file() and summary.stat().st_size:
+                return read_profile(summary, clade, hogs)
+            with tempfile.TemporaryDirectory(prefix=".profile-", dir=result) as tmp:
+                stage = Path(tmp) / folder
+                stage.mkdir()
+                target = f" for clade {clade}" if clade is not None else ""
+                print(f"Re-scoring OMArk: {name} using existing OMAmer hits{target}", flush=True)
+                self.run_omark(result / f"{name}.omamer", stage, minimum)
+                self.omark_runs.add((name, key))
+                row = read_profile(stage / summary.name, clade, hogs)
+                self.check_database()
+                if output.exists():
+                    output.rename(Path(tmp) / "incomplete")
+                stage.rename(output)
+                row["sum_file"] = str(summary)
+                return row
+
+    def reference(self, clades):
+        # The taxonomy lookup depends only on the database and the distinct
+        # default clades. Warm comparisons need not open the HDF5 file.
+        key = fingerprint([1, self.db_sha256, sorted(clades)])
+        path = self.directory / ".references" / (key + ".json")
+        with exclusive_lock(self.directory / ".database.lock"):
+            if path.is_file():
+                saved = json.loads(path.read_text())
+                clade, minimum = saved["clade"], saved["minimum"]
+                if not isinstance(clade, str) or not clade or type(minimum) is not int or minimum < 1:
+                    raise ValueError(f"Invalid cached OMArk reference: {path}")
+                return clade, minimum
+            clade, minimum = common_ancestor(self.db, clades)
+            self.check_database()
+            write_json_atomic(path, {"clade": clade, "minimum": minimum})
+            return clade, minimum
+
+    def profiles(self, queries):
+        """Resolve one native reference across all nonempty species and phases."""
+        rows = {pair: self.profile(*pair) for pair in dict.fromkeys(queries) if pair[1] != EMPTY_QUERY}
+        if not rows:
+            return rows
+        clades = {row["selected_clade"] for row in rows.values()}
+        clade, minimum = self.reference(clades) if len(clades) > 1 else (next(iter(clades)), None)
+        hogs = None
+        for row in rows.values():
+            if row["selected_clade"] == clade:
+                if hogs is not None and row["conserved_hogs"] != hogs:
+                    raise ValueError(f"Inconsistent conserved HOG counts for OMArk clade {clade}")
+                hogs = row["conserved_hogs"]
+        for pair, row in rows.items():
+            if row["selected_clade"] != clade:
+                rows[pair] = self.profile(*pair, clade, minimum, hogs)
+                hogs = rows[pair]["conserved_hogs"]
+        self.check_database()
+        print(f"OMArk common reference: {clade} ({hogs} conserved HOGs)")
+        return rows
 
     def protein(self, name, path):
         path = path.resolve(strict=True)
@@ -176,6 +253,35 @@ def link_result(source, target):
         os.replace(link, target)
 
 
+def publish_selection(output, state_file, old, state, links):
+    # The selection reader takes the same lock as genome(). Restore the
+    # previous links if any replacement or the final state write fails.
+    for name in old.get("queries", {}).keys() - state["queries"].keys():
+        if not safe_component(name):
+            raise ValueError("Invalid species in previous OMArk selection")
+        for path in (output / "omark" / name, output / "omamer_search" / (name + ".omamer")):
+            if path.is_symlink():
+                links[path] = None
+    with ExitStack() as rollback:
+        for target, source in links.items():
+            if target.is_symlink():
+                previous = target.resolve()
+                if previous == source:
+                    continue
+                rollback.callback(link_result, previous, target)
+            elif target.exists():
+                raise ValueError(f"Refusing to replace local OMArk output: {target}")
+            else:
+                rollback.callback(target.unlink, missing_ok=True)
+            if source is None:
+                target.unlink()
+            else:
+                link_result(source, target)
+        if old != state:
+            write_json_atomic(state_file, state)
+        rollback.pop_all()
+
+
 def genome(args, runner):
     sources = dict(args.input)
     if not sources or len(sources) != len(args.input) or not all(map(safe_component, sources)):
@@ -183,12 +289,12 @@ def genome(args, runner):
     output = args.genome
     state_file = output / ".omark-inputs.json"
     with exclusive_lock(output / ".omark.lock"):
+        runner.omark_runs.clear()
         old = json.loads(state_file.read_text()) if state_file.exists() else {}
         if (args.cds_signature and old.get("cds_signature") == args.cds_signature
                 and old.get("contract") == runner.contract and set(old["queries"]) == set(sources)
-                and all(runner.available(name, key) for name, key in old["queries"].items())):
+                and all(runner.has_hits(name, key) for name, key in old["queries"].items())):
             queries = old["queries"]
-            print("Skipped OMArk: matching species queries")
         elif args.cds_signature and not args.translated:
             return 75  # Ask the existing shell translation stage for its effective proteins.
         else:
@@ -196,25 +302,26 @@ def genome(args, runner):
             for name, source in sources.items():
                 protein = args.translated / (name + ".fa.gz") if args.translated else Path(source)
                 queries[name] = runner.protein(name, protein)
-                if old.get("contract") == runner.contract and old.get("queries", {}).get(name) == queries[name]:
-                    print(f"Skipped OMArk: {name}")
         runner.check_database()
         if EMPTY_QUERY in queries.values():
             raise ValueError("Genome evolution OMArk requires nonempty protein inputs")
-        for name, key in queries.items():
+        profiles = runner.profiles(queries.items())
+        links = {}
+        folders = {}
+        for (name, key), row in profiles.items():
+            if ((name, key) not in runner.omark_runs and old.get("contract") == runner.contract
+                    and old.get("queries", {}).get(name) == key):
+                print(f"Skipped OMArk: {name}")
             result = runner.result(name, key)
-            link_result(result / (name + ".omamer"), output / "omamer_search" / (name + ".omamer"))
-            link_result(result / "omark", output / "omark" / name)
-        for name in old.get("queries", {}).keys() - queries.keys():
-            if not safe_component(name):
-                raise ValueError("Invalid species in previous OMArk selection")
-            for path in (output / "omark" / name, output / "omamer_search" / (name + ".omamer")):
-                if path.is_symlink():
-                    path.unlink()
+            folder = Path(row["sum_file"]).parent
+            links[output / "omamer_search" / (name + ".omamer")] = result / (name + ".omamer")
+            links[output / "omark" / name] = folder
+            folders[name] = folder.name
+        first = next(iter(profiles.values()))
         state = {"cds_signature": args.cds_signature, "contract": runner.contract, "queries": queries,
+                 "reference": [first["selected_clade"], first["conserved_hogs"]], "profiles": folders,
                  "cache": os.path.relpath(runner.directory, output)}
-        if old != state:
-            write_json_atomic(state_file, state)
+        publish_selection(output, state_file, old, state, links)
     print(f"OMArk evaluated {runner.searches} new protein sets for {len(sources)} species.")
     return 0
 
@@ -366,7 +473,6 @@ def baseline(args, runner):
 def refinement(args, runner):
     root = args.refinement.resolve()
     from refinement_figure_inputs import locus_totals
-    from summarize_omark import parse_sum_file
 
     plan_data = (root / "plan.json").read_bytes()
     plan = json.loads(plan_data)
@@ -398,21 +504,23 @@ def refinement(args, runner):
     if not species or len(set(species)) != len(inputs) or set(species) != set(request.get("target_species", plan["species"])):
         raise ValueError("Final OMArk input species differ from the refinement plan")
     publication_hash = hashlib.sha256(receipt_data).hexdigest()
+    stages = {}
     for entry in inputs:
         name = entry["species"]
         keys = catalog_keys(runner, root, request, augmented, name)
         keys["refined"] = runner.protein(name, table.parent / entry["protein"])
+        stages[name] = keys
+    profiles = runner.profiles((name, key) for name, keys in stages.items() for key in keys.values())
+    for entry in inputs:
+        name = entry["species"]
+        keys = stages[name]
         counts = locus_totals(name, request, original_sources, request.get("sources", {}).get(name),
                               genomic.get(name, entry), table.parent)
-        summaries = {}
+        baseline = comparison_fields(profiles.get((name, keys["input"])))
         for phase, key in keys.items():
-            result = runner.result(name, key) / "omark" / (name + ".sum") if key != EMPTY_QUERY else None
-            if key not in summaries:
-                summaries[key] = comparison_fields(parse_sum_file(result) if result else None)
-            stats = summaries[key]
-            baseline = summaries[keys["input"]]
-            comparable = (stats["selected_clade"] not in ("", "-") and stats["selected_clade"] == baseline["selected_clade"]
-                          and stats["conserved_hogs"] == baseline["conserved_hogs"])
+            summary = profiles.get((name, key))
+            stats = comparison_fields(summary)
+            comparable = key != EMPTY_QUERY and keys["input"] != EMPTY_QUERY
             rows.append({"species": name, "stage": phase, **stats, "hogs_comparable_to_input": int(comparable),
                          "delta_missing_hogs_from_input": stats["missing_hogs"] - baseline["missing_hogs"] if comparable else "",
                          "annotated_gene_loci": counts.get(phase) or "",
@@ -421,7 +529,7 @@ def refinement(args, runner):
                          "protein_set_sha256": key, "database_sha256": runner.db_sha256,
                          "taxonomy_sha256": runner.taxonomy_sha256 or "",
                          **{name + "_version": version or sha for name, (version, sha) in runner.tools.items()},
-                         "sum_file": str(result) if result else ""})
+                         "sum_file": summary["sum_file"] if summary else ""})
     runner.check_database()
     if ContentDigestCache.signature(receipt) != generation:
         raise ValueError("Effective publication changed during OMArk comparison")
