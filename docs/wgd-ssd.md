@@ -6,6 +6,8 @@ multiplication inference, LOCUSKIT unquota self-synteny, CDSKIT YN00 dS,
 and NWKIT multiple-outgroup Ks correction. DupGen_finder, Whale, and ksrates
 are not runtime dependencies.
 
+See [optional WGD timing diagnostics](wgd-timing-diagnostics.md).
+
 ## Inputs and Execution
 
 Use an updated GeneGalleon runtime containing the new `nwkit wgd-count`,
