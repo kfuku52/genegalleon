@@ -1095,10 +1095,13 @@ def test_coanchored_merge_after_ordinary_projection_abstains(tmp_path, monkeypat
     assert model['support'] == {'donors': voters} and model['cds'] == first + second
 
 
-def shifted_join(tmp_path, strand, phase, case, *, first=None, second=None, linker='', omitted=''):
+def shifted_join(tmp_path, strand, phase, case, *, first=None, second=None, linker='', omitted='', terminal=None):
     """Two intact sources. The projection includes part of an internal source intron."""
     first = first or 'ATG' + 'CAA' * 59 + 'GCT' + 'TAC' * 59
     second = second or 'ATG' + 'GAG' * 109 + 'TAA'
+    if terminal:
+        replacement, discarded = terminal
+        second = second[:-len(replacement)] + replacement
     if case == 'noncanonical':
         first = 'TTG' + first[3:]
     cut = 180 + (-phase) % 3
@@ -1111,6 +1114,9 @@ def shifted_join(tmp_path, strand, phase, case, *, first=None, second=None, link
     split = 120 + (-phase) % 3
     dna = ('C' * 400 + first[:cut] + intron + first[cut:] + bridge + linker
            + second[:split] + skip + second[split:] + 'C' * 400)
+    if terminal:
+        final = len(dna) - 400 + 66
+        dna = dna[:final-2] + 'AG' + discarded + dna[final+len(discarded):]
     middle = 400 + len(first + intron)
     if strand == '-':
         dna = str(Seq(dna).reverse_complement())
@@ -1131,7 +1137,12 @@ def shifted_join(tmp_path, strand, phase, case, *, first=None, second=None, link
         proposed[-1:] = [block(middle + len(bridge), end), last]
         blocks = proposed
         exon = block(end + len(gap), end + len(gap + omitted), phase)
-        other = source_model('b', [block(start, end), exon, last], second[:split] + omitted + second[split:], strand)
+        tail, tail_blocks = second[split:], [last]
+        if terminal:
+            retained = block(end + len(skip), len(dna)-400-len(replacement), phase)
+            tail_blocks = [retained, block(final, final + len(discarded))]
+            tail = tail[:-len(replacement)] + discarded
+        other = source_model('b', [block(start, end), exon, *tail_blocks], second[:split] + omitted + tail, strand)
     else:
         other = source_model('b', [block(start, len(dna)-400)], second, strand)
     models = [source, other]
@@ -1167,7 +1178,7 @@ def shifted_join(tmp_path, strand, phase, case, *, first=None, second=None, link
     return SimpleNamespace(request=request, genome=Genome(dna), models=models, index=index, search=search,
                            native=native, paths=[native], original=original, sequence=sequence,
                            projected=str(Seq(original).translate())[:-1], retained=str(Seq(sequence).translate())[:-1],
-                           donors=donors, cut=cut, counts={})
+                           donors=donors, cut=cut, counts={}, terminal=terminal)
 
 
 def run_shifted_join(data, monkeypatch):
@@ -1206,6 +1217,8 @@ def shifted_alignments(data, monkeypatch, case, *, tandem=False, compound_traces
                         if protein == data.projected:
                             trace, extra = compound_traces.get(donor, (trace, 0))
                             end += extra
+                            if donor == 'd4' and case == 'partial_terminal':
+                                stop -= 1
                         elif protein == data.models[0]['protein']:
                             stop, end = 120, 124
                             trace = '60' + ''.join('-' + aa for aa in data.projected[60:64]) + '60'
@@ -1213,7 +1226,11 @@ def shifted_alignments(data, monkeypatch, case, *, tandem=False, compound_traces
                             assert protein == data.models[1]['protein']
                             a, b, _ = data.models[1]['blocks'][1]
                             skipped = (b - a) // 3
-                            start = length - stop + skipped + 1
+                            if data.terminal:
+                                replacement, discarded = data.terminal
+                                stop -= len(discarded) // 3 - 1
+                                end -= len(replacement) // 3 - 1
+                            start = end - stop + skipped + 1
                             trace = '40' + ''.join(aa + '-' for aa in protein[40:40+skipped]) + str(stop-40-skipped)
                     elif protein == data.projected:
                         at = 61 if case == 'slip' or data.cut % 3 == 2 else 60
@@ -1238,7 +1255,8 @@ def shifted_alignments(data, monkeypatch, case, *, tandem=False, compound_traces
                         start, trace = 121, str(stop)
                         if donor == 'd4' and case == 'overlap':
                             start = 120
-                    line = f'q{i} d{j} 98 1 {stop} {len(protein)} {start} {end} {max(end, length)} 100 {trace}\n'
+                    size = max(end, length) + int(donor == 'd4' and case == 'long_subject')
+                    line = f'q{i} d{j} 98 1 {stop} {len(protein)} {start} {end} {size} 100 {trace}\n'
                     handle.write(line)
                     if donor == contested and ((case in ('native_tie', 'protein_tie', 'other_tie', 'off_locus_tie') and protein == data.retained)
                                                or (case == 'fragment_tie' and protein == data.models[0]['protein'])):
@@ -1278,7 +1296,107 @@ def test_compound_join_proves_all_changes_in_one_search(tmp_path, monkeypatch, s
     proof = change['compound_check']
     assert proof['native_transcript_id'] == 'join.t' and proof['in_frame_bases'] == {'a': 360, 'b': 333}
     assert proof['paired_flanks'] == [[59, 64 + bool(phase)], [123, 127], [166, 167 + bool(phase)]]
+    assert 'terminal' not in proof
     assert [h['compound_check']['substitutions'] for h in event['support']] == [[], [], [[61, 'W']]]
+
+
+@pytest.mark.parametrize('strand', ['+', '-'])
+def test_compound_terminal_extension(tmp_path, monkeypatch, strand):
+    data = compound_join(tmp_path, strand, phase=1, terminal=('GTTGCTAAATGA', 'CAATTTTAA'))
+    p = data.projected
+    traces = {'d3': (f'{len(p)-3}VL2', 0), 'd4': (f'{len(p)-1}KR', 0)}
+    calls = shifted_alignments(data, monkeypatch, '', compound_traces=traces)
+    (gene,), (event,), (decision,), _ = run_shifted_join(data, monkeypatch)
+    assert len(calls) == 1 and gene['candidates'][0]['cds'] == data.original
+    assert decision['fallback'] == event['fallback']
+    proof = event['fallback']['donor_shift']['compound_check']
+    assert proof['native_transcript_id'] == 'join.t'
+    assert proof['paired_flanks'] == [[59, 65], [123, 127], [166, 168]]
+    penultimate, final = data.models[1]['blocks'][-2:]
+    donor = int(strand == '+')
+    assert proof['terminal'] == dict(left_flank=len(p)-4, source_peptide='QF', replacement_peptide='VAK',
+                                     source_junction=[penultimate[donor], final[1-donor]], exact_donors=['d1'])
+    checks = [h['compound_check'] for h in event['support']]
+    assert [h['substitutions'] for h in checks] == [[], [[len(p)-3, 'L']], [[len(p)-1, 'R']]]
+    assert all(h['query_interval'][1] == h['query_length'] == len(p)
+               and h['subject_interval'][1] == h['subject_length'] for h in checks)
+
+
+@pytest.mark.parametrize('case', ['new_splice', 'reuse_stop', 'missing_stop', 'incomplete_source', 'changed_start'])
+def test_compound_terminal_unsafe_geometry(tmp_path, case):
+    data = compound_join(tmp_path, '+', terminal=('GTTGCTAAATGA', 'CAATTTTGA'))
+    path = dict(data.native, sequence=data.original)
+    candidate = dict(checked=path, protein=data.projected, genetic_code=1,
+                     protect_rna_paths=data.models, windows={'a': {0}, 'b': {127}})
+    assert splits.compound_intervals(candidate)['terminal']
+    blocks = path['cds']
+    start, end, _ = blocks[-1]
+    if case == 'new_splice':
+        blocks[-1:] = [[start, end-9, 0], [end+24, end+33, 0]]
+    elif case == 'reuse_stop':
+        old_end = data.models[1]['blocks'][-1][1]
+        blocks[-1:] = [[start, end-3, 0], [old_end-3, old_end, 0]]
+    elif case == 'missing_stop':
+        path['sequence'] = data.original[:-3] + 'GGA'
+    elif case == 'incomplete_source':
+        data.models[1]['cds'] = data.models[1]['cds'][:-3] + 'GGA'
+    elif case == 'changed_start':
+        a, b, _ = blocks[0]
+        blocks[:1] = [[a-33, a-30, 0], [a+3, b, 0]]
+    assert splits.compound_intervals(candidate) is None
+
+
+def test_compound_terminal_single_new_residue(tmp_path, monkeypatch):
+    data = compound_join(tmp_path, '+', terminal=('GCTTAG', 'CAATTTTAA'))
+    calls = shifted_alignments(data, monkeypatch, '', compound_traces={})
+    (gene,), (event,), _, _ = run_shifted_join(data, monkeypatch)
+    assert len(calls) == 1 and gene['candidates'][0]['cds'] == data.original
+    terminal = event['fallback']['donor_shift']['compound_check']['terminal']
+    assert terminal['replacement_peptide'] == 'A' and terminal['exact_donors'] == ['d1', 'd3', 'd4']
+
+
+@pytest.mark.parametrize('case', [
+    'partial_terminal', 'long_subject', 'trailing_gap', 'tail_gap', 'donor_gap', 'masked', 'last_tie', 'no_whole_match',
+    'internal_gap', 'stop_only', 'old_stop_only', 'same_peptide', 'partial_source', 'no_native', 'two',
+])
+def test_compound_terminal_requires_complete_proof(tmp_path, monkeypatch, case):
+    replacement = 'TGA' if case == 'stop_only' else 'GTTGCTAAATGA'
+    old = {'same_peptide': 'GTCGCCAAGTAA', 'old_stop_only': 'TAA'}.get(case, 'CAATTTTAA')
+    data = compound_join(tmp_path, '-', terminal=(replacement, old), extra=int(case == 'last_tie'))
+    p, traces = data.projected, {}
+    n = len(p)
+    if case == 'partial_terminal':
+        traces['d4'] = (str(n-1), -1)
+    elif case == 'trailing_gap':
+        traces['d4'] = (f'{n}-W', 1)
+    elif case == 'tail_gap':
+        traces['d4'] = (f'{n-2}A--W1', 0)
+    elif case == 'donor_gap':
+        traces['d4'] = (f'{n-1}-W1', 1)
+    elif case == 'masked':
+        traces['d4'] = (f'{n-1}KX', 0)
+    elif case == 'last_tie':
+        traces = dict.fromkeys(['d3', 'd4'], (f'{n-1}KR', 0))
+    elif case == 'no_whole_match':
+        for d, i in zip(['d1', 'd3', 'd4'], [n-4, n-2, n-1], strict=True):
+            traces[d] = (f'{i}{p[i]}W{n-i-1}', 0)
+    elif case == 'internal_gap':
+        traces['d4'] = (f'61{p[61]}-1-W{n-63}', 0)
+    elif case == 'partial_source':
+        data.models[1]['quality']['annotated_partial'] = True
+    elif case == 'no_native':
+        data.paths.clear()
+    calls = shifted_alignments(data, monkeypatch, case, compound_traces=traces)
+    genes, events, (decision,), _ = run_shifted_join(data, monkeypatch)
+    assert not genes and not events and len(calls) == 1
+    if case in ('stop_only', 'old_stop_only', 'same_peptide', 'partial_source'):
+        assert decision['fallback']['reason'] == 'unsafe_compound_source_junctions'
+    elif case == 'no_native':
+        assert decision['fallback']['reason'] == 'missing_verified_native_join'
+    elif case == 'two':
+        assert decision['fallback']['reason'] == 'insufficient_anchored_donor_support'
+    else:
+        assert decision['fallback']['reason'] == 'unconfirmed_compound_source_junctions'
 
 
 @pytest.mark.parametrize('case', [

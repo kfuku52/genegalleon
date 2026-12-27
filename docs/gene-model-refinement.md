@@ -586,7 +586,21 @@ both flanks, in the same DIAMOND BTOP alignment. Gaps on either side,
 masked or ambiguous residues and incomplete coverage fail the proof.
 A strict majority must match each new amino acid. Each adjacent pair
 must match together in at least one voter, as must a new split codon with
-both neighbors. A verified discordant lifted outer marker can abstain
+both neighbors.
+
+The start codon must be retained. Normally the last translated codon
+and stop must also be retained. One alternative covers a join that
+extends the penultimate source exon into its final intron. The last
+whole retained codon must end at the old splice donor and lie entirely
+in the proposed final exon. Contiguous new bases in that intron must
+encode a nonempty peptide and a stop. The discarded final exon must
+encode a different, nonempty continuation. Every voter must align from
+the retained flank through both protein ends without gaps or masked
+residues in that interval. A strict majority must match each replacement
+residue, including the last, and at least one voter must match the
+entire interval including the flank.
+
+A verified discordant lifted outer marker can abstain
 only after this proof and only when none of the voters supplied a matching
 ordinary projection. It supplies no vote.
 
@@ -598,7 +612,11 @@ The sibling `compound_check` records the native transcript,
 in-frame bases per source and inclusive, zero-based protein flank indices.
 Each voter's `support` entry records `compound_check` with zero-based,
 half-open alignment intervals and the position and donor amino acid of
-each substitution within the checked runs.
+each substitution within the checked runs. For a replacement terminus,
+`compound_check.terminal` records the zero-based left flank, the source
+donor and acceptor boundaries in transcript order, both peptides and
+the donors matching the entire interval. Each voter's check also records
+the query and subject lengths for comparison with the alignment ends.
 
 #### Other merge evidence and safeguards
 

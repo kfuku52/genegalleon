@@ -196,6 +196,37 @@ def source_donor_shift(path, fragments):
     return change
 
 
+def _compound_terminal(candidate, source, flank, origin):
+    """The last retained codon must end at the donor of the final source intron."""
+    path, protein = candidate['checked'], candidate['protein']
+    if len(source['blocks']) < 2 or flank >= len(protein) - 1 or len(origin) != len(path['sequence']):
+        return
+    previous, discarded = source['blocks'][-2:]
+    last = path['cds'][-1]
+    donor = int(path['strand'] == '+')
+    step = 1 if donor else -1
+    start = 3 * (flank + 1)
+    added = len(origin) - start
+    # Keep the entire flank and extension in one exon. All bases through
+    # the stop must be new and lie strictly inside the old intron.
+    if (discarded[2] or last[1] - last[0] < added + 3 or previous[1] - previous[0] < 3
+            or (last[donor] - previous[donor]) * step != added
+            or (discarded[1-donor] - last[donor]) * step < 0
+            or any(pos is not None for pos in origin[start:])):
+        return
+    old_start = len(source['cds']) - (discarded[1] - discarded[0])
+    old = source['protein'][old_start // 3:]
+    new = protein[flank+1:]
+    if not old or old == new:
+        return
+    for cds, peptide in ((source['cds'][old_start:], old), (path['sequence'][start:], new)):
+        if (len(cds) != 3 * (len(peptide) + 1)
+                or str(Seq(cds).translate(table=candidate['genetic_code'])) != peptide + '*'):
+            return
+    return {'left_flank': flank, 'source_junction': [previous[donor], discarded[1-donor]],
+            'source_peptide': old, 'replacement_peptide': new}
+
+
 def compound_intervals(candidate):
     """Bracket every discontinuity in either CDS with whole, ordered source codons."""
     path = candidate['checked']
@@ -237,11 +268,17 @@ def compound_intervals(candidate):
             anchors.append((i // 3, j // 3))
     # The terminal stop cannot serve as a paired protein flank.
     n, m = len(candidate['protein']), len(reference) // 3
-    if not anchors or anchors[0] != (0, 0) or anchors[-2:] != [(n-1, m-2), (n, m-1)]:
+    if not anchors or anchors[0] != (0, 0):
         return
     runs = [[a, b] for (a, x), (b, y) in pairwise(anchors) if b != a+1 or y != x+1]
     if runs:
-        return {'in_frame_bases': retention, 'paired_flanks': runs}
+        proof = {'in_frame_bases': retention, 'paired_flanks': runs}
+        if anchors[-2:] != [(n-1, m-2), (n, m-1)]:
+            terminal = _compound_terminal(candidate, sources[-1], anchors[-1][0], origin)
+            if not terminal:
+                return
+            proof['terminal'] = terminal
+        return proof
 
 
 def verify_donor_shift(projected, native, genome):
@@ -751,12 +788,14 @@ def _confirm_insertion(proposal, native, before, after, traces):
     return True
 
 
-def _compound_trace(protein, paired, edges, traceback, bounds):
+def _compound_trace(protein, paired, edges, traceback, bounds, *, terminal=False):
     """Replay one winning BTOP. A donor-only residue breaks the edge before q."""
     if not bounds:
         return
     start, end, size, left, right, length = bounds
     tokens = re.findall(r'\d+|[ACDEFGHIKLMNPQRSTVWY-]{2}', traceback)
+    if terminal and (end != size or right != length):
+        return
     if (size != len(protein) or not 0 <= start <= min(paired) <= max(paired) < end <= size
             or not 0 <= left < right <= length or ''.join(tokens) != traceback):
         return
@@ -769,15 +808,18 @@ def _compound_trace(protein, paired, edges, traceback, bounds):
         a, b = token
         if a == b or (a != '-' and protein[q:q+1] != a):
             return
-        if (a == '-' and q in edges) or (b == '-' and q in paired):
+        if (a == '-' and (q in edges or terminal and q == size)) or (b == '-' and q in paired):
             return
         if a != '-' and q in paired:
             differences.append([q, b])
         q += a != '-'
         s += b != '-'
     if (q, s) == (end, right):
-        return {'query_interval': [start, end], 'subject_interval': [left, right],
-                'substitutions': differences}
+        evidence = {'query_interval': [start, end], 'subject_interval': [left, right],
+                    'substitutions': differences}
+        if terminal:
+            evidence.update(query_length=size, subject_length=length)
+        return evidence
 
 
 def _confirm_compound(candidate, votes, traces):
@@ -785,14 +827,26 @@ def _confirm_compound(candidate, votes, traces):
     runs = candidate['compound']['paired_flanks']
     paired = {i for a, b in runs for i in range(a, b + 1)}
     edges = {i for a, b in runs for i in range(a + 1, b + 1)}
+    novel = {i for a, b in runs for i in range(a + 1, b)}
+    terminal = candidate['compound'].get('terminal')
+    if terminal:
+        tail = range(terminal['left_flank'], len(candidate['protein']))
+        paired.update(tail)
+        edges.update(tail[1:])
+        novel.update(tail[1:])
     shape = coding_shape(candidate['checked'])
     mismatches = []
     for donor, hit in votes.items():
-        evidence = _compound_trace(candidate['protein'], paired, edges, *traces[shape, donor])
+        evidence = _compound_trace(candidate['protein'], paired, edges, *traces[shape, donor], terminal=bool(terminal))
         if not evidence:
             return False
         hit['compound_check'] = evidence
         mismatches.append({i for i, _ in evidence['substitutions']})
+    if terminal:
+        exact = [d for d, diff in zip(votes, mismatches, strict=True) if diff.isdisjoint(tail)]
+        if not exact:
+            return False
+        terminal['exact_donors'] = exact
     # Each new junction needs an exact local match in one voter, including
     # both flanks of a split codon or a deletion with no new residues.
     offset = 0
@@ -802,8 +856,7 @@ def _confirm_compound(candidate, votes, traces):
         if (offset % 3 and site in edges and site+1 in edges
                 and not any(diff.isdisjoint(range(site-1, site+2)) for diff in mismatches)):
             return False
-    return (all(2 * sum(i in diff for diff in mismatches) < len(votes)
-                for a, b in runs for i in range(a + 1, b))
+    return (all(2 * sum(i in diff for diff in mismatches) < len(votes) for i in novel)
             and all(any(i-1 not in diff and i not in diff for diff in mismatches) for i in edges))
 
 
