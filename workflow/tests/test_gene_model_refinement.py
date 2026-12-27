@@ -2189,6 +2189,867 @@ def test_fission_resolves_only_a_uniquely_flanked_conflict(tmp_path, monkeypatch
             assert 'off_locus_fusion_donors' not in decision
 
 
+@pytest.fixture
+def flanked_native_pair(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    n = refinement.refinement_native_splits
+    target = {'l': ('l', 'chr', '+', 20, 120), 'r': ('r', 'chr', '+', 2100, 2200)}
+    blocks = {'far': [[('l', 'high'), ('r', 'low')]]}
+    panel = {'donors': {'target': ['near', 'far', 'third']},
+             'sister_clades': {'target': [[['near']], [['far', 'third']]]}}
+    calls = []
+
+    def flanks(species, donor):
+        calls.append((species, donor))
+        return (blocks[donor], target) if donor in blocks else None
+
+    search = n.DonorSearch(panel, None, tmp_path, 1, flanking_blocks=flanks)
+    search.positions = {
+        'near': {'x': ('x', 'c', '+', 10, 310), 'y': ('y', 'c', '+', 10310, 10610)},
+        'far': {'x': ('x', 'd', '-', 100500, 100800), 'y': ('y', 'd', '-', 200, 500),
+                'insertion': ('i', 'd', '+', 800, 900),
+                'low': ('lo', 'd', '+', 10, 110), 'high': ('hi', 'd', '+', 101000, 101100)}}
+    a, b = 'M' * 100, 'K' * 100
+    candidate = {'source_protein': a + b, 'proteins': (a, b),
+                 'source_windows': (set(range(100)), set(range(100, 200))),
+                 'source_span': dict(seqid='chr', strand='+', start=1000, end=2000)}
+
+    def alignment(p, donor, query, score=100, identity=1., coverage=1.):
+        return p, dict(donor=donor, query=query, bitscore=score, identity=identity, coverage=coverage), str(len(p)), 0, len(p)
+
+    hits = [alignment(p, d, q) for d in ('near', 'far') for p, q in ((a, 'x'), (b, 'y'))]
+    monkeypatch.setattr(search, 'alignments', lambda *args, **kwargs: iter(hits))
+    params = dict(refinement.DEFAULTS)
+
+    def evaluate(**kwargs):
+        return search.fission_support('target', {'pair': candidate}, params, **kwargs)['pair']
+
+    return SimpleNamespace(search=search, panel=panel, blocks=blocks, target=target, calls=calls, candidate=candidate,
+                           hits=hits, alignment=alignment, params=params, evaluate=evaluate)
+
+
+def _anchor_data(*blocks, swap=False):
+    rows = [[(d, t, s) if swap else (t, d, s) for t, d, s in block] for block in blocks]
+    raw = ''.join('###\n' + ''.join(f'{t}\t{d}\t{s}\n' for t, d, s in block) for block in rows)
+    return [[(t, d) for t, d, _ in block] for block in rows], raw.encode()
+
+
+@pytest.fixture
+def scored_native_pair(flanked_native_pair):
+    f = flanked_native_pair
+    f.candidate['owner'] = 'gene'
+    f.target.update(target_gene=('target_gene', 'chr', '+', 1000, 2000), r=('r', 'chr', '-', 2100, 2200),
+                    u=('u', 'chr', '+', 0, 10), v=('v', 'chr', '+', 2300, 2400))
+    f.near = f.search.positions['near']
+    f.near.update(lo=('lo', 'c', '+', 0, 8), hi=('hi', 'c', '-', 10700, 10800),
+                  lo2=('lo2', 'other', '+', 0, 8), hi2=('hi2', 'other', '+', 11000, 11100))
+    f.direct = [('l', 'lo', 200), ('target_gene', 'x', '273L'), ('target_gene', 'y', 597),
+                ('r', 'y', '47L'), ('r', 'hi', 563)]
+    f.elsewhere = [('u', 'lo2', 300), ('v', 'hi2', 400)]
+    return f
+
+
+@pytest.mark.parametrize('case', ['normal', 'swapped', 'unreceipted', 'changed'])
+def test_native_scores_follow_verified_pair_orientation(tmp_path, scored_native_pair, case):
+    f = scored_native_pair
+    swapped = case == 'swapped'
+    job = dict(id='pair', a='near' if swapped else 'target', b='target' if swapped else 'near')
+    refinement.atomic_json(tmp_path / 'plan.json', {'request': {'schema': refinement.rescue.SCHEMA},
+                                                    'synteny_jobs': [job]})
+
+    def receipt(directory, members, **deps):
+        directory.mkdir(parents=True)
+        for name, data in members.items():
+            (directory / name).write_bytes(data)
+        files = {name: refinement.digest(directory / name) for name in members}
+        refinement.atomic_json(directory / 'receipt.json', {'key': {'dependencies': deps}, 'files': files})
+        return refinement.digest(directory / 'receipt.json')
+
+    blocks, raw = _anchor_data(f.direct, f.elsewhere, swap=swapped)
+    bed = ''.join(f'{c}\t{a}\t{b}\t{t}\t0\t{s}\n' for t, c, s, a, b in f.target.values())
+    prepared = receipt(tmp_path / 'prepared' / 'target', {'genes.bed': bed.encode()})
+    directory = tmp_path / 'synteny' / 'pair'
+    member = 'target.query.lifted.anchors'
+    members = {'blocks.json': json.dumps(blocks).encode()}
+    if case != 'unreceipted':
+        members[member] = raw
+    comparison = receipt(directory, members)
+    if case == 'unreceipted':
+        (directory / member).write_bytes(raw)
+    correspondence = receipt(tmp_path / 'correspondence', {'edges.json': b'[]'},
+                             anchors={'pair': comparison}, prepared={'target': prepared})
+    selection = tmp_path / 'selected'
+    selected = receipt(selection, {'selection.json': b'{}'}, correspondence=correspondence)
+    with refinement.ReceiptSnapshot(refinement.rescue.verified) as proof:
+        load = refinement.native_fission_blocks(tmp_path, {'rescue_output': tmp_path}, selection, selected, proof)
+        if case == 'changed':
+            (directory / member).write_bytes(raw.replace(b'47L', b'46L'))
+            with pytest.raises(ValueError, match='Stage dependency content changed'):
+                load('target', 'near')
+            return
+        f.blocks['near'], target = load('target', 'near')
+        assert target == f.target
+        assert (f.evaluate()['reason'] == 'supported_split') == (case != 'unreceipted')
+
+
+@pytest.mark.parametrize('case', [
+    'direct', 'inverted', 'left_minus', 'not_lifted', 'source_lifted', 'flank_lifted', 'second_primary',
+    'source_boundary', 'flank_boundary', 'same_strand', 'wrong_partner_strand', 'wrong_query_strand',
+    'other_target', 'other_source', 'other_flank', 'duplicate', 'other_tie', 'not_nearest',
+    'partial', 'same_chromosome', 'unplaced', 'long', 'rival_hit',
+])
+def test_short_native_adjudicates_only_one_incompatible_lifted_edge(scored_native_pair, case):
+    f = scored_native_pair
+    rows, pos = f.direct, f.near
+    scores = {'not_lifted': (3, 47), 'source_lifted': (2, '597L'), 'flank_lifted': (4, '563L'),
+              'second_primary': (1, 273), 'source_boundary': (2, 470), 'flank_boundary': (4, 470)}
+    if case in scores:
+        i, score = scores[case]
+        rows[i] = (*rows[i][:2], score)
+    elif case in ('inverted', 'left_minus'):
+        pos.update(x=('x', 'c', '-', 10310, 10610), y=('y', 'c', '-', 10, 310))
+        if case == 'inverted':
+            rows[0], rows[-1] = ('l', 'hi', 200), ('r', 'lo', 563)
+        else:
+            f.target['target_gene'] = ('target_gene', 'chr', '-', 1000, 2000)
+            f.candidate['source_span']['strand'] = '-'
+            f.blocks['far'] = [[('l', 'low'), ('r', 'high')]]
+            rows[0], rows[3] = ('l', 'lo', 563), ('l', 'y', '47L')
+    elif case == 'same_strand':
+        f.target['r'] = ('r', 'chr', '+', 2100, 2200)
+    elif case == 'wrong_partner_strand':
+        pos['hi'] = ('hi', 'c', '+', 10700, 10800)
+    elif case == 'wrong_query_strand':
+        pos['y'] = ('y', 'c', '-', 10310, 10610)
+    elif case in ('other_target', 'other_source', 'other_flank'):
+        t, q = {'other_target': ('z', 'y'), 'other_source': ('target_gene', 'z'), 'other_flank': ('z', 'hi')}[case]
+        f.elsewhere.append((t, q, 300))
+    elif case == 'duplicate':
+        rows.append(rows[3])
+    elif case in ('other_tie', 'not_nearest'):
+        f.target['z'] = ('z', 'chr', '-', 2100 if case == 'other_tie' else 2050, 2150)
+        pos['z'] = ('z', 'c', '-', 10900, 11000)
+        rows.append(('z', 'z', 100))
+    elif case in ('partial', 'same_chromosome'):
+        pos.update(lo2=('lo2', 'c', '+', 0, 500 if case == 'partial' else 10800),
+                   hi2=('hi2', 'c', '+', 11000, 11100))
+    elif case == 'unplaced':
+        f.elsewhere.append(('z', 'unknown', 100))
+    elif case == 'long':
+        pos['y'] = ('y', 'c', '+', 10311, 10611)
+    elif case == 'rival_hit':
+        f.hits.append(f.alignment(f.candidate['proteins'][1], 'near', 'copy', 95))
+    f.blocks['near'] = refinement.refinement_native_splits.scored_anchor_blocks(*_anchor_data(rows, f.elsewhere))
+    record = f.evaluate()
+    if case not in ('direct', 'inverted', 'left_minus'):
+        assert record['reason'] == 'insufficient_collinear_donor_species'
+        return
+    assert record['basis'] == 'oriongeno_and_flanked_donor_pairs'
+    assert [h['species'] for h in record['support']] == ['far', 'near']
+    pair = record['support'][1]
+    assert pair['relative_locus'] == 'ambiguous'
+    evidence = pair['internal_anchors']
+    flank, partner, _ = rows[0] if case == 'left_minus' else rows[-1]
+    assert evidence['disregarded_edge'] == dict(target=flank, query='y', score=47, lifted=True,
+                                                reason='weak_lifted_link_incompatible_with_flank_orientation')
+    assert evidence['lifted_source_link'] == dict(target='target_gene', query='x', score=273, lifted=True)
+    assert evidence['primary_links'] == [dict(target='target_gene', query='y', score=597),
+                                         dict(target=flank, query=partner, score=563)]
+    assert f.search.relative_locus('target', 'near', f.candidate['source_span'], ['x', 'y']) is None
+    assert f.evaluate() == record and len(f.calls) == 2
+
+
+@pytest.mark.parametrize('case', [
+    'direct', 'inverted', 'nearest', 'target_overlap', 'donor_overlap', 'inside', 'same_chromosome',
+    'singleton', 'unexamined', 'third_block', 'unplaced', 'duplicate', 'repeated', 'extra_partner',
+    'rival_partner', 'rival_primary', 'rival_source', 'rival_query', 'remote_primary', 'primary_alias',
+])
+def test_lifted_edge_flank_reuse_requires_a_checked_empty_interval(scored_native_pair, case):
+    f = scored_native_pair
+    n = refinement.refinement_native_splits
+    f.target['v'] = ('v', 'chr', '+', 2040, 2080)
+    f.near['extra'] = ('extra', 'other', '-', 11200, 11300)
+    extra = ('r', 'extra', 200)
+    other = [*f.elsewhere, extra]
+    blocks = [other, f.direct]
+    if case == 'inverted':
+        other[:2] = [('u', 'hi2', 300), ('v', 'lo2', 400)]
+        f.near.update(lo2=('lo2', 'other', '+', 200, 250), extra=('extra', 'other', '+', 0, 100))
+        blocks.reverse()
+    elif case in ('nearest', 'target_overlap'):
+        start = 2300 if case == 'nearest' else 2090
+        f.target['v'] = ('v', 'chr', '+', start, start+50)
+    elif case in ('donor_overlap', 'inside'):
+        start = 11099 if case == 'donor_overlap' else 6000
+        f.near['extra'] = ('extra', 'other', '-', start, start+100)
+    elif case == 'same_chromosome':
+        for q in ('lo2', 'hi2', 'extra'):
+            _, _, strand, start, end = f.near[q]
+            f.near[q] = (q, 'c', strand, start+20000, end+20000)
+    elif case in ('singleton', 'unexamined'):
+        blocks.append([other.pop()] + ([other.pop()] if case == 'unexamined' else []))
+    elif case in ('third_block', 'repeated', 'rival_partner', 'rival_primary', 'rival_source', 'rival_query'):
+        t, q = {'third_block': ('r', 'unknown'), 'repeated': ('r', 'extra'), 'rival_partner': ('u', 'extra'),
+                'rival_primary': ('v', 'hi'), 'rival_source': ('target_gene', 'extra'),
+                'rival_query': ('v', 'x')}[case]
+        blocks.append([(t, q, 400)])
+    elif case in ('unplaced', 'duplicate', 'extra_partner'):
+        other.append({'unplaced': ('missing', 'z', 400), 'duplicate': extra, 'extra_partner': ('r', 'lo2', 100)}[case])
+    elif case == 'remote_primary':
+        f.target.update(p=('p', 'remote', '+', 0, 20), q=('q', 'remote', '-', 100, 120))
+        f.near['z'] = ('z', 'c', '+', 8, 10)
+        blocks.append([('p', 'z', 300), ('q', 'hi', 400)])
+    elif case == 'primary_alias':
+        f.near['extra'] = ('hi', *f.near['extra'][1:])
+    f.blocks['near'] = n.scored_anchor_blocks(*_anchor_data(*blocks))
+    record = f.evaluate()
+    if case not in ('direct', 'inverted'):
+        assert record['fallback']['excluded_donors']['near'] == 'ambiguous_flanks'
+        assert record['reason'] == 'insufficient_collinear_donor_species'
+        return
+    assert record['basis'] == 'oriongeno_and_flanked_donor_pairs'
+    vote = record['support'][1]
+    assert vote['relative_locus'] == 'ambiguous'
+    assert vote['internal_anchors']['external_marker_reuse'] == {
+        'reason': 'outside_empty_interval_on_other_donor_chromosome', 'target': 'r', 'query': 'extra',
+        'outer_anchors': [list(row[:2]) for row in other[:2]],
+        'donor_interval': ['other', 250, 11000, '-'] if case == 'inverted' else ['other', 8, 11000, '+']}
+    assert f.evaluate() == record and len(f.calls) == 2
+
+
+@pytest.mark.parametrize('fault', ['absent', 'bad_score', 'bad_mark', 'extra', 'truncated', 'swapped',
+                                   'reordered', 'merged', 'non_utf8', 'no_header', 'extra_field'])
+def test_unmatched_scores_never_partially_enable_native_proofs(scored_native_pair, fault):
+    f = scored_native_pair
+    blocks, raw = _anchor_data(f.direct, f.elsewhere)
+    bad = {'absent': None, 'bad_score': raw.replace(b'400', b'NaN'), 'bad_mark': raw.replace(b'47L', b'47LL'),
+           'extra': raw + b'###\nu v 1\n', 'truncated': raw.rsplit(b'\n', 2)[0],
+           'swapped': _anchor_data(f.direct, f.elsewhere, swap=True)[1],
+           'reordered': _anchor_data(f.direct, f.elsewhere[::-1])[1], 'merged': raw.replace(b'\n###\n', b'\n'),
+           'non_utf8': raw.replace(b'400', b'\xff'), 'no_header': raw[4:], 'extra_field': raw.replace(b'400', b'400 2')}
+    f.blocks['near'] = refinement.refinement_native_splits.scored_anchor_blocks(blocks, bad[fault])
+    assert f.blocks['near'] == blocks
+    assert f.evaluate()['reason'] == 'insufficient_collinear_donor_species'
+
+
+@pytest.mark.parametrize('case', [
+    'inside', 'elsewhere', 'same_chromosome', 'minus_target', 'long_consecutive', 'boundary', 'higher_minimum',
+    'one_branch', 'minimum', 'no_pooling', 'no_inside', 'overlap_interval', 'partial_query', 'unplaced', 'inverted_bounds',
+    'duplicate', 'rival_query', 'rival_source', 'split_blocks', 'no_score', 'lifted', 'short_unanchored',
+    'tie', 'insufficient_paired', 'distant', 'overlap', 'missing_flank', 'wrong_owner', 'fusion', 'start',
+])
+def test_independent_primary_native_pairs(scored_native_pair, case):
+    f = scored_native_pair
+    n = refinement.refinement_native_splits
+    # One nonconsecutive pair and one inverted pair at the 100 kb limit.
+    f.near['i'] = ('i', 'c', '-', 400, 500)
+    links = [('target_gene', 'x', 273), ('target_gene', 'y', 597)]
+    near = [[f.direct[0], *links, f.direct[-1]]]
+    far = [[('l', 'high', 300), *links, ('r', 'low', 400)]]
+    if case in ('elsewhere', 'same_chromosome', 'overlap_interval', 'partial_query', 'no_inside', 'unplaced'):
+        near.insert(0, f.elsewhere)
+        if case in ('same_chromosome', 'overlap_interval', 'partial_query'):
+            end = {'same_chromosome': 10850, 'overlap_interval': 10699, 'partial_query': 10609}[case]
+            f.near.update(lo2=('lo2', 'c', '+', end-5, end), hi2=('hi2', 'c', '+', 11000, 11100))
+        elif case == 'no_inside':
+            far.append(f.elsewhere)
+            f.search.positions['far'].update(lo2=f.near['lo2'], hi2=f.near['hi2'])
+        elif case == 'unplaced':
+            f.elsewhere.append(('missing', 'unknown', 50))
+    elif case == 'minus_target':
+        f.candidate['source_span']['strand'] = '-'
+        f.target['target_gene'] = ('target_gene', 'chr', '-', 1000, 2000)
+        for block in (near[0], far[0]):
+            block[0], block[-1] = ('l', block[-1][1], 300), ('r', block[0][1], 400)
+    elif case == 'long_consecutive':
+        del f.search.positions['far']['insertion']
+    elif case in ('boundary', 'insufficient_paired'):
+        p, h, _, start, length = f.hits[3]
+        paired = 90 if case == 'boundary' else 89
+        h.update(identity=.50, coverage=.90)
+        f.hits[3] = p, h, str(paired) + 'A-' * (100 - paired), start, length
+    elif case in ('minimum', 'higher_minimum', 'no_pooling'):
+        f.params['min_support'] = 3
+        if case == 'higher_minimum':
+            f.search.positions['third'] = f.search.positions['far']
+            f.blocks['third'] = n.scored_anchor_blocks(*_anchor_data(*far))
+        if case == 'no_pooling':
+            near.append(f.elsewhere)
+            f.search.positions['third'] = {q: f.near[q] for q in 'xy'}
+        if case != 'minimum':
+            f.hits.extend(f.alignment(p, 'third', q) for p, q in zip(f.candidate['proteins'], 'xy', strict=True))
+    elif case == 'one_branch':
+        f.panel['sister_clades']['target'] = [[['near', 'far']]]
+    elif case == 'inverted_bounds':
+        far[0][0], far[0][-1] = ('l', 'low', 300), ('r', 'high', 400)
+    elif case == 'duplicate':
+        far[0].append(links[0])
+    elif case in ('rival_query', 'rival_source'):
+        far.append([('other', 'x', 300)] if case == 'rival_query' else [('target_gene', 'unknown', 300)])
+    elif case == 'split_blocks':
+        far.append([far[0].pop(2)])
+    elif case == 'lifted':
+        far[0][2] = ('target_gene', 'y', '597L')
+    elif case == 'short_unanchored':
+        del f.near['i']
+        near.append(f.elsewhere)
+        near[0].pop(1)
+    elif case == 'tie':
+        f.hits.append(f.alignment(f.candidate['proteins'][1], 'far', 'copy', 95, coverage=.2))
+    elif case == 'distant':
+        f.search.positions['far']['x'] = ('x', 'd', '-', 100501, 100801)
+    elif case == 'overlap':
+        f.near['y'] = ('y', 'c', '+', 309, 609)
+    elif case == 'missing_flank':
+        far[0].pop()
+    elif case == 'wrong_owner':
+        f.candidate['owner'] = 'gene.1'
+    elif case == 'fusion':
+        f.hits.append(f.alignment(f.candidate['source_protein'], 'third', 'fusion'))
+    elif case == 'start':
+        f.candidate.update(genetic_code=1, paths=[{'sequence': 'TTG'}, {'sequence': 'ATG'}])
+    f.blocks['near'] = n.scored_anchor_blocks(*_anchor_data(*near, swap=True), swap=True)
+    f.blocks['far'] = _anchor_data(*far)[0] if case == 'no_score' else n.scored_anchor_blocks(*_anchor_data(*far))
+    record = f.evaluate()
+    if case in ('inside', 'elsewhere', 'same_chromosome', 'minus_target', 'long_consecutive', 'boundary', 'higher_minimum'):
+        assert record['reason'] == 'supported_split' and record['basis'] == 'oriongeno_and_primary_donor_pairs'
+        assert record['fallback']['complementary_reason'] == 'missing_short_consecutive_pair'
+        assert record['fallback']['primary_pair_species'] == [h['species'] for h in record['support']]
+        assert len(record['support']) == f.params['min_support'] and len(record['split_support_groups']) == 2
+        assert all(h['pair_role'] == 'primary_pair' and len(h['internal_anchors']['primary_links']) == 2
+                   for h in record['support'])
+        if case in ('elsewhere', 'same_chromosome'):
+            assert record['fallback']['inside_species'] == ['far']
+            assert record['support'][1]['relative_locus'] == 'ambiguous'
+        assert f.evaluate() == record and len(f.calls) == f.params['min_support']
+    else:
+        assert record['reason'] == 'insufficient_collinear_donor_species' and 'basis' not in record
+        if case == 'no_inside':
+            assert record['fallback']['primary_pairs']['reason'] == 'missing_inside_primary_pair'
+        if case == 'one_branch':
+            assert record['fallback']['primary_pairs']['reason'] == 'split_support_on_one_sister_branch'
+        if case == 'no_pooling':
+            assert record['fallback']['anchor_species'] == ['third']
+            assert record['fallback']['primary_pairs']['primary_pair_species'] == ['far', 'near']
+        causes = {'insufficient_paired': 'insufficient_paired_coverage', 'no_score': 'missing_anchor_scores',
+                  'lifted': 'lifted_source_assignment', 'rival_source': 'rival_source_assignment',
+                  'rival_query': 'rival_target_assignment', 'duplicate': 'ambiguous_flanks'}
+        if case in causes:
+            assert record['fallback']['primary_pairs']['excluded_donors']['far'] == causes[case]
+
+
+@pytest.mark.parametrize('case', [
+    'both', 'several_remote', 'local', 'extra_local', 'singleton', 'duplicate', 'repeated', 'unknown', 'mixed', 'negative',
+    'two_markers', 'rival_source', 'rival_query', 'unplaced_extra', 'overlap', 'lifted',
+])
+def test_primary_pair_accepts_only_remote_outer_marker_assignments(scored_native_pair, case):
+    f = scored_native_pair
+    n = refinement.refinement_native_splits
+    f.target.update(p=('p', 'remote', '+', 0, 10), q=('q', 'remote', '-', 100, 120))
+    f.target.update(p2=('p2', 'remote', '+', 0, 10), q2=('q2', 'remote', '-', 100, 120))
+    f.near.update(i=('i', 'c', '-', 400, 500), z=('z', 'c', '+', 0, 7))
+    links = [('target_gene', 'x', 273), ('target_gene', 'y', 597)]
+    remote = [('p', 'z', 500), ('q', 'hi', 400)]
+    near = [[f.direct[0], *links, f.direct[-1]], remote]
+    # The second bounding marker belongs to a disjoint empty interval,
+    # not the inverted block containing the pair.
+    far = [[('l', 'high', 300), *links, ('r', 'low', 400)], f.elsewhere, [('p2', 'lo2', 300), ('q2', 'z', 400)]]
+    f.search.positions['far'].update(lo2=('lo2', 'd', '+', 700000, 700100),
+                                     hi2=('hi2', 'd', '+', 710000, 710100), z=('z', 'd', '-', 720000, 720100))
+    if case == 'several_remote':
+        f.target.update(p3=('p3', 'another', '+', 0, 10), q3=('q3', 'another', '-', 100, 120))
+        f.near['z3'] = ('z3', 'c', '+', 11000, 11100)
+        near.append([('p3', 'hi', 300), ('q3', 'z3', 400)])
+    elif case == 'local':
+        for t in 'pq':
+            f.target[t] = (t, 'chr', *f.target[t][2:])
+    elif case == 'extra_local':
+        near.append([('u', 'lo2', 300), ('v', 'hi', 300)])
+        f.near['lo2'] = ('lo2', 'c', '+', 20000, 20100)
+    elif case == 'singleton':
+        remote.pop(0)
+    elif case == 'duplicate':
+        remote.append(remote[0])
+    elif case == 'repeated':
+        near.append([remote[-1]])
+    elif case == 'unknown':
+        del f.near['z']
+    elif case == 'mixed':
+        f.target['p'] = ('p', 'third', '+', 0, 10)
+    elif case == 'negative':
+        f.target['p'] = ('p', 'remote', '+', -1, 10)
+    elif case == 'two_markers':
+        remote[0] = ('p', 'lo', 500)
+    elif case in ('rival_source', 'rival_query', 'unplaced_extra'):
+        t, d = {'rival_source': ('target_gene', 'z'), 'rival_query': ('p', 'x'), 'unplaced_extra': ('bad', 'hi')}[case]
+        near.append([(t, d, 500)])
+    elif case == 'overlap':
+        f.search.positions['far']['lo2'] = ('lo2', 'd', '+', 100850, 100950)
+    elif case == 'lifted':
+        near[0][1] = ('target_gene', 'x', '273L')
+    f.blocks['near'] = n.scored_anchor_blocks(*_anchor_data(*near, swap=True), swap=True)
+    f.blocks['far'] = n.scored_anchor_blocks(*_anchor_data(*far))
+    record = f.evaluate()
+    if case not in ('both', 'several_remote'):
+        assert record['reason'] == 'insufficient_collinear_donor_species'
+        excluded = record['fallback']['primary_pairs']['excluded_donors']
+        assert excluded == {'far' if case == 'overlap' else 'near': {
+            'rival_query': 'rival_target_assignment', 'rival_source': 'rival_source_assignment',
+            'lifted': 'lifted_source_assignment', 'overlap': 'competing_flanking_interval'
+        }.get(case, 'ambiguous_flanks')}
+        return
+    assert record['basis'] == 'oriongeno_and_primary_donor_pairs'
+    assert record['fallback']['inside_species'] == ['near']
+    for vote, t, d, other in zip(record['support'], ('u', 'r'), ('lo2', 'hi'), ('p2', 'q'), strict=True):
+        reuse = vote['internal_anchors']['external_marker_reuse']
+        assert reuse['reason'] == 'other_target_chromosomes' and [t, d] in reuse['outer_anchors']
+        assert (reuse['target'], reuse['query']) == (t, d)
+        expected = [{'target': other, 'seqid': 'remote'}]
+        if case == 'several_remote' and d == 'hi':
+            expected.insert(0, {'target': 'p3', 'seqid': 'another'})
+        assert reuse['other_targets'] == expected
+    assert f.evaluate() == record and len(f.calls) == 2
+
+
+@pytest.mark.parametrize('case', [
+    'both', 'reverse_blocks', 'local_reuse_only', 'wrong_direct', 'wrong_inverted', 'unknown_strand',
+    'unchecked_bound', 'third_partner', 'overlapping_bounds', 'other_local', 'same_block', 'remote_fragment',
+    'malformed', 'duplicate_edge', 'source_alias', 'query_alias', 'internal_singleton', 'internal_partner',
+    'shared_right', 'outer_right', 'outer_reordered', 'outer_crossed', 'outer_target_overlap', 'outer_donor_overlap',
+    'outer_two_partners', 'outer_rival', 'outer_alias', 'outer_unchecked', 'outer_collision',
+    'outer_crossed_only', 'outer_other_overlap',
+])
+def test_primary_pair_checks_the_reused_edge_and_the_containing_block(scored_native_pair, case):
+    f = scored_native_pair
+    n = refinement.refinement_native_splits
+    f.near['i'] = ('i', 'c', '-', 400, 500)
+    far = f.search.positions['far']
+    far.update(high=('hi', 'd', '-', 101000, 101100), lo2=('lo2', 'd', '+', 700000, 700100),
+               hi2=('hi2', 'd', '+', 710000, 710100))
+    links = [('target_gene', 'x', 273), ('target_gene', 'y', 597)]
+    direct = [f.direct[0], *links, f.direct[-1]]
+    inverted = [('l', 'high', 300), *links, ('r', 'low', 400)]
+    empty = [('l', 'lo2', 300), ('v', 'hi2', 400)]
+
+    def remote(pos, marker, size):
+        chrom, start = pos[marker][1], pos[marker][3]
+        rows = []
+        for i in range(size):
+            t, d = f't{i}', f'd{i}'
+            f.target[t] = (t, 'remote', '+', i*100, i*100+50)
+            pos[d] = (d, chrom, '+', start+i*200, start+i*200+50)
+            rows.append((t, d if i else marker, 500))
+        pos.update(p=('p', 'another', '+', 0, 50), q=('q', 'another', '+', 100, 150))
+        return [rows, [('t0', 'p', 200), ('t1', 'q', 400)]]
+
+    near_blocks = [direct, *remote(f.near, 'hi', 5)]
+    far_blocks = [inverted, empty, *remote(far, 'lo2', 16)]
+    if case == 'reverse_blocks':
+        near_blocks.reverse()
+        far_blocks.reverse()
+    elif case == 'local_reuse_only':
+        far_blocks.pop()
+    elif case == 'wrong_direct':
+        f.near['lo'] = ('lo', 'c', '-', 0, 8)
+    elif case in ('wrong_inverted', 'unknown_strand'):
+        far['high'] = ('hi', 'd', '+' if case == 'wrong_inverted' else '.', 101000, 101100)
+    elif case == 'unchecked_bound':
+        inverted[0] = ('u', 'high', 300)
+        far.update(outer=('outer', 'd', '-', 101200, 101300))
+        inverted.insert(0, ('l', 'outer', 200))
+        f.target['u'] = ('u', 'chr', '+', 130, 150)
+    elif case == 'third_partner':
+        far_blocks.append([('l', 'p', 300), ('u', 'q', 300)])
+    elif case == 'overlapping_bounds':
+        far['lo2'] = ('lo2', 'd', '+', 101099, 101200)
+    elif case == 'other_local':
+        far_blocks.append([('u', 'lo2', 200), ('l', 'd2', 300)])
+    elif case == 'same_block':
+        far_blocks[2].append(('t0', 'd0', 100))
+    elif case == 'remote_fragment':
+        far_blocks[2] = far_blocks[2][:1]
+    elif case == 'malformed':
+        far['d9'] = ('d9', 'd', '+', 100, 100)
+    elif case == 'duplicate_edge':
+        far_blocks.append([('t0', 'lo2', 400), ('t1', 'd0', 300)])
+    elif case == 'source_alias':
+        f.target['t3'] = ('target_gene', *f.target['t3'][1:])
+    elif case == 'query_alias':
+        far['d3'] = ('x', *far['d3'][1:])
+    elif case == 'internal_singleton':
+        f.target['inner'] = ('inner', 'chr', '+', 1050, 1150)
+        far_blocks.append([('inner', 'p', 100)])
+    elif case == 'internal_partner':
+        far['inner'] = ('inner', 'd', '+', 1200, 1250)
+        inverted.append(('v', 'inner', 100))
+    elif case == 'shared_right':
+        empty[-1] = ('r', 'hi2', 400)
+    elif case.startswith('outer_'):
+        # v bounds the distant empty interval. Beyond r in the containing
+        # block, its partner must be below low because the block is inverted.
+        far['tail'] = ('tail', 'd', '-', 0, 8)
+        inverted.append(('v', 'tail', 200))
+        if case == 'outer_reordered':
+            inverted.reverse()
+            far_blocks.reverse()
+        elif case in ('outer_crossed', 'outer_crossed_only'):
+            far['tail'] = ('tail', 'd', '-', 101200, 101300)
+            if case == 'outer_crossed_only':
+                # Only v recurs. There is no second assignment for u or
+                # the remote target of lo2 to trigger the stricter proof.
+                empty[0] = ('u', 'lo2', 300)
+                far_blocks.pop()
+        elif case == 'outer_other_overlap':
+            empty[0] = ('u', 'lo2', 300)
+            far['lo2'] = ('lo2', 'd', '+', 101099, 101200)
+        elif case == 'outer_target_overlap':
+            f.target['v'] = ('v', 'chr', '+', 2199, 2400)
+        elif case == 'outer_donor_overlap':
+            far['tail'] = ('tail', 'd', '-', 0, 11)
+        elif case == 'outer_two_partners':
+            far['copy'] = ('copy', 'd', '-', 8, 10)
+            inverted.append(('v', 'copy', 100))
+        elif case == 'outer_rival':
+            far_blocks[2].append(('t1', 'tail', 200))
+        elif case == 'outer_alias':
+            far['tail'] = ('hi2', *far['tail'][1:])
+        elif case == 'outer_unchecked':
+            f.target['next'] = ('next', 'chr', '+', 2500, 2600)
+            far_blocks.append([('v', 'p', 200), ('next', 'q', 200)])
+        elif case == 'outer_collision':
+            f.target['next'] = ('next', 'chr', '+', 2500, 2600)
+            far['copy'] = ('copy', 'd', '-', 7, 9)
+            inverted.append(('next', 'copy', 100))
+    f.blocks['near'] = n.scored_anchor_blocks(*_anchor_data(*near_blocks, swap=True), swap=True)
+    f.blocks['far'] = n.scored_anchor_blocks(*_anchor_data(*far_blocks))
+    record = f.evaluate()
+    if case not in ('both', 'reverse_blocks', 'local_reuse_only', 'shared_right', 'outer_right', 'outer_reordered'):
+        assert record['reason'] == 'insufficient_collinear_donor_species'
+        rejected = 'near' if case == 'wrong_direct' else 'far'
+        assert rejected in record['fallback']['primary_pairs']['excluded_donors']
+        if case.startswith('outer_'):
+            assert record['fallback']['primary_pairs']['excluded_donors'] == {'far': 'ambiguous_flanks'}
+        return
+    assert record['basis'] == 'oriongeno_and_primary_donor_pairs'
+    assert record['fallback']['inside_species'] == ['near']
+    for vote, edge, reverse in zip(record['support'], (('l', 'lo2'), ('r', 'hi')), (True, False), strict=True):
+        proof = vote['internal_anchors']
+        assert proof['inverted'] == reverse
+        assert [link['query'] for link in proof['primary_links']] == ['x', 'y']
+        reuse = proof['external_marker_reuse']
+        assert (reuse['target'], reuse['query']) == edge
+        assert reuse['other_targets'] == [{'target': 't0', 'seqid': 'remote'}]
+        if reverse:
+            assert vote['relative_locus'] == 'ambiguous'
+            assert proof['outer_anchors'] == [['l', 'high'], ['r', 'low']]
+            assert reuse['outer_anchors'] == [['l', 'lo2'], ['r' if case == 'shared_right' else 'v', 'hi2']]
+            assert reuse['containing_link'] == ['l', 'high']
+            assert reuse['donor_interval'] == ['d', 700100, 710000, '+']
+            assert proof['donor_interval'] == ['d', 110, 101000, '-']
+    assert f.evaluate() == record and len(f.calls) == 2
+
+
+@pytest.mark.parametrize('case', [
+    'direct', 'inverted', 'one_link', 'different_blocks', 'similar_id', 'two_ids', 'rival', 'partial',
+    'same_chromosome', 'opposite_orientation', 'unplaced', 'other_target', 'other_source', 'duplicate',
+    'unanchored', 'long_pair', 'tie', 'extra_copy',
+])
+def test_short_pair_requires_direct_links_and_uninformative_disagreement(flanked_native_pair, case):
+    f = flanked_native_pair
+    f.candidate['owner'] = 'gene'
+    f.target['target_gene'] = ('target_gene', 'chr', '+', 1000, 2000)
+    pos = f.search.positions['near']
+    pos.update(lo=('lo', 'c', '+', 0, 8), hi=('hi', 'c', '+', 10700, 10800),
+               lo2=('lo2', 'other', '+', 0, 8), hi2=('hi2', 'other', '+', 11000, 11100))
+    direct = [('l', 'lo'), ('target_gene', 'x'), ('target_gene', 'y'), ('r', 'hi')]
+    elsewhere = [('l', 'lo2'), ('r', 'hi2')]
+    f.blocks['near'] = [direct, elsewhere]
+    if case == 'inverted':
+        direct[0], direct[-1] = ('l', 'hi'), ('r', 'lo')
+        pos.update(y=('y', 'c', '-', 10, 310), x=('x', 'c', '-', 10310, 10610))
+    elif case in ('one_link', 'different_blocks'):
+        link = direct.pop(2)
+        if case == 'different_blocks':
+            f.blocks['near'].append([direct[0], link, direct[-1]])
+    elif case == 'similar_id':
+        f.candidate['owner'] = 'gen'
+    elif case == 'two_ids':
+        f.target['gene'] = f.target['target_gene']
+    elif case == 'rival':
+        elsewhere.append(('target_gene', 'lo2'))
+    elif case in ('same_chromosome', 'partial', 'opposite_orientation'):
+        low = {'same_chromosome': 10800, 'partial': 500, 'opposite_orientation': 8}[case]
+        pos.update(lo2=('lo2', 'c', '+', 0, low), hi2=('hi2', 'c', '+', 11000, 11100))
+        if case == 'opposite_orientation':
+            elsewhere[:] = [('l', 'hi2'), ('r', 'lo2')]
+    elif case == 'unplaced':
+        elsewhere.append(('target_gene', 'unknown'))
+    elif case == 'other_target':
+        f.blocks['near'].append([('other', 'x')])
+    elif case == 'other_source':
+        f.target['other'] = ('other', 'chr', '+', 1050, 1500)
+        elsewhere.append(('other', 'lo2'))
+    elif case == 'duplicate':
+        direct.append(('target_gene', 'hi'))
+    elif case == 'unanchored':
+        direct[1:3] = []
+    elif case == 'long_pair':
+        pos['y'] = ('y', 'c', '+', 10311, 10611)
+    elif case == 'tie':
+        f.hits.append(f.alignment(f.candidate['proteins'][0], 'near', 'copy', 95))
+    elif case == 'extra_copy':
+        pos['copy'] = ('copy', 'c', '+', 400, 500)
+    record = f.evaluate()
+    if case in ('direct', 'inverted'):
+        assert record['reason'] == 'supported_split'
+        far, near = record['support']
+        assert far['relative_locus'] == 'inside' and far['pair_role'] == 'complement'
+        assert near['relative_locus'] == 'ambiguous' and near['pair_role'] == 'anchor'
+        assert near['internal_anchors']['target_ids'] == ['target_gene']
+        assert near['internal_anchors']['donor_interval'] == ['c', 8, 10700, pos['x'][2]]
+        assert f.evaluate() == record and len(f.calls) == 2
+    else:
+        assert record['reason'] == 'insufficient_collinear_donor_species'
+        assert 'near' in record['fallback']['excluded_donors']
+
+
+@pytest.mark.parametrize('case', ['intervening_gene', 'consecutive', 'higher_minimum', 'score_boundary'])
+def test_native_split_conserved_interval_complements_short_pair(flanked_native_pair, case):
+    f = flanked_native_pair
+    if case == 'consecutive':
+        del f.search.positions['far']['insertion']
+    elif case == 'higher_minimum':
+        f.params['min_support'] = 3
+        f.search.positions['third'] = f.search.positions['far']
+        f.blocks['third'] = f.blocks['far']
+        f.hits.extend([f.alignment(p, 'third', q) for p, q in zip(f.candidate['proteins'], 'xy', strict=True)])
+    elif case == 'score_boundary':
+        p, h, _, start, length = f.hits[2]
+        h.update(identity=.50, coverage=.90)
+        f.hits[2] = p, h, '80' + 'A-' * 20, start, length
+        f.hits.insert(0, f.alignment(p, 'far', 'other', 94.9))
+    record = f.evaluate()
+    assert record['reason'] == 'supported_split'
+    assert record['basis'] == 'oriongeno_and_flanked_donor_pairs'
+    assert record['fallback']['original_reason'] == 'insufficient_collinear_donor_species'
+    assert record['fallback']['anchor_species'] == ['near']
+    assert record['fallback']['complementary_species'] == (['far', 'third'] if case == 'higher_minimum' else ['far'])
+    assert len(record['support']) == f.params['min_support']
+    assert len(record['split_support_groups']) == 2
+    far, near = record['support'][:2]
+    assert far['gap_bases'] == 100_000 and far['relative_locus'] == 'inside'
+    assert far['consecutive'] == (case == 'consecutive')
+    assert near['gap_bases'] == 10_000 and near['consecutive'] and near['relative_locus'] is None
+    assert {r['species'] for r in record['support']} == {d for _, d in f.calls}
+    assert f.evaluate() == record
+    assert len(f.calls) == len(record['support'])
+
+
+@pytest.mark.parametrize(('case', 'cause'), [
+    ('no_flanks', 'missing_conserved_flanks'), ('one_flank', 'missing_conserved_flanks'),
+    ('wrong_orientation', 'ambiguous_flanks'), ('ambiguous', 'ambiguous_flanks'),
+    ('outside', 'off_locus_pair'), ('partial', 'ambiguous_flanks'),
+    ('distant', 'noncollinear_or_distant_pair'), ('dispersed', 'noncollinear_or_distant_pair'),
+    ('order', 'noncollinear_or_distant_pair'), ('strand', 'noncollinear_or_distant_pair'),
+    ('same_gene', 'noncollinear_or_distant_pair'), ('missing', 'missing_paired_protein_hit'),
+    ('tie', 'ambiguous_protein_hit'), ('near_tie', 'ambiguous_protein_hit'),
+    ('higher_weak', 'ambiguous_protein_hit'), ('weak', 'insufficient_full_length_homology'),
+    ('coverage', 'insufficient_full_length_homology'), ('paired', 'insufficient_full_length_homology'),
+    ('configured', 'insufficient_full_length_homology'),
+])
+def test_native_extended_pair_must_be_unambiguous_and_flanked(flanked_native_pair, case, cause):
+    f = flanked_native_pair
+    positions = f.search.positions['far']
+    if case == 'no_flanks':
+        f.blocks.clear()
+    elif case == 'one_flank':
+        del positions['high']
+    elif case == 'wrong_orientation':
+        f.blocks['far'] = [[('l', 'low'), ('r', 'high')]]
+    elif case in ('outside', 'ambiguous'):
+        positions.update(low2=('lo2', 'other', '+', 10, 110), high2=('hi2', 'other', '+', 1500, 1600))
+        f.blocks['far'] = (f.blocks['far'] if case == 'ambiguous' else []) + [[('l', 'high2'), ('r', 'low2')]]
+    elif case == 'partial':
+        positions['low'] = ('lo', 'd', '+', 600, 700)
+    elif case == 'distant':
+        positions['x'] = ('x', 'd', '-', 100501, 100801)
+    elif case == 'dispersed':
+        positions['x'] = ('x', 'other', '-', 100500, 100800)
+    elif case == 'order':
+        positions['x'], positions['y'] = positions['y'], positions['x']
+    elif case == 'strand':
+        positions['x'] = ('x', 'd', '+', 100500, 100800)
+    elif case == 'same_gene':
+        positions['x'] = ('y', 'd', '-', 100500, 100800)
+    elif case == 'missing':
+        f.hits.pop()
+    elif case in ('tie', 'near_tie', 'higher_weak'):
+        score = {'tie': 100, 'near_tie': 95, 'higher_weak': 110}[case]
+        f.hits.append(f.alignment(f.candidate['proteins'][0], 'far', 'other', score,
+                                  coverage=.40 if case == 'higher_weak' else 1.))
+    elif case == 'weak':
+        f.params['minimum_identity'] = .40
+        f.hits[2][1]['identity'] = .499
+    elif case == 'coverage':
+        f.hits[3][1]['coverage'] = .899
+    elif case == 'paired':
+        p, h, _, start, length = f.hits[3]
+        f.hits[3] = p, h, '79' + 'A-' * 21, start, length
+    elif case == 'configured':
+        f.params['minimum_coverage'] = .98
+        f.hits[2][1]['coverage'] = .97
+    record = f.evaluate()
+    assert record['reason'] == 'insufficient_collinear_donor_species'
+    assert record['fallback']['excluded_donors']['far'] == cause
+    assert record['minimum_species'] == 2 and sum(record['support_exclusions'].values()) == 1
+    assert [r['species'] for r in record['support']] == ['near']
+
+
+@pytest.mark.parametrize(('case', 'cause'), [
+    ('no_anchor', 'missing_short_consecutive_pair'), ('anchor_near_tie', 'missing_short_consecutive_pair'),
+    ('same_branch', 'split_support_on_one_sister_branch'), ('no_tree', 'species_tree_unavailable'),
+    ('minimum', 'insufficient_collinear_donor_species'), ('fusion', 'competing_fusion'),
+    ('self', 'missing_short_consecutive_pair'),
+])
+def test_native_fallback_requires_independent_unopposed_anchor(flanked_native_pair, case, cause):
+    f = flanked_native_pair
+    if case == 'no_anchor':
+        f.search.positions['near']['i'] = ('i', 'c', '-', 320, 600)
+    elif case == 'anchor_near_tie':
+        f.hits.append(f.alignment(f.candidate['proteins'][1], 'near', 'copy', 95))
+    elif case == 'same_branch':
+        f.panel['sister_clades']['target'] = [[['near', 'far']], [['third']]]
+    elif case == 'no_tree':
+        del f.panel['sister_clades']
+    elif case == 'minimum':
+        f.params['min_support'] = 3
+        f.hits.extend(f.hits[:2])
+    elif case == 'fusion':
+        f.hits.append(f.alignment(f.candidate['source_protein'], 'third', 'fused'))
+    elif case == 'self':
+        for row in f.hits[:2]:
+            row[1]['donor'] = 'target'
+    record = f.evaluate()
+    assert record['reason'] == 'insufficient_collinear_donor_species'
+    assert record['fallback']['reason'] == cause
+    assert {r['species'] for r in record['support']} <= {'near'}
+
+
+def test_native_fallback_does_not_change_accession_or_existing_votes(flanked_native_pair):
+    f = flanked_native_pair
+    accession = f.evaluate(accession_keys={'pair'})
+    assert 'fallback' not in accession and accession['reason'] == 'insufficient_collinear_donor_species'
+    assert [r['species'] for r in accession['support']] == ['near']
+    # The existing short route accepts this nonconsecutive, moderately paired hit.
+    f.search.positions['far']['x'] = ('x', 'd', '-', 1000, 1300)
+    f.hits[2][1].update(identity=.46, coverage=.66)
+    old = f.evaluate()
+    assert old['reason'] == 'supported_split' and 'fallback' not in old
+    assert {s['species'] for s in old['support']} == {'near', 'far'}
+    assert not f.calls
+
+
+def test_existing_three_species_extended_route_precedes_fallback(flanked_native_pair):
+    f = flanked_native_pair
+    del f.search.positions['far']['insertion']
+    f.search.positions['third'] = f.search.positions['far']
+    f.blocks['third'] = f.blocks['far']
+    f.hits.extend(f.alignment(p, 'third', q) for p, q in zip(f.candidate['proteins'], 'xy', strict=True))
+    record = f.evaluate()
+    assert record['reason'] == 'supported_split' and 'fallback' not in record
+    assert record['syntenic_adjacent_pairs'] == ['far', 'third']
+    assert {row['species'] for row in record['support']} == {'near', 'far', 'third'}
+
+
+def test_native_fallback_keeps_minimal_parameter_contract(flanked_native_pair):
+    f = flanked_native_pair
+    f.params.clear()
+    f.params.update(min_support=2, max_interval=200_000)
+    record = f.evaluate()
+    assert record['reason'] == 'supported_split'
+    assert record['paired_protein_donors'] == ['far', 'near']
+    f.hits[3][1]['identity'] = .49
+    assert f.evaluate()['fallback']['excluded_donors']['far'] == 'insufficient_full_length_homology'
+    f.search.flanking_blocks = None
+    del f.candidate['source_span']
+    assert f.evaluate()['reason'] == 'insufficient_collinear_donor_species'
+
+
+def test_donor_copy_also_matching_a_different_target_cannot_rescue_split(flanked_native_pair):
+    f = flanked_native_pair
+    first = dict(f.candidate, owner='first')
+    other = dict(f.candidate, owner='second', proteins=('W' * 100, 'V' * 100))
+    f.hits.append(f.alignment(other['proteins'][1], 'far', 'y'))
+    decisions = f.search.fission_support('target', {1: first, 2: other}, f.params)
+    assert decisions[1]['reason'] == 'insufficient_collinear_donor_species'
+    assert decisions[1]['fallback']['excluded_donors']['far'] == 'rival_matching_locus'
+
+
+@pytest.mark.parametrize('conflict', [
+    'splice', 'both_paths', 'extended', 'anchor', 'complement', 'opposition', 'excluded_fusion',
+    'accession', 'unassessed', 'second_variant', 'native_rival', 'transcript',
+])
+def test_unsupported_partition_exception_cannot_hide_competition(conflict):
+    first = dict(seqid='chr', strand='+', start=10, end=400, cds=[[10, 400, 0]])
+    second = dict(seqid='chr', strand='+', start=500, end=890, cds=[[500, 890, 0]])
+    native = dict(owner='g', bridge=[390, 500], paths=(first, second))
+    variant = dict(second, cds=[[500, 600, 0], [630, 890, 2]])
+    projected = dict(native, paths=(first, variant), projection_paths=[{'cds_sha256': x} for x in ('a', 'b')])
+    failed = dict(reason='insufficient_collinear_donor_species', support=[], fusion_annotation_support=[])
+    proposals = {1: native, 2: projected}
+    decisions = {1: dict(reason='supported_split', fallback={}), 2: failed}
+    edits = []
+    if conflict == 'splice':
+        projected['bridge'] = [391, 500]
+    elif conflict == 'both_paths':
+        projected['paths'] = (dict(first, cds=[[10, 160, 0], [190, 400, 0]]), variant)
+    elif conflict == 'extended':
+        failed['support_exclusions'] = {'unconfirmed_extended_pair': 1}
+    elif conflict in ('anchor', 'complement'):
+        failed['fallback'] = {'anchor_species' if conflict == 'anchor' else 'complementary_species': ['d']}
+    elif conflict == 'opposition':
+        failed['fusion_annotation_support'] = [{'donor': 'd'}]
+    elif conflict == 'excluded_fusion':
+        failed['off_locus_fusion_donors'] = ['d']
+    elif conflict == 'accession':
+        failed['accession_rna_support'] = ['d']
+    elif conflict == 'unassessed':
+        del decisions[2]
+    elif conflict == 'second_variant':
+        proposals[3], decisions[3] = projected.copy(), failed.copy()
+    elif conflict == 'native_rival':
+        del projected['projection_paths']
+    elif conflict == 'transcript':
+        edits.append(dict(checked=first, models=[{'source_gene_id': 'g'}]))
+    refinement._hold_competing_fallbacks(proposals, decisions, edits)
+    assert decisions[1]['reason'] == ('competing_model_edit' if edits else 'competing_splits')
+    assert failed['reason'] == 'insufficient_collinear_donor_species'
+
+
+def test_fallback_does_not_retire_transcript_repair():
+    path = dict(seqid='c', strand='+', start=0, end=90, cds=[[0, 90, 0]])
+    second = dict(path, start=100, end=190, cds=[[100, 190, 0]])
+    proposals = {1: dict(owner='x', paths=(path, second))}
+    edits = [dict(checked=path, models=[dict(source_gene_id='x')])]
+    decisions = {1: {'reason': 'supported_split', 'fallback': {}}}
+    refinement._hold_competing_fallbacks(proposals, decisions, edits)
+    assert decisions[1]['reason'] == 'competing_model_edit'
+
+
+@pytest.mark.parametrize('both_new', [True, False])
+def test_overlapping_fallback_never_blocks_existing_split(both_new):
+    def path(start):
+        return dict(seqid='c', strand='+', start=start, end=start+90, cds=[[start, start+90, 0]])
+    proposals = {1: dict(owner='x', paths=(path(0), path(100))), 2: dict(owner='y', paths=(path(180), path(300)))}
+    decisions = {1: {'reason': 'supported_split', 'fallback': {}}, 2: {'reason': 'supported_split'}}
+    if both_new:
+        decisions[2]['fallback'] = {}
+    refinement._hold_competing_fallbacks(proposals, decisions)
+    assert decisions[1]['reason'] == 'overlapping_splits'
+    assert decisions[2]['reason'] == ('overlapping_splits' if both_new else 'supported_split')
+
+
 def test_complete_orf_behind_partial_label_and_in_frame_splice():
     splits = refinement.refinement_native_splits
     quality = dict(valid_orf=False, usable=True, has_start=True, has_stop=True, annotated_partial=True)
@@ -2201,6 +3062,99 @@ def test_complete_orf_behind_partial_label_and_in_frame_splice():
         assert splits._in_frame_codons({'blocks': blocks[:1]}, path, 3) == set()
     assert splits.bridges_paired({'left': {0, 1, 2}, 'right': {6, 7, 8}}, set(range(9)))
     assert not splits.bridges_paired({'left': {0, 1, 2}, 'right': {6, 7, 8}}, {0, 1, 2, 6, 7, 8})
+
+
+@pytest.mark.parametrize('case', ['alone', 'owner', 'coding', 'transcript', 'split', 'opposite'])
+def test_native_join_cannot_escape_an_edit_on_the_projected_insertion(case):
+    proposal = dict(candidate_id='projected', seqid='c', strand='+', cds=[[0, 102, 0], [180, 270, 0]],
+                    owner_overlap=[{'gene_id': 'a'}, {'gene_id': 'b'}])
+    review = dict(proposal, candidate_id='native', cds=[[0, 90, 0], [180, 270, 0]],
+                  fallback={'donor_shift': {'proposal': proposal}, 'reason': 'supported_merge'})
+    candidates = {1: {'review': proposal}, 2: {'review': review, 'verification_only': True}}
+    bridge = review, refinement.repair_coordinates(review)
+    other = dict(candidate_id='edit', seqid='c', strand='-' if case == 'opposite' else '+',
+                 cds=[[300, 330, 0]] if case == 'owner' else [[90, 102, 0]],
+                 owner_overlap=[{'gene_id': 'a' if case == 'owner' else 'z'}])
+    path = refinement.repair_coordinates(other)
+    transcripts = [dict(checked=path, models=[dict(source_gene_id='z')])] if case == 'transcript' else []
+    splits = [dict(owner='z', paths=[path], source_span=path)] if case == 'split' else []
+    edits = [other] if case in ('owner', 'coding', 'opposite') else []
+    accepted = list(refinement._uncontested_bridges(
+        [bridge], candidates, edits, splits, {'z': {'blocks': path['cds']}}, transcripts))
+    if case in ('alone', 'opposite'):
+        assert accepted == [bridge]
+    else:
+        assert not accepted and review['fallback']['reason'] == 'competing_model_edit'
+
+
+@pytest.mark.parametrize('case', ['alone', 'old_only', 'new_only', 'owner', 'opposite', 'transcript', 'split', 'id'])
+def test_junction_slide_conflict_discards_only_the_verifier(case):
+    def model(identifier, blocks, owners):
+        review = dict(candidate_id=identifier, seqid='c', strand='+', cds=blocks,
+                      owner_overlap=[{'gene_id': g} for g in owners])
+        return dict(review=review, checked=refinement.repair_coordinates(review), windows=dict.fromkeys(owners))
+
+    projected = model('original', [[0, 90, 0], [180, 270, 0]], ['a', 'b'])
+    alternative = model('alternative', [[0, 92, 0], [182, 270, 1]], ['a', 'b'])
+    projected['slide_shape'] = 'alt'
+    alternative['verification_only'] = True
+    candidates = {'join': projected, 'alt': alternative}
+    blocks = [[180, 182, 0]] if case == 'old_only' else [[90, 92, 0]]
+    other = model('other', [[300, 330, 0]], ['a']) if case == 'owner' else model('other', blocks, ['z'])
+    if case == 'opposite':
+        other['review']['strand'] = '-'
+    edits = [other['review']] if case in ('owner', 'old_only', 'new_only', 'opposite') else []
+    path = other['checked']
+    transcripts = [dict(checked=path, models=[dict(source_gene_id='z')])] if case == 'transcript' else []
+    splits = [dict(owner='z', paths=[path], source_span=path)] if case == 'split' else []
+    selected = {'alternative': {}} if case == 'id' else {}
+    refinement._hold_contested_slides(candidates, edits, splits, {'z': {'blocks': blocks}}, transcripts, selected)
+    assert candidates['join'] is projected
+    assert ('alt' in candidates) == ('slide_shape' in projected) == (case in ('alone', 'opposite'))
+
+
+def test_junction_slide_verifier_cannot_claim_an_unrelated_donor_copy():
+    splits = refinement.refinement_native_splits
+    other = dict(review={'owner_overlap': [{'gene_id': 'x'}, {'gene_id': 'y'}]})
+    proposal = dict(review={'owner_overlap': [{'gene_id': 'a'}, {'gene_id': 'b'}]})
+    verifier = dict(proposal, verification_only=True, junction_slide={})
+    hits = {'other': {'d': {'query': 'q'}}, 'verifier': {'d': {'query': 'q'}}}
+    candidates = dict(other=other, proposal=proposal, verifier=verifier)
+    assert not splits._shared_merge_hits(candidates, hits, {})
+    hits['proposal'] = hits['verifier']
+    assert splits._shared_merge_hits(candidates, hits, {}) == {('d', 'q')}
+
+
+@pytest.mark.parametrize('strand', ['+', '-'])
+def test_source_shift_requires_one_explicit_in_frame_loss(strand):
+    def block(start, end, phase=0):
+        return [start, end, phase] if strand == '+' else [500-end, 500-start, phase]
+    source = dict(source_gene_id='one', source_transcript_id='one.t', quality={},
+                  blocks=[block(0, 90), block(150, 240), block(300, 390)])
+    def check(first, second=240, phase=0, sources=(source,)):
+        path = dict(strand=strand, cds=[block(0, first), block(150, second, phase), block(300, 390)])
+        return refinement.refinement_native_splits.source_donor_shift(path, sources)
+    assert check(90) is None
+    assert check(102)['added_bases'] == 12
+    for change in (check(87), check(94), check(102, phase=1)):
+        assert change['reason'] == 'unsafe_source_donor_shift'
+    assert check(102, 246)['reason'] == 'ambiguous_source_junction'
+    assert check(102, sources=[source, dict(source, blocks=[block(0, 102), *source['blocks'][1:]])])[
+        'reason'] == 'ambiguous_source_junction'
+
+
+@pytest.mark.parametrize('strand', ['+', '-'])
+def test_compound_shift_distinguishes_two_sites_from_two_assignments(strand):
+    def block(a, b):
+        return [a, b, 0] if strand == '+' else [900-b, 900-a, 0]
+    a = dict(source_gene_id='a', source_transcript_id='a.t', quality={},
+             blocks=[block(0, 90), block(150, 240), block(300, 390)])
+    b = dict(a, source_gene_id='b', source_transcript_id='b.t', blocks=[block(600, 810)])
+    path = dict(strand=strand, cds=[block(0, 102), block(150, 246), block(300, 381), *b['blocks']])
+    shift = refinement.refinement_native_splits.source_donor_shift
+    assert [c['junction_index'] for c in shift(path, [a, b])['compound']] == [0, 1]
+    b['blocks'] = [block(150, 246), block(300, 390)]
+    assert shift(path, [a, b]) == {'reason': 'ambiguous_source_junction'}
 
 
 def test_collinear_split_copies_and_lost_source_residues_veto_join(tmp_path, monkeypatch):
@@ -2313,6 +3267,81 @@ def test_competing_joins_require_every_alternative_to_project_off_locus(rival, e
     assert bool(selected) == expected
     if expected:
         assert selected[frozenset(('l','r'))] == {refinement.coding_shape(published[0])}
+
+
+@pytest.mark.parametrize('case', [
+    'edge_limits', 'minus_target', 'other_target', 'rival', 'wrong_copy', 'unplaced', 'missing_middle',
+    'two_blocks', 'different_proteins', 'swapped', 'unbounded_target', 'unbounded_donor', 'nearer_flank',
+    'ambiguous_flank', 'duplicate_bed', 'duplicate_query', 'ambiguous_map', 'source_orientation', 'source_order',
+])
+def test_internal_anchors_link_every_original_to_one_gene_in_one_block(tmp_path, case):
+    n = refinement.refinement_native_splits
+    # The middle source uses an exact receipted locus-to-BED mapping.
+    bed = ['c\t0\t100\tl\t0\t+', 'c\t500100\t500200\tt_a\t0\t+',
+           'c\t500300\t500400\tt_tx\t0\t+', 'c\t500500\t500600\tt_c\t0\t+',
+           'c\t1000600\t1000700\tr\t0\t+']
+    mapping = ['locus_id\tjcvi_id\tstatus', 'b\tt_tx\tselected']
+    if case == 'ambiguous_map':
+        mapping.append('b\tt_other\tselected')
+    if case == 'duplicate_bed':
+        bed.insert(0, 'other\t100\t200\tt_a\t0\t+')
+    target = n.read_positions(bed, mapping)
+    donor_bed = ['d\t0\t100\tx\t0\t+', 'd\t200\t1000\tq\t0\t-', 'd\t1000100\t1000200\ty\t0\t+',
+                 'd\t1100\t1300\tcopy\t0\t-']
+    if case == 'duplicate_query':
+        donor_bed.insert(0, 'elsewhere\t200\t1000\tq\t0\t-')
+    donor = n.read_positions(donor_bed)
+    span = dict(seqid='c', strand='+', start=500100, end=500600)
+    block = [('l', 'y'), ('t_a', 'q'), ('t_tx', 'q'), ('t_c', 'q'), ('r', 'x')]
+    blocks, owners = [block], ['a', 'b', 'c']
+    if case == 'minus_target':
+        span['strand'] = '-'
+        for t in ('t_a', 't_tx', 't_c'):
+            target[t] = (*target[t][:2], '-', *target[t][3:])
+        donor['q'] = ('q', 'd', '+', 200, 1000)
+        owners.reverse()
+    elif case == 'other_target':
+        blocks.append([('another', 'q')])
+    elif case == 'rival':
+        block.append(('t_tx', 'copy'))
+    elif case == 'wrong_copy':
+        owners[1] = 'tx.2'
+    elif case == 'unplaced':
+        del target['t_tx']
+    elif case == 'missing_middle':
+        block.pop(2)
+    elif case == 'two_blocks':
+        blocks.append([block[0], block.pop(2), block[-1]])
+    elif case == 'different_proteins':
+        block[2] = ('t_tx', 'copy')
+    elif case == 'swapped':
+        block[0], block[-1] = ('l', 'x'), ('r', 'y')
+    elif case == 'unbounded_target':
+        target['l'] = ('l', 'c', '+', 0, 99)
+    elif case == 'unbounded_donor':
+        donor['x'] = ('x', 'd', '+', 0, 99)
+    elif case in ('nearer_flank', 'ambiguous_flank'):
+        target['near'] = ('near', 'c', '+', 0, 100 if case == 'ambiguous_flank' else 200)
+        donor['inner'] = ('inner', 'd', '+', 800, 900)
+        block.append(('near', 'inner'))
+    elif case == 'source_orientation':
+        target['t_c'] = ('t_c', 'c', '-', 500500, 500600)
+    elif case == 'source_order':
+        owners.reverse()
+    calls = []
+    def load(s, d):
+        calls.append((s, d))
+        return iter(blocks), target
+    search = n.DonorSearch({}, None, tmp_path, 1, flanking_blocks=load)
+    search.positions['donor'] = donor
+    evidence, reason = search._internal_anchors('t', 'donor', span, owners, ['q'])
+    assert bool(evidence) == (case in ('edge_limits', 'minus_target'))
+    assert bool(evidence) != bool(reason)
+    if evidence:
+        assert evidence['outer_anchors'] == [['l', 'y'], ['r', 'x']]
+        assert evidence['donor_interval'][:3] == ['d', 100, 1000100]
+        assert search.relative_locus('t', 'donor', span, ['q']) == 'inside'
+    assert calls == [('t', 'donor')]
 
 
 def test_outer_flanks_ignore_internal_anchor_and_preserve_inversion():

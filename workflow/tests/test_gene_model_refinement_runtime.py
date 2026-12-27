@@ -1669,13 +1669,15 @@ def test_default_and_posthoc_omark_mixed_cohort_reuse_final_proteomes(tmp_path):
     assert len(captured.read_text().splitlines()) == len(names) + 3
 
 
-def test_ordinary_bridge_with_independent_diamond_donors(tmp_path):
+@pytest.mark.parametrize('coanchored', [False, True])
+def test_ordinary_bridge_with_independent_diamond_donors(tmp_path, monkeypatch, coanchored):
     fixture = import_module('test_projected_refinement')
     first, second = coding(561, 160)[:-3], coding(562, 150)
     intron, linker = 'GTTTAA' + 'C' * 60 + 'AG', 'GTTGCTTAC'
-    dna = first + intron + linker + second
-    path = [[0, len(first), 0], [len(first + intron), len(dna), 0]]
-    models = [fixture.source_model('a', [[0, len(first) + 6, 0]], first + 'GTTTAA', '+'),
+    offset = 400 if coanchored else 0
+    dna = 'C' * offset + first + intron + linker + second
+    path = [[offset, offset + len(first), 0], [offset + len(first + intron), len(dna), 0]]
+    models = [fixture.source_model('a', [[offset, offset + len(first) + 6, 0]], first + 'GTTTAA', '+'),
               fixture.source_model('b', [[len(dna) - len(second), len(dna), 0]], second, '+')]
     ownership = fixture.ownership(models)
     sequence = first + linker + second
@@ -1683,12 +1685,19 @@ def test_ordinary_bridge_with_independent_diamond_donors(tmp_path):
     donors = ['d1', 'd2', 'd3', 'd4']
     panel = dict(donors={'target': donors}, proteins={}, positions={}, executable={'path': 'diamond'},
                  sister_clades={'target': [[donors]]})
+    if coanchored:
+        panel['sister_clades']['target'] = [[donors[:2]], [donors[2:]]]
+    short = ('d2', 'd4') if coanchored else donors[:2]
     for donor in donors:
         fasta, bed = tmp_path / (donor + '.fa'), tmp_path / (donor + '.bed')
         # The shorter proteins can project a CDS but fail the 90% whole-protein check.
-        peptide = protein[:250] if donor in donors[:2] else protein
+        peptide = protein[:250] if donor in short else protein
         fasta.write_text(f'>q\n{peptide}\n')
-        bed.write_text(f'c\t0\t{3 * len(peptide)}\tq\t0\t+\n')
+        bed.write_text(f'c\t{offset}\t{offset + 3 * len(peptide)}\tq\t0\t+\n')
+        if coanchored:
+            with bed.open('a') as handle:
+                handle.write('c\t0\t200\tl\t0\t+\nc\t1500\t1800\tr\t0\t+\n'
+                             'dup\t0\t200\tu\t0\t+\ndup\t1500\t1800\tv\t0\t+\n')
         panel['proteins'][donor], panel['positions'][donor] = str(fasta), str(bed)
     projections = [dict(fixture.projection('q', donor, path, '+', sequence, ['a', 'b']), search='synteny_interval')
                    for donor in donors[:2]]
@@ -1699,14 +1708,305 @@ def test_ordinary_bridge_with_independent_diamond_donors(tmp_path):
     genome = fixture.Genome(dna)
     proposals = refinement.nominate_native_models(
         {}, [], originals, ownership, genome, 1, refinement.DEFAULTS, request, 'target', {}, [], records)
-    search = refinement.refinement_native_splits.DonorSearch(panel, None, tmp_path / 'diamond', 1)
+    n = refinement.refinement_native_splits
+    search = n.DonorSearch(panel, None, tmp_path / 'diamond', 1)
+    calls, run = [], n.run
+    def measured_run(command, *args, **kwargs):
+        calls.append(command[1])
+        return run(command, *args, **kwargs)
+    monkeypatch.setattr(n, 'run', measured_run)
+    if coanchored:
+        target = {'l': ('l', 'c', '+', 0, 200), 'r': ('r', 'c', '+', 1600, 1800)}
+        target.update({key: (key, 'c', '+', *m['blocks'][0][:2]) for key, m in originals.items()})
+        direct = [('l', 'l'), ('a', 'q'), ('b', 'q'), ('r', 'r')]
+        other = [('l', 'u'), ('r', 'v')]
+        search.flanking_blocks = lambda s, d: ([other] if d in short else [direct, other], target)
     (review, checked), = refinement.native_model_choices(
         proposals, refinement.DEFAULTS, request, 'target', search, genome, {})
     assert checked['sequence'] == sequence
+    assert calls == ['makedb', 'blastp']
+    if coanchored:
+        assert review['fallback']['matching_ordinary_donors'] == ['d1']
+        assert review['support_groups'] == [['d1'], ['d3']]
+        assert [h['donor'] for h in review['support']] == ['d1', 'd3']
+        assert all(h['internal_anchors']['target_ids'] == ['a', 'b'] for h in review['support'])
+        return
     assert review['basis'] == 'conserved_coding_bridge_and_complementary_fragments'
     assert review['ordinary_projection_donors'] == donors[:2]
     assert [h['donor'] for h in review['support']] == donors[2:]
     assert review['support_groups'] == [donors[2:]]
+
+
+def test_shifted_merge_reads_one_native_chain_and_publishes_its_diamond_evidence(tmp_path, monkeypatch):
+    fixture = import_module('test_projected_refinement')
+    first = coding(565, 120)[:-3]
+    data = fixture.shifted_join(tmp_path / 'diamond', '-', 2, 'runtime', first=first[:180] + 'GCT' + first[183:],
+                                second=coding(566, 110), linker='GAAGCTTAC')
+    event, decision, text = _run_shifted_diamond(tmp_path, monkeypatch, fixture, data)
+    assert decision['adopted_candidate_id'] == event['gene_id']
+    assert all(hit['insertion_check']['projected_gap'] == [60, 64] for hit in event['support'])
+    assert 'projection_source=' not in text
+
+
+def test_compound_merge_requires_gapless_diamond_voters(tmp_path, monkeypatch):
+    fixture = import_module('test_projected_refinement')
+    data = fixture.compound_join(tmp_path / 'diamond', '-', first=coding(565, 120)[:-3], second=coding(566, 110))
+    event, decision, text = _run_shifted_diamond(tmp_path, monkeypatch, fixture, data)
+    assert decision['candidate_id'] == event['gene_id'] and 'adopted_candidate_id' not in decision
+    assert event['fallback']['donor_shift']['compound_check']['paired_flanks'] == [[59, 64], [123, 127], [166, 167]]
+    assert all(hit['compound_check']['substitutions'] == [] for hit in event['support'])
+    assert 'projection_source=miniprot' in text
+
+
+def _run_shifted_diamond(tmp_path, monkeypatch, fixture, data):
+    genome, source, native = (tmp_path / path for path in ('genome.fa', 'input.gff3', 'native.gff3'))
+    genome.write_text('>c\n' + data.genome.dna + '\n')
+    source.write_text('##gff-version 3\n' + ''.join(annotation(
+        'c', m['source_gene_id'], m['source_transcript_id'], m['blocks'], '-') for m in data.models))
+    native.write_text('##gff-version 3\n' + annotation('c', 'join', 'join.t', data.native['cds'], '-'))
+    data.request['sources']['target'].update(gff=str(source), genome=str(genome))
+    data.request['oriongeno'] = {'predictions': {'target': {'gff': str(native)}}}
+    proteins = tmp_path / 'proteins.fa'
+    proteins.write_text('>q\n' + data.retained + '\n')
+    data.search.panel['proteins'] = dict.fromkeys(data.donors, str(proteins))
+    loci = [dict(gene_id=m['source_gene_id'], candidates=[m]) for m in data.models]
+    monkeypatch.setattr(refinement, 'iter_loci', lambda *_: loci)
+    calls, run = [], fixture.splits.run
+    def measured(command, *args, **kwargs):
+        calls.append(command[1])
+        return run(command, *args, **kwargs)
+    monkeypatch.setattr(fixture.splits, 'run', measured)
+    selected = {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in data.models}
+    decisions = []
+    (gene,), _, (event,), _, _ = refinement.prepare_reviewed_models(
+        data.request, 'target', None, selected, donor_search=data.search, merge_decisions=decisions)
+    assert calls == ['makedb', 'blastp']
+    assert event['gene_id'] == gene['gene_id']
+    assert decisions[0]['fallback'] == event['fallback']
+    assert event['fallback']['protein_donors'] == ['d1', 'd3', 'd4']
+    model, = gene['candidates']
+    assert model['cds'] == data.sequence and model['protein'] == data.retained
+    text = refinement.candidate_gff(gene, model, 'target')
+    assert 'oriongeno_native_transcripts=join.t' in text
+    published = [line.split('\t') for line in text.splitlines() if '\tCDS\t' in line]
+    assert [[int(row[3])-1, int(row[4]), int(row[7])] for row in published] == data.native['cds']
+    assert all(row[0] == 'c' and row[6] == '-' for row in published)
+    return event, decisions[0], text
+
+
+@pytest.mark.parametrize('agreement', ['all_exact', 'one_exact', 'one_opponent'])
+def test_junction_slide_publishes_native_model_and_paired_diamond_evidence(tmp_path, monkeypatch, agreement):
+    fixture = import_module('test_projected_refinement')
+    data = fixture.junction_slide_data(tmp_path, '-', first=coding(571, 150)[:-3],
+                                       middle=coding(573, 16)[3:-3], second=coding(572, 140))
+    target, *donors = ['Species_target', 'Species_one', 'Species_two', 'Species_three']
+    rows = []
+    for name in [target, *donors]:
+        genome, fasta, gff = (tmp_path / (name + suffix) for suffix in ('.fa', '.cds', '.gff3'))
+        if name == target:
+            genome.write_text('>c\n' + data.genome.dna + '\n')
+            gff.write_text('##gff-version 3\n' + ''.join(annotation(
+                'c', m['source_gene_id'], m['source_transcript_id'], m['blocks'], '-') for m in data.models))
+            fasta.write_text(''.join(f">{m['source_transcript_id']}\n{m['cds']}\n" for m in data.models))
+        else:
+            sequence = data.sequence
+            if agreement == 'one_exact' and name != donors[0]:
+                sequence = sequence[:data.cut] + 'AAC' + sequence[data.cut+3:]
+            if agreement == 'one_opponent' and name == donors[-1]:
+                sequence = data.original
+            genome.write_text('>c\n' + sequence + '\n')
+            gff.write_text('##gff-version 3\n' + annotation('c', 'ref', 'q', [[0, len(sequence), 0]]))
+            fasta.write_text('>q\n' + sequence + '\n')
+        rows.append(dict(species=name, genome=genome, cds=fasta, gff=gff, genetic_code=1))
+    inputs, edges, tree = (tmp_path / name for name in ('inputs.tsv', 'edges.tsv', 'tree.nwk'))
+    write_tsv(inputs, list(rows[0]), rows)
+    write_tsv(edges, ['species_a', 'gene_a', 'species_b', 'gene_b'], [])
+    tree.write_text('(((Species_target:1,Species_one:1):1,Species_two:2):1,Species_three:3);\n')
+    table, _, _ = native_candidate_table(tmp_path, target, rows[0]['genome'], '##gff-version 3\n' +
+                                         annotation('c', 'join', 'join.t', data.native['cds'], '-'), engine='oriongeno')
+    # Freeze a synthetic rescue nomination before running the real refinement stages.
+    value = refinement.plan(tmp_path / 'inputs', inputs=inputs, edges=edges, oriongeno_inputs=table, species_tree=tree)
+    proposed = data.request['automatic_split_merges']['target'][0]['cds']
+    projections = [dict(fixture.projection(d + '_q', d, proposed, '-', data.original, ['a', 'b']),
+                        search='synteny_interval') for d in donors[:2]]
+    proposal, = refinement.rescue.split_model_candidates(projections, data.index, target)
+    value['request']['automatic_split_merges'] = {target: [proposal]}
+    root = tmp_path / 'refinement'
+    root.mkdir()
+    refinement.atomic_json(root / 'plan.json', value, immutable=True)
+    calls, run = [], fixture.splits.run
+    def measured(command, *args, **kwargs):
+        calls.append(command[1])
+        return run(command, *args, **kwargs)
+    monkeypatch.setattr(fixture.splits, 'run', measured)
+    with refinement.invocation_context():
+        effective = refinement.finalize(root, refinement.load(root))
+    assert calls == ['makedb', 'blastp']
+    event, = json.loads((effective / 'split_model_merges.json').read_text())
+    decision, = json.loads((effective / 'split_model_merge_decisions.json').read_text())
+    entry = next(r for r in refinement.verify_inputs(effective / 'inputs.tsv') if r['species'] == target)
+    assert decision['reason'] == 'merge_applied' and decision['candidate_id'] == proposal['candidate_id']
+    if agreement == 'one_opponent':
+        assert 'junction_slide' not in event and 'adopted_candidate_id' not in decision
+        assert event['projection_support'] == proposal['support'] and event['cds'] == proposed
+        assert [(name, seq) for name, _, seq in fasta_records(Path(entry['cds']))] == [
+            (proposal['candidate_id'], data.original)]
+        return
+    key = refinement.coding_shape(data.native), ('a', 'b')
+    identifier = target + '_ggmerge_' + hashlib.sha256(repr(key).encode()).hexdigest()[:16]
+    assert decision['adopted_candidate_id'] == event['gene_id'] == event['candidate_id'] == identifier
+    assert decision['adopted_cds_sha256'] == event['cds_sha256'] == hashlib.sha256(data.sequence.encode()).hexdigest()
+    assert decision['cds_sha256'] == proposal['cds_sha256'] != event['cds_sha256']
+    assert event['cds'] == data.native['cds'] and event['oriongeno_transcripts'] == ['join.t']
+    assert set(event['replaced_gene_ids']) == {target + '_a', target + '_b'}
+    assert event['basis'] == decision['basis'] == 'conserved_coding_bridge_and_complementary_fragments'
+    assert 'projection_support' not in event and 'projection_source' not in event
+    assert decision['junction_slide'] == event['junction_slide']
+    original = event['junction_slide']['proposal']
+    assert original['projection_support'] == proposal['support'] and original['cds'] == proposed
+    assert event['support'] == decision['support'] and len(event['support']) == 3
+    evidence = {r['donor']: r for r in event['junction_slide']['evidence']}
+    assert set(evidence) == set(donors)
+    for before, after in zip(original['support'], event['support'], strict=True):
+        assert before['donor'] == after['donor'] and before['query'] == after['query']
+        assert after['bitscore'] > before['bitscore'] and len(after['fragment_donor_intervals']) == 2
+        vote = evidence[after['donor']]
+        assert vote['subject_index'] == data.cut // 3 and vote['query'] == after['query']
+        if agreement == 'one_exact' and after['donor'] != donors[0]:
+            assert after['identity'] == before['identity'] < 1 and vote['subject_residue'] == 'N'
+        else:
+            assert after['identity'] == 1 and vote['subject_residue'] == data.retained[data.cut // 3]
+    for role, expected in [('cds', data.sequence), ('analysis_cds', data.sequence), ('protein', data.retained)]:
+        assert [(name, seq) for name, _, seq in fasta_records(Path(entry[role]))] == [(identifier, expected)]
+    mapped, = [r for r in refinement.read_table(entry['representative_map']) if r['species'] == target]
+    assert mapped['gene_id'] == mapped['candidate_id'] == identifier and mapped['status'] == 'merged_split_model'
+    for role in ('gff', 'analysis_gff'):
+        text = gzip.decompress(Path(entry[role]).read_bytes()).decode()
+        assert 'projection_source=' not in text and 'oriongeno_native_transcripts=join.t' in text
+        assert 'path_independent_donor_species_count=3' in text and proposal['candidate_id'] not in text
+        cds = [line.split('\t') for line in text.splitlines() if '\tCDS\t' in line]
+        assert all(row[6] == '-' and 'Parent=' + identifier + '.t1;' in row[8] for row in cds)
+        assert [[int(row[3])-1, int(row[4]), int(row[7])] for row in cds] == data.native['cds']
+    full = gzip.decompress((effective / 'full_annotation' / (target + '.gff3.gz')).read_bytes()).decode()
+    assert {line.split('\t')[8].split(';')[0] for line in full.splitlines() if '\tgene\t' in line} == {
+        'ID=a', 'ID=b', 'ID=' + identifier}
+    source = gzip.decompress((effective / 'source_annotation' / (target + '.gff3.gz')).read_bytes())
+    assert source == rows[0]['gff'].read_bytes()
+    assert json.loads((effective / 'summary.json').read_text())['changed_representatives'] == 1
+
+
+def test_complementary_splits_share_real_diamond_evidence(tmp_path, monkeypatch):
+    fixture = import_module('test_projected_refinement')
+    anchor_data = import_module('test_gene_model_refinement')._anchor_data
+    n = refinement.refinement_native_splits
+    donors = ['d1', 'd2', 'd3']
+    panel = dict(donors={'target': donors}, proteins={}, positions={}, executable={'path': 'diamond'},
+                 sister_clades={'target': [[['d1']], [['d2', 'd3']]]})
+    fasta, bed = ({d: [] for d in donors} for _ in range(2))
+    originals, native, projections, expected = [], {}, [], {}
+    blocks, short_blocks, target_positions, rna = [], [], {}, {}
+    dna = ''
+    owners = ('projected', 'duplicate', 'native', 'unflanked', 'rna', 'coanchored', 'primary', 'primary_rna')
+    for i, owner in enumerate(owners):
+        primary = owner in ('primary', 'primary_rna')
+        left = coding(2100 + i, 161)[:-3] + 'GTTTAA'
+        right = coding(3100 + i, 150)
+        spacer = 'AC' * 70 + 'AG'
+        dna += 'AC' * 500
+        a = [len(dna), len(dna) + len(left), 0]
+        dna += left + spacer + right
+        b = [len(dna) - len(right), len(dna), 0]
+        original = fixture.source_model(owner, [[a[0], a[1]-6, 0], b], left[:-6] + right, '+')
+        originals.append(original)
+        expected[owner] = [left, right]
+        if owner in ('rna', 'primary_rna'):
+            rna[refinement.rna_candidate_key(original, 'target')] = 2
+        x, y = owner + '_x', owner + '_y'
+        pieces = [(x, a, left), (y, b, right)]
+        projected = owner in ('projected', 'duplicate')
+        if projected:
+            for q, part, seq in pieces:
+                projections.extend(fixture.projection(q, d, [part], '+', seq, [owner])
+                                   for d in ('d1', 'd2' if q == x else 'd3'))
+        else:
+            native[owner] = [dict(seqid='c', strand='+', start=part[0], end=part[1], cds=[part],
+                                  native_gene_id=q, native_transcript_id=q + '.t') for q, part, _ in pieces]
+            if owner != 'unflanked':
+                lo, hi = owner + '_lo', owner + '_hi'
+                target_positions[lo] = (lo, 'c', '+', a[0]-400, a[0]-100)
+                target_positions[hi] = (hi, 'c', '+', b[1]+100, b[1]+400)
+                flanks = [f'{owner}\t0\t300\t{lo}\t0\t+\n', f'{owner}\t19000\t19300\t{hi}\t0\t+\n']
+                bed['d2'].extend(flanks)
+                if primary:
+                    target_positions[owner] = (owner, 'c', '+', a[0], b[1])
+                    rows = [(lo, lo, 200), (owner, x, 270), (owner, y, 590), (hi, hi, 500)]
+                    scored = n.scored_anchor_blocks(*anchor_data(rows))
+                    blocks.extend(scored)
+                    short_blocks.extend(scored)
+                    bed['d1'].extend(flanks)
+                else:
+                    blocks.append([(lo, lo), (hi, hi)])
+                if owner == 'coanchored':
+                    target_positions[owner] = (owner, 'c', '+', a[0], b[1])
+                    short_blocks.extend([[(lo, lo), (owner, x), (owner, y), (hi, hi)], [(lo, 'u'), (hi, 'v')]])
+                    bed['d1'].extend([f'{owner}\t0\t300\t{lo}\t0\t+\n', f'{owner}\t1900\t2200\t{hi}\t0\t+\n',
+                                      'dup\t0\t300\tu\t0\t+\n', 'dup\t1900\t2200\tv\t0\t+\n'])
+        for donor in donors:
+            separated = (donor == 'd2' and not projected) or (donor == 'd1' and primary)
+            if separated:
+                bed[donor].append(f'{owner}\t3000\t3300\t{owner}_intervening\t0\t-\n')
+            for q, _, seq in pieces:
+                if donor == 'd3' and (not projected or q == x):
+                    continue
+                start = 500 if q == x else 17000 if separated else 1200
+                peptide = str(Seq(seq).translate())[:-1]
+                fasta[donor].append(f'>{q}\n{peptide}\n')
+                bed[donor].append(f'{owner}\t{start}\t{start + len(seq)}\t{q}\t0\t+\n')
+                if owner == 'duplicate' and donor == 'd2' and q == y:
+                    fasta[donor].append(f'>rival\n{peptide}\n')
+                    bed[donor].append(f'elsewhere\t0\t{len(seq)}\trival\t0\t+\n')
+    for donor in donors:
+        for key, rows in [('proteins', fasta), ('positions', bed)]:
+            path = tmp_path / (donor + '.' + key)
+            path.write_text(''.join(rows[donor]))
+            panel[key][donor] = str(path)
+    index = fixture.ownership(originals)
+    rows = fixture.architecture.fission_paths(projections, 'target', index)
+    selected = {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in originals}
+    request = {'sources': {'target': dict(gff='unused', genetic_code=1)},
+               'parameters': refinement.DEFAULTS, 'projected_fissions': {'target': rows}}
+    pairs = {'d1': (short_blocks, target_positions), 'd2': (blocks, target_positions)}
+    search = n.DonorSearch(panel, None, tmp_path / 'search', 1, flanking_blocks=lambda s, d: pairs.get(d))
+    calls, decisions = [], []
+    run = n.run
+
+    def measured_run(command, *args, **kwargs):
+        calls.append(command[1])
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(n, 'run', measured_run)
+    monkeypatch.setattr(refinement, 'iter_loci', lambda *_: [
+        dict(gene_id=m['source_gene_id'], candidates=[m]) for m in originals])
+    genes, _, _, _, audit = refinement._prepare_reviewed_models(
+        request, 'target', None, selected, donor_search=search, genome=fixture.Genome(dna + 'AC' * 500),
+        ownership=index, fission_groups=native, fission_decisions=decisions, rna_counts=rna)
+    assert calls == ['makedb', 'blastp']
+    records = {r['source_gene_id']: r for r in decisions}
+    assert records['duplicate']['fallback']['excluded_donors']['d2'] == 'ambiguous_protein_hit'
+    assert records['unflanked']['fallback']['excluded_donors']['d2'] == 'missing_conserved_flanks'
+    assert records['rna']['reason'] == 'target_fusion_supported_by_rna'
+    assert records['projected']['support'][1]['matching_projection_parts'] == ['first']
+    assert records['native']['support'][1]['relative_locus'] == 'inside'
+    assert records['native']['support'][1]['consecutive'] is False
+    assert records['coanchored']['support'][0]['internal_anchors']['target_ids'] == ['coanchored']
+    assert records['primary']['basis'] == 'oriongeno_and_primary_donor_pairs'
+    assert records['primary_rna']['fallback']['reason'] == 'supported_split'
+    assert records['primary_rna']['reason'] == 'target_fusion_supported_by_rna'
+    assert {r['source_gene_id'] for r in audit} == {'native', 'projected', 'coanchored', 'primary'}
+    sequences = {g['gene_id']: g['candidates'][0]['cds'] for g in genes}
+    for record in audit:
+        assert [s['species'] for s in record['support']] == ['d1', 'd2']
+        assert [sequences[m['gene_id']] for m in record['models']] == expected[record['source_gene_id']]
 
 
 def test_projected_fission_without_native_fixed_panel_pipeline(tmp_path):

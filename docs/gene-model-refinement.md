@@ -375,7 +375,7 @@ For the external-donor route with exactly one complete source ORF, a frozen Orio
 transcript must match every CDS boundary and phase. The source fragments must
 align to ordered, disjoint regions of each supporting donor protein.
 
-Refinement evaluates two kinds of Miniprot evidence for a join. In both
+Refinement first evaluates two kinds of Miniprot evidence for a join. In both
 cases the minimum number of external donor species is the greater of two
 and `min_support`. Each species gets at most one vote per evidence set and
 CDS path. Matching translations alone cannot combine votes across different
@@ -405,6 +405,202 @@ use the paired-residue, retained-peptide and separate-gene checks below.
 One whole-CDS RNA witness for any original fragment or two target RNA
 witnesses at a lost splice hold the join. The decision records target BAM
 support for new junctions in genomic order.
+
+#### Choosing between nearby positions of the same intron
+
+After an ordinary coding bridge passes, refinement can use a frozen
+OrionGeno chain to settle the position of **one** junction. The automatic
+merge must join exactly two intact sources and have at least
+`max(3, min_support)` protein voters on at least two sister branches.
+The original ordinary projection minimum still applies. This comparison
+cannot add a voter, approve a held join or change a strict or coanchored
+join. Hits found only for the verifier cannot reserve a donor copy against
+another locus.
+
+Only one independent native CDS chain can qualify at the same contig,
+strand and outer bounds. Both validated chains must have the same length
+and termini, complete ORFs and consistent phases, with ATG under code 1.
+The donor and acceptor must move together by 1–6 bases in either direction.
+Both splice pairs must be GT–AG or GC–AG. All other CDS boundaries must
+agree. The phase after the junction must follow the new coding length.
+Exactly one amino acid must change, in a codon touching the exchanged
+bases. The change cannot remove an exact junction shared by the projection
+and an input source.
+
+Refinement checks genomic ownership and at least 80% in-frame retention
+of each source on both chains. Partial sources, missing transcript IDs,
+uncertain phases, competing paths or edits on either footprint, target
+RNA evidence or available accession RNA preclude the substitution. The
+usual RNA and competing-edit checks still apply to the original merge.
+
+The same DIAMOND batch tests both proteins and the source fragments.
+Every original voter must retain the same unambiguous subject, pass the
+bridge and ordered fragment checks on the native chain, and score strictly
+higher on it. Duplicate subject IDs, competing claims at another locus or
+a rival scoring at least 95% on either protein or a fragment preclude the
+change. The paired BTOP traces must agree on both alignment intervals,
+gap placement and subject sequence. The changed residue and two
+neighbors on each side must pair without gaps at the same subject positions.
+An unknown residue, a match to the projected residue or conflicting traces
+holds the original coordinates. At least one subject must match the native
+residue exactly. Other subjects may differ from both residues if their
+paired traces agree and their scores improve.
+
+For a correction, `split_model_merges.json` and
+`split_model_merge_decisions.json` retain the ordinary basis and record
+`junction_slide`. Its `proposal` preserves the original coordinates, ID,
+CDS hash, Miniprot evidence and protein votes. Its `evidence` identifies
+the subject residue and intervals per voter. Junction pairs are donor and
+acceptor boundaries in transcript order. The signed shift is native minus
+projected in genomic coordinates. Residue indices are zero-based and
+intervals are zero-based, half-open. The decision links the proposed ID
+and hash to `adopted_candidate_id` and `adopted_cds_sha256`. The event,
+GFF and sequence outputs use the native chain and its measured support.
+Only the proposal receives projection credit.
+
+#### Direct links to one donor gene
+
+When several syntenic blocks span a target, their flanks can disagree about
+which donor interval corresponds to it. A missing `inside` classification
+provides no support. For an otherwise unsupported join of **intact** source
+ORFs, refinement can instead test the internal anchors in each receipted
+block. This fallback requires at least `max(2, min_support)` distinct external
+species with unambiguous ordinary Miniprot projections of the exact validated
+CDS. These nominations establish the coordinates only. An off-locus projection
+can describe those coordinates but its donor cannot vote.
+
+Each vote requires one donor protein directly linked to **every** original
+source in one block. Source IDs must match exactly, allowing the species
+prefix used in BED or a unique selected locus mapping. The nearest outside
+anchors must lie within 500 kb of each target edge and bound a donor interval
+of at most 1 Mb. The sources and donor must agree in order and orientation
+after accounting for inversion. A competing link for a source in that block
+or a link from the donor protein to another target anywhere in the comparison
+excludes the vote. Separate blocks cannot supply different parts of a join.
+
+The shared DIAMOND results must pass the ordinary homology, retained-peptide,
+order, nonoverlap and coding-bridge tests. Paired residues must cover at least
+90% of the longer protein and 90% of each source window. A rival scoring at
+least 95% for the join or a source fragment, a different projected query,
+an ambiguous copy, a missing position or a conflicting locus assignment
+excludes the donor. At least `max(2, min_support)` positive donors on two
+or more sister branches must remain. If none supplied a matching ordinary
+projection, at least `max(3, min_support)` positive donors are required.
+In that case a missing or off-locus hit abstains, while a conflicting
+assignment holds the join.
+
+One outer marker can have two primary partners when **both bounds give
+the same answer**. The donor must supply an exact ordinary projection
+classified as `inside`. In the only enclosing block, a complete score
+replay must show two distinct primary scores for consecutive, nonoverlapping
+genes on the same strand. The opposite marker has one partner. Both choices
+must bound the same unique internal query and all sources with consistent
+order and orientation, including across an inversion. Other target loci
+can reuse the external markers elsewhere. A competing local assignment,
+an unplaced marker or a rival protein hit still disqualifies the evidence.
+The donor contributes one vote only with an independent unambiguous vote
+from another sister branch. Refinement keeps both bounds without choosing
+a copy.
+
+Only after the independent votes meet that higher minimum and span two
+branches can an ambiguous outer marker abstain. Both sources must link
+exclusively to the same query in one complete block. With either partner
+of the tied marker, the outer anchors must fully enclose the sources and
+query in the correct orientation. The primary link must fit that orientation
+and the lower-scoring lifted link must contradict it. This requires a
+verified score replay. Other bounded intervals must be empty, each on a
+different donor chromosome with one nearest link on each side.
+
+For this abstention only, a boundary target can also occur in another
+examined block. In each block it must either be the nearest marker on
+the same side or lie wholly beyond that marker in **both** genomes.
+For example, the left marker can bound one empty interval and lie farther
+left in a second. In an inverted block, farther left on the target means
+higher donor coordinates. Refinement checks order against each block's
+own bounds.
+Unrelated distant links in an empty block need not be one-to-one. Reuse
+in complete, placed blocks on other target chromosomes or entirely
+outside the bounded target interval remains possible.
+
+The primary interval, including its bounding genes, must contain only
+the expected links. If the weaker lift is farther out, separate genes
+between the two donor copies are allowed only when their targets are
+beyond the primary marker on that side and their order agrees with the
+block orientation. Each such link and each recurring exterior link must
+be unique and nonoverlapping at both ends in its block. Neither bounding
+copy may overlap another link. Crossings, extra choices, partial blocks
+at the locus, singletons, repeated edges or aliases involving these
+markers, either source or the internal query still hold the join.
+`fallback.excluded_donors` records
+`abstained_incompatible_lifted_outer_marker`. This donor contributes no
+vote and cannot clear a protein, projection or internal anchor conflict.
+
+This route requires ATG for the joined CDS under genetic code 1. It cannot
+resolve competing edits, replace a conventional choice or overturn evidence
+for separate genes. The same source protection, ownership, intron and RNA
+checks apply. The fallback uses the existing search and comparison receipts.
+
+#### Retaining a source splice donor in a coanchored merge
+
+If a projection changes the donor at one existing source acceptor, this
+fallback holds the join unless it can verify a unique intact OrionGeno
+chain from the frozen predictions. The chain must retain the exact input
+junction in one intact source. Its only difference from the projection
+must remove whole codons at that donor. Both splice pairs must be GT–AG
+or GC–AG. The contig, strand, ends, owners, other boundaries and phases
+must agree. Even at a split codon, deleting the extra peptide must reproduce
+the native translation exactly. Competing paths, uncertain source phases
+or available target or accession RNA prevent this substitution. Independent
+RNA and conventional merge decisions retain priority.
+
+The projection nominates the original geometry only. The unchanged native
+chain must pass genomic, ORF, intron, ownership and fragment checks,
+including 80% in-frame retention of each source. Both proteins and the
+original fragments share one DIAMOND search. The native chain needs
+`max(3, min_support)` coanchored donors on at least two sister branches.
+The voters and their query IDs must agree across both chains. Every
+projected alignment must leave the entire insertion unpaired between
+paired source residues. Both alignments must pair the flanks. A gap can
+slide in a repeat only if its deletion gives exactly the native peptide
+and the intervening residues remain paired.
+
+#### Verifying compound donor changes
+
+For changes at two or more distinct source acceptors, the coanchored
+fallback can retain the projected CDS only when a frozen OrionGeno
+transcript independently passes validation with exactly the same phased
+blocks, strand and ends. Two intact, uniquely owned source transcripts
+must each retain at least 80% of their CDS in frame. Duplicate assignments
+at a site, uncertain phases, a competing native join involving either
+source, a conflicting edit or available target or accession RNA hold this
+route. The ordinary projection, homology, anchor and conflict checks still
+apply. The protein minimum is always `max(3, min_support)` external species
+on at least two sister branches, even if a voter also projected the CDS.
+
+Refinement compares genomic bases in translation order. A retained codon
+must preserve all three source bases in sequence and frame, including
+across introns. Consecutive retained codons bracket each change in either
+sequence and the join between sources. This also checks a skipped exon
+that adds no residues. Every voter must pair each entire interval, including
+both flanks, in the same DIAMOND BTOP alignment. Gaps on either side,
+masked or ambiguous residues and incomplete coverage fail the proof.
+A strict majority must match each new amino acid. Each adjacent pair
+must match together in at least one voter, as must a new split codon with
+both neighbors. A verified discordant lifted outer marker can abstain
+only after this proof and only when none of the voters supplied a matching
+ordinary projection. It supplies no vote.
+
+The projected identifier and CDS stay unchanged. In the decision and
+merge event, `fallback.donor_shift.compound` lists the source and projected
+boundaries. Here `added_bases` measures signed genomic donor displacement
+in transcript order and can span an intron when an exon is omitted.
+The sibling `compound_check` records the native transcript,
+in-frame bases per source and inclusive, zero-based protein flank indices.
+Each voter's `support` entry records `compound_check` with zero-based,
+half-open alignment intervals and the position and donor amino acid of
+each substitution within the checked runs.
+
+#### Other merge evidence and safeguards
 
 Another route uses a complete, independently annotated copy at a different
 locus in the same genome. It applies to two single-exon source models when the
@@ -473,6 +669,33 @@ and the independently qualified protein hits in `support`. The strict
 queries. Both record `support_groups` for the protein votes. RNA-supported
 merges also record the whole-CDS witness count.
 
+For `ordinary_projections_and_coanchored_donor_proteins`, compare
+`fallback.exact_ordinary_queries` (coordinate nominations) with
+`fallback.matching_ordinary_donors` (voters also providing a nomination).
+`fallback.excluded_donors` explains abstentions. The accepted `support`
+contains only measured protein votes, each with its `internal_anchors`,
+and `support_groups` identifies their sister branches. A failed fallback
+retains the conventional decision and records its own reason separately.
+
+For a tandem outer marker, `internal_anchors.tandem_marker` identifies the
+target marker. Each entry in `alternatives` records the two outer links,
+partner, score, lifted status and donor interval. The shared `target_interval`,
+`query`, `relative_locus` and `inverted` describe the common placement.
+
+For `oriongeno_source_junction_and_coanchored_donor_proteins`, the decision
+keeps the proposed ID and CDS hash and adds `adopted_candidate_id` and
+`adopted_cds_sha256` upon adoption. The merge event and GFF use the native
+identity and coordinates. In both JSON files, `fallback.donor_shift` records
+the source transcript, donor and acceptor boundaries, phase, splice pairs,
+added bases, CDS offset, removed peptide, verification and reason.
+`donor_shift.proposal` retains the original projection evidence and its
+fallback votes. `donor_shift.native` identifies the checked chain. The
+native vote has no exact projection credit. Each accepted `support` hit
+records its `insertion_check.projected_gap` as a zero-based, half-open
+protein interval and `native_paired_flanks` as two zero-based residue
+indices. For a held join, inspect `fallback.reason` and, when present,
+`unconfirmed_donors`.
+
 ### Automatic resolution of fused gene models
 
 In conservative mode, refinement can replace one selected original CDS
@@ -483,12 +706,15 @@ checks the verified compact or legacy revision stream for complete pieces.
 If no qualifying projections were saved, refinement cannot infer a split
 from protein alignments alone.
 
-For projected pairs, each voting species must have projected both exact
-CDS paths. The two unambiguous best protein hits must match those two
-donor IDs, pass configured homology checks and satisfy the collinearity
-and branch requirements below. RNA cannot substitute for a missing donor
-or resolve a conflicting donor architecture on this route. Each
-non-overlapping prediction must have a complete ORF of at least 100 amino acids, preserve at least 80% of
+Each projected CDS path needs unambiguous Miniprot projections from at
+least two external species or the configured independent-species minimum,
+whichever is higher. The ordinary projected route counts only species
+that projected **both** exact CDS paths. The two unambiguous best protein
+hits must match those two donor IDs, pass configured homology checks and
+satisfy the collinearity and branch requirements below. RNA cannot
+substitute for a missing donor or resolve a conflicting donor architecture
+on this route. Each non-overlapping prediction must have a complete ORF of
+at least 100 amino acids, preserve at least 80% of
 its own coding bases in frame in the source CDS, and explain at least 10% of the
 source CDS. Together the predictions must explain at least 85% of the original
 CDS in frame, with one original splice junction that connects the two regions.
@@ -550,6 +776,138 @@ least 16 aligned bases on each side of the exact splice also hold the split
 for review. A missing RNA input or zero validated witnesses contributes no
 evidence to the decision.
 
+#### Complementary evidence for an otherwise unsupported pair
+
+Refinement first evaluates the ordinary short and extended pairs. It can
+reconsider a validated pair that lacks enough collinear donor species or
+has support on just one sister branch. A spanning fusion hit in any donor
+prevents reconsideration. Existing accession-RNA decisions retain their own
+evidence. A different qualifying pair of CDS paths for the same source,
+including a native alternative to a projection, or a coding overlap with
+another proposed split or pending transcript repair holds the fallback.
+A fallback cannot displace an existing choice or turn it into a tie.
+
+One failed projected variant may coexist with a native fallback when it
+describes the same partition. Both must replace the same splice of the
+same source, agree on both parts' genomic bounds and strand, and share at
+least one identical CDS path including phase. The projection must have zero
+pair votes, including extended or complementary pairs, and no fusion
+evidence. Its decision remains in the audit. The native decision records
+its checksums in `fallback.unsupported_same_partition_projection`. A live
+alternative or a different partition still holds the fallback.
+
+Under genetic code 1 both new CDSs must start with ATG for complementary
+support. A TTG or CTG path that passes the 80% in-frame cutoff cannot win
+this way even if a longer ATG path narrowly misses the cutoff. The
+`noncanonical_start_codon` reason records the observed starts. Refinement
+does not move a boundary or change the cutoff. Conventional decisions and
+other genetic codes retain their existing start rules.
+
+All split fallbacks require at least `max(2, min_support)` distinct external
+species across at least two sister branches. Each species contributes at
+most one pair. Both best hits must cover at least 90% of each protein,
+pair residues over at least 80% of the longer protein, reach 50% identity
+and pass the configured homology thresholds. A different donor query
+scoring at least 95% of the best hit disqualifies that vote, even if the
+rival fails a coverage filter. The two genes must be distinct, nonoverlapping,
+on one chromosome and strand, and in transcriptional order. A donor copy
+that is also a strong best hit for a piece at a different candidate locus
+cannot vote. Known off-locus matches and conflicting flanks are excluded.
+The same source, ownership, ORF, splice, short-intron, competing-edit and
+target RNA checks still apply.
+
+- **Projected pair.** One species must have projected both exact CDS paths
+  from the two best queries. On another branch a species can confirm the
+  pair with one exact matching projection if its other side genuinely lacks
+  a qualifying projection. Every voting pair must be consecutive and at
+  most 10 kb apart. A different projected query, an ambiguous copy or a
+  query assigned to another CDS path or locus cannot fill a missing side.
+  A projection marked outside its expected synteny interval is withheld.
+  An ambiguous projection or a query claimed by multiple paths remains a
+  conflict regardless of the order of off-locus records.
+  A projection-only donor can count toward the CDS minimum when protein
+  evidence is absent. An observed conflicting best hit or near tie excludes it.
+  Each exact CDS must independently retain the full projection minimum.
+  A protein match alone never increases that count.
+- **Native pair.** One species must have consecutive genes at most 10 kb
+  apart. Another branch can confirm the pair across an intervening gene
+  or a longer gap of at most 100 kb. Any such pair must lie entirely
+  between conserved outer anchors in the expected orientation, including
+  when the flanking block is inverted. Missing flanks cannot establish
+  this evidence. The ordinary three-species extended route remains available.
+  For the short consecutive pair only, conflicting intervals can be
+  uninformative when each lies on another chromosome and maps neither the
+  source nor either query, with no anchor at the source. One bounded,
+  correctly oriented block must directly link that exact source to **both**
+  genes between its nearest outer anchors. Partial overlaps, wrong orientation
+  or rival mappings hold the pair. The vote preserves the ambiguous
+  `relative_locus` and records the direct links in `internal_anchors`.
+  A single lifted link from the nearest external flank to one of the
+  two queries can create both a second target and a tied flank. Only this
+  short-pair proof can disregard it. The flank must be on the opposite
+  strand to the source. Each must have a unique primary link in the same
+  block, the source to the disputed query and the flank to a distinct
+  gene outside the pair. Both primary links must fit the block orientation.
+  The cross-link must have the wrong orientation, carry the `L` suffix
+  and score strictly below one tenth of **each** primary score. Removing
+  it must leave one uniquely bounded pair. It supplies no vote.
+  The external flank may occur in one other complete block only if that
+  block already bounds an empty interval on another donor chromosome.
+  Its sole extra link must lie beyond the nearer bounding markers in both
+  genomes. A singleton, an unchecked block or a rival for either primary
+  link cannot explain the reuse.
+- **Native pairs with two primary links.** If the preceding checks fall
+  short, refinement counts a separate set of pairs that are nonconsecutive
+  or more than 10 kb apart. Each gap must be 0–100 kb and paired residues
+  must cover at least 90% of the longer protein for **each** hit. One
+  enclosing block must link the exact source directly to both queries,
+  each with a non-lifted primary link. Repeated edges, other assignments
+  for the source or either query, incomplete blocks and tied bounds
+  disqualify the vote. At least one voting species must have ordinary
+  `relative_locus` equal to `inside`. For another, an empty alternate
+  interval can be disregarded if it maps neither query nor the source
+  and has no anchor over the source. On the same chromosome it must be
+  completely disjoint from the enclosing interval and both queries.
+  For this route alone, one donor marker bounding either interval may
+  also map to targets on other target chromosomes. Every link to that
+  donor marker must be in a complete, nonduplicate block with no competing
+  local assignment. A remote target can have a different donor partner in
+  another block. The local target of an empty interval's marker can also
+  bound the pair on the same side, with a different partner, only when these
+  are its only two assignments and the donor intervals are disjoint even
+  at their bounding genes. The other boundary targets may recur only
+  when all their links are accounted for in disjoint examined blocks,
+  with each donor partner used once. Each recurrence must be the same-side
+  nearest bound or a unique, nonoverlapping link wholly beyond that
+  bound in both genomes. For example, the empty interval's right marker
+  can lie beyond the pair's right marker at **lower** donor coordinates
+  in an inverted block. This exterior position cannot substitute for the
+  required containing bound of the cross-chromosome marker itself. For
+  these additional assignments, both outer links of the containing block
+  must agree in orientation with both primary links. This count must
+  independently meet the species and branch minima.
+
+Both the lifted-link exception and the two-primary-link route require
+the optional `target.query.lifted.anchors` member of the verified comparison
+receipt. Its block boundaries, ordered pairs and column orientation must
+match `blocks.json`, including when the target is the second species.
+Missing or malformed score data provide no such evidence. Changes to a
+verified file still invalidate the receipt. These checks reuse the indexed
+flanks and leave ordinary locus classifications and merges unchanged.
+
+For example, with a two-species minimum, the following evidence can
+support a projected split if the two voting donors are on different branches.
+
+| Donor | Exact projections | Qualifying consecutive protein pair | Pair vote |
+| --- | --- | --- | --- |
+| A | Both CDS paths | Yes | Anchor |
+| B | First CDS only | Yes | Complement |
+| C | Second CDS only | No | None |
+
+Each CDS has two independent projections. Only A and B supply pair votes.
+Both checks use the same per-target DIAMOND results as the original
+decisions. Neither adds evidence to split-model merges or accession RNA.
+
 #### RNA evidence from another accession
 
 Supply `--accession-rna inputs.tsv` to the refinement planner, or configure
@@ -602,8 +960,45 @@ The representative CDS, protein, and GFF views publish the two new genes.
 failures, split and fusion support, the nearest informative donors and each
 tested candidate's decision. For projected pairs with insufficient collinear
 support, `common_projection_donors` lists species projecting both pieces.
-`support_exclusions` counts causes such as missing paired protein hits,
-query mismatches, ambiguous copies, noncollinear pairs and competing fusions.
+For native candidates that fall short, `paired_protein_donors` lists
+species with hits for both pieces before copy and position checks.
+For native and projected pairs, `support_exclusions` counts causes such as
+missing paired protein hits, query mismatches, ambiguous copies, noncollinear
+pairs and competing fusions.
+
+When a fallback is evaluated, `fallback.route` identifies the check and
+`fallback.original_reason` records why the ordinary route fell short.
+`fallback.reason` describes the comparative result. The top-level `reason`
+includes subsequent holds for competing paths or RNA and reports
+`split_applied` only after adoption. `fallback.excluded_donors` gives
+per-species reasons when pairs were evaluated. `anchor_species` and
+`complementary_species` in the same object separate the two kinds of votes.
+For a projected pair reaching the replication check, `projection_donors_by_part`
+lists independent projections in transcriptional order. When present,
+`projection_exclusions_by_part` reports additional copy or location conflicts
+in that same order. A successful fallback sets `basis` to
+`miniprot_and_complementary_donor_pairs`, `oriongeno_and_flanked_donor_pairs`
+or `oriongeno_and_primary_donor_pairs`. Each entry in `support` then gives
+`pair_role`, `gap_bases`, `consecutive`, `relative_locus` and, for projected
+pairs, `matching_projection_parts`. Only the qualifying pair votes are
+reported in `support`. The original exclusion counts remain in
+`fallback.original_support_exclusions`.
+
+For scored native votes, `internal_anchors.primary_links` gives the
+target and query IDs and scores. A `disregarded_edge` in that object
+records the rejected cross-link, score and reason. `lifted_source_link`
+identifies the source's other link and score. The two-primary-link route
+records `primary_pair_species`, `inside_species` and the earlier
+`complementary_reason`. If it fails, `fallback.primary_pairs` preserves
+its decision and per-donor exclusions alongside the earlier result.
+When an external marker is reused, `internal_anchors.external_marker_reuse`
+identifies the link, bounding anchors, donor interval and reason, including
+the remote target IDs and chromosomes for two-primary-link pairs. For those
+pairs, `internal_anchors.inverted` describes the block containing the pair.
+When the same local target also bounds the empty interval,
+`external_marker_reuse.containing_link` gives its partner in the containing
+block.
+
 `effective/fused_model_splits.json` gives the accepted IDs, source splice
 coordinates (zero-based, half-open), projection evidence or OrionGeno
 transcripts, and CDS hashes. For projected models the GFF transcript carries
@@ -1286,6 +1681,13 @@ fixtures test exact exon restoration and preservation of biological negatives;
 these are implementation evidence, not population-level precision estimates.
 Real annotation admission and actual synteny/miniprot/reader behavior are tested
 separately from pure selector performance.
+
+The [projection tests](../workflow/tests/test_projected_refinement.py) exercise
+the start-codon cutoff, same-partition variants, donor counts and competing
+edits through selection. The [anchor tests](../workflow/tests/test_gene_model_refinement.py)
+cover bounded and inverted blocks, duplicate copies and incomplete links.
+The [runtime fixtures](../workflow/tests/test_gene_model_refinement_runtime.py)
+check the donor IDs and branch assignments with a single DIAMOND search.
 
 ## Review shared introns in an annotation export
 
