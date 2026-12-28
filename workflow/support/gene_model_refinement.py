@@ -43,6 +43,7 @@ try:
     import gene_model_transcriptome as transcriptome
     import refinement_accession_rna
     import refinement_native_splits
+    import refinement_protein_boundaries
     import refinement_rna
     import refinement_transcript_repairs as transcript_repairs_module
     import refinement_transcriptome_edges
@@ -85,6 +86,7 @@ except ImportError:
         annevo_gene_models,
         refinement_accession_rna,
         refinement_native_splits,
+        refinement_protein_boundaries,
         refinement_rna,
         refinement_transcriptome_edges,
         rescue_split_replay,
@@ -192,7 +194,9 @@ def implementation():
                     'rescue_homology_policy.py', 'rescue_path_compatibility.py', 'rescue_boundary_revalidation.py',
                     'rescue_model_store.py', 'rescue_prediction_cache.py', 'rescue_raw_validation.py', 'supervised_pool.py',
                     'rescue_prepared_snapshot.py', 'rescue_source_verification.py', 'refinement_receipt_snapshot.py',
-                    'refinement_input_snapshot.py', 'refinement_native_splits.py', 'refinement_transcript_repairs.py', 'rescue_split_replay.py', 'annevo_gene_models.py', 'oriongeno_runtime.py', 'oriongeno_model_profiles.py', 'transcript_utrs.py', 'genome_sequence_identity.py',
+                    'refinement_input_snapshot.py', 'refinement_native_splits.py', 'refinement_protein_boundaries.py',
+                    'refinement_reverse_search.py',
+                    'refinement_transcript_repairs.py', 'rescue_split_replay.py', 'annevo_gene_models.py', 'oriongeno_runtime.py', 'oriongeno_model_profiles.py', 'transcript_utrs.py', 'genome_sequence_identity.py',
                     'gene_model_source_retention.py', 'gene_model_transcriptome.py', 'rename_rnabloom_transcripts.py',
                     'model_protein_correspondence.py', 'refinement_rna.py', 'refinement_accession_rna.py',
                     'refinement_transcriptome_edges.py')
@@ -4159,6 +4163,10 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             accession_keys = {key for key in proposals.keys() & anchored.keys()
                               if not proposals[key].get('projection_paths')}
             options = {'accession_keys': accession_keys} if accession_keys else {}
+            if (getattr(donor_search, 'protein_boundary_mode', 'default') != 'default'
+                    and any(refinement_protein_boundaries.native_pair(c) for c in proposals.values())):
+                options['boundary_claims'] = refinement_native_splits.merge_projection_claims(
+                    request, name, set(donor_search.panel['donors'][name]), parameters, retain_paths=True)
             decisions = donor_search.fission_support(name, proposals, parameters, batch=batch, **options)
             _hold_competing_fallbacks(split_proposals, decisions, projected_transcripts.values())
             entries = request.get('rna_bams', {}).get(name, [])
@@ -4244,6 +4252,9 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 decision['reason'] = 'split_applied'
                 loci, audit = adopt_fused_model_split(
                     name, proposal, decision['support'], owners[owner]['gene_id'], code, selected)
+                if decision.get('basis') in (refinement_protein_boundaries.ANCHORED, refinement_protein_boundaries.BOUNDARY):
+                    for locus in loci:
+                        selected[locus['gene_id']]['reason'] = decision['basis']
                 new_genes.extend(loci)
                 fission_audit.append({**decision, **audit})
             if fission_decisions is not None:
@@ -4491,7 +4502,8 @@ def native_fission_blocks(root, request, selection, selection_sha, proof, used_r
     return load_pair
 
 
-def finalize(root, value, *, cpus=1):
+def finalize(root, value, *, cpus=1, protein_boundary_mode='default'):
+    pilot_key = refinement_protein_boundaries.mode_key(protein_boundary_mode)
     final = select(root, value, predictions=True, cpus=cpus)
     db = catalog_index(root, value, predictions=True, cpus=cpus)
     dependencies = {'selection': digest(final / 'receipt.json'),
@@ -4517,7 +4529,7 @@ def finalize(root, value, *, cpus=1):
         with tempfile.TemporaryDirectory(prefix='native-split-', dir=tmp) as scratch:
             donor_search = (refinement_native_splits.DonorSearch(
                 panel, db, Path(scratch) / 'protein_search', cpus, rna_counts,
-                flanking_blocks=flanking_blocks) if panel else None)
+                flanking_blocks=flanking_blocks, **pilot_key) if panel else None)
             for name in sorted(targets & request['sources'].keys()):
                 if parameters_for(request, name)['mode'] != 'conservative':
                     continue
@@ -4769,7 +4781,7 @@ def finalize(root, value, *, cpus=1):
             def check_flanking_dependencies():
                 proof.check(used_anchor_receipts)
 
-        return stage(root, 'effective', {'dependencies': dependencies}, build, cpus=cpus,
+        return stage(root, 'effective', {'dependencies': dependencies, **pilot_key}, build, cpus=cpus,
                      dependency_check=check_flanking_dependencies)
 
 
@@ -4969,7 +4981,7 @@ def verify_quant_transcripts(inputs, species, output_map):
     return str(reference)
 
 
-def inspect_stages(root, value, cpus=1, *, effective_verification=None):
+def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_boundary_mode='default'):
     """Check the required dependency graph, including absent publications.
 
     A receipt's own key is not evidence that it belongs to this run or its
@@ -5065,7 +5077,7 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None):
     final_selection_dependencies['initial'] = prediction_dependencies['initial']
     expected['selection_final'] = {'dependencies': final_selection_dependencies}
     expected['effective'] = {'dependencies': {'selection': receipt_hash(Path('selection_final')), 'catalog': catalogs,
-                                            'index': final_index}}
+                                            'index': final_index}, **refinement_protein_boundaries.mode_key(protein_boundary_mode)}
     result = {}
     for relative, key in expected.items():
         key = {'plan': plan_hash, **key}

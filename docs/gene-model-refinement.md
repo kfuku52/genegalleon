@@ -1067,6 +1067,94 @@ rescue plan before consulting its own comparison backend. A comparison
 missing from an older rescue backend can be restored with the source and
 plan that produced that run.
 
+### Experimental protein-boundary modes in Python
+
+The production entrypoint uses `default`. To compare modes, create a plan
+in a fresh scratch directory for each mode using the same frozen inputs,
+species tree and donor panel. Pass the same mode to `finalize` and
+`inspect_stages`.
+
+```python
+from gene_model_refinement import finalize, inspect_stages
+
+mode = "anchored"  # "default", "anchored", or "boundary"
+effective = finalize(root, value, cpus=cpus, protein_boundary_mode=mode)
+checks = inspect_stages(root, value, cpus=cpus, protein_boundary_mode=mode)
+assert all(checks.values()), checks
+```
+
+For a direct call, construct
+`DonorSearch(panel, db, fresh_directory, cpus, flanking_blocks=load_pair, protein_boundary_mode=mode)`
+and pass it to `prepare_reviewed_models`. Use the final target catalog and
+the same verified flank loader as finalization. Keep all candidates for one
+target together. The effective stage receipt records nondefault modes. A
+different mode forces a rebuild of that directory. The ordinary CLI and
+its QC use the default key. There is no new CLI or environment setting.
+
+Only a native OrionGeno two-gene proposal left at
+`missing_short_consecutive_pair` after the ordinary, complementary and
+primary-link tests can enter. Projected splits, accession decisions,
+noncanonical standard-code starts and any spanning donor fusion, including
+an off-locus fusion, cannot enter. All existing source, competing edit,
+splice, length and publication checks still apply. These modes use no RNA
+votes, additional donors or external databases.
+
+| Mode | Additional split evidence |
+| --- | --- |
+| `default` | None |
+| `anchored` | At least two sister groups and one ordered pair inside a single clean conserved interval. Intervening genes are allowed. |
+| `boundary` | Includes `anchored`. With no flank evidence, requires at least three sister groups. |
+
+Each arm respects `min_support`. Count each external species once and
+require both matches in that species. Dispersed, reversed or distant genes
+can supply protein-only votes in the absence of local anchors. Require
+distinct, placed, nonoverlapping loci and check the prepared locus map
+when present. Exclude off-locus, ambiguous or conflicting assignments.
+Partial, repeated and contradictory flanks cannot establish an anchor or
+be recast as missing flanks for the three-group route.
+
+Both unique best hits must meet the configured thresholds, at least 50%
+identity and 90% coverage on each protein, with paired residues covering
+at least 90% of the longer protein. Replay DIAMOND BTOP against the actual
+sequences. The first protein's final six residues must pair continuously
+through both C termini and the second protein's first six must pair from
+both N termini. Substitutions can pair. Gaps, terminal offsets and missing
+tracebacks fail the check.
+
+One batched reverse DIAMOND search per target with qualifying pairs uses
+a temporary index of the target catalog's translated proteins, including
+other loci, isoforms, partial translations and predictions. Both proteins
+from each donor must independently return to the original fused locus, covering
+at least 90% of each donor protein and spanning at least 80% of its
+corresponding source window. A competing copy in the forward search or a
+different target locus in the reverse search at 95% or more of the winning
+score disqualifies the pair, even for a short alignment. Missing reverse
+evidence or a catalog with no other translated locus cannot pass.
+
+In `effective/fused_model_split_decisions.json`, inspect
+`fallback.protein_boundary` for withheld attempts. On success, `fallback`
+holds the new audit and `original_fallback` preserves the earlier decision.
+The bases are `oriongeno_and_anchored_protein_boundaries` and
+`oriongeno_and_protein_boundaries`. Compare `checked_pairs`, terminal
+residues and bounds, reverse hits, `excluded_donors`, `inside_species`
+and `support_groups` with the final top-level reason. A protein-only
+vote can have a null `gap_bases`.
+
+Merge eligibility is unchanged. For guarded merge candidates reaching the
+protein filter, `effective/split_model_merge_decisions.json` adds
+`merge_flanks` by projection and protein query before exclusions. Compare
+`absent`, `outside`, `ambiguous`, `unresolved_position` and `inside` with
+the existing nomination, bridge, retained-fragment, separate-gene,
+copy, internal-anchor and conflict checks. A reverse match to one fragment
+cannot establish a two-source join. No unanchored merge route is added.
+
+Before production use, compare all three modes on identical inputs.
+Verify the default against the baseline and inspect every changed decision,
+including held alternatives and unchanged merge outcomes. Check the
+published daughter CDSs, protein ends and coordinates against their
+audits, inspect competing target loci and evaluate the changes separately
+against Swiss-Prot. Keep that evaluation outside the voting panel.
+
 ### Reviewed split-model merges
 
 Review `rescued/<species>/split_model_candidates.json` from a completed rescue

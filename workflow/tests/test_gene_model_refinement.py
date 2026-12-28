@@ -3455,3 +3455,195 @@ def test_rescue_projection_uses_individual_cds_at_multi_isoform_locus():
     path = dict(seqid='chr',strand='+',start=0,end=299,cds=[[0,90,0],[200,299,0]])
     geo,exact = r.model_repair_geometry(path,ownership)
     assert not exact and geo == [dict(gene_id='g',cds_bases=180,overlap_bases=180)]
+
+
+def test_boundary_modes_cannot_reuse_each_others_effective_stage(tmp_path):
+    inputs, edges, _ = tiny_inputs(tmp_path)
+    root = tmp_path / 'run'
+    value = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    implementation = refinement.implementation()
+    assert 'refinement_protein_boundaries.py' in implementation
+    assert 'refinement_reverse_search.py' in implementation
+    for mode in ('default', 'anchored', 'boundary', 'default'):
+        effective = refinement.finalize(root, value, protein_boundary_mode=mode)
+        key = json.loads((effective / 'receipt.json').read_text())['key']
+        assert key.get('protein_boundary_mode') == (None if mode == 'default' else mode)
+        assert all(refinement.inspect_stages(root, value, protein_boundary_mode=mode).values())
+        other = 'boundary' if mode == 'anchored' else 'anchored'
+        assert not refinement.inspect_stages(root, value, protein_boundary_mode=other)['effective']
+    with pytest.raises(ValueError, match='protein_boundary_mode'):
+        refinement.finalize(root, value, protein_boundary_mode='enabled')
+
+
+@pytest.mark.parametrize('mode', ['default', 'anchored', 'boundary'])
+def test_protein_boundaries_batch_real_diamond_and_retain_publication_guards(tmp_path, monkeypatch, mode):
+    n = refinement.refinement_native_splits
+    fixture = import_module('test_projected_refinement')
+    coding = import_module('test_gene_model_refinement_runtime').coding
+    donors = ['a', 'b', 'c']
+    panel = dict(donors={'target': donors}, executable={'path': 'diamond'}, proteins={},
+                 sister_clades={'target': [[[d]] for d in donors]})
+    original, native, fasta, blocks, target = [], {}, [], [], {}
+    positions = {d: {} for d in donors}
+    dna = ''
+    for i, owner in enumerate(('anchored', 'dispersed', 'held')):
+        first = ('ATG' if owner == 'held' else '') + coding(104+i, 160)[:-3] + 'GTTTAA'
+        second = coding(204+i, 158)
+        dna += 'C' * 1000
+        a = [len(dna), len(dna)+len(first), 0]
+        dna += first + 'AC' * 70 + 'AG' + second
+        b = [len(dna)-len(second), len(dna), 0]
+        original.append(fixture.source_model(owner, [[a[0], a[1]-6, 0], b], first[:-6]+second, '+'))
+        x, y = owner + '_x', owner + '_y'
+        native[owner] = []
+        for q, block, seq in [(x, a, first), (y, b, second)]:
+            native[owner].append(dict(seqid='c', strand='+', start=block[0], end=block[1], cds=[block],
+                                      native_gene_id=q, native_transcript_id=q + '.1'))
+            fasta.append('>' + q + '\n' + str(fixture.Seq(seq).translate())[:-1] + '\n')
+        for d in donors:
+            positions[d][x] = x, owner, '+', 500, 1000
+            positions[d][y] = y, owner + '_other', '-', 200, 700
+        if owner == 'anchored':
+            target.update(l=('l', 'c', '+', a[0]-400, a[0]-200), r=('r', 'c', '+', b[1]+100, b[1]+200))
+            positions['a'].update(lo=('lo', owner, '+', 0, 400), hi=('hi', owner, '+', 18000, 18400),
+                                  extra=('extra', owner, '-', 2000, 2400))
+            positions['a'][y] = y, owner, '+', 16000, 16500
+            blocks.append([('l', 'lo'), ('r', 'hi')])
+    for donor in donors:
+        path = tmp_path / (donor + '.fa')
+        path.write_text(''.join(fasta))
+        panel['proteins'][donor] = str(path)
+    # A third locus has a competing split for the same owner. It must stay held.
+    native['held'].append(dict(native['held'][0], native_gene_id='alt', native_transcript_id='alt.1',
+                               start=native['held'][0]['start'] + 3, cds=[[native['held'][0]['start']+3,
+                                                                         native['held'][0]['end'], 0]]))
+    loci = [dict(gene_id=m['source_gene_id'], candidates=[m]) for m in original]
+    monkeypatch.setattr(refinement, 'iter_loci', lambda *_: iter(loci))
+    monkeypatch.setattr(n, 'iter_loci', lambda *_: iter(loci))
+    calls, run = [], n.run
+
+    def measure(command, directory, label, *args):
+        calls.append(label)
+        return run(command, directory, label, *args)
+
+    monkeypatch.setattr(n, 'run', measure)
+    search = n.DonorSearch(panel, 'synthetic', tmp_path / 'search', 1, protein_boundary_mode=mode,
+                           flanking_blocks=lambda s, d: (blocks, target) if d == 'a' else None)
+    search.positions = positions
+    selected = {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in original}
+    request = dict(sources={'target': dict(gff='unused', genetic_code=1)}, parameters=refinement.DEFAULTS)
+    decisions = []
+    genes, _, _, _, audit = refinement._prepare_reviewed_models(
+        request, 'target', None, selected, donor_search=search, genome=fixture.Genome(dna),
+        ownership=fixture.ownership(original), fission_groups=native, fission_decisions=decisions)
+    assert calls == ['makedb', 'blastp'] + ([] if mode == 'default' else ['reverse_makedb', 'reverse_blastp'])
+    expected = {'default': set(), 'anchored': {'anchored'}, 'boundary': {'anchored', 'dispersed'}}[mode]
+    assert {r['source_gene_id'] for r in audit} == expected
+    assert len(genes) == 2 * len(expected)
+    json.dumps(decisions)
+    for row in decisions:
+        owner = row['source_gene_id']
+        if owner in expected:
+            basis = 'oriongeno_and_anchored_protein_boundaries' if owner == 'anchored' else 'oriongeno_and_protein_boundaries'
+            assert row['reason'] == 'split_applied' and row['basis'] == basis
+            assert row['fallback']['original_fallback']['reason'] == 'missing_short_consecutive_pair'
+            assert row['fallback']['inside_species'] == (['a'] if owner == 'anchored' else [])
+            for pair in row['support']:
+                assert pair['first']['terminal_alignment']['end'] == 'C'
+                assert pair['second']['terminal_alignment']['end'] == 'N'
+                assert pair['first']['reverse_hit']['source_gene_id'] == pair['second']['reverse_hit']['source_gene_id'] == owner
+            published, = [f for f in audit if f['source_gene_id'] == owner]
+            assert all(selected[m['gene_id']]['reason'] == basis for m in published['models'])
+        elif owner == 'held' and mode == 'boundary':
+            assert row['reason'] == 'competing_splits'
+        else:
+            assert row['fallback']['reason'] == 'missing_short_consecutive_pair'
+            assert ('protein_boundary' in row['fallback']) == (mode != 'default')
+
+
+@pytest.mark.parametrize(('case', 'reason'), [
+    ('tie', 'ambiguous_protein_hit'), ('near_tie', 'ambiguous_protein_hit'),
+    ('coverage', 'insufficient_full_length_homology'), ('identity', 'insufficient_full_length_homology'),
+    ('subject_offset', 'unverified_first_terminus'), ('no_bounds', 'unverified_second_terminus'),
+    ('gap', 'unverified_second_terminus'), ('duplicate', 'ambiguous_protein_hit'),
+    ('outside', 'off_locus_pair'), ('ambiguous', 'ambiguous_flanks'), ('repeated', 'ambiguous_flanks'),
+    ('assigned', 'ambiguous_flanks'), ('discordant', 'ambiguous_flanks'),
+    ('same_owner', 'unresolved_or_overlapping_loci'),
+    ('missing_position', 'unresolved_or_overlapping_loci'), ('reverse', 'missing_reverse_hit'),
+    ('projection', 'off_locus_projection'), ('other_path', 'conflicting_projection_query'),
+    ('start', 'noncanonical_start_codon'), ('fusion', 'competing_fusion'),
+    ('accession', None), ('ordinary', None), ('not_native', None),
+])
+def test_boundary_recount_failure_preserves_existing_split_record(flanked_native_pair, monkeypatch, case, reason):
+    f = flanked_native_pair
+    f.search.protein_boundary_mode = 'boundary'
+    f.search.positions['near']['y'] = ('y', 'other', '+', 200, 500)
+    for q in ('low', 'high'):
+        locus, chrom, _, a, b = f.search.positions['far'][q]
+        if q != 'low' or case != 'discordant':
+            f.search.positions['far'][q] = (locus, chrom, '-', a, b)
+    f.candidate.update(owner='g', genetic_code=1, paths=[
+        dict(sequence='ATG', native_gene_id=q, native_transcript_id=q + '.t', seqid='chr', strand='+',
+             cds=[[i, i+300, 0]]) for i, q in enumerate('xy')])
+    for _, h, _, _, _ in f.hits:
+        h['bounds'] = (0, 100, 100, 0, 100, 100)
+    sequences = dict(zip('xy', f.candidate['proteins'], strict=True))
+    monkeypatch.setattr(f.search, '_proteins', lambda _: sequences.items())
+    claims = {}
+    if case in ('tie', 'near_tie'):
+        f.hits.append(f.alignment(sequences['x'], 'near', 'rival', 100 if case == 'tie' else 95,
+                                  coverage=1. if case == 'tie' else .2))
+    elif case == 'coverage':
+        f.hits[0][1]['coverage'] = .89
+    elif case == 'identity':
+        f.params['minimum_identity'] = .85
+        f.hits[0][1]['identity'] = .84
+    elif case == 'subject_offset':
+        sequences['x'] += 'M'
+        f.hits[0][1]['bounds'] = (0, 100, 100, 0, 100, 101)
+    elif case == 'no_bounds':
+        del f.hits[1][1]['bounds']
+    elif case == 'gap':
+        protein, hit, _, start, length = f.hits[1]
+        f.hits[1] = protein, hit, '5K--K94', start, length
+    elif case == 'duplicate':
+        f.search.subjects = [('near', 'y'), ('near', 'y')]
+    elif case in ('outside', 'ambiguous'):
+        f.blocks['near'] = [[('l', 'lo'), ('r', 'hi')]]
+        chrom = 'elsewhere' if case == 'outside' else 'c'
+        f.search.positions['near'].update(lo=('lo', chrom, '+', 0, 5), hi=('hi', chrom, '+', 1000, 1100))
+    elif case == 'repeated':
+        f.blocks['far'] *= 2
+    elif case == 'assigned':
+        f.blocks['near'] = [[('r', 'x')]]
+    elif case == 'same_owner':
+        f.search.positions['near']['y'] = ('x', 'other', '+', 200, 500)
+    elif case == 'missing_position':
+        del f.search.positions['near']['y']
+    elif case == 'projection':
+        claims['near', 'x'] = 'off_locus_projection'
+    elif case == 'other_path':
+        claims['near', 'y'] = ('chr', '+', ((42, 342, 0),))
+    elif case == 'start':
+        f.candidate['paths'][0]['sequence'] = 'TTG'
+    elif case == 'fusion':
+        f.hits.append(f.alignment(f.candidate['source_protein'], 'third', 'fused'))
+    elif case == 'ordinary':
+        f.search.positions['near']['y'] = ('y', 'c', '+', 320, 620)
+        f.search.positions['far']['x'] = ('x', 'd', '-', 900, 1200)
+    elif case == 'not_native':
+        del f.candidate['paths'][0]['native_gene_id']
+    result = f.evaluate(accession_keys={'pair'} if case == 'accession' else (), boundary_claims=claims)
+    if case == 'ordinary':
+        assert result['reason'] == 'supported_split' and 'fallback' not in result
+        return
+    assert result['reason'] == 'insufficient_collinear_donor_species' and 'basis' not in result
+    if case == 'accession':
+        assert 'fallback' not in result
+    elif case in ('start', 'fusion', 'not_native'):
+        assert 'protein_boundary' not in result['fallback']
+        assert result['fallback']['reason'] == (reason or 'missing_short_consecutive_pair')
+    else:
+        audit = result['fallback']['protein_boundary']
+        assert audit['excluded_donors']['far' if case in ('repeated', 'discordant') else 'near'] == reason
+        assert audit['reason'] != 'supported_split'

@@ -13,6 +13,7 @@ from Bio import Phylo
 from Bio.Seq import Seq
 
 try:
+    import refinement_protein_boundaries as boundaries
     from fasta_sequence_store import fasta_records
     from gene_model_store import iter_loci
     from rescue_architecture import ORDINARY_SEARCHES, _has_rival, _offer
@@ -21,6 +22,7 @@ try:
     from rescue_gene_models import run, validate_model
     from rescue_homology_policy import homology_supported
 except ImportError:
+    from . import refinement_protein_boundaries as boundaries
     from .fasta_sequence_store import fasta_records
     from .gene_model_store import iter_loci
     from .rescue_architecture import ORDINARY_SEARCHES, _has_rival, _offer
@@ -474,9 +476,10 @@ def projection_votes(row, donors, params, *, ordinary_only=False):
     return {d: ids for d, ids in queries.items() if d not in ambiguous}, ambiguous
 
 
-def _projection_claims(groups, donors, params, candidate_owners):
+def _projection_claims(groups, donors, params, candidate_owners, *, retain_paths=False):
     """Index claimed queries, with a veto for ambiguous or misplaced copies."""
     assigned, conflicts = {}, {}
+    copies = {}
     by_locus = {owner: defaultdict(set) for owner in candidate_owners}
     for owner, rows in groups.items():
         for row in rows:
@@ -489,13 +492,17 @@ def _projection_claims(groups, donors, params, candidate_owners):
                     conflicts[key] = 'conflicting_projection_query'
                 elif 'outside_expected_synteny_interval' in hit.get('flags', ()):
                     conflicts.setdefault(key, 'off_locus_projection')
-    return {key: conflicts.get(key) for key in assigned}, by_locus
+                if retain_paths:
+                    previous = copies.setdefault((path, hit['donor']), key)
+                    if previous != key:
+                        conflicts[previous] = conflicts[key] = 'conflicting_projection_query'
+    return {key: conflicts.get(key, path[1] if retain_paths else None) for key, path in assigned.items()}, by_locus
 
 
-def merge_projection_claims(request, species, donors, params):
+def merge_projection_claims(request, species, donors, params, *, retain_paths=False):
     rows = (row for key in ('automatic_split_merges', 'projected_fissions', 'automatic_model_repairs')
             for row in request.get(key, {}).get(species, ()))
-    claims, _ = _projection_claims({species: rows}, donors, params, ())
+    claims, _ = _projection_claims({species: rows}, donors, params, (), retain_paths=retain_paths)
     return claims
 
 
@@ -963,7 +970,7 @@ def _aliased_loci(ids, positions):
     return {gene for gene, count in renamed.items() if count > 1 or gene in ids}
 
 
-def outer_anchor_blocks(blocks, target, donor):
+def outer_anchor_blocks(blocks, target, donor, *, track_assignments=False):
     """Index collinear blocks even when a candidate itself contains an anchor."""
     features = []
     targets = defaultdict(set)
@@ -1033,6 +1040,10 @@ def outer_anchor_blocks(blocks, target, donor):
                                  'ambiguous_block': duplicate or len(groups) != 1})
     index = OwnershipIndex(features)
     index.target = target
+    if track_assignments:
+        # A remote or unplaced link is evidence even if it produced no interval.
+        index.assigned_donors = set(targets)
+        index.assigned_targets = seen
     index.reused_sources = reused
     unsafe_donors.update(repeated)
     index.unsafe_targets = unsafe_targets
@@ -1436,7 +1447,10 @@ def _discordant_marker(index, positions, left, right, scores, inverted):
 class DonorSearch:
     """Share one lazily built protein database across the finalization targets."""
 
-    def __init__(self, panel, db, directory, cpus, rna_counts=None, *, flanking_blocks=None):
+    def __init__(self, panel, db, directory, cpus, rna_counts=None, *, flanking_blocks=None,
+                 protein_boundary_mode='default'):
+        boundaries.mode_key(protein_boundary_mode)
+        self.protein_boundary_mode = protein_boundary_mode
         self.panel = panel
         self.db = db
         self.directory = Path(directory)
@@ -1715,6 +1729,20 @@ class DonorSearch:
         record, span = candidate['decision'], candidate['checked']
         projected = candidate['projected_queries']
         ordinary = candidate.get('ordinary_queries', {})
+        if self.protein_boundary_mode != 'default':
+            # Observe both nominations and protein hits before any are removed.
+            # This never supplies a vote or changes an exclusion.
+            def locations(donor, queries):
+                return {q: self._pilot_location(species, donor, span, [q]) for q in sorted(queries)}
+
+            nominations = defaultdict(set, {d: set(ids) for d, ids in projected.items() if d != species})
+            for hit in candidate['review'].get('projection_support', ()):
+                if hit.get('query') and hit['donor'] != species and hit['donor'] in self.panel['donors'][species]:
+                    nominations[hit['donor']].add(hit['query'])
+            record['merge_flanks'] = {
+                'proteins': {d: locations(d, [h['query']]) for d, h in hits.items() if d != species},
+                'projections': {d: locations(d, ids) for d, ids in nominations.items()},
+            }
         outside = {d for d, ids in ordinary.items() if self.relative_locus(species, d, span, ids) == 'outside'}
         if outside:
             record['off_locus_projection_donors'] = sorted(outside)
@@ -2093,13 +2121,15 @@ class DonorSearch:
     def _outer_index(self, species, donor):
         if not self.flanking_blocks:
             return None
-        if self.outer_target != species:
+        cache_key = species, self.protein_boundary_mode
+        if self.outer_target != cache_key:
             self.outer_blocks.clear()
             self.last_regions.clear()
-            self.outer_target = species
+            self.outer_target = cache_key
         if donor not in self.outer_blocks:
             pair = self.flanking_blocks(species, donor)
-            self.outer_blocks[donor] = outer_anchor_blocks(*pair, self._positions(donor)) if pair else None
+            self.outer_blocks[donor] = outer_anchor_blocks(
+                *pair, self._positions(donor), track_assignments=self.protein_boundary_mode != 'default') if pair else None
         return self.outer_blocks[donor]
 
     def _flank_regions(self, species, donor, span):
@@ -2222,6 +2252,19 @@ class DonorSearch:
             # intervals is different from having no flanking information.
             return 'ambiguous'
         return locus
+
+    def _pilot_location(self, species, donor, span, queries):
+        positions = self._positions(donor)
+        if any(q not in positions or q in getattr(positions, 'duplicates', ()) for q in queries):
+            return 'unresolved_position'
+        location = self._fallback_locus(species, donor, span, queries)
+        if location:
+            return location
+        index = self._outer_index(species, donor)
+        if index and (index.assigned_donors.intersection(queries)
+                      or not _all_bounds_examined(index, span, span['start'], span['end'], 0)):
+            return 'ambiguous'
+        return 'absent'
 
     def _projection_replication(self, species, candidate, best, ranks, shared, audit):
         """Recount exact paths without borrowing a vote from the paired alignments."""
@@ -2389,7 +2432,151 @@ class DonorSearch:
         record.update(revised, basis=route, support=list(votes.values()),
                       support_exclusions=dict(Counter(excluded.values())))
 
-    def fission_support(self, species, candidates, params, *, batch=None, accession_keys=()):
+    def _boundary_flanks(self, species, donor, candidate, queries, pair):
+        """Allow one clean enclosing interval or a genuine absence of local links."""
+        location = pair['relative_locus']
+        if location == 'outside':
+            return 'off_locus_pair'
+        if location not in ('absent', 'inside'):
+            return 'ambiguous_flanks'
+        index = self._outer_index(species, donor)
+        if not index:
+            return None
+        owner, span = candidate['owner'], candidate['source_span']
+        source = _source_anchor(index.target, species, owner)
+        if source is None and (owner in getattr(index.target, 'by_locus', {})
+                               or {owner, species + '_' + owner}.intersection(index.assigned_targets)):
+            return 'unresolved_source_anchor'
+        if location == 'absent':
+            return 'ambiguous_flanks' if source in index.assigned_targets else None
+        intervals = list(_outer_intervals(index, span, 500_000))
+        if len(intervals) != 1:
+            return 'ambiguous_flanks'
+        region, block, left, right, unique, internal = intervals[0]
+        positions = self._positions(donor)
+        inverted = left[2] > right[2]
+        if (not unique or not block['clean']
+                or any(len(block['links'][t]) != 1 or d in index.multiple_targets
+                       or not _oriented_link(index, positions, (t, d), inverted)
+                       for t, d in (left[4:], right[4:]))
+                or not _consistent_bounds(index, span, positions, [(block, left, right, internal, None)],
+                                          require_local_reuse=True)):
+            return 'ambiguous_flanks'
+        # Outer bounds cannot legitimize a donor assigned to a different target,
+        # or an internal target assigned to a third copy.
+        linked = set(block['links'].get(source, ()))
+        if (bool(linked) != (source in index.assigned_targets)
+                or internal != len(linked) or linked != index.assigned_donors.intersection(queries)
+                or source in index.reused_sources or source in index.unsafe_targets
+                or any(q in index.multiple_targets or q in index.unsafe_donors
+                       or positions[q][0] in index.donor_aliases for q in queries)):
+            return 'rival_target_assignment'
+        if linked:
+            scores = block['scores']
+            if scores and any(scores.get((source, q), (0, False))[1] for q in linked):
+                return 'lifted_source_assignment'
+            locus, chrom, strand, start, stop = index.target[source]
+            if (locus in index.target_aliases or (chrom, strand) != (span['seqid'], span['strand'])
+                    or not left[1] <= start < stop <= right[0] or start >= span['end'] or stop <= span['start']):
+                return 'inconsistent_anchor_positions'
+        pair['outer_anchors'] = [list(left[4:]), list(right[4:])]
+        pair['donor_interval'] = list(region)
+        return None
+
+    def _boundary_pair(self, species, candidate, donor, hits, ranks, shared, policy, traces,
+                       sequences, mapped, claims, pair):
+        queries = [h['query'] for h in hits]
+        positions = self._positions(donor)
+        if not boundaries.distinct_loci(donor, queries, positions, mapped):
+            return 'unresolved_or_overlapping_loci'
+        gap = collinear_gap(*(positions[q] for q in queries))
+        consecutive = gap is not None and self._consecutive(donor, *queries)
+        pair.update(gap_bases=gap, consecutive=consecutive)
+        if consecutive and gap <= 10_000:
+            return 'short_consecutive_pair'
+        location = pair['relative_locus']
+        if location == 'inside' and gap is None:
+            return 'incompatible_anchor_order'
+        if reason := self._boundary_flanks(species, donor, candidate, queries, pair):
+            return reason
+        for part, end, protein, path, hit in zip(('first', 'second'), ('C', 'N'), candidate['proteins'],
+                                                 candidate['paths'], hits, strict=True):
+            key = donor, hit['query']
+            top, score, _, runner = ranks[protein][donor]
+            pair[part]['other_copy_bitscore'] = (runner if top == hit['query'] else score) or None
+            if key in self._duplicate_queries() or _ambiguous_hit(hit, ranks[protein]):
+                return 'ambiguous_protein_hit'
+            if key in shared:
+                return 'rival_matching_locus'
+            claim = claims.get(key)
+            if claim and claim != coding_shape(path):
+                return claim if isinstance(claim, str) else 'conflicting_projection_query'
+            if not _full_length_hit(hit, policy) or hit['paired_coverage'] < .90:
+                return 'insufficient_full_length_homology'
+            if not sequences.get(key):
+                return 'missing_or_duplicate_donor_protein'
+            trace = traces[protein, donor]
+            proof = boundaries.terminal_proof(protein, sequences[key], trace, end)
+            if not proof:
+                pair[part]['unverified_bounds'] = trace[1]
+                return 'unverified_' + part + '_terminus'
+            pair[part]['terminal_alignment'] = proof
+        return None
+
+    def _boundary_support(self, species, pending, result, best, ranks, shared, policy, groups, traces, claims):
+        """Recount from complete paired evidence, with one reverse search for this target."""
+        wanted = defaultdict(set)
+        donors = set(self.panel['donors'][species]) - {species}
+        for candidate in pending.values():
+            first, second = (best[p] for p in candidate['proteins'])
+            for d in donors & first.keys() & second.keys():
+                wanted[d].update((first[d]['query'], second[d]['query']))
+        maps = self.panel.get('id_maps', {})
+        sequences, mapped = boundaries.donor_records(wanted, self._proteins, maps)
+        reverse_queries, audits = {}, {}
+        for key, candidate in pending.items():
+            first, second = (best[p] for p in candidate['proteins'])
+            pairs, excluded = {}, {}
+            audits[key] = dict(checked_pairs=pairs, excluded_donors=excluded)
+            for donor in sorted(donors):
+                if donor not in first or donor not in second:
+                    excluded[donor] = 'missing_paired_protein_hit'
+                    continue
+                hits = first[donor], second[donor]
+                queries = [h['query'] for h in hits]
+                pair = pairs[donor] = _split_pair(donor, None, *hits)
+                pair['relative_locus'] = self._pilot_location(species, donor, candidate['source_span'], queries)
+                reason = self._boundary_pair(species, candidate, donor, hits, ranks, shared, policy, traces,
+                                             sequences, mapped if donor in maps else None, claims, pair)
+                if reason:
+                    excluded[donor] = reason
+                else:
+                    for q in queries:
+                        reverse_queries[donor, q] = sequences[donor, q]
+        reverse = {}
+        if reverse_queries and self.db is not None:
+            reverse = boundaries.reverse_search(
+                reverse_queries, iter_loci(self.db, species), self.directory,
+                self.panel.get('executable', {}).get('path'), self.cpus, run)
+        for key, candidate in pending.items():
+            record, audit = result[key], audits[key]
+            votes = boundaries.reciprocal_votes(candidate, audit, reverse, policy)
+            excluded = audit['excluded_donors']
+            evidence = (any(p['relative_locus'] != 'absent' for p in audit['checked_pairs'].values())
+                        or bool(set(excluded.values()) & {'ambiguous_flanks', 'unresolved_source_anchor',
+                                                         'off_locus_projection', 'conflicting_projection_query'}))
+            audit.update(boundaries.route_decision(self.protein_boundary_mode, votes, _support_groups(groups, votes),
+                                                  record['minimum_species'], evidence))
+            if audit['reason'] != 'supported_split':
+                record['fallback']['protein_boundary'] = audit
+                continue
+            revised = fission_decision(groups, votes, {}, record['minimum_species'])
+            audit.update(original_reason=record['reason'], original_fallback=record['fallback'],
+                         original_support_exclusions=record['support_exclusions'])
+            record.update(revised, basis=audit['route'], fallback=audit, support=list(votes.values()),
+                          support_exclusions=dict(Counter(excluded.values())))
+
+    def fission_support(self, species, candidates, params, *, batch=None, accession_keys=(), boundary_claims=None):
         proteins = {protein for candidate in candidates.values()
                     for protein in (candidate['source_protein'], *candidate['proteins'])}
         source_windows = defaultdict(dict)
@@ -2404,9 +2591,18 @@ class DonorSearch:
         spanning = defaultdict(dict)
         spanning_loci = defaultdict(lambda: defaultdict(set))
         spanning_rna_donors = defaultdict(lambda: defaultdict(set))
-        for protein, hit, traceback, start, length in self.alignments(species, proteins, batch=batch):
+        pilot = self.protein_boundary_mode != 'default' and any(
+            key not in accession_keys and boundaries.native_pair(c) for key, c in candidates.items())
+        traces, pending = {}, {}
+        options = {'trace_bounds': True} if pilot else {}
+        if pilot and batch is not None and not proteins.issubset(batch):
+            raise ValueError('Incomplete split protein search batch')
+        for protein, hit, traceback, start, length in self.alignments(species, proteins, batch=batch, **options):
             if hit['donor'] == species:
                 continue
+            if pilot:
+                hit = hit.copy()
+                bounds = hit.pop('bounds', None)
             if protein in ranks:
                 _offer(ranks[protein], hit['donor'], hit['query'], hit['bitscore'])
             if hit['identity'] < .45 or hit['coverage'] < .65:
@@ -2437,6 +2633,8 @@ class DonorSearch:
                 runners_up[protein, donor] = max(runners_up[protein, donor], min(hit['bitscore'], previous['bitscore']))
             if previous is None or hit['bitscore'] > previous['bitscore']:
                 best[protein][donor] = {**hit, 'paired_coverage': proportion, 'tied': False}
+                if pilot and protein in ranks:
+                    traces[protein, donor] = traceback, bounds
             elif hit['bitscore'] == previous['bitscore'] and hit['query'] != previous['query']:
                 previous['tied'] = True
 
@@ -2589,6 +2787,12 @@ class DonorSearch:
                 if shared_hits is None:
                     shared_hits = _shared_split_hits(candidates, best, pair_policy)
                 self._complementary_support(species, candidate, pair_policy, best, ranks, shared_hits, groups, result[key])
+                if (pilot and result[key]['fallback']['reason'] == 'missing_short_consecutive_pair'
+                        and boundaries.native_pair(candidate)):
+                    pending[key] = candidate
+        if pending:
+            self._boundary_support(species, pending, result, best, ranks, shared_hits, pair_policy, groups,
+                                   traces, boundary_claims or {})
         return result
 
 
