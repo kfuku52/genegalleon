@@ -104,8 +104,8 @@ def admit(frozen, species, genome, code, params, original, models, *, short_audi
     return {"native_prediction_available": True, "genes": genes}
 
 
-def extend_worker(root, plan, species, cpus, dependencies):
-    """Append validated native paths to a frozen rescue without replaying donors."""
+def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=None):
+    """Patch admitted paths for native extension or protein filtering without replaying donors."""
     import rescue_admission_replay as replay
     import rescue_diagnostics as diagnostics
     import rescue_gene_models as rescue
@@ -130,23 +130,31 @@ def extend_worker(root, plan, species, cpus, dependencies):
     rescue.require_same_key(expected, proof.read(expected))
 
     def guard():
+        if protein_evidence is not None:
+            protein_evidence.check()
         proof.check()
         dependencies.check_all()
         source_proof.check()
 
     def build(tmp):
         rescue.verify_sources(plan, [species], ["genome", "fasta", "gff"], verification=source_proof)
-        verify_inputs(plan["request"]["oriongeno"], [species], verification=source_proof)
+        if protein_evidence is None:
+            verify_inputs(plan["request"]["oriongeno"], [species], verification=source_proof)
         frozen = store.frozen_model_store_key(producer)
         accepted = list(store.iter_accepted_models(producer, verification=proof))
         short_audit = []
         params = rescue.parameters_for(plan["request"], species)
         # Old compact stores can predate this gate. Re-rank just affected
         # groups, preserving valid siblings, raw DNA and original ordinals.
+        withheld = {}
+        if protein_evidence is not None:
+            decisions = protein_evidence.rescue_decisions(accepted, source["genetic_code"])
+            withheld = {row["model_id"]: row["reason"] for row in decisions if row["withhold"]}
         affected = set()
         for primary in accepted:
             group = [primary, *primary.get("alternative_coding_paths", ())]
-            if any(not short_cds.allows(params, species, "frozen_rescue", path) for path in group):
+            if any(path["model_id"] in withheld or not short_cds.allows(params, species, "frozen_rescue", path)
+                   for path in group):
                 affected.update(path["model_id"] for path in group)
         changes = {}
         before = diagnostics.new_counts()
@@ -162,23 +170,42 @@ def extend_worker(root, plan, species, cpus, dependencies):
             retained = {rescue.coding_shape(row): row["retained_coding_path"] for row in changes.values()
                         if row.get("retained_coding_path")}
             for row in changes.values():
+                identifier = row["model_id"]
+                placement = row.get("placement_evidence")
                 replay.reset_admission(row)
+                if protein_evidence is not None and placement is not None:
+                    row["placement_evidence"] = placement
+                if identifier in withheld:
+                    row["problems"].append(withheld[identifier])
             rescue.consolidate(list(changes.values()), [], species, plan.get("nearest_references", {}).get(species, ()),
                                retained_paths=retained, params=params, short_audit=short_audit)
             accepted = [row for row in accepted if row["model_id"] not in affected]
             accepted.extend(row for row in changes.values() if row["status"] == "accepted")
         initial = len(accepted)
-        with rescue.open_text(Path(source["gff"])) as stream:
-            original = rescue.OwnershipIndex(rescue.original_ownership(stream, rescue.attributes))
-        with indexed_genome(source["genome"]) as genome:
-            audit = admit(plan["request"]["oriongeno"], species, genome, source["genetic_code"],
-                          params, original, accepted, short_audit=short_audit)
+        if protein_evidence is None:
+            with rescue.open_text(Path(source["gff"])) as stream:
+                original = rescue.OwnershipIndex(rescue.original_ownership(stream, rescue.attributes))
+            with indexed_genome(source["genome"]) as genome:
+                audit = admit(plan["request"]["oriongeno"], species, genome, source["genetic_code"],
+                              params, original, accepted, short_audit=short_audit)
+            rescue.atomic_json(tmp / AUDIT, audit)
+        else:
+            final = {path["model_id"] for primary in accepted
+                     for path in (primary, *primary.get("alternative_coding_paths", ()))}
+            if not final <= {row["model_id"] for row in decisions if not row["withhold"]}:
+                raise ValueError("Protein reclassification cannot add or restore withheld paths")
+            for row in decisions:
+                row["admitted"] = row["model_id"] in final
+                if not row["admitted"] and not row["withhold"]:
+                    row["reason"] = "withheld_on_path_reassessment"
+            rescue.atomic_json(tmp / "protein_evidence.json", {
+                "species": species, "source_worker": str(producer), "receipt_sha256": receipt_sha,
+                "plan_sha256": cached["plan_sha256"], "policy": protein_evidence.contract, "paths": decisions})
         if short_cds.AUDIT in receipt["files"]:
             path = producer / short_cds.AUDIT
             rescue.require_same_key(receipt["files"][short_cds.AUDIT], proof.read([path])[str(path)])
         short_cds.write(tmp, short_audit, include=[producer] if short_cds.AUDIT in receipt["files"] else [])
         additions = accepted[initial:]
-        rescue.atomic_json(tmp / AUDIT, audit)
         if changes or additions:
             for model in [*changes.values(), *additions]:
                 model["quality_evidence"] = rescue.model_quality(model, source["genetic_code"])
@@ -222,9 +249,10 @@ def extend_worker(root, plan, species, cpus, dependencies):
             search.update(plan_sha256=key["plan"], prepared_receipts=key["prepared"],
                           prediction_cache=plan["request"]["prediction_cache"])
             rescue.atomic_json(tmp / "search_inputs.json", search)
-        rescue.atomic_json(tmp / "oriongeno_admission_parent.json",
-                           {"plan_sha256": cached["plan_sha256"], "receipt_sha256": receipt_sha,
-                            "source_worker": str(producer), "appended_models": len(additions)})
+        if protein_evidence is None:
+            rescue.atomic_json(tmp / "oriongeno_admission_parent.json",
+                               {"plan_sha256": cached["plan_sha256"], "receipt_sha256": receipt_sha,
+                                "source_worker": str(producer), "appended_models": len(additions)})
 
     return rescue.stage(root, Path("rescued") / species, key, build, guard,
                         publication_guard=guard, hash_workers=min(cpus, 4))

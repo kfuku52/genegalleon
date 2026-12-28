@@ -1,5 +1,7 @@
 # Synteny-guided gene-model rescue
 
+For the opt-in [combined Swiss-Prot and OMAmer pilot](protein-evidence.md), use the direct stage commands.
+
 ## Complete CDS length at admission
 
 The [shared floor](configuration-and-common-parameters.md#short-predicted-coding-sequences)

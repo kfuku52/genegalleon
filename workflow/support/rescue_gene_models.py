@@ -1778,8 +1778,18 @@ def write_rescue_models(directory, models, genetic_code, *, compact, publication
                     {"schema": 1, **counts, "unresolved_queries": unresolved_count})
 
 
-def rescue(root, plan, name, cpus, interval_workers=None, *, phase="all"):
+def rescue(root, plan, name, cpus, interval_workers=None, *, phase="all", protein_evidence=None):
     with ReceiptSnapshot(lambda directory, key: verified(directory, key, hash_workers=cpus)) as dependencies:
+        contract = (plan['request'].get('admission_cache') or {}).get('contract', {})
+        if contract.get('scope') == 'protein_evidence':
+            import rescue_oriongeno_admission
+            if protein_evidence is None or name not in plan['species'] or phase != 'all':
+                raise ValueError('Use protein_evidence.py rescue with the pinned evidence configuration')
+            require_same_key(contract['policy'], protein_evidence.contract)
+            return rescue_oriongeno_admission.extend_worker(root, plan, name, cpus, dependencies,
+                                                            protein_evidence=protein_evidence)
+        if protein_evidence is not None:
+            raise ValueError('Protein evidence requires a dedicated replay plan')
         return _rescue(root, plan, name, cpus, interval_workers, phase, dependencies)
 
 

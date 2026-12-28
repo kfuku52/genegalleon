@@ -1,5 +1,7 @@
 # Synteny-guided gene-model refinement
 
+For the opt-in [combined Swiss-Prot and OMAmer pilot](protein-evidence.md), use the direct stage commands.
+
 GeneGalleon can preserve all annotated coding isoforms, select corresponding
 isoforms across species, revise incomplete existing models, and add supported
 coding paths. This is opt-in. Ordinary input generation and longest-CDS behavior

@@ -224,19 +224,28 @@ def _legacy_annotation_history(plan):
 
 def build_plan(previous_output, producer_source, output, *, native_extension=False,
                completed_output=None, completed_producer_source=None, automatic=False, compact_diagnostics=False,
-               oriongeno_additions=False):
+               oriongeno_additions=False, protein_evidence=None):
     r = _r()
     previous, root = Path(previous_output).resolve(strict=True), Path(output).resolve()
     if root == previous or previous in root.parents or root in previous.parents or root.exists():
         raise ValueError('Admission replay requires a new, disjoint output directory')
     prior = r.load(previous, inspect_only=True)
-    if prior['request'].get('oriongeno_without_donor'):
+    if prior['request'].get('admission_cache', {}).get('contract', {}).get('scope') == 'protein_evidence':
+        raise ValueError('Start a new comparison from the unfiltered rescue producer')
+    if protein_evidence is None and prior['request'].get('oriongeno_without_donor'):
         message = 'Donor-free OrionGeno models require ordinary planning with --prediction-cache, not donor admission replay'
         if automatic:
             from rescue_native_genomewide_reuse import IncompatibleEvidence
             raise IncompatibleEvidence(message)
         raise ValueError(message)
-    if oriongeno_additions:
+    if protein_evidence is not None:
+        from rescue_oriongeno_admission import contract
+
+        if any((automatic, oriongeno_additions, native_extension, compact_diagnostics, completed_output,
+                completed_producer_source, producer_source)):
+            raise ValueError('Protein evidence filters an existing admission only')
+        proof = {'scope': 'protein_evidence', 'policy': protein_evidence.contract, 'worker': contract()}
+    elif oriongeno_additions:
         from rescue_oriongeno_admission import contract
 
         if not prior['request'].get('oriongeno'):
@@ -318,7 +327,11 @@ def previous_context(root, plan):
         raise ValueError('Admission producer plan changed')
     native=cache['contract'].get('scope')=='native_genomewide_extension'
     additions = cache['contract'].get('scope') == 'oriongeno_additions'
-    if additions:
+    if cache['contract'].get('scope') == 'protein_evidence':
+        from rescue_oriongeno_admission import contract
+
+        proof = {'scope': 'protein_evidence', 'policy': cache['contract']['policy'], 'worker': contract()}
+    elif additions:
         from rescue_oriongeno_admission import contract
 
         proof = {'scope': 'oriongeno_additions', 'policy': contract()}

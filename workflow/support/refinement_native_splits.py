@@ -13,6 +13,7 @@ from Bio import Phylo
 from Bio.Seq import Seq
 
 try:
+    import protein_evidence as protein_policy
     import refinement_protein_boundaries as boundaries
     from fasta_sequence_store import fasta_records
     from gene_model_store import iter_loci
@@ -22,6 +23,7 @@ try:
     from rescue_gene_models import run, validate_model
     from rescue_homology_policy import homology_supported
 except ImportError:
+    from . import protein_evidence as protein_policy
     from . import refinement_protein_boundaries as boundaries
     from .fasta_sequence_store import fasta_records
     from .gene_model_store import iter_loci
@@ -1448,8 +1450,11 @@ class DonorSearch:
     """Share one lazily built protein database across the finalization targets."""
 
     def __init__(self, panel, db, directory, cpus, rna_counts=None, *, flanking_blocks=None,
-                 protein_boundary_mode='default'):
+                 protein_boundary_mode='default', protein_evidence=None):
         boundaries.mode_key(protein_boundary_mode)
+        if protein_evidence is not None and protein_boundary_mode != 'default':
+            raise ValueError('Choose one protein evidence policy')
+        self.protein_evidence = protein_evidence
         self.protein_boundary_mode = protein_boundary_mode
         self.panel = panel
         self.db = db
@@ -1476,6 +1481,10 @@ class DonorSearch:
         if path:
             for identifier, _, protein in fasta_records(Path(path)):
                 if protein:
+                    if self.protein_evidence is not None:
+                        protein = protein.removesuffix('*')
+                        if not protein or '*' in protein:
+                            raise ValueError('Invalid donor protein: ' + identifier)
                     yield identifier, protein
         else:
             for locus in iter_loci(self.db, name):
@@ -2121,7 +2130,7 @@ class DonorSearch:
     def _outer_index(self, species, donor):
         if not self.flanking_blocks:
             return None
-        cache_key = species, self.protein_boundary_mode
+        cache_key = species, self.protein_boundary_mode, self.protein_evidence is not None
         if self.outer_target != cache_key:
             self.outer_blocks.clear()
             self.last_regions.clear()
@@ -2129,7 +2138,7 @@ class DonorSearch:
         if donor not in self.outer_blocks:
             pair = self.flanking_blocks(species, donor)
             self.outer_blocks[donor] = outer_anchor_blocks(
-                *pair, self._positions(donor), track_assignments=self.protein_boundary_mode != 'default') if pair else None
+                *pair, self._positions(donor), track_assignments=self.protein_boundary_mode != 'default' or self.protein_evidence is not None) if pair else None
         return self.outer_blocks[donor]
 
     def _flank_regions(self, species, donor, span):
@@ -2433,6 +2442,31 @@ class DonorSearch:
                       support_exclusions=dict(Counter(excluded.values())))
 
     def _boundary_flanks(self, species, donor, candidate, queries, pair):
+        """Abstain on unclear outer markers only if no copy or internal link is at stake."""
+        reason = self._check_boundary_flanks(species, donor, candidate, queries, pair)
+        if self.protein_evidence is None or reason != 'ambiguous_flanks':
+            return reason
+        if pair['relative_locus'] == 'unresolved_position':
+            return 'unresolved_position'
+        span, owner = candidate['source_span'], candidate['owner']
+        if any(self.relative_locus(species, donor, span, [q]) == 'outside' for q in queries):
+            return 'off_locus_pair'
+        index = self._outer_index(species, donor)
+        if not index:
+            return reason
+        source = _source_anchor(index.target, species, owner)
+        if source is None and (owner in getattr(index.target, 'by_locus', {})
+                               or {owner, species + '_' + owner}.intersection(index.assigned_targets)):
+            return 'unresolved_source_anchor'
+        if source in index.assigned_targets or index.assigned_donors.intersection(queries):
+            return 'rival_target_assignment'
+        blocks = index.overlapping(span)
+        if (not _all_bounds_examined(index, span, span['start'], span['end'], len(blocks))
+                or any(not (flanks := _block_flanks(block, span, 500_000)) or flanks[2] for block in blocks)):
+            return 'unresolved_source_anchor'
+        return reason
+
+    def _check_boundary_flanks(self, species, donor, candidate, queries, pair):
         """Allow one clean enclosing interval or a genuine absence of local links."""
         location = pair['relative_locus']
         if location == 'outside':
@@ -2497,8 +2531,12 @@ class DonorSearch:
         location = pair['relative_locus']
         if location == 'inside' and gap is None:
             return 'incompatible_anchor_order'
-        if reason := self._boundary_flanks(species, donor, candidate, queries, pair):
-            return reason
+        combined = self.protein_evidence is not None
+        abstain = self._boundary_flanks(species, donor, candidate, queries, pair)
+        if abstain and (not combined or abstain != 'ambiguous_flanks'):
+            return abstain
+        # For the combined route a weak first hit or unclear flanks must
+        # never hide a competing copy or contradictory claim on either hit.
         for part, end, protein, path, hit in zip(('first', 'second'), ('C', 'N'), candidate['proteins'],
                                                  candidate['paths'], hits, strict=True):
             key = donor, hit['query']
@@ -2512,16 +2550,23 @@ class DonorSearch:
             if claim and claim != coding_shape(path):
                 return claim if isinstance(claim, str) else 'conflicting_projection_query'
             if not _full_length_hit(hit, policy) or hit['paired_coverage'] < .90:
-                return 'insufficient_full_length_homology'
+                abstain = abstain or 'insufficient_full_length_homology'
+                if not combined:
+                    return abstain
             if not sequences.get(key):
                 return 'missing_or_duplicate_donor_protein'
+            if abstain:
+                continue
             trace = traces[protein, donor]
             proof = boundaries.terminal_proof(protein, sequences[key], trace, end)
             if not proof:
                 pair[part]['unverified_bounds'] = trace[1]
-                return 'unverified_' + part + '_terminus'
+                abstain = 'unverified_' + part + '_terminus'
+                if not combined:
+                    return abstain
+                continue
             pair[part]['terminal_alignment'] = proof
-        return None
+        return abstain
 
     def _boundary_support(self, species, pending, result, best, ranks, shared, policy, groups, traces, claims):
         """Recount from complete paired evidence, with one reverse search for this target."""
@@ -2541,6 +2586,22 @@ class DonorSearch:
             for donor in sorted(donors):
                 if donor not in first or donor not in second:
                     excluded[donor] = 'missing_paired_protein_hit'
+                    # A missing second product gives no vote. A positive rival
+                    # for the observed product must still block the new route.
+                    if self.protein_evidence is not None:
+                        for protein, path in zip(candidate['proteins'], candidate['paths'], strict=True):
+                            hit = best[protein].get(donor)
+                            if not hit:
+                                continue
+                            subject = donor, hit['query']
+                            claim = claims.get(subject)
+                            queries = [hit['query']]
+                            location = self._pilot_location(species, donor, candidate['source_span'], queries)
+                            conflict = self._boundary_flanks(species, donor, candidate, queries, {'relative_locus': location})
+                            if (conflict not in (None, 'ambiguous_flanks') or subject in shared
+                                    or subject in self._duplicate_queries() or _ambiguous_hit(hit, ranks[protein])
+                                    or (claim and claim != coding_shape(path))):
+                                excluded[donor] = 'conflicting_unpaired_hit'
                     continue
                 hits = first[donor], second[donor]
                 queries = [h['query'] for h in hits]
@@ -2565,8 +2626,12 @@ class DonorSearch:
             evidence = (any(p['relative_locus'] != 'absent' for p in audit['checked_pairs'].values())
                         or bool(set(excluded.values()) & {'ambiguous_flanks', 'unresolved_source_anchor',
                                                          'off_locus_projection', 'conflicting_projection_query'}))
-            audit.update(boundaries.route_decision(self.protein_boundary_mode, votes, _support_groups(groups, votes),
-                                                  record['minimum_species'], evidence))
+            support_groups = _support_groups(groups, votes)
+            if self.protein_evidence is not None:
+                audit.update(protein_policy.boundary_decision(record, audit, votes, support_groups))
+            else:
+                audit.update(boundaries.route_decision(self.protein_boundary_mode, votes, support_groups,
+                                                      record['minimum_species'], evidence))
             if audit['reason'] != 'supported_split':
                 record['fallback']['protein_boundary'] = audit
                 continue
@@ -2576,7 +2641,7 @@ class DonorSearch:
             record.update(revised, basis=audit['route'], fallback=audit, support=list(votes.values()),
                           support_exclusions=dict(Counter(excluded.values())))
 
-    def fission_support(self, species, candidates, params, *, batch=None, accession_keys=(), boundary_claims=None):
+    def fission_support(self, species, candidates, params, *, batch=None, accession_keys=(), boundary_claims=None, architectures=None):
         proteins = {protein for candidate in candidates.values()
                     for protein in (candidate['source_protein'], *candidate['proteins'])}
         source_windows = defaultdict(dict)
@@ -2591,8 +2656,13 @@ class DonorSearch:
         spanning = defaultdict(dict)
         spanning_loci = defaultdict(lambda: defaultdict(set))
         spanning_rna_donors = defaultdict(lambda: defaultdict(set))
-        pilot = self.protein_boundary_mode != 'default' and any(
-            key not in accession_keys and boundaries.native_pair(c) for key, c in candidates.items())
+        if self.protein_evidence is not None and architectures is None:
+            architectures = protein_policy.assess_architectures(self.protein_evidence, {
+                key: (c['source_protein'], c['proteins']) for key, c in candidates.items()})
+        pilot = (self.protein_boundary_mode != 'default' or self.protein_evidence is not None) and any(
+            key not in accession_keys and boundaries.native_pair(c)
+            and (self.protein_evidence is None or architectures[key]['reason'] == 'concordant_split')
+            for key, c in candidates.items())
         traces, pending = {}, {}
         options = {'trace_bounds': True} if pilot else {}
         if pilot and batch is not None and not proteins.issubset(batch):
@@ -2783,13 +2853,25 @@ class DonorSearch:
             result[key] = {**decision, 'support': list(unambiguous.values()),
                            'fusion_annotation_support': [opposed[donor] for donor in sorted(opposed)],
                            'ambiguous_donor_species': sorted(ambiguous | (support.keys() & opposed.keys()))}
+            if self.protein_evidence is not None:
+                result[key]['protein_evidence'] = architectures[key]
             if insufficient and key not in accession_keys:
                 if shared_hits is None:
                     shared_hits = _shared_split_hits(candidates, best, pair_policy)
                 self._complementary_support(species, candidate, pair_policy, best, ranks, shared_hits, groups, result[key])
                 if (pilot and result[key]['fallback']['reason'] == 'missing_short_consecutive_pair'
                         and boundaries.native_pair(candidate)):
-                    pending[key] = candidate
+                    if self.protein_evidence is not None and self.flanking_blocks is None:
+                        result[key]['fallback']['protein_boundary'] = {'reason': 'missing_flank_verification'}
+                    elif self.protein_evidence is None or architectures[key]['reason'] == 'concordant_split':
+                        pending[key] = candidate
+            if self.protein_evidence is not None:
+                audit = result[key]['protein_evidence']
+                if (result[key]['reason'] == 'supported_split'
+                        and (audit['intact_fusion_hog'] or audit['strong_fusion_hit'])):
+                    audit['conflicts'].append('panel_split_vs_fusion')
+                if opposed and (audit['distinct_intact_hogs'] or audit['separate_swissprot']):
+                    audit['conflicts'].append('panel_fusion_vs_split')
         if pending:
             self._boundary_support(species, pending, result, best, ranks, shared_hits, pair_policy, groups,
                                    traces, boundary_claims or {})

@@ -677,8 +677,11 @@ def test_complementary_hits_nominate_but_never_vote(tmp_path, direction, reverse
     ('short', 'short_coding_intron'), ('ambiguous', 'insufficient_unambiguous_projections'),
     ('lost_splice', 'replicated_lost_junction'), ('new_splice', 'merge_applied'),
     ('short_merge', 'short_complete_cds'),
+    ('combined_positive', 'merge_applied'), ('combined_one_branch', 'merge_support_on_one_sister_branch'),
 ])
 def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
+    combined = case.startswith('combined_')
+    case = case.removeprefix('combined_')
     first, last = 'ATG' + 'GCT' * 119, 'CAA' * 110 + 'TAA'
     if case == 'lost_splice':
         first = first[:180] + 'GTT' + 'GCT' * 8 + 'CAG' + first[210:]
@@ -700,6 +703,15 @@ def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
         rows[0]['support'].append(dict(rows[0]['support'][0], query='paralog'))
     search = setup_search(tmp_path, case)
     joined = str(Seq(first + last).translate())[:-1]
+    if combined:
+        from workflow.tests.test_protein_evidence import evidence
+
+        def search_both(proteins):
+            assert set(proteins) == {joined, *(m['protein'] for m in fragments)}
+            return {joined: evidence(), fragments[0]['protein']: evidence('A', 'X'),
+                    fragments[1]['protein']: evidence('B', 'Y')}
+
+        search.protein_evidence = SimpleNamespace(search=search_both)
     def alignments(species, proteins, **kwargs):
         for donor in ('d1', 'd2'):
             if joined in proteins:
@@ -737,6 +749,12 @@ def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
         assert len(short_audit) == 1 and short_audit[0][6] == len(first + last)
         assert selected == {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in fragments}
     assert [r['reason'] for r in decisions] == [reason]
+    if combined:
+        comparison = decisions[0]['protein_evidence']
+        assert comparison['reason'] == 'concordant_split'
+        assert ('panel_merge_vs_split' in comparison['conflicts']) == (reason == 'merge_applied')
+    else:
+        assert 'protein_evidence' not in decisions[0]
     if reason == 'merge_applied':
         assert len(genes) == len(audit) == 1
         assert audit[0]['cds_sha256'] == hashlib.sha256((first + last).encode()).hexdigest()

@@ -3475,12 +3475,12 @@ def test_boundary_modes_cannot_reuse_each_others_effective_stage(tmp_path):
         refinement.finalize(root, value, protein_boundary_mode='enabled')
 
 
-@pytest.mark.parametrize('mode', ['default', 'anchored', 'boundary'])
+@pytest.mark.parametrize('mode', ['default', 'anchored', 'boundary', 'combined'])
 def test_protein_boundaries_batch_real_diamond_and_retain_publication_guards(tmp_path, monkeypatch, mode):
     n = refinement.refinement_native_splits
     fixture = import_module('test_projected_refinement')
     coding = import_module('test_gene_model_refinement_runtime').coding
-    donors = ['a', 'b', 'c']
+    donors = ['a', 'b'] if mode == 'combined' else ['a', 'b', 'c']
     panel = dict(donors={'target': donors}, executable={'path': 'diamond'}, proteins={},
                  sister_clades={'target': [[[d]] for d in donors]})
     original, native, fasta, blocks, target = [], {}, [], [], {}
@@ -3527,7 +3527,17 @@ def test_protein_boundaries_batch_real_diamond_and_retain_publication_guards(tmp
         return run(command, directory, label, *args)
 
     monkeypatch.setattr(n, 'run', measure)
-    search = n.DonorSearch(panel, 'synthetic', tmp_path / 'search', 1, protein_boundary_mode=mode,
+    options = dict(protein_boundary_mode=mode)
+    if mode == 'combined':
+        from types import SimpleNamespace
+
+        from workflow.tests.test_protein_evidence import evidence
+
+        def protein_search(proteins):
+            return {p: evidence(p, p) if len(p) < 200 else evidence() for p in proteins}
+
+        options = dict(protein_evidence=SimpleNamespace(search=protein_search))
+    search = n.DonorSearch(panel, 'synthetic', tmp_path / 'search', 1, **options,
                            flanking_blocks=lambda s, d: (blocks, target) if d == 'a' else None)
     search.positions = positions
     selected = {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in original}
@@ -3537,7 +3547,8 @@ def test_protein_boundaries_batch_real_diamond_and_retain_publication_guards(tmp
         request, 'target', None, selected, donor_search=search, genome=fixture.Genome(dna),
         ownership=fixture.ownership(original), fission_groups=native, fission_decisions=decisions)
     assert calls == ['makedb', 'blastp'] + ([] if mode == 'default' else ['reverse_makedb', 'reverse_blastp'])
-    expected = {'default': set(), 'anchored': {'anchored'}, 'boundary': {'anchored', 'dispersed'}}[mode]
+    expected = {'default': set(), 'anchored': {'anchored'}, 'boundary': {'anchored', 'dispersed'},
+                'combined': {'dispersed'}}[mode]
     assert {r['source_gene_id'] for r in audit} == expected
     assert len(genes) == 2 * len(expected)
     json.dumps(decisions)
@@ -3545,6 +3556,10 @@ def test_protein_boundaries_batch_real_diamond_and_retain_publication_guards(tmp
         owner = row['source_gene_id']
         if owner in expected:
             basis = 'oriongeno_and_anchored_protein_boundaries' if owner == 'anchored' else 'oriongeno_and_protein_boundaries'
+            if mode == 'combined':
+                basis = refinement.protein_policy.SPLIT_BASIS
+                assert row['protein_evidence']['reason'] == 'concordant_split'
+                assert len(row['support']) == 2
             assert row['reason'] == 'split_applied' and row['basis'] == basis
             assert row['fallback']['original_fallback']['reason'] == 'missing_short_consecutive_pair'
             assert row['fallback']['inside_species'] == (['a'] if owner == 'anchored' else [])
@@ -3554,7 +3569,7 @@ def test_protein_boundaries_batch_real_diamond_and_retain_publication_guards(tmp
                 assert pair['first']['reverse_hit']['source_gene_id'] == pair['second']['reverse_hit']['source_gene_id'] == owner
             published, = [f for f in audit if f['source_gene_id'] == owner]
             assert all(selected[m['gene_id']]['reason'] == basis for m in published['models'])
-        elif owner == 'held' and mode == 'boundary':
+        elif owner == 'held' and mode in ('boundary', 'combined'):
             assert row['reason'] == 'competing_splits'
         else:
             assert row['fallback']['reason'] == 'missing_short_consecutive_pair'
@@ -3647,3 +3662,139 @@ def test_boundary_recount_failure_preserves_existing_split_record(flanked_native
         audit = result['fallback']['protein_boundary']
         assert audit['excluded_donors']['far' if case in ('repeated', 'discordant') else 'near'] == reason
         assert audit['reason'] != 'supported_split'
+
+
+def test_combined_reference_stop_handling(flanked_native_pair, monkeypatch):
+    search = flanked_native_pair.search
+    search.panel['proteins'] = {'near': 'panel.fa'}
+    rows = [('x', 'x', 'MKKKPL*')]
+    monkeypatch.setattr(refinement.refinement_native_splits, 'fasta_records', lambda _: iter(rows))
+    assert list(search._proteins('near')) == [('x', 'MKKKPL*')]
+    search.protein_evidence = object()
+    assert list(search._proteins('near')) == [('x', 'MKKKPL')]
+    for sequence in ('MKK*KPL', 'MKKKPL**'):
+        rows[0] = ('x', 'x', sequence)
+        with pytest.raises(ValueError, match='Invalid donor protein'):
+            list(search._proteins('near'))
+
+
+@pytest.mark.parametrize('case', ['clean', 'fusion_hog', 'same_root', 'hog_only', 'off_locus', 'rival',
+                                  'projection', 'strong_panel', 'spanning_donor', 'reverse_rival',
+                                  'third_weak', 'third_terminus', 'third_flanks', 'third_unpaired',
+                                  'third_flanks_rival', 'third_flanks_projection', 'third_weak_rival',
+                                  'third_terminus_projection', 'third_assigned', 'third_internal',
+                                  'third_off_locus', 'third_unpaired_rival', 'third_missing_reverse'])
+def test_combined_policy_uses_terminal_reciprocal_pairs_and_preserves_panel(flanked_native_pair, monkeypatch, case):
+    from types import SimpleNamespace
+
+    from workflow.tests.test_protein_evidence import evidence
+
+    f = flanked_native_pair
+    f.blocks.clear()
+    f.search.positions['near']['y'] = ('y', 'other', '+', 200, 500)
+    f.candidate.update(owner='g', genetic_code=1, paths=[
+        dict(sequence='ATG', native_gene_id=q, native_transcript_id=q + '.t', seqid='chr', strand='+',
+             cds=[[i, i+300, 0]]) for i, q in enumerate('xy')])
+    a, b = f.candidate['proteins']
+    fusion = f.candidate['source_protein']
+    scores = {a: evidence('A', 'X'), b: evidence('A' if case == 'same_root' else 'B', None if case == 'hog_only' else 'Y'),
+              fusion: evidence('F' if case in ('strong_panel', 'fusion_hog') else None)}
+    calls = []
+
+    def search(proteins):
+        calls.append(set(proteins))
+        return scores
+
+    f.search.protein_evidence = SimpleNamespace(search=search)
+    f.search.db = 'catalog'
+    n = refinement.refinement_native_splits
+    monkeypatch.setattr(n, 'iter_loci', lambda *_: iter(()))
+    monkeypatch.setattr(f.search, '_proteins', lambda _: [('x', a), ('y', b)])
+    reverse = {(d, q): dict(bitscore=120, other_locus_bitscore=118 if case == 'reverse_rival' else None,
+                            identity=1., donor_coverage=1., source_gene_id='g', target_interval=interval)
+               for d in ('near', 'far') for q, interval in [('x', [0, 100]), ('y', [100, 200])]}
+    monkeypatch.setattr(n.boundaries, 'reverse_search', lambda *args: reverse)
+    for _, hit, _, _, _ in f.hits:
+        hit['bounds'] = (0, 100, 100, 0, 100, 100)
+    claims = {}
+    if case == 'strong_panel':
+        for donor in ('near', 'far'):
+            f.search.positions[donor].update(x=('x', 'c', '+', 10, 310), y=('y', 'c', '+', 500, 800))
+    if case == 'off_locus':
+        f.blocks['near'] = [[('l', 'lo'), ('r', 'hi')]]
+        f.search.positions['near'].update(lo=('lo', 'elsewhere', '+', 0, 5), hi=('hi', 'elsewhere', '+', 1000, 1100))
+    if case == 'rival':
+        f.hits.append(f.alignment(a, 'near', 'rival', 95, coverage=.2))
+    if case == 'projection':
+        claims['near', 'x'] = 'off_locus_projection'
+    if case == 'spanning_donor':
+        f.hits.append(f.alignment(fusion, 'third', 'fused'))
+    if case.startswith('third_'):
+        positions = f.search.positions['third'] = dict(x=('x', 'c', '+', 10, 310), y=('y', 'c', '+', 12000, 12300))
+        for protein, query in [(a, 'x'), (b, 'y')]:
+            if query == 'y' and case.startswith('third_unpaired'):
+                continue
+            extra = f.alignment(protein, 'third', query)
+            extra[1]['bounds'] = (0, 100, 100, 0, 100, 100)
+            if query == 'x' and case.startswith('third_weak'):
+                extra[1]['coverage'] = .89
+            if query == 'x' and case.startswith('third_terminus'):
+                del extra[1]['bounds']
+            f.hits.append(extra)
+        if case.startswith(('third_flanks', 'third_unpaired')) or case == 'third_off_locus':
+            # Two disagreeing outer intervals, neither assigning a query.
+            positions.update(lo=('lo', 'other', '+', 0, 5), hi=('hi', 'other', '+', 13000, 13100),
+                             low=('low', 'c', '+', 0, 5), high=('high', 'c', '+', 13000, 13100))
+            f.blocks['third'] = [[('l', 'lo'), ('r', 'hi')]]
+            if case != 'third_off_locus':
+                f.blocks['third'].append([('l', 'low'), ('r', 'high')])
+        if case.endswith('_rival'):
+            f.hits.append(f.alignment(a if case == 'third_unpaired_rival' else b, 'third', 'copy', 95, coverage=.2))
+        if case.endswith('_projection'):
+            claims['third', 'y'] = 'conflicting_projection_query'
+        if case == 'third_assigned':
+            f.blocks['third'] = [[('r', 'y')]]
+        if case == 'third_internal':
+            f.target['g'] = ('g', 'chr', '+', 1000, 2000)
+            f.blocks['third'] = [[('g', 'another_copy')]]
+    result = f.evaluate(boundary_claims=claims)
+    assert calls == [{a, b, fusion}]
+    abstentions = {'third_weak': 'insufficient_full_length_homology', 'third_terminus': 'unverified_first_terminus',
+                   'third_flanks': 'ambiguous_flanks', 'third_unpaired': 'missing_paired_protein_hit'}
+    conflicts = {'third_flanks_rival': 'ambiguous_protein_hit', 'third_weak_rival': 'ambiguous_protein_hit',
+                 'third_flanks_projection': 'conflicting_projection_query', 'third_terminus_projection': 'conflicting_projection_query',
+                 'third_assigned': 'rival_target_assignment', 'third_internal': 'rival_target_assignment',
+                 'third_unpaired_rival': 'conflicting_unpaired_hit', 'third_off_locus': 'off_locus_pair',
+                 'third_missing_reverse': 'missing_reverse_hit'}
+    assert (result['reason'] == 'supported_split') == (case in ('clean', 'strong_panel') or case in abstentions)
+    if case in conflicts:
+        audit = result['fallback']['protein_boundary']
+        assert audit['excluded_donors']['third'] == conflicts[case]
+        assert audit['reason'] == 'conflicting_panel_evidence'
+    if case == 'clean' or case in abstentions:
+        assert result['basis'] == refinement.protein_policy.SPLIT_BASIS
+        assert {r['species'] for r in result['support']} == {'near', 'far'}
+        assert all(r['first']['terminal_alignment'] and r['second']['reverse_hit'] for r in result['support'])
+        if case in abstentions:
+            assert result['fallback']['excluded_donors']['third'] == abstentions[case]
+    if case == 'strong_panel':
+        assert 'panel_split_vs_fusion' in result['protein_evidence']['conflicts']
+        assert 'fallback' not in result
+
+
+def test_protein_evidence_only_invalidates_effective_stage(tmp_path):
+    from types import SimpleNamespace
+
+    inputs, edges, _ = tiny_inputs(tmp_path)
+    root = tmp_path / 'run'
+    value = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    original = refinement.finalize(root, value)
+    assert 'protein_evidence' not in json.loads((original / 'receipt.json').read_text())['key']
+    session = SimpleNamespace(contract={'schema': 1}, check=lambda: None)
+    enabled = refinement.finalize(root, value, protein_evidence=session)
+    assert json.loads((enabled / 'receipt.json').read_text())['key']['protein_evidence'] == session.contract
+    assert all(refinement.inspect_stages(root, value, protein_evidence=session).values())
+    session.contract = {'schema': 2}
+    for option in (session, None):
+        stages = refinement.inspect_stages(root, value, protein_evidence=option)
+        assert [name for name, valid in stages.items() if not valid] == ['effective']

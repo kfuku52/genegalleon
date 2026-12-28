@@ -27,15 +27,11 @@ from Bio.Data import CodonTable
 from Bio.Seq import Seq
 
 try:
-    from fasta_sequence_store import fasta_records, open_text
+    from fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, safe_component
-    from rescue_gene_models import exclusive_lock, stage
-    from rescue_model_evidence import attributes, read_json_snapshot
 except ImportError:
-    from .fasta_sequence_store import fasta_records, open_text
+    from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, safe_component
-    from .rescue_gene_models import exclusive_lock, stage
-    from .rescue_model_evidence import attributes, read_json_snapshot
 
 GROUPS = ("te_only", "other_only", "both", "no_informative_hit", "not_assessed")
 COLOURS = ("#b45158", "#477b80", "#9a6ab2", "#c7cdd4", "#edf0f3")
@@ -75,8 +71,21 @@ def protein(sequence, code):
     return result[:-1]
 
 
+def read_json_snapshot(path):
+    # Keep the shared protein search independent of genomic workflow imports.
+    if __package__:
+        from .rescue_model_evidence import read_json_snapshot as read
+    else:
+        from rescue_model_evidence import read_json_snapshot as read
+    return read(path)
+
+
 def candidates(root, boundary):
     """Read small finalized publications, not genome-wide prediction arrays."""
+    if __package__:
+        from .rescue_model_evidence import attributes
+    else:
+        from rescue_model_evidence import attributes
     root = Path(root).resolve()
     plan, plan_hash = read_json_snapshot(root / "plan.json")
     receipt, receipt_hash = read_json_snapshot(root / "augmented/receipt.json")
@@ -336,21 +345,35 @@ def classify(hits, parameters):
     return category, [h["accession"] for h in supported if h["annotation_group"] != "uninformative"]
 
 
-def _alignment_signature(prefix, parameters, tool, boundary):
+def database_files(prefix):
     db = Path(str(prefix) + ".mmseqs")
     paths = sorted(p for p in db.parent.glob(db.name + "*") if p.is_file() and not p.name.endswith(".ready"))
     if not db.is_file() or not Path(str(db) + ".dbtype").is_file():
         raise ValueError("Swiss-Prot MMseqs2 database is not ready")
-    return {"schema": 2, "files": boundary.read([*paths, Path(str(prefix) + ".pep")]),
+    return [*paths, Path(str(prefix) + ".pep")]
+
+
+def _alignment_signature(prefix, parameters, tool, boundary):
+    return {"schema": 2, "files": boundary.read(database_files(prefix)),
             "parameters": {k: parameters[k] for k in ("search_evalue", "max_hits", "sensitivity")},
             "tool": tool, "implementation": encoded_hash(inspect.getsource(read_raw_hits)),
             "binary": boundary.read([Path(shutil.which("mmseqs"))])}
 
 
-def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, memory_gb, scratch):
+def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, memory_gb, scratch, *, bind_queries=False):
     db = Path(str(prefix) + ".mmseqs")
     signature = _alignment_signature(prefix, parameters, tool, boundary)
+    if bind_queries:
+        signature["checksum"] = "signature_query_payload"
     key = encoded_hash(signature)
+
+    def checksum(query, payload):
+        # Empty hit lists carry no query ID. Bind negative results to the same
+        # sequence and search as positive hits when making admission decisions.
+        if bind_queries:
+            return encoded_hash([key, query, payload])
+        return hashlib.sha256(payload.encode()).hexdigest()
+
     directory = cache / key
     directory.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(directory / "cache.lock"):
@@ -362,7 +385,7 @@ def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, m
             result = {}
             for query, payload, sha in connection.execute(
                     "SELECT h.query,h.payload,h.sha256 FROM wanted w CROSS JOIN hits h ON h.query=w.query"):
-                if hashlib.sha256(payload.encode()).hexdigest() == sha:
+                if checksum(query, payload) == sha:
                     value = json.loads(payload)
                     if isinstance(value, list) and all(h.get("query") == query for h in value):
                         result[query] = value
@@ -386,7 +409,7 @@ def search(queries, prefix, metadata, cache, parameters, tool, boundary, cpus, m
                     for query, hits in fresh.items():
                         payload = json.dumps(hits, sort_keys=True)
                         connection.execute("INSERT OR REPLACE INTO hits VALUES (?,?,?)",
-                                           (query, payload, hashlib.sha256(payload.encode()).hexdigest()))
+                                           (query, payload, checksum(query, payload)))
                     result.update(fresh)
             boundary.check()
     targets = {h["target"] for rows in result.values() for h in rows}
@@ -413,6 +436,10 @@ def _verified_audit(directory, key):
 
 
 def audit(args):
+    if __package__:
+        from .rescue_gene_models import stage
+    else:
+        from rescue_gene_models import stage
     started = time.monotonic()
     root, output = args.rescue_output.resolve(), args.output.resolve()
     if root == output or root in output.parents or output in root.parents:

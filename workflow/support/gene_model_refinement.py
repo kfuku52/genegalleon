@@ -41,6 +41,7 @@ else:
 try:
     import annevo_gene_models
     import gene_model_transcriptome as transcriptome
+    import protein_evidence as protein_policy
     import refinement_accession_rna
     import refinement_native_splits
     import refinement_protein_boundaries
@@ -92,6 +93,7 @@ except ImportError:
         rescue_split_replay,
     )
     from . import gene_model_transcriptome as transcriptome
+    from . import protein_evidence as protein_policy
     from . import refinement_transcript_repairs as transcript_repairs_module
     from . import rescue_gene_models as rescue
     from . import short_cds_policy as short_cds
@@ -3758,18 +3760,51 @@ def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
             decisions[key]['reason'] = 'competing_model_edit'
 
 
+def assess_protein_alternatives(evidence, species, code, params, genome, originals, splits, native, automatic,
+                                options, records, decisions):
+    """Batch both architectures, including validated candidates held by the panel."""
+    alternatives = {key: (c['source_protein'], c['proteins']) for key, c in splits.items()}
+    merges = {coding_shape(row): (row, None) for row in options}
+    merges.update({shape: (c['review'], c['checked']) for shape, c in native.items()
+                   if len(c['review']['owner_overlap']) >= 2})
+    merges.update({coding_shape(row): (row, checked) for row, checked in automatic if not row.get('kind')})
+    for shape, (review, checked) in merges.items():
+        owners = [h['gene_id'] for h in review['owner_overlap']]
+        if shape not in records:
+            records[shape] = dict(species=species, source_gene_ids=owners, candidate_id=review['candidate_id'],
+                                  cds_sha256=review['cds_sha256'], reason='merge_not_applied')
+            decisions.append(records[shape])
+        record = records[shape]
+        if not all(g in originals for g in owners):
+            record['protein_evidence'] = {'reason': 'ineligible_or_protected_source'}
+            continue
+        if checked is None:
+            checked = rescue.validate_model({**repair_coordinates(review), 'frameshift': False,
+                                              'coverage': 1., 'identity': 1.}, genome, code, params)
+        if (checked['problems'] or coding_shape(checked) != shape
+                or hashlib.sha256(checked['sequence'].encode()).hexdigest() != record['cds_sha256']):
+            record['protein_evidence'] = {'reason': 'invalid_or_changed_merge_cds'}
+            continue
+        fusion = protein_policy.swiss.protein(checked['sequence'], code)
+        alternatives[shape] = fusion, [originals[g].get('protein') for g in record['source_gene_ids']]
+    results = protein_policy.assess_architectures(evidence, alternatives)
+    for shape in merges.keys() & results.keys():
+        records[shape]['protein_evidence'] = results[shape]
+    return {key: results[key] for key in splits}
+
+
 def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, rna_counts=None, fission_decisions=None,
-                            merge_decisions=None, transcript_repairs=None, short_audit=None):
+                            merge_decisions=None, transcript_repairs=None, short_audit=None, protein_evidence=None):
     """Recheck merge and repair paths against the frozen target inputs."""
     native = request.get('oriongeno', {}).get('predictions', {}).get(name)
     if donor_search is None or name not in donor_search.panel['donors']:
         return _prepare_reviewed_models(request, name, db, selected, rna_counts=rna_counts,
                                         fission_decisions=fission_decisions, merge_decisions=merge_decisions,
-                                        transcript_repairs=transcript_repairs, short_audit=short_audit)
+                                        transcript_repairs=transcript_repairs, short_audit=short_audit, protein_evidence=protein_evidence)
     if not native:
         return _prepare_reviewed_models(request, name, db, selected, donor_search=donor_search,
                                         rna_counts=rna_counts, fission_decisions=fission_decisions,
-                                        merge_decisions=merge_decisions, transcript_repairs=transcript_repairs, short_audit=short_audit)
+                                        merge_decisions=merge_decisions, transcript_repairs=transcript_repairs, short_audit=short_audit, protein_evidence=protein_evidence)
     source = request['sources'][name]
     with open_text(Path(source['gff'])) as handle:
         ownership = rescue.OwnershipIndex(rescue.original_ownership(handle, rescue.attributes))
@@ -3782,13 +3817,15 @@ def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, r
                                         genome=genome, ownership=ownership, native_paths=native_paths,
                                         fission_groups=fission_groups, extensions=extensions, rna_counts=rna_counts,
                                         fission_decisions=fission_decisions, merge_decisions=merge_decisions, single_paths=single_paths,
-                                        transcript_repairs=transcript_repairs, short_audit=short_audit)
+                                        transcript_repairs=transcript_repairs, short_audit=short_audit, protein_evidence=protein_evidence)
 
 
 def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                              genome=None, ownership=None, native_paths=None, fission_groups=None,
                              extensions=None, rna_counts=None, fission_decisions=None, merge_decisions=None,
-                             single_paths=None, transcript_repairs=None, short_audit=None):
+                             single_paths=None, transcript_repairs=None, short_audit=None, protein_evidence=None):
+    if protein_evidence is None:
+        protein_evidence = getattr(donor_search, 'protein_evidence', None)
     if transcript_repairs is None:
         transcript_repairs = {}
     single_paths = single_paths or {}
@@ -3937,6 +3974,19 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 donor_search.panel['donors'][name], fission_decisions)
             for key, proposal in projected.items():
                 split_proposals.setdefault(key, proposal)
+        if protein_evidence is not None:
+            merge_sources = dict(split_originals)
+            for review in merges:
+                for overlap in review['owner_overlap']:
+                    owner = overlap['gene_id']
+                    gene = owners[owner]
+                    for model in gene['candidates']:
+                        if (model['candidate_id'] == selected[gene['gene_id']]['candidate_id']
+                                and model['quality']['usable']):
+                            merge_sources[owner] = model
+            architectures = assess_protein_alternatives(
+                protein_evidence, name, code, parameters, genome, merge_sources, split_proposals, native, automatic,
+                chain(split_options, published_native, merges), merge_records, merge_decisions)
         projected_transcripts, native_transcripts = {}, {}
         accession_entries = request.get('accession_rna', {}).get(name, ())
         rna_available = bool(accession_entries or request.get('rna_bams', {}).get(name)
@@ -4136,6 +4186,14 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                     record.update(adopted_candidate_id=identifier, adopted_cds_sha256=review['cds_sha256'])
                 if record is not None:
                     record.update(reason='merge_applied', basis=review.get('basis'), gene_id=gene_id)
+                    if protein_evidence is not None:
+                        applied = merge_records[shape]
+                        if applied is not record:
+                            applied.update(reason='merge_applied', basis=review.get('basis'), gene_id=gene_id)
+                        comparison = applied['protein_evidence']
+                        if comparison.get('distinct_intact_hogs') or comparison.get('separate_swissprot'):
+                            comparison['conflicts'].append('reviewed_merge_vs_split' if manual else 'panel_merge_vs_split')
+                        audit['protein_evidence'] = comparison
             selected[gene_id] = {'species': name, 'gene_id': gene_id, 'candidate_id': identifier,
                                  'source_transcript_id': transcript,
                                  'status': 'repaired_model' if kind else 'merged_split_model',
@@ -4158,12 +4216,16 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 evidence = ({'projection_paths': proposal['projection_paths']} if proposal.get('projection_paths') else
                             {'oriongeno_transcripts': [p['native_transcript_id'] for p in proposal['paths']
                                                        if 'native_transcript_id' in p]})
+                if protein_evidence is not None:
+                    evidence['protein_evidence'] = architectures[key]
                 fission_decisions.append({'species': name, 'source_gene_id': proposal['owner'],
                                           **evidence, 'reason': 'competing_model_edit'})
             accession_keys = {key for key in proposals.keys() & anchored.keys()
                               if not proposals[key].get('projection_paths')}
             options = {'accession_keys': accession_keys} if accession_keys else {}
-            if (getattr(donor_search, 'protein_boundary_mode', 'default') != 'default'
+            if protein_evidence is not None:
+                options['architectures'] = architectures
+            if ((protein_evidence is not None or getattr(donor_search, 'protein_boundary_mode', 'default') != 'default')
                     and any(refinement_protein_boundaries.native_pair(c) for c in proposals.values())):
                 options['boundary_claims'] = refinement_native_splits.merge_projection_claims(
                     request, name, set(donor_search.panel['donors'][name]), parameters, retain_paths=True)
@@ -4252,7 +4314,7 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 decision['reason'] = 'split_applied'
                 loci, audit = adopt_fused_model_split(
                     name, proposal, decision['support'], owners[owner]['gene_id'], code, selected)
-                if decision.get('basis') in (refinement_protein_boundaries.ANCHORED, refinement_protein_boundaries.BOUNDARY):
+                if decision.get('basis') in (refinement_protein_boundaries.ANCHORED, refinement_protein_boundaries.BOUNDARY, protein_policy.SPLIT_BASIS):
                     for locus in loci:
                         selected[locus['gene_id']]['reason'] = decision['basis']
                 new_genes.extend(loci)
@@ -4502,8 +4564,26 @@ def native_fission_blocks(root, request, selection, selection_sha, proof, used_r
     return load_pair
 
 
-def finalize(root, value, *, cpus=1, protein_boundary_mode='default'):
-    pilot_key = refinement_protein_boundaries.mode_key(protein_boundary_mode)
+def effective_policy_key(request, mode, evidence):
+    key = refinement_protein_boundaries.mode_key(mode)
+    if evidence is None:
+        return key
+    if key:
+        raise ValueError('Choose one protein evidence policy')
+    evidence.check()
+    if request.get('rescue_output'):
+        path = Path(request['rescue_output']) / 'plan.json'
+        raw = path.read_bytes()
+        rescue.require_same_key(request['files'][str(path)], hashlib.sha256(raw).hexdigest())
+        cache = json.loads(raw)['request'].get('admission_cache') or {}
+        contract = cache.get('contract', {})
+        if contract.get('scope') == 'protein_evidence':
+            rescue.require_same_key(contract['policy']['databases'], evidence.contract['databases'])
+    return {'protein_evidence': evidence.contract}
+
+
+def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_evidence=None):
+    pilot_key = effective_policy_key(value['request'], protein_boundary_mode, protein_evidence)
     final = select(root, value, predictions=True, cpus=cpus)
     db = catalog_index(root, value, predictions=True, cpus=cpus)
     dependencies = {'selection': digest(final / 'receipt.json'),
@@ -4529,7 +4609,8 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default'):
         with tempfile.TemporaryDirectory(prefix='native-split-', dir=tmp) as scratch:
             donor_search = (refinement_native_splits.DonorSearch(
                 panel, db, Path(scratch) / 'protein_search', cpus, rna_counts,
-                flanking_blocks=flanking_blocks, **pilot_key) if panel else None)
+                flanking_blocks=flanking_blocks, protein_boundary_mode=protein_boundary_mode,
+                protein_evidence=protein_evidence) if panel else None)
             for name in sorted(targets & request['sources'].keys()):
                 if parameters_for(request, name)['mode'] != 'conservative':
                     continue
@@ -4538,7 +4619,7 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default'):
                 new_genes, _, merge_audit, repair_audit, fission_audit = prepare_reviewed_models(
                     request, name, db, selected, donor_search=donor_search, rna_counts=rna_counts,
                     fission_decisions=fission_decisions, merge_decisions=merge_decisions, transcript_repairs=all_repairs,
-                    short_audit=short_audit)
+                    short_audit=short_audit, protein_evidence=protein_evidence)
                 selected_by_species[name] = list(selected.values())
                 new_genes_by_species[name] = new_genes
                 by_gene = defaultdict(list)
@@ -4781,8 +4862,17 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default'):
             def check_flanking_dependencies():
                 proof.check(used_anchor_receipts)
 
-        return stage(root, 'effective', {'dependencies': dependencies, **pilot_key}, build, cpus=cpus,
-                     dependency_check=check_flanking_dependencies)
+        def check_dependencies():
+            if check_flanking_dependencies:
+                check_flanking_dependencies()
+            if protein_evidence is not None:
+                protein_evidence.check()
+
+        result = stage(root, 'effective', {'dependencies': dependencies, **pilot_key}, build, cpus=cpus,
+                       dependency_check=check_dependencies if protein_evidence is not None else check_flanking_dependencies)
+        if protein_evidence is not None:
+            protein_evidence.check()
+        return result
 
 
 EFFECTIVE_VIEW_NAMES = {
@@ -4981,7 +5071,7 @@ def verify_quant_transcripts(inputs, species, output_map):
     return str(reference)
 
 
-def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_boundary_mode='default'):
+def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_boundary_mode='default', protein_evidence=None):
     """Check the required dependency graph, including absent publications.
 
     A receipt's own key is not evidence that it belongs to this run or its
@@ -5077,7 +5167,7 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_
     final_selection_dependencies['initial'] = prediction_dependencies['initial']
     expected['selection_final'] = {'dependencies': final_selection_dependencies}
     expected['effective'] = {'dependencies': {'selection': receipt_hash(Path('selection_final')), 'catalog': catalogs,
-                                            'index': final_index}, **refinement_protein_boundaries.mode_key(protein_boundary_mode)}
+                                            'index': final_index}, **effective_policy_key(value['request'], protein_boundary_mode, protein_evidence)}
     result = {}
     for relative, key in expected.items():
         key = {'plan': plan_hash, **key}
@@ -5093,6 +5183,8 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_
             result[relative] = json.loads(receipt)['key'] == key
         else:
             result[relative] = verify(root / relative, key)
+    if protein_evidence is not None:
+        protein_evidence.check()
     return result | anchors
 
 
@@ -5141,6 +5233,8 @@ def parser():
         s.add_argument('--task-index', type=int)
         s.add_argument('--cpus', type=int, default=1)
         s.add_argument('--comparison-cache', type=Path)
+        if command in ('finalize', 'run', 'status', 'qc'):
+            s.add_argument('--protein-evidence', type=Path, help='Pinned Swiss-Prot + OMAmer policy JSON for effective models')
     check = sub.add_parser('verify-inputs')
     check.add_argument('--inputs', required=True, type=Path)
     check.add_argument('--species', help='Return the verified file for one exact species and field')
@@ -5197,6 +5291,13 @@ def _main(args):
         raise ValueError('--cpus must be positive')
     root = args.output.resolve()
     value = load(root)
+    evidence = None
+    if getattr(args, 'protein_evidence', None):
+        roots = [root]
+        if value['request'].get('rescue_output'):
+            roots.append(value['request']['rescue_output'])
+        evidence = protein_policy.ProteinEvidence(args.protein_evidence, args.cpus, roots=roots)
+        effective_policy_key(value['request'], 'default', evidence)
     names = target_species(value) if args.command in {'predict', 'run'} else value['species']
     if args.task_index is not None:
         if not 1 <= args.task_index <= len(names):
@@ -5212,12 +5313,14 @@ def _main(args):
         for name in names:
             predict_species(root, value, name, args.cpus)
     if args.command in {'finalize', 'run'}:
-        finalize(root, value, cpus=args.cpus)
+        finalize(root, value, cpus=args.cpus, protein_evidence=evidence)
+        if evidence is not None:
+            print(json.dumps({'protein_evidence_searches': evidence.counts}))
     if args.command in {'status', 'qc'}:
         effective_verification = (FreshDigestBatch()
                                   if args.command == 'qc' and set(target_species(value)) & value['request']['sources'].keys()
                                   else None)
-        stages = inspect_stages(root, value, args.cpus, effective_verification=effective_verification)
+        stages = inspect_stages(root, value, args.cpus, effective_verification=effective_verification, protein_evidence=evidence)
         result = {'species': len(target_species(value)), 'stages': stages}
         if args.command == 'qc' and not all(result['stages'].values()):
             invalid = [name for name, valid in result['stages'].items() if not valid]
