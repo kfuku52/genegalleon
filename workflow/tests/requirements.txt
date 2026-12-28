@@ -16,5 +16,5 @@ tenacity
 tqdm
 openpyxl
 matplotlib<3.11
-pypdf>=6.21.4
+pypdf>=7.2.0
 reportlab
