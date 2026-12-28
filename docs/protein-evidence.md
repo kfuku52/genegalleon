@@ -159,9 +159,16 @@ Subfamilies of the same root HOG count as one family.
   rival copy, conflicting projection or failed reciprocal test blocks this route.
   Additional donors with a missing hit, weak forward coverage, unverified
   terminus or ambiguous outer flanks abstain. They cannot supply either
-  required pair. A conflict on either product still vetoes the split,
-  including an unresolved internal anchor or competing copy masked by
-  unclear flanks. Each voting pair must have genuinely absent flanks.
+  required pair. In this combined route, an additional donor can also
+  abstain when the only links involving the source or either query connect
+  that source once to each of the two distinct donor genes. The source
+  must resolve uniquely at the proposed locus and both links must fit
+  their local anchors. This includes ambiguous flanks across blocks and
+  an inside pair with a lifted link. Look for `ambiguous_flanks` in
+  `excluded_donors` and `same_source_links` on the corresponding entry
+  in `checked_pairs`. Repeated links, another partner, incompatible anchors
+  or a conflicting copy or projection on either product still veto the
+  split. Each voting pair must have genuinely absent flanks.
   Existing start, intron, CDS, ownership and competing edit checks remain
   in force. The evidence sources never count as votes. Inspect `fallback`
   for donor-level exclusions and alignments. Only `split_applied` means adoption.

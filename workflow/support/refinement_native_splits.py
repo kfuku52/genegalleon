@@ -939,31 +939,35 @@ class _ScoredBlock(list):
         self.scores = {}
 
 
+class _UnverifiedBlocks(list):
+    """Keep the ordinary pair lists when raw links could not be replayed."""
+
+
 def scored_anchor_blocks(blocks, raw, *, swap=False):
     """Use scores only for exact, complete replays of the published block list."""
     if swap:
         blocks = [[(b, a) for a, b in block] for block in blocks]
     if not raw:
-        return blocks
+        return _UnverifiedBlocks(blocks)
     rows = io.BytesIO(raw)
     scored = []
     try:
         for block in blocks:
             if not block or next(rows).rstrip(b'\r\n') != b'###':
-                return blocks
+                return _UnverifiedBlocks(blocks)
             current = _ScoredBlock(block)
             counts = Counter(t for t, _ in block)
             for t, d in block:
                 a, b, value = next(rows).decode().split()
                 if ((b, a) if swap else (a, b)) != (t, d) or not re.fullmatch(r'[1-9][0-9]*L?', value):
-                    return blocks
+                    return _UnverifiedBlocks(blocks)
                 # Only targets with two partners need score adjudication.
                 if counts[t] == 2:
                     current.scores[t, d] = int(value.removesuffix('L')), value.endswith('L')
             scored.append(current if current.scores else block)
     except (StopIteration, ValueError):
-        return blocks
-    return scored if next(rows, None) is None else blocks
+        return _UnverifiedBlocks(blocks)
+    return scored if next(rows, None) is None else _UnverifiedBlocks(blocks)
 
 
 def _aliased_loci(ids, positions):
@@ -972,7 +976,7 @@ def _aliased_loci(ids, positions):
     return {gene for gene, count in renamed.items() if count > 1 or gene in ids}
 
 
-def outer_anchor_blocks(blocks, target, donor, *, track_assignments=False):
+def outer_anchor_blocks(blocks, target, donor, *, track_assignments=False, track_pairs=False):
     """Index collinear blocks even when a candidate itself contains an anchor."""
     features = []
     targets = defaultdict(set)
@@ -1048,6 +1052,17 @@ def outer_anchor_blocks(blocks, target, donor, *, track_assignments=False):
         index.assigned_targets = seen
     index.reused_sources = reused
     unsafe_donors.update(repeated)
+    if track_pairs and not isinstance(blocks, _UnverifiedBlocks):
+        # Count every partner, including assignments that produced no interval.
+        # Only retain unique queries of two-partner sources. Repeated edges
+        # were marked unsafe before the per-query sets collapsed them.
+        degree = Counter(t for ids in targets.values() for t in ids)
+        index.pair_sources = {}
+        for q, ids in targets.items():
+            if len(ids) == 1 and q not in unsafe_donors:
+                t, = ids
+                if degree[t] == 2 and t not in unsafe_targets:
+                    index.pair_sources[q] = t
     index.unsafe_targets = unsafe_targets
     index.unsafe_donors = unsafe_donors
     index.target_aliases = _aliased_loci(seen, target)
@@ -1184,6 +1199,40 @@ def _oriented_link(index, positions, edge, inverted):
     t, d = edge
     a, b = index.target[t][2], positions[d][2]
     return a in ('+', '-') and b in ('+', '-') and (a != b) == inverted
+
+
+def _same_source_pair(index, source, span, positions, queries):
+    """Both unique links must account for all internal anchors, even across blocks."""
+    pairs = getattr(index, 'pair_sources', {})
+    if (not source or source == '.' or len(queries) != 2 or queries[0] == queries[1]
+            or any(pairs.get(q) != source or positions[q][0] in index.donor_aliases for q in queries)):
+        return False
+    locus, chrom, strand, start, stop = index.target[source]
+    if (locus in index.target_aliases or strand not in ('+', '-') or (chrom, strand) != (span['seqid'], span['strand'])
+            or not 0 <= start < stop or start >= span['end'] or stop <= span['start']):
+        return False
+    windows = []
+    found = 0
+    for block, left, right, internal in _nearest_flanks(index, span, 500_000):
+        linked = block['links'].get(source, ())
+        if not block['clean'] or internal != len(linked) or len(left) != 1 or len(right) != 1:
+            return False
+        a, b = left[0], right[0]
+        region = _outer_region(block, a, b, strand, 500_000)
+        inverted = a[2] > b[2]
+        if not region or any(d in index.multiple_targets or not _oriented_link(index, positions, (t, d), inverted)
+                             for t, d in (a[4:], b[4:])):
+            return False
+        if linked:
+            if start < a[1] or stop > b[0]:
+                return False
+            if len(linked) == 2 and collinear_gap(*(positions[q] for q in queries)) is None:
+                return False
+            if any(not within_flanks(region[:3], positions[q]) or positions[q][2] != region[3] for q in linked):
+                return False
+            found += len(linked)
+        windows.append((block, a, b, internal, None))
+    return found == 2 and _consistent_bounds(index, span, positions, windows, require_local_reuse=True)
 
 
 def _outer_region(block, a, b, strand, limit):
@@ -2130,7 +2179,8 @@ class DonorSearch:
     def _outer_index(self, species, donor):
         if not self.flanking_blocks:
             return None
-        cache_key = species, self.protein_boundary_mode, self.protein_evidence is not None
+        combined = self.protein_evidence is not None
+        cache_key = species, self.protein_boundary_mode, combined
         if self.outer_target != cache_key:
             self.outer_blocks.clear()
             self.last_regions.clear()
@@ -2138,7 +2188,8 @@ class DonorSearch:
         if donor not in self.outer_blocks:
             pair = self.flanking_blocks(species, donor)
             self.outer_blocks[donor] = outer_anchor_blocks(
-                *pair, self._positions(donor), track_assignments=self.protein_boundary_mode != 'default' or self.protein_evidence is not None) if pair else None
+                *pair, self._positions(donor), track_assignments=self.protein_boundary_mode != 'default' or combined,
+                track_pairs=combined) if pair else None
         return self.outer_blocks[donor]
 
     def _flank_regions(self, species, donor, span):
@@ -2442,9 +2493,10 @@ class DonorSearch:
                       support_exclusions=dict(Counter(excluded.values())))
 
     def _boundary_flanks(self, species, donor, candidate, queries, pair):
-        """Abstain on unclear outer markers only if no copy or internal link is at stake."""
+        """Allow unclear markers or an exclusive source pair to abstain, never to vote."""
         reason = self._check_boundary_flanks(species, donor, candidate, queries, pair)
-        if self.protein_evidence is None or reason != 'ambiguous_flanks':
+        if self.protein_evidence is None or reason not in ('ambiguous_flanks', 'lifted_source_assignment',
+                                                           'rival_target_assignment'):
             return reason
         if pair['relative_locus'] == 'unresolved_position':
             return 'unresolved_position'
@@ -2458,6 +2510,14 @@ class DonorSearch:
         if source is None and (owner in getattr(index.target, 'by_locus', {})
                                or {owner, species + '_' + owner}.intersection(index.assigned_targets)):
             return 'unresolved_source_anchor'
+        if _same_source_pair(index, source, span, self._positions(donor), queries):
+            # An unplaced alternative ID is absent from the position-based alias index.
+            if ({owner, species + '_' + owner} - {source}).intersection(index.assigned_targets):
+                return 'unresolved_source_anchor'
+            pair['same_source_links'] = [[source, q] for q in queries]
+            return 'ambiguous_flanks'
+        if reason != 'ambiguous_flanks':
+            return reason
         if source in index.assigned_targets or index.assigned_donors.intersection(queries):
             return 'rival_target_assignment'
         blocks = index.overlapping(span)
