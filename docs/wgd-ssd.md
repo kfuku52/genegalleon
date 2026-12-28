@@ -713,6 +713,146 @@ multiplicity. The genome-level screen was developed using the TP24
 dataset. Evaluate performance on independent data before interpreting
 its adjusted P values as confirmation of a historical event.
 
+#### Optional one-edge displacement test
+
+After a completed hierarchy screen, ask whether **the same families**
+support both daughters when one or both matches fall one edge below
+the target. Attributing that overlap to the parent also requires direct
+genome-level enrichment on the target branch. Run the standalone Python
+3.9+ postprocessor from the repository root with matching inputs and a
+new output path.
+
+```bash
+python workflow/support/wgd_dispersion.py \
+  --tree species.nwk --evidence DIR \
+  --counts MCL_Orthogroups.GeneCount.tsv --out OUTPUT.tsv
+```
+
+The command uses the standard library and writes only `OUTPUT.tsv`.
+It leaves the workflow, plots and primary calls unchanged. `DIR` must
+contain `hierarchy_branches.tsv`, `hierarchy_genomes.tsv`, `self_tree_pairs.tsv` and
+`self_tree_blocks.tsv` from the same run. Use the full gene-count table
+including families without hits. The rooted Newick tree must give exactly
+the nonroot descendant sets in the hierarchy. The script preserves its
+`species_event_id` and `branch_id` and checks both IDs and the species on
+each evidence row. Internal node names and child order do not identify
+branches. The count columns must match the tips, with literal unique
+`Orthogroup` or `family_id` keys and an optional `Total`.
+
+The [ancestral regions report](wgd-ancestral-regions.md) compares conserved
+duplicate regions using self-synteny and gene trees. It shares evidence
+with the displacement test, so do not count it as an independent vote
+when combining results.
+
+**Family panel.** For each binary internal branch, order the daughters by
+their lexicographically first tip (`left_branch_id`, `right_branch_id`).
+Require known counts throughout the target and its immediate sister
+group, at least one copy in that outgroup,
+and at least one species with two or more copies in each daughter. Within
+each daughter, record the sorted copy counts separately for each of its
+children (a tip gives one count). Stratify on these exact profiles,
+including zeros, and the number of represented outgroup species. Missing
+counts (`NA`, `nan`, a dot or an empty cell) exclude a family locally.
+
+On each side, assign `P` for a parent-branch self pair in that daughter,
+including a single-sided match with `replicated_node=0`. Otherwise assign
+`D` for a replicated match on the immediate child branch, or `-` for neither.
+Require replicated pair and block membership to agree. Direct matches take
+precedence over nested ones. Two parent matches need a replicated parent
+node to qualify as PP. Exclude conflicting unreplicated splits and count
+them in `ambiguous_pp_families`. Each remaining OG contributes once.
+
+**Conditional association model.** Within a stratum, let the independent background
+weight of a pair of side states `x,y` be `u[x] v[y]`. Allow a latent
+ancestral component with additional weight proportional to that background,
+with multiplier `gamma` for PP, `lambda` for PD, DP or DD, and zero otherwise.
+PP represents direct replication, PD and DP one displaced match, and DD
+two displaced matches. Both multipliers are nonnegative. The null allows
+direct replication and independent child bursts of arbitrary marginal
+sizes, with `lambda = 0`. Condition on all P locations and both D totals per
+stratum. PP drops out and the conditional likelihood relative to the null
+is proportional to `(1 + lambda)^T` for a common displacement enrichment,
+where `T = PD + DP + DD` summed across strata. This parameter is identifiable
+when T can vary. The test does not estimate individual event histories.
+
+Under the association null each daughter assigns its D labels uniformly among OGs
+without P on that side, independently across sides and strata. With PP
+removed, let `n` be the stratum size and `pL,pR,dL,dR` the four hit counts.
+Writing `HG(population, marked, draws)` for a hypergeometric count,
+`DP ~ HG(n - pL, pR, dL)`. Given `DP = k`, the remaining
+`PD + DD ~ HG(n - pR, pL + dL - k, dR)`. Sum over k and convolve across
+strata to obtain the exact upper tail `association_p`. This counts DD once
+and uses no daughter P values.
+
+**Attribution to the parent.** Even at identical copy counts, two separate
+daughter SSDs can affect the same families. Shared ancestral placements,
+correlated retention or survival of the same synteny anchors can align
+the daughters' eligible OGs. This can produce a small DD association
+tail even when a few families also have direct parent hits.
+
+For each target branch take the minimum unprefixed genome `p` from
+`hierarchy_genomes.tsv` on that branch alone. Each row must match the
+`species_event_id` and `branch_id`, name a descendant species and give a
+finite probability in [0, 1]. Duplicate species on the same branch are
+invalid. Give each unobserved tip a P of one. Count all descendant tips
+in `m` and report `direct_parent_p = min(1, m * min(genome p))`. A branch
+with no rows, including when the required table has only a header, gets one.
+This Bonferroni test asks whether any descendant genome shows direct
+enrichment at the parent. It differs from the baseline requirement for
+support in every daughter.
+
+The joint null is that the conditional association null holds **or** no
+descendant genome has direct enrichment on the target branch. After the
+safeguards below, use the intersection-union test
+`dispersion_p = max(association_p, direct_parent_p)`. Rejection at any
+level requires both P values to pass that level. Under either null
+component, the maximum is at least as large as the corresponding valid
+P value. The tests may share data and need no independence assumption.
+
+**Reading the output.** Compare `shared_families` with `expected_shared`,
+the four path counts and `informative_strata`. The `status` column describes
+the displacement test. Only `tested` rows supply `dispersion_p`. Tips and
+multifurcations report the direct diagnostic but have no displacement test.
+The `fixed_margins` status means no stratum permits T to vary. Require
+direct support through PP, PD or DP. DD alone remains `ambiguous_dd` even
+with a small association P. Require at least two independent regions on
+each side or report `limited_spread`. Within each child branch, join blocks
+identified by species and block ID if they share
+any OG, transitively across genomes. Count distinct components touched by
+shared D hits on that side in `left_components` and `right_components`.
+Only strata where T can vary contribute to these component counts.
+Single-sided P matches lack block assignments and cannot establish spread.
+Failure of a safeguard can only suppress a result.
+
+`baseline_status`, `baseline_p` and `baseline_q` preserve the original
+hierarchy status and unprefixed probabilities. For every internal branch
+use `combined_p = min(1, 2 * min(baseline_p, dispersion_p))`, even when
+one test is unavailable. This Bonferroni bound allows dependence between
+the two tests. Tips keep the original raw P. Missing tests
+contribute one. Branches with neither test display NA and still count in
+the full-panel Benjamini–Yekutieli correction. `assessment` uses
+`combined_q` and `--alpha` (default 0.05). A supported row can derive
+entirely from the baseline. Inspect the two tests separately.
+
+**Simulation API.** Import `workflow.support.wgd_dispersion`. Pass
+`{family_id: (stratum, left, right)}` to `association_test(families)`,
+including nonhits with both states `-`. Stratum keys can be any hashable
+values. This returns the raw association diagnostic. For the CLI test call
+`dispersion_test(families, left_components, right_components, direct_parent_p)`
+with two maps from child-hit OG to connected region ID and the required
+Bonferroni-adjusted genome probability defined above. Both functions
+return summary dictionaries and use Python `None` for unavailable probabilities.
+
+Copy counts approximate opportunities. These files cannot establish rooted-tree
+availability or anchor detectability for every nonhit. Differential
+sampling, gene-tree errors, linkage and shared assembly biases can violate
+exchangeability. Connected components only approximate independent regions.
+Exact strata can lose power. Even when both tests reject, different OGs
+can drive the direct and shared signals. Direct enrichment can coexist
+with convergent retention after separate child events. The test cannot
+establish a common cause or date a WGD. Seek independent evidence before
+assigning an ancestral event.
+
 #### Optional haplotig review
 
 Use `workflow/support/wgd_haplotig_qc.py` on one species at a time
