@@ -19,6 +19,92 @@ HELPER = Path(__file__).resolve().parents[1] / "support" / "shared_namespace_loc
 SHELL = HELPER.with_name("gg_shared_lock.sh")
 
 
+@pytest.mark.parametrize(
+    "timeout", [-1, float("nan"), float("inf"), float("-inf"), pytest.param(10**400, id="oversized-int"), None, "bad"]
+)
+@pytest.mark.parametrize("nonblocking", [False, True])
+def test_invalid_timeout_has_no_filesystem_effects(tmp_path, timeout, nonblocking):
+    path = tmp_path / "new" / "family.lock"
+    with pytest.raises(ValueError, match="timeout"):
+        acquire(path, exclusive=True, timeout=timeout, nonblocking=nonblocking)
+    assert not path.parent.exists()
+
+
+def _assert_cli_timeout_error(operation, path, *args):
+    result = subprocess.run(
+        [sys.executable, HELPER, operation, path, *args],
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "--timeout" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("timeout", ["nan", "inf", "1e999", "-inf", "-1", "bad"])
+def test_cli_rejects_invalid_timeout_with_gate_held(tmp_path, timeout):
+    path = tmp_path / "family.lock"
+    with namespace_lock(path, exclusive=True, timeout=0) as held:
+        assert held
+        _assert_cli_timeout_error("acquire-shared", path, f"--timeout={timeout}")
+
+
+def test_cli_rejects_invalid_nonblocking_timeout_before_creation(tmp_path):
+    path = tmp_path / "new" / "family.lock"
+    _assert_cli_timeout_error("acquire-exclusive", path, "--nonblocking", "--timeout=nan")
+    assert not path.parent.exists()
+
+
+@pytest.mark.parametrize("timeout", ["0", "0.125", "2"])
+def test_cli_accepts_finite_timeout(tmp_path, timeout):
+    path = tmp_path / "family.lock"
+    result = subprocess.run(
+        [sys.executable, HELPER, "acquire-shared", path, "--timeout", timeout],
+        capture_output=True, text=True, timeout=5, check=True,
+    )
+    release(path, result.stdout.strip(), exclusive=False)
+
+
+def test_zero_timeout_distinguishes_busy_from_timed_out(tmp_path, monkeypatch):
+    path = tmp_path / "family.lock"
+    with namespace_lock(path, exclusive=True, timeout=0) as held:
+        assert held
+        monkeypatch.setattr("time.sleep", lambda _: pytest.fail("zero timeout must not sleep"))
+        assert acquire(path, exclusive=False, nonblocking=True, timeout=0) is None
+        with pytest.raises(NamespaceLockError, match="Timed out"):
+            acquire(path, exclusive=False, timeout=0)
+
+
+@pytest.mark.parametrize("operation", ["acquire-shared", "acquire-exclusive"])
+@pytest.mark.parametrize("with_reader", [False, True])
+def test_fifo_marker_is_rejected_before_ownership(tmp_path, operation, with_reader):
+    path = tmp_path / "family.lock"
+    os.mkfifo(path)
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK) if with_reader else None
+    try:
+        result = subprocess.run(
+            [sys.executable, HELPER, operation, path, "--timeout", "0"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if reader is not None:
+            assert os.read(reader, 1) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)
+    assert result.returncode == 1 and not result.stdout, result.stderr
+    assert ("Invalid lock marker" if with_reader else "OSError:") in result.stderr, result.stderr
+    assert path.is_fifo()
+    assert not (tmp_path / "family.lock.namespace-v1").exists()
+
+
+def test_regular_marker_contents_are_preserved(tmp_path):
+    path = tmp_path / "family.lock"
+    path.write_bytes(b"keep")
+    with namespace_lock(path, exclusive=True, timeout=0) as held:
+        assert held
+    assert path.read_bytes() == b"keep"
+
+
 @pytest.mark.parametrize(("exclusive", "failed_write"), [(True, 1), (False, 2)])
 def test_quota_error_does_not_create_an_owner(tmp_path, monkeypatch, exclusive, failed_write):
     path = tmp_path / "family.lock"

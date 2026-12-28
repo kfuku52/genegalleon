@@ -44,8 +44,8 @@ managed directory immediately before a stage needs it and archives it again
 after its last consumer. This limits the number of simultaneously live stage
 files. Completion checks count matching entries directly from the ZIP central
 directory, so a rerun with no pending work does not expand and recompress
-completed archives. An exit handler also attempts to archive managed raw
-directories after a normal error exit. It deliberately leaves them raw if
+completed archives. If the workflow fails, the exit handler tries to archive
+managed raw directories only when the species-tree root exists and no
 background producers are still active. A non-catchable termination such as
 `SIGKILL` can leave a raw or partial directory; the next managed operation
 removes its own stale partial paths and resumes from the preserved raw files.
@@ -58,6 +58,12 @@ remain raw. Archiving them would save few inodes while forcing unrelated
 workflows to materialize common summary files.
 
 ## Existing workspace conversion
+
+For every command, set `--root` to the existing `workspace/output/species_tree`
+directory. Managed directories and ZIPs may be absent. If the root is missing
+or is not a directory, the command reports the path on standard error and exits
+with status 1. It writes nothing to standard output and makes no filesystem
+changes. This also applies to `convert-storage --dry-run`.
 
 Convert all managed directories to ZIP:
 
@@ -94,9 +100,13 @@ allocation-block-rounded file bytes, directory overhead, and required inodes.
 The option can also be supplied directly to `materialize`. A failure leaves
 the source ZIP unchanged. `--progress-interval` controls JSON progress records
 written to standard error during packing, materialization, and deep
-verification.
-Species-tree command results are JSON by default and also accept the common
-`--json` flag for command-line symmetry with the gene-family manager.
+verification. Both the species-tree and OrthoFinder storage CLIs accept any
+finite, non-negative number of seconds (default 30). Fractions are allowed,
+and `0` reports every update. Validation also applies to `convert-storage --dry-run`.
+
+`count` prints a single integer. The other commands emit JSON by default and
+also accept the common `--json` flag for command-line symmetry with the
+gene-family manager.
 
 To audit or convert gene-family and species-tree storage together, use
 `workflow/gg_workspace_storage.sh` as documented in
@@ -117,22 +127,53 @@ bash workflow/gg_species_tree_archive.sh materialize \
 
 Edit the restored directory and either rerun `gg_genome_evolution` or run the
 conversion command with `--to zip`. Packing refuses an ambiguous state in which
-both the raw directory and its ZIP exist. Materialization can safely merge that
-state after an interrupted extraction; an existing live file wins over the
-older archived copy.
+both the raw directory and its ZIP exist.
+
+When only the ZIP exists, `materialize` renames the whole staged directory
+into place. When both forms exist, it installs missing files with atomic hard
+links. This requires hard-link support and the same filesystem for staging
+and the destination. A live regular file wins even if it appears at the
+instant of installation. A symlink, directory or special file at that name
+stops recovery and stays in place.
+
+In both cases, GeneGalleon syncs the restored raw directory before deleting
+the ZIP. If installation or that sync fails, the ZIP and any files already
+restored remain. Resolve the conflict or I/O error and rerun `materialize`.
 
 Do not run a manual conversion while `gg_genome_evolution` is actively writing
 the same species-tree directory. Archive-manager commands serialize with each
 other, and the workflow waits for all producers in a stage before packing, but
-an unrelated process cannot participate in that lock. If a source changes
-during packing, GeneGalleon refuses to replace it; avoiding concurrent manual
-conversion also prevents a producer from recreating a raw directory just after
-packing finishes.
+an unrelated writer can still change a name between a check and an unlink or
+recreate a raw directory just after packing finishes.
 
-ZIP creation is atomic. GeneGalleon verifies the new archive CRC and confirms
-that the source inventory did not change before replacing an older ZIP and
-removing the raw directory. ZIPs without GeneGalleon archive metadata are not
-modified or extracted by this manager.
+Packing requires hard-link support in the output directory. Before publication,
+GeneGalleon checks the temporary ZIP's CRCs and revalidates the source inventory
+and contents. For hard links with identical source signatures, this pass reads
+the shared file once. It still checks every path's metadata and compares the
+fresh digest with the digest recorded for each archived copy.
+
+GeneGalleon then syncs the ZIP and publishes it atomically with a hard link.
+If the ZIP name is already taken, packing leaves that entry and the raw
+directory intact. After removing the temporary name, GeneGalleon checks that
+the published file is the verified regular file and stays unchanged through
+the directory sync before removing the raw files.
+
+If publication or that sync fails, the raw files remain. Inspect any ZIP left
+beside them before retrying. Move an unrelated or damaged ZIP aside, or run
+`materialize` to merge a verified interrupted conversion as described above.
+The manager leaves ZIPs without GeneGalleon archive metadata untouched.
+
+Cleanup visits only archived names and removes only empty directories. It
+checks each directory's identity and rechecks each file's identity, size and
+timestamps just before unlinking it. Removing a hard link can change the
+inode's change time (ctime). For each remaining archived name of that inode,
+cleanup checks the expected link count and compares the file's contents with
+the archived digest before rechecking its metadata.
+
+If a source has changed or an unexpected entry keeps a directory nonempty,
+packing reports an error and leaves the ZIP and remaining live entries in
+place. Once writers have stopped, inspect any conflicting paths and run
+`materialize` to restore missing files while keeping live edits.
 
 Standard ZIP stores regular files, directory entries, Unix permission bits,
 and modification times (timestamps outside ZIP's 1980–2107 range are clamped).

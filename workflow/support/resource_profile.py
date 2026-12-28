@@ -11,6 +11,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import zlib
 from pathlib import Path
 
 WORKFLOWS = {
@@ -72,20 +73,40 @@ def scan(path: Path, kind: str) -> dict:
             "sequences": sequences, "residues": residues, "max_length": longest}
 
 
+def _resolve_input(path: Path) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as exc:  # Symlink loops before Python 3.13.
+        raise ValueError(f"cannot resolve input {path}: {exc}") from exc
+
+
 def profile(workflow, fasta=(), fastq=(), *, species=None, settings=None,
             stages=(), task_count=1):
-    if workflow not in WORKFLOWS or type(task_count) is not int or not 1 <= task_count <= 75000:
-        raise ValueError("unsupported workflow or task count")
-    paths = [(Path(p).resolve(strict=True), kind)
+    if workflow not in WORKFLOWS:
+        raise ValueError("unsupported workflow")
+    if type(task_count) is not int or not 1 <= task_count <= 75000:
+        raise ValueError("task count must be an integer from 1 to 75000")
+    if species is not None and (type(species) is not int or species < 0):
+        raise ValueError("species must be a nonnegative integer")
+    settings = settings or {}
+    try:
+        settings_sha256 = digest(settings)
+    except ValueError as exc:
+        raise ValueError(f"invalid settings: {exc}") from exc
+
+    paths = [(_resolve_input(Path(p)), kind)
              for kind, values in (("fasta", fasta), ("fastq", fastq)) for p in values]
     if not paths or len({p for p, _ in paths}) != len(paths):
         raise ValueError("provide nonempty, distinct input files")
-    files = [scan(p, kind) for p, kind in sorted(paths)]
+    files = []
+    for path, kind in sorted(paths):
+        try:
+            files.append(scan(path, kind))
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise type(exc)(f"invalid gzip input {path}: {exc}") from exc
     if species is None:
         species = (max(f["sequences"] for f in files) if workflow == "gg_gene_evolution"
                    else len(fasta))
-    if type(species) is not int or species < 0:
-        raise ValueError("species must be a nonnegative integer")
     features = {"species": species, "files": len(files),
                 "sequences": sum(f["sequences"] for f in files),
                 "residues": sum(f["residues"] for f in files),
@@ -94,12 +115,12 @@ def profile(workflow, fasta=(), fastq=(), *, species=None, settings=None,
                 "bytes": sum(f["bytes"] for f in files)}
     # Order/path/mtime are not scientific identity; contents and settings are.
     identity = {"workflow": workflow, "inputs": sorted((f["kind"], f["sha256"]) for f in files),
-                "settings": settings or {}, "stages": sorted(set(stages)),
+                "settings": settings, "stages": sorted(set(stages)),
                 "species": species, "task_count": task_count}
     return {"schema_version": 1, "workflow": workflow, "input_sha256": digest(identity),
             "features": features, "task_count": task_count,
             "stages": identity["stages"], "files": files,
-            "settings_sha256": digest(settings or {})}
+            "settings_sha256": settings_sha256}
 
 
 def main():
@@ -113,9 +134,15 @@ def main():
     parser.add_argument("--stage", action="append", default=[])
     parser.add_argument("--settings", type=Path, help="JSON scientific settings for comparable history")
     args = parser.parse_args()
-    value = profile(args.workflow, args.fasta, args.fastq, species=args.species,
-                    settings=json.loads(args.settings.read_text()) if args.settings else None,
-                    stages=args.stage, task_count=args.task_count)
+    try:
+        settings = json.loads(args.settings.read_text()) if args.settings else None
+    except (OSError, ValueError, RecursionError) as exc:
+        parser.error(f"invalid --settings {args.settings}: {exc}")
+    try:
+        value = profile(args.workflow, args.fasta, args.fastq, species=args.species,
+                        settings=settings, stages=args.stage, task_count=args.task_count)
+    except (OSError, ValueError, RecursionError, EOFError, zlib.error) as exc:
+        parser.error(str(exc))
     print(json.dumps(value, sort_keys=True, indent=2))
 
 

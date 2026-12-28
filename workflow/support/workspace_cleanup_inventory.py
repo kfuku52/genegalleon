@@ -44,15 +44,28 @@ def measure(path):
     return result
 
 
-def inventory(workspace, *, legacy=False):
+def _resolve_workspace(workspace):
+    if workspace == "":
+        raise ValueError("path cannot be empty (use '.' for the current directory)")
     workspace = Path(workspace).expanduser().resolve(strict=True)
+    if not workspace.is_dir():
+        raise NotADirectoryError(f"not a directory: {workspace}")
+    return workspace
+
+
+def inventory(workspace, *, legacy=False):
+    return _scan_workspace(_resolve_workspace(workspace), legacy=legacy)
+
+
+def _scan_workspace(workspace, *, legacy):
     output = workspace if legacy else workspace / "output"
     records, errors, seen = [], [], set()
 
     def blocked_parent(path):
-        for parent in path.parents:
-            if parent == workspace:
-                break
+        # Even lstat follows links in earlier components. Leave the leaf to its caller.
+        parent = workspace
+        for part in path.relative_to(workspace).parts[:-1]:
+            parent = parent / part
             if parent.is_symlink():
                 errors.append({"path": str(path), "error": "symlinked parent: not traversed"})
                 return True
@@ -126,11 +139,17 @@ def inventory(workspace, *, legacy=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--workspace", required=True,
+                        help="Existing workspace directory (use '.' for the current directory)")
     parser.add_argument("--legacy-output-root", action="store_true",
                         help="Treat the supplied gfe_data path as the legacy output root")
     args = parser.parse_args()
-    print(json.dumps(inventory(args.workspace, legacy=args.legacy_output_root), ensure_ascii=False, indent=2))
+    try:
+        workspace = _resolve_workspace(args.workspace)
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.error(f"--workspace: {exc}")
+    report = _scan_workspace(workspace, legacy=args.legacy_output_root)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

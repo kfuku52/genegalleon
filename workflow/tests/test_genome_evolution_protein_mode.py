@@ -1778,6 +1778,27 @@ def test_genome_evolution_files_mode_materializes_all_before_later_failure(tmp_p
         assert not (species_tree_dir / f"{name}.zip").exists()
 
 
+@pytest.mark.parametrize("live_stage", [False, True])
+def test_genome_evolution_no_input_archives_only_existing_species_tree(tmp_path: Path, live_stage: bool):
+    root = tmp_path / "workspace" / "output" / "species_tree"
+    raw = root / "single_copy_iqtree_dna"
+    if live_stage:
+        raw.mkdir(parents=True)
+        (raw / "preserved.txt").write_bytes(b"preserved")
+
+    completed = _run_core(tmp_path, {"run_orthofinder": "0"})
+
+    assert completed.returncode == 1
+    assert "protein mode requires either species_protein inputs or species_cds inputs" in completed.stdout
+    assert "--root" not in completed.stderr
+    if live_stage:
+        assert not raw.exists()
+        with zipfile.ZipFile(root / "single_copy_iqtree_dna.zip") as archive:
+            assert archive.read("single_copy_iqtree_dna/preserved.txt") == b"preserved"
+    else:
+        assert not root.exists()
+
+
 @pytest.mark.skipif(
     SYSTEM_BASH_MAJOR < 4, reason="gg_genome_evolution_core.sh requires bash 4+ features such as local -n"
 )
@@ -2472,6 +2493,32 @@ def test_genome_evolution_reuses_existing_omark_outputs_without_retranslation(tm
     assert "Number of protein files for OMArk: 1" in completed.stdout
     assert "Skipped OMArk: Arabidopsis_thaliana_cds.fa" in completed.stdout
     assert "Translation started:" not in completed.stdout
+
+
+@pytest.mark.skipif(SYSTEM_BASH_MAJOR < 4, reason="gg_genome_evolution_core.sh requires bash 4+")
+@pytest.mark.parametrize("clade,hogs,compatible", [
+    ("Plants", 10, True), ("Other", 10, False), ("Plants", 11, False),
+])
+def test_legacy_omark_reuse_checks_shared_reference(tmp_path, clade, hogs, compatible):
+    workspace = _prepare_orthofinder_cleanup_inputs(tmp_path)
+    output = workspace / "output/genome_evolution"
+    (output / "omamer_search").mkdir(parents=True)
+    for species, reference, count in [("Arabidopsis_thaliana", "Plants", 10), ("Oryza_sativa", clade, hogs)]:
+        (output / "omamer_search" / f"{species}.omamer").write_text("hits\n")
+        directory = output / "omark" / species
+        directory.mkdir(parents=True)
+        (directory / f"{species}.sum").write_text(
+            f"#The selected clade was {reference}\n#Number of conserved HOGs is: {count}\n"
+        )
+    result = _run_core(tmp_path, {"run_species_omark": "1", "run_orthofinder": "0"})
+    if compatible:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.count("Skipped OMArk:") == 2
+    else:
+        assert result.returncode != 0
+        assert "lack a shared clade and conserved HOG count" in result.stderr
+    assert not (tmp_path / "capture/omamer_queries.txt").exists()
+    assert len(list((output / "omark").glob("*/*.sum"))) == 2
 
 
 @pytest.mark.skipif(

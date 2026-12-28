@@ -88,7 +88,10 @@ def build_arg_parser():
         default="omark_summary.tsv",
         help="Output TSV path.",
     )
-    parser.add_argument("--selection", type=Path, help="Current genome-evolution OMArk selection")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--selection", type=Path, help="Current genome-evolution OMArk selection")
+    mode.add_argument("--check-legacy", nargs="+", metavar="SPECIES",
+                      help="Check a local genome cohort for a shared reference without writing a table")
     return parser
 
 
@@ -216,6 +219,24 @@ def parse_sum_file(sum_path: Path) -> dict:
     return row
 
 
+def read_profile(path, clade=None, hogs=None):
+    """Require complete native counts for a workflow-managed result."""
+    row = parse_sum_file(path)
+    selected = row["selected_clade"]
+    conserved = row["conserved_hogs"]
+    required = ["conserved_hogs", "protein_count", "single_count", "duplicated_count", "missing_count"]
+    required.extend(f"{key}_count" for key in PROTEOME_COUNTS_RE.groupindex)
+    if (selected == "-" or any(pandas.isna(row[key]) for key in required)
+            or conserved <= 0 or row["protein_count"] <= 0
+            or row["single_count"] + row["duplicated_count"] + row["missing_count"] != conserved):
+        raise ValueError(f"Incomplete or invalid OMArk summary: {path}")
+    if clade is not None and selected != clade:
+        raise ValueError(f"Expected OMArk clade {clade}, got {selected} in {path}")
+    if hogs is not None and conserved != hogs:
+        raise ValueError(f"Expected {hogs} conserved HOGs for {selected}, got {conserved} in {path}")
+    return row
+
+
 def find_sum_files(omark_outdir: Path):
     if not omark_outdir.exists():
         return []
@@ -225,7 +246,7 @@ def find_sum_files(omark_outdir: Path):
     return sorted(
         path
         for path in paths
-        if path.is_file() and not any(part.startswith(".") for part in path.parts)
+        if path.is_file() and not any(part.startswith(".") for part in path.relative_to(omark_outdir).parts)
     )
 
 
@@ -234,18 +255,42 @@ def main():
     args = parser.parse_args()
 
     omark_outdir = Path(args.omark_outdir).expanduser().resolve()
+    if args.check_legacy:
+        references = set()
+        for name in args.check_legacy:
+            row = parse_sum_file(omark_outdir / name / (name + ".sum"))
+            references.add((row["selected_clade"], row["conserved_hogs"]))
+        if len(references) != 1 or any(
+            clade == "-" or pandas.isna(hogs) or hogs <= 0 for clade, hogs in references
+        ):
+            parser.error("Legacy OMArk results lack a shared clade and conserved HOG count. "
+                         "Move the local omark and omamer_search directories aside and rerun run_species_omark=1.")
+        return
     outfile = Path(args.outfile).expanduser().resolve()
     from fasta_sequence_store import exclusive_lock
     with exclusive_lock(args.selection.parent / ".omark.lock") if args.selection else nullcontext():
         if args.selection:
+            from input_generation_array_state import safe_component
             from species_omark import result_directory
+
             state = json.loads(args.selection.read_text())
             directory = args.selection.parent / state["cache"]
+            clade, hogs = state.get("reference", (None, None))
+            if "profiles" in state and set(state["profiles"]) != set(state["queries"]):
+                raise ValueError("Incomplete OMArk profile selection")
             rows = []
             for name, key in state["queries"].items():
                 result = result_directory(directory, name, state["contract"], key)
-                row = parse_sum_file(result / "omark" / (name + ".sum"))
-                row.update(species=name, sum_file=str(omark_outdir / name / (name + ".sum")))
+                profile = state.get("profiles", {}).get(name, "omark")
+                if not safe_component(profile):
+                    raise ValueError(f"Invalid OMArk profile for {name}")
+                summary = result / profile / (name + ".sum")
+                published = omark_outdir / name / summary.name
+                if "profiles" in state and not published.samefile(summary):
+                    raise ValueError(f"Published OMArk summary differs from selection for {name}")
+                row = read_profile(summary, clade, hogs)
+                clade, hogs = row["selected_clade"], row["conserved_hogs"]
+                row.update(species=name, sum_file=str(published))
                 rows.append(row)
         else:
             rows = [parse_sum_file(sum_path) for sum_path in find_sum_files(omark_outdir)]

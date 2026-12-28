@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -41,25 +42,136 @@ echo "jobs=${{GG_GENOME_PARALLEL_JOBS}}"
     assert 'jobs=2' in result.stdout
 
 
-@pytest.mark.parametrize('profile', [{}, [], {'workflow': 'gg_genome_evolution'}, None])
-def test_optional_bad_profile_preserves_command_status(tmp_path, profile):
+BUDGET_CHILD = [sys.executable, '-c', 'import sys; print(*sys.argv[1:]); sys.exit(7)',
+                '--cpus', 'child', '--memory-gb', 'nan']
+
+
+def _monitor_cli(tmp_path, flags, defaults, command=BUDGET_CHILD):
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GG_')}
+    return subprocess.run([sys.executable, str(ROOT / 'support/resource_metrics.py'),
+                           '--directory', str(tmp_path / 'metrics'), '--runtime-id', 'test',
+                           '--server-id', 'test', *flags, '--', *command],
+                          env={**env, **defaults}, text=True, capture_output=True)
+
+
+@pytest.mark.parametrize('source', ['cli', 'env'])
+@pytest.mark.parametrize('option,value', [
+    ('--cpus', '0'), ('--cpus', '-1'), ('--cpus', '1.5'), ('--cpus', 'bad'),
+    pytest.param('--cpus', str(10**510), id='huge-cpus'),
+    ('--memory-gb', '0'), ('--memory-gb', '-0.5'), ('--memory-gb', 'bad'),
+    ('--memory-gb', 'nan'), ('--memory-gb', 'inf'), ('--memory-gb', '1e400'),
+])
+def test_invalid_monitor_budget_fails_before_execution(tmp_path, source, option, value):
+    variable = {'--cpus': 'GG_TASK_CPUS', '--memory-gb': 'GG_MEM_TOTAL_GB'}[option]
+    flags = [option, value] if source == 'cli' else []
+    defaults = {variable: value} if source == 'env' else {}
+    result = _monitor_cli(tmp_path, flags, defaults)
+    assert result.returncode == 2, result.stderr
+    assert option in result.stderr.partition('error:')[2]
+    assert 'Traceback' not in result.stderr
+    assert result.stdout == ''
+    assert not (tmp_path / 'metrics').exists()
+
+
+@pytest.mark.parametrize('cpus,memory_gb', [
+    (0, 1), (-1, 1), (1.5, 1), (True, 1), ('2', 1), (float('inf'), 1),
+    pytest.param(10**510, 1, id='huge-cpus'),
+    (1, 0), (1, -0.5), (1, True), (1, '2'), (1, float('nan')), (1, float('inf')),
+    pytest.param(1, 10**510, id='huge-memory'),
+])
+def test_run_rejects_invalid_budget_before_execution(tmp_path, capfd, cpus, memory_gb):
+    directory = tmp_path / 'metrics'
+    with pytest.raises(ValueError):
+        run(BUDGET_CHILD, directory, workflow='test', input_sha256=None,
+            cpus=cpus, memory_gb=memory_gb, runtime_id='test')
+    assert capfd.readouterr().out == ''
+    assert not directory.exists()
+
+
+def test_run_avoids_overflow_in_cpu_efficiency(tmp_path):
+    cpus = int(sys.float_info.max)
+    with patch('resource_metrics.time') as clock:
+        clock.time.return_value = 1000.0
+        clock.monotonic.side_effect = [0.0, 2.0]
+        status = run(BUDGET_CHILD, tmp_path, workflow='test', input_sha256=None,
+                     cpus=cpus, memory_gb=0.5, runtime_id='test')
+    assert status == 7
+    record = json.loads(next(tmp_path.glob('attempt-*.json')).read_text())
+    assert record['cpu_seconds'] > 0
+    assert record['cpu_efficiency'] * cpus == pytest.approx(record['cpu_seconds'] / 2)
+
+
+@pytest.mark.parametrize('flags,defaults,cpus,memory_gb', [
+    ([], {}, 1, 1.0),
+    ([], {'GG_TASK_CPUS': '3', 'GG_MEM_TOTAL_GB': '0.5'}, 3, 0.5),
+    (['--cpus', '2', '--memory-gb', '1.25'], {'GG_TASK_CPUS': 'bad', 'GG_MEM_TOTAL_GB': 'bad'}, 2, 1.25),
+    (['--cpus', '4'], {'GG_TASK_CPUS': 'bad', 'GG_MEM_TOTAL_GB': '2.5'}, 4, 2.5),
+])
+def test_valid_monitor_budget_preserves_child_arguments_and_status(tmp_path, flags, defaults, cpus, memory_gb):
+    result = _monitor_cli(tmp_path, flags, defaults)
+    assert result.returncode == 7, result.stderr
+    assert result.stdout == '--cpus child --memory-gb nan\n'
+    directory = tmp_path / 'metrics'
+    attempt, = directory.glob('attempt-*.json')
+    record = json.loads(attempt.read_text())
+    assert (record['cpus'], record['memory_gb'], record['exit_code']) == (cpus, memory_gb, 7)
+    assert not list(directory.glob('*.tmp'))
+
+
+# JSON decoder recursion limits vary with Python version and stack size.
+DEEP_JSON = pytest.param('[' * 200_000 + ']' * 200_000, id='deeply-nested')
+
+
+@pytest.mark.parametrize('profile', ['{}', '[]', '{"workflow":"gg_genome_evolution"}', 'null', DEEP_JSON])
+@pytest.mark.parametrize('explicit', [False, True])
+def test_bad_profile_is_fatal_only_when_explicit(tmp_path, profile, explicit):
     path = tmp_path / 'profile.json'
-    path.write_text(json.dumps(profile))
+    path.write_text(profile)
+    profile_args = ['--profile', str(path)] if explicit else []
     result = subprocess.run([sys.executable, str(ROOT / 'support/resource_metrics.py'),
         '--directory', str(tmp_path / 'metrics'), '--workflow', 'gg_genome_evolution',
-        '--runtime-id', 'test', '--server-id', 'test', '--', sys.executable, '-c',
+        '--runtime-id', 'test', '--server-id', 'test', *profile_args, '--', sys.executable, '-c',
         "print('science-started'); raise SystemExit(7)"],
         env={**os.environ, 'GG_RESOURCE_PROFILE': str(path)}, text=True, capture_output=True)
+    attempts = list((tmp_path / 'metrics').glob('attempt-*.json'))
+    if explicit:
+        assert result.returncode != 0
+        assert 'science-started' not in result.stdout
+        assert not attempts
+        return
     assert result.returncode == 7
     assert 'science-started' in result.stdout
+    attempt, = attempts
+    record = json.loads(attempt.read_text())
+    assert record['exit_code'] == 7
+    assert record['input_sha256'] is None
+    assert not record['learning_eligible']
 
 
-@pytest.mark.parametrize('event', ['{}', '[]', '{"stage":"x","kind":"start","at":"bad","cpu":0}'])
-def test_bad_event_does_not_fail_successful_command(tmp_path, event):
-    command = [sys.executable, '-c', f"import os; open(os.environ['GG_RESOURCE_EVENT_FILE'],'w').write({event!r}+'\\n')"]
+@pytest.mark.parametrize('event', [
+    '{}', '[]', '{"stage":"x","kind":"start","at":"bad","cpu":0}',
+    '{"stage":"x","kind":[],"at":1,"cpu":0}',
+    '{"stage":"x","kind":{},"at":1,"cpu":0}',
+    pytest.param(json.dumps(dict(stage='x', kind='start', at=10**510, cpu=0)), id='huge-at'),
+    pytest.param(json.dumps(dict(stage='x', kind='start', at=1, cpu=10**510)), id='huge-cpu'),
+    DEEP_JSON,
+])
+@pytest.mark.parametrize('status', [0, 7])
+def test_bad_event_discards_batch_and_preserves_status(tmp_path, event, status):
+    batch = tmp_path / 'batch.jsonl'
+    batch.write_text('{"stage":"x","kind":"start","at":1,"cpu":0}\n'
+                     '{"stage":"other","kind":"skip","at":2,"cpu":0}\n'
+                     f'{event}\n')
+    command = [sys.executable, '-c', "import os, sys; os.rename(sys.argv[1], os.environ['GG_RESOURCE_EVENT_FILE']); "
+               f"sys.exit({status})", str(batch)]
     assert run(command, tmp_path, workflow='gg_genome_evolution', input_sha256='a'*64,
-               cpus=4, memory_gb=32, runtime_id='test', server_id='test', expected_stages=['x']) == 0
-    record = json.loads(next(tmp_path.glob('attempt-*.json')).read_text())
+               cpus=4, memory_gb=32, runtime_id='test', server_id='test', expected_stages=['x']) == status
+    attempt, = tmp_path.glob('attempt-*.json')
+    record = json.loads(attempt.read_text())
+    assert record['exit_code'] == status
+    assert record['execution_accepted'] is (status == 0)
+    assert record['stage_boundaries'] == []
+    assert record['skipped_stages'] == []
     assert record['learning_eligible'] is False
     assert not list(tmp_path.glob('history/*/*.json'))
 
@@ -139,3 +251,74 @@ def test_incomplete_shell_trace_is_advisory(tmp_path, raw):
     record = json.loads(next(tmp_path.glob("attempt-*.json")).read_text())
     assert not record["learning_eligible"]
     assert not record["stage_boundaries"]
+
+
+SHELL_TIMES = "0m0.001s 0m0.002s\n0m0.003s 0m0.004s\n"
+INFINITE_TIMES = SHELL_TIMES.replace("0m0.001s", "0m" + "9" * 400 + ".000s")
+
+
+def _monitor_shell_trace(tmp_path, status, **timings):
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps(dict(workflow="gg_gene_evolution", input_sha256="a" * 64, stages=["x"])))
+    rows = [("start", "x"), ("end", "x"), ("skip", "other"), ("complete", "gg_gene_evolution")]
+    trace = [(kind, name, timings.get(kind, SHELL_TIMES)) for kind, name in rows]
+    child = r'''
+import json, os, sys, time
+with open(os.environ["GG_RESOURCE_TRACE_FILE"], "w") as stream:
+    for kind, name, times in json.loads(sys.argv[1]):
+        stream.write("\0".join([str(time.time()), kind, name, times, ""]))
+print("child-output")
+sys.exit(int(sys.argv[2]))
+'''
+    result = _monitor_cli(tmp_path, ["--profile", str(profile)], {},
+                          [sys.executable, "-c", child, json.dumps(trace), str(status)])
+    assert result.returncode == status, result.stderr
+    assert result.stdout == "child-output\n"
+    assert "Traceback" not in result.stderr
+    directory = tmp_path / "metrics"
+    attempt, = directory.glob("attempt-*.json")
+    record = json.loads(attempt.read_text())
+    assert record["exit_code"] == status
+    assert not list(directory.rglob("*.tmp"))
+    assert not list(directory.glob("*.trace"))
+    return record
+
+
+@pytest.mark.parametrize("status", [0, 7, 8])
+@pytest.mark.parametrize("kind,times", [
+    pytest.param("start", "-" + SHELL_TIMES, id="signed-start"),
+    pytest.param("end", INFINITE_TIMES, id="infinite-end"),
+    pytest.param("end", f"0m{10**308}.000s " * 4, id="overflowing-sum"),
+    pytest.param("skip", INFINITE_TIMES, id="infinite-skip-after-start"),
+    pytest.param("skip", SHELL_TIMES.replace(" ", ""), id="joined-fields"),
+    pytest.param("complete", INFINITE_TIMES, id="infinite-completion"),
+    pytest.param("complete", SHELL_TIMES + "0m0.000s", id="extra-field"),
+    pytest.param("complete", SHELL_TIMES + "junk", id="trailing-junk"),
+])
+def test_bad_shell_times_discard_batch_and_preserve_status(tmp_path, status, kind, times):
+    record = _monitor_shell_trace(tmp_path, status, **{kind: times})
+    assert record["execution_accepted"] is (status == 0)
+    assert record["learning_eligible"] is False
+    assert record["stage_boundaries"] == []
+    assert record["skipped_stages"] == []
+    directory = tmp_path / "metrics"
+    assert not list(directory.glob("events-*.jsonl"))
+    assert not (directory / "history").exists()
+
+
+def test_valid_shell_times_preserve_explicit_end_and_completion(tmp_path):
+    later = "1m0.010s 0m0.020s\n0m0.030s 0m0.040s\n"
+    record = _monitor_shell_trace(tmp_path, 8, end=later, skip=later, complete=later)
+    assert record["execution_accepted"] is True
+    assert record["learning_eligible"] is True
+    assert record["skipped_stages"] == ["other"]
+    boundary, = record["stage_boundaries"]
+    assert boundary["stage"] == "x"
+    assert boundary["cpu_seconds_reaped"] == pytest.approx(60.09)
+    directory = tmp_path / "metrics"
+    events = directory / f"events-{record['attempt_id']}.jsonl"
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert [row["kind"] for row in rows] == ["start", "skip"]
+    assert [row["cpu"] for row in rows] == pytest.approx([0.01, 60.1])
+    saved, = directory.glob("history/*/cpus-1.json")
+    assert json.loads(saved.read_text()) == record

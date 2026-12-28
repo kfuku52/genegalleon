@@ -2057,10 +2057,14 @@ def test_distribution_only_annotates_the_selected_events(tmp_path):
     assert all(row['protein_product'] == 'Annotation unavailable'
                for row in read_tsv(output/'orthogroup_species_distribution.tsv')[1])
     assert report['pdf_count'] == 4
-    pages = PdfReader(output/'overview.pdf').pages
+    reader = PdfReader(output/'overview.pdf')
+    pages = reader.pages
     assert len(pages) == 2
     assert pages[0].extract_text() == PdfReader(output/'filtering_flow.pdf').pages[0].extract_text()
     assert 'displayed events: 1' in pages[1].extract_text()
+    outline = reader.outline
+    assert [item.title for item in outline] == ['Filtering flow', 'Focused transfers on the species tree']
+    assert [reader.get_destination_page_number(item) for item in outline] == [0, 1]
     assert edges.is_file()
     assert not (output/'transfer_tree.pdf').exists()
 

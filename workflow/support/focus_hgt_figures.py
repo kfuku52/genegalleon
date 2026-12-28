@@ -278,7 +278,7 @@ def write_overview_pdf(output, filtering_flow, transfer_tree):
         if len(pdf.pages) != 1:
             raise ValueError(f'Expected one overview source page in {path}')
         writer.add_page(pdf.pages[0])
-        writer.add_outline_item(title, len(writer.pages) - 1)
+        writer.add_outline_item(title=title, page_number=len(writer.pages) - 1)
     writer.write(output)
 
 

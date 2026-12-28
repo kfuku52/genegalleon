@@ -28,13 +28,32 @@ def read_events(path):
         events = [json.loads(line) for line in path.read_text().splitlines()]
         for row in events:
             if (not isinstance(row, dict) or not isinstance(row.get("stage"), str)
-                    or row.get("kind") not in {"start", "skip"}
+                    or row.get("kind") not in ("start", "skip")
                     or any(type(row.get(key)) not in (int, float)
                            or not math.isfinite(row[key]) or row[key] < 0 for key in ("at", "cpu"))):
                 return []
         return events
-    except (ValueError, OSError):
+    except (ValueError, OverflowError, RecursionError, OSError):
         return []
+
+
+def _shell_cpu_seconds(times):
+    """Parse all four user/system times for the shell and its children."""
+    fields = times.split()
+    if len(fields) != 4:
+        raise ValueError("invalid shell times")
+    durations = []
+    for field in fields:
+        match = re.fullmatch(r"([0-9]+)m([0-9]+\.[0-9]+)s", field)
+        if not match:
+            raise ValueError("invalid shell times")
+        minutes, seconds = match.groups()
+        durations.append(int(minutes) * 60 + float(seconds))
+    cpu = sum(durations)
+    # All terms are nonnegative, so this catches overflow in a field or the sum.
+    if not math.isfinite(cpu):
+        raise ValueError("non-finite shell CPU time")
+    return cpu
 
 
 def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
@@ -60,9 +79,7 @@ def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
             if not previous <= elapsed <= wall + 0.01 or complete:
                 raise ValueError("inconsistent event order")
             previous = elapsed
-            values = re.findall(r"(\d+)m(\d+\.\d+)s", times)
-            if len(values) != 4:
-                raise ValueError("invalid shell times")
+            cpu = _shell_cpu_seconds(times)
             if kind == "complete" and name == "gg_gene_evolution":
                 complete = True
                 continue
@@ -70,7 +87,6 @@ def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
                 raise ValueError("unmatched stage end")
             if kind not in {"start", "skip", "end"}:
                 raise ValueError("invalid stage observation")
-            cpu = sum(int(minutes) * 60 + float(seconds) for minutes, seconds in values)
             events.append(dict(stage=name, kind=kind, at=start + elapsed, cpu=cpu))
         with event_path.open("x") as stream:
             for row in events:
@@ -82,10 +98,20 @@ def collect_shell_events(trace_path, event_path, *, start, started_at, wall):
         return [], False
 
 
+def _validate_budgets(cpus, memory_gb):
+    # CPU efficiency uses floating-point arithmetic. Compare before converting
+    # because even math.isfinite() can raise OverflowError on a large integer.
+    if type(cpus) is not int or not 0 < cpus <= sys.float_info.max:
+        raise ValueError("--cpus must be a positive integer within floating-point range")
+    if type(memory_gb) not in (int, float) or not 0 < memory_gb <= sys.float_info.max:
+        raise ValueError("--memory-gb must be a finite positive number")
+
+
 def run(command, directory, *, workflow, input_sha256, cpus, memory_gb,
         runtime_id, stage="workflow", server_id="local", expected_stages=()):
-    if cpus < 1 or memory_gb <= 0 or not command:
-        raise ValueError("positive CPU/memory budgets and a command are required")
+    _validate_budgets(cpus, memory_gb)
+    if not command:
+        raise ValueError("a command is required")
     directory = Path(directory)
     writable = True
     try:
@@ -135,7 +161,8 @@ def run(command, directory, *, workflow, input_sha256, cpus, memory_gb,
               "cpu_seconds": usage.ru_utime + usage.ru_stime,
               "peak_process_rss_gb": usage.ru_maxrss / (1024**3 if sys.platform == "darwin" else 1024**2),
               "exit_code": child.returncode}
-    record["cpu_efficiency"] = record["cpu_seconds"] / (wall * cpus)
+    # The product wall * cpus can overflow even when both operands are finite.
+    record["cpu_efficiency"] = record["cpu_seconds"] / wall / cpus
     record.update(attempt_id=attempt_id, job_id=env.get("GG_JOB_ID"),
                   array_job_id=env.get("GG_ARRAY_JOB_ID"), array_task_id=env.get("GG_ARRAY_TASK_ID"))
     observations, complete = collect_shell_events(trace_path, event_path, start=start, started_at=started_at, wall=wall)
@@ -196,10 +223,15 @@ def main():
     parser.add_argument("--runtime-id", required=True)
     parser.add_argument("--server-id", required=True)
     parser.add_argument("--stage", default="workflow")
-    parser.add_argument("--cpus", type=int, default=int(os.environ.get("GG_TASK_CPUS", "1")))
-    parser.add_argument("--memory-gb", type=float, default=float(os.environ.get("GG_MEM_TOTAL_GB", "1")))
+    # argparse converts string defaults only when the option was omitted.
+    parser.add_argument("--cpus", type=int, default=os.environ.get("GG_TASK_CPUS", "1"))
+    parser.add_argument("--memory-gb", type=float, default=os.environ.get("GG_MEM_TOTAL_GB", "1"))
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    try:
+        _validate_budgets(args.cpus, args.memory_gb)
+    except ValueError as exc:
+        parser.error(str(exc))
     profile_path = args.profile or (Path(os.environ["GG_RESOURCE_PROFILE"]) if os.environ.get("GG_RESOURCE_PROFILE") else None)
     value = {"workflow": args.workflow, "input_sha256": None, "stages": []}
     if profile_path:
@@ -214,7 +246,7 @@ def main():
                     or any(not isinstance(s, str) or not s for s in candidate["stages"])):
                 raise ValueError("invalid resource profile shape or workflow")
             value = candidate
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             if args.profile:
                 raise
             print(f"Resource profile unavailable; recording unclassified timing: {exc}", file=sys.stderr)

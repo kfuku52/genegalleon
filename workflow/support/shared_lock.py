@@ -113,12 +113,19 @@ def parse_lock_metadata(raw):
     return metadata
 
 
+def _open_nonblocking(path, flags):
+    # A FIFO can block in open() before fstat() gets a chance to reject it.
+    return os.open(path, flags | os.O_NONBLOCK)
+
+
 def read_lock_snapshot(lock_path):
     """Read metadata and stat from the same open file, including during handoff."""
     try:
-        with Path(lock_path).open(encoding="utf-8") as handle:
-            raw = handle.read().strip()
+        with open(Path(lock_path), encoding="utf-8", opener=_open_nonblocking) as handle:
             stat_result = os.fstat(handle.fileno())
+            if not stat.S_ISREG(stat_result.st_mode):
+                raise OSError(f"Shared lock is not a regular file: {lock_path}")
+            raw = handle.read().strip()
     except FileNotFoundError:
         return parse_lock_metadata(""), None
     return parse_lock_metadata(raw), stat_result
@@ -244,17 +251,21 @@ def try_create_lock(lock_path, pid=None, hostname=None, boot_id=None, token=None
         return None
 
 
-def reclaim_if_stale(lock_path, stale_seconds):
+def _reclaim_and_describe(lock_path, stale_seconds):
+    """Report the owner from the same snapshot used to decide whether to reclaim."""
     lock_path = Path(lock_path)
     with lock_mutation_guard(lock_path):
         metadata, stat_result = read_lock_snapshot(lock_path)
         reason = stale_lock_reason(lock_path, stale_seconds, metadata, stat_result)
-        if reason == "":
-            return None
         owner_summary = format_lock_owner_summary(lock_path, metadata, stat_result)
-        if _remove_lock_if_unchanged(lock_path, stat_result):
-            return reason, owner_summary
-    return None
+        if reason and not _remove_lock_if_unchanged(lock_path, stat_result):
+            reason = ""
+        return reason, owner_summary
+
+
+def reclaim_if_stale(lock_path, stale_seconds):
+    reason, owner_summary = _reclaim_and_describe(lock_path, stale_seconds)
+    return (reason, owner_summary) if reason else None
 
 
 def update_owned_lock(lock_path, token, *, release=False):
@@ -271,12 +282,26 @@ def update_owned_lock(lock_path, token, *, release=False):
         return True
 
 
+def _validate_heartbeat_interval(value):
+    try:
+        interval = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Heartbeat interval must be a finite positive number") from exc
+    if not 0 < interval <= threading.TIMEOUT_MAX:
+        raise ValueError(f"Heartbeat interval must be positive and at most {threading.TIMEOUT_MAX} seconds")
+    return interval
+
+
 def start_lock_heartbeat(lock_path, interval_seconds, token):
-    lock_path = Path(lock_path)
+    interval = _validate_heartbeat_interval(interval_seconds)
+    return _start_lock_heartbeat(Path(lock_path), interval, token)
+
+
+def _start_lock_heartbeat(lock_path, interval, token):
     stop_event = threading.Event()
 
     def _heartbeat():
-        while not stop_event.wait(float(interval_seconds)):
+        while not stop_event.wait(interval):
             try:
                 if not update_owned_lock(lock_path, token):
                     return
@@ -288,8 +313,27 @@ def start_lock_heartbeat(lock_path, interval_seconds, token):
         name="shared-lock-heartbeat-{}".format(lock_path.name),
         daemon=True,
     )
-    thread.start()
-    return stop_event, thread
+    try:
+        thread.start()
+        return stop_event, thread
+    except BaseException as startup_error:
+        # An interrupt can arrive after start has launched the worker.
+        try:
+            stop_event.set()
+        except Exception as stop_error:
+            raise startup_error from stop_error
+        raise
+
+
+def _validate_wait_seconds(value, name):
+    message = f"{name} must be finite and between 0 and {threading.TIMEOUT_MAX} seconds"
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not 0 <= seconds <= threading.TIMEOUT_MAX:
+        raise ValueError(message)
+    return seconds
 
 
 def acquire_lock(
@@ -302,8 +346,12 @@ def acquire_lock(
     message_label="[shared-lock]",
     heartbeat_interval_seconds=None,
 ):
+    timeout_seconds = _validate_wait_seconds(timeout_seconds, "timeout_seconds")
+    poll_seconds = _validate_wait_seconds(poll_seconds, "poll_seconds")
+    if heartbeat_interval_seconds is not None:
+        heartbeat_interval_seconds = _validate_heartbeat_interval(heartbeat_interval_seconds)
     lock_path = Path(lock_path)
-    wait_started = time.monotonic()
+    deadline = time.monotonic() + timeout_seconds
     wait_logged = False
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -315,29 +363,36 @@ def acquire_lock(
         try:
             token = write_lock_file(lock_path)
         except FileExistsError:
-            recovered = reclaim_if_stale(lock_path, stale_seconds)
-            if recovered is not None:
-                reason, owner_summary = recovered
+            reason, owner_summary = _reclaim_and_describe(lock_path, stale_seconds)
+            if reason:
                 warn(
                     "{} recovered stale lock for {}: {} ({}; {})".format(
                         message_label, context, lock_path, reason, owner_summary
                     )
                 )
                 continue
-            owner_summary = format_lock_owner_summary(lock_path)
             if not wait_logged:
                 warn("{} waiting for shared lock for {} ({})".format(message_label, context, owner_summary))
                 wait_logged = True
-            if time.monotonic() - wait_started >= float(timeout_seconds):
-                raise RuntimeError(
-                    "{} timed out waiting for shared lock for {} ({})".format(message_label, context, owner_summary)
-                ) from None
-            time.sleep(float(poll_seconds))
-            continue
-        ownership = LockOwnership(token)
-        if heartbeat_interval_seconds is not None:
-            ownership.heartbeat_state = start_lock_heartbeat(lock_path, heartbeat_interval_seconds, token)
-        return ownership
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(poll_seconds, remaining))
+                if time.monotonic() < deadline:
+                    continue
+            raise RuntimeError(
+                "{} timed out waiting for shared lock for {} ({})".format(message_label, context, owner_summary)
+            ) from None
+        try:
+            ownership = LockOwnership(token)
+            if heartbeat_interval_seconds is not None:
+                ownership.heartbeat_state = _start_lock_heartbeat(lock_path, heartbeat_interval_seconds, token)
+            return ownership
+        except BaseException as startup_error:
+            try:
+                update_owned_lock(lock_path, token, release=True)
+            except Exception as rollback_error:
+                raise startup_error from rollback_error
+            raise
 
 
 def release_lock(lock_path, ownership):
@@ -387,13 +442,14 @@ def run_lock_heartbeat(lock_file, token, interval, control_file, *, poll_seconds
     if parent_pid is not None and parent_pid > 0 and parent != parent_pid:
         return
     control_file = Path(control_file)
-    descriptor = os.open(control_file, os.O_WRONLY | os.O_NOFOLLOW)
+    descriptor = _open_nonblocking(control_file, os.O_WRONLY | os.O_NOFOLLOW)
     accepted = False
     try:
         identity = os.fstat(descriptor)
-        if (not stat.S_ISREG(identity.st_mode) or identity.st_uid != os.getuid()
-                or identity.st_nlink != 1 or identity.st_mode & 0o077):
-            raise ValueError("Heartbeat control is not an owned private file")
+        if not stat.S_ISREG(identity.st_mode):
+            raise OSError(f"Heartbeat control is not a regular file: {control_file}")
+        if identity.st_uid != os.getuid() or identity.st_nlink != 1 or identity.st_mode & 0o077:
+            raise ValueError(f"Heartbeat control is not an owned private file: {control_file}")
         accepted = True
         os.write(descriptor, b"ready\n")
         deadline = time.monotonic() + interval
@@ -421,7 +477,10 @@ def run_lock_heartbeat(lock_file, token, interval, control_file, *, poll_seconds
 
 
 def _cmd_heartbeat_loop(args):
-    run_lock_heartbeat(args.lock_file, args.token, args.interval, args.control_file, parent_pid=args.parent_pid)
+    try:
+        run_lock_heartbeat(args.lock_file, args.token, args.interval, args.control_file, parent_pid=args.parent_pid)
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
     return 0
 
 

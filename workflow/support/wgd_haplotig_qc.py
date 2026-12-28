@@ -89,6 +89,28 @@ def _depth(path, genes, bed):
     return libraries
 
 
+def classify_pair(a, b, bed, intervals, flanks, libraries):
+    """Return sequence and optional depth diagnostics for two prepared loci."""
+    sa, ea = intervals[a]
+    sb, eb = intervals[b]
+    # Do not compare any shared reference sequence with itself.
+    if bed[a][0] == bed[b][0] and max(sa, sb) - min(ea, eb) < 2 * FLANK:
+        orientation, left, right, similar = ("NA",) * 4
+    else:
+        orientation, left, right, similar = _compare(flanks[a], flanks[b])
+    half = int(all(.3 <= lib[g] <= .7 for lib in libraries.values() for g in (a, b))) if libraries else "NA"
+    if similar == "NA":
+        status = "insufficient_flanks"
+    elif similar == 0:
+        status = "no_flank_signal"
+    elif half == "NA":
+        status = "sequence_only"
+    else:
+        status = "possible_haplotig" if half else "depth_discordant"
+    return dict(orientation=orientation, left_shared=left, right_shared=right, similar_flanks=similar,
+                libraries=len(libraries), both_half_depth=half, qc=status)
+
+
 def audit(pairs, species, genome, bed_path, depth=None):
     """Inspect replicated pairs for one species. Preserve the branch and family identity."""
     intervals = {}
@@ -113,25 +135,7 @@ def audit(pairs, species, genome, bed_path, depth=None):
     libraries = _depth(depth, genes, bed)
     flanks = _flanks(genome, genes, bed, intervals) if genes else {}
     for row in selected:
-        a, b = row["gene_a"], row["gene_b"]
-        sa, ea = intervals[a]
-        sb, eb = intervals[b]
-        # Do not compare any shared reference sequence with itself.
-        if bed[a][0] == bed[b][0] and max(sa, sb) - min(ea, eb) < 2 * FLANK:
-            orientation, left, right, similar = ("NA",) * 4
-        else:
-            orientation, left, right, similar = _compare(flanks[a], flanks[b])
-        half = int(all(.3 <= lib[g] <= .7 for lib in libraries.values() for g in (a, b))) if libraries else "NA"
-        if similar == "NA":
-            status = "insufficient_flanks"
-        elif similar == 0:
-            status = "no_flank_signal"
-        elif half == "NA":
-            status = "sequence_only"
-        else:
-            status = "possible_haplotig" if half else "depth_discordant"
-        yield dict(row, orientation=orientation, left_shared=left, right_shared=right, similar_flanks=similar,
-                   libraries=len(libraries), both_half_depth=half, qc=status)
+        yield dict(row, **classify_pair(row["gene_a"], row["gene_b"], bed, intervals, flanks, libraries))
 
 
 def main():

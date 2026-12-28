@@ -334,18 +334,18 @@ def test_plot_batch_failure_preserves_all_previous_views(tmp_path, failure):
     assert not list(tmp_path.glob('.gg-presence-*'))
 
 
-@pytest.mark.parametrize('restore_failure', [False, True])
-def test_plot_batch_publication_failure_rolls_back_or_retains_backup(tmp_path, restore_failure):
+def run_failed_second_publication(tmp_path, outputs, restore_failure=False):
     args = summary_fixture(tmp_path)
-    outputs = [tmp_path / 'first.svg', tmp_path / 'second.svg']
-    for index, path in enumerate(outputs):
-        path.write_text(f'previous{index}')
     wrapper = tmp_path / 'publish.R'
     wrapper.write_text(
         f'source("{SUPPORT / "presence_absence_batch.R"}")\n'
         'file.rename <- function(from, to) {\n'
-        '  if (basename(to) == "second.svg" && !grepl("backup", from)) return(FALSE)\n'
-        + ('  if (grepl("backup", from)) return(FALSE)\n' if restore_failure else '') +
+        '  backup <- grepl("backup", basename(from))\n'
+        '  if (basename(to) == "second.svg" && !backup) {\n'
+        f'    stopifnot(file.exists("{outputs[0].name}"))\n'
+        '    return(FALSE)\n'
+        '  }\n'
+        + ('  if (backup) return(FALSE)\n' if restore_failure else '') +
         '  base::file.rename(from, to)\n}\n'
         f'gg_render_presence_batch(commandArgs(TRUE), "{SUPPORT / "plot_query2family_presence_absence.R"}")\n'
     )
@@ -353,6 +353,31 @@ def test_plot_batch_publication_failure_rolls_back_or_retains_backup(tmp_path, r
                              '--next-plot', *args, f'--out_svg={outputs[1]}'],
                             cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode != 0
+    assert f'Could not publish plot: {outputs[1]}' in result.stderr
+    return result
+
+
+def test_plot_batch_rollback_treats_brackets_literally(tmp_path):
+    first = tmp_path / 'report[1].svg'
+    neighbor = tmp_path / 'report1.svg'
+    neighbor.write_text('unrelated')
+    second = tmp_path / 'plots[1]' / 'second.svg'
+    second.parent.mkdir()
+    second.write_text('previous')
+    run_failed_second_publication(tmp_path, [first, second])
+    assert neighbor.read_text() == 'unrelated'
+    assert not first.exists()
+    assert second.read_text() == 'previous'
+    assert not list(tmp_path.glob('.gg-presence-*'))
+    assert not list(second.parent.glob('.gg-presence-*'))
+
+
+@pytest.mark.parametrize('restore_failure', [False, True])
+def test_plot_batch_publication_failure_rolls_back_or_retains_backup(tmp_path, restore_failure):
+    outputs = [tmp_path / 'first.svg', tmp_path / 'second.svg']
+    for index, path in enumerate(outputs):
+        path.write_text(f'previous{index}')
+    result = run_failed_second_publication(tmp_path, outputs, restore_failure)
     assert outputs[1].read_text() == 'previous1'
     if restore_failure:
         backups = list(tmp_path.glob('.gg-presence-backup-*'))

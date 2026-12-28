@@ -22,9 +22,22 @@ def load_manifest():
     return manifest
 
 
+def _only_duration_options(extra):
+    # SIF CI adds timing reports to the complete runtime-extra check.
+    args = iter(extra)
+    for arg in args:
+        option, equals, _ = arg.partition("=")
+        if option not in {"--durations", "--durations-min"}:
+            return False
+        if not equals:
+            next(args, None)  # pytest validates the separate option value.
+    return True
+
+
 def commands_for(suite, workers, extra):
     manifest = load_manifest()
     filtered_runtime = suite == "runtime" and bool(extra)
+    explicit_extras = suite == "runtime-extra" and _only_duration_options(extra)
     commands = []
     if suite != "r":
         command = [sys.executable, "-m", "pytest", "-q"]
@@ -33,7 +46,7 @@ def commands_for(suite, workers, extra):
         ):
             # Keep all HGT cases on one worker in the combined selection.
             command += ["-n", workers or "2", "--dist", "loadfile" if filtered_runtime else "load"]
-        if suite not in {"full", "runtime-extra"}:
+        if suite != "full" and not explicit_extras:
             # This option is defined in the test-directory conftest. Keeping
             # its value attached prevents pytest's initial parse from treating
             # it as a path before that conftest has been loaded via testpaths.
@@ -43,7 +56,8 @@ def commands_for(suite, workers, extra):
             command += [f"--gg-suite={lane}"]
         if suite in {"runtime", "runtime-python", "runtime-extra", "full"}:
             command += ["--gg-strict-runtime"]
-        if suite == "runtime-extra":
+        if explicit_extras:
+            # Name every required target so pytest fails if any have disappeared.
             command += manifest["runtime_extra_python"]
         # pytest's configured testpaths supplies the default; explicit file
         # paths and -k/-x/--lf retain their native meaning without a second root.
@@ -59,6 +73,16 @@ def commands_for(suite, workers, extra):
     return commands
 
 
+def _valid_workers(workers):
+    if workers in (None, "auto"):
+        return True
+    try:
+        return workers.isdecimal() and int(workers) > 0
+    except ValueError:
+        # Even decimal strings can exceed Python's integer conversion limit.
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=SUITES)
@@ -66,7 +90,7 @@ def main():
     parser.add_argument("--gg-shard", metavar="INDEX/COUNT", help="Run one partition of the selected Python tests")
     parser.add_argument("--list", action="store_true", help="Print commands without running them")
     args, extra = parser.parse_known_args()
-    if args.workers not in (None, "auto") and (not args.workers.isdigit() or int(args.workers) < 1):
+    if not _valid_workers(args.workers):
         parser.error("--workers must be a positive integer or auto")
     if extra[:1] == ["--"]:
         extra = extra[1:]
@@ -86,7 +110,11 @@ def main():
         env.update(load_manifest()["environment"])
     for command in commands:
         print("[validation] " + shlex.join(command), flush=True)
-        result = subprocess.run(command, cwd=REPO_ROOT, env=env, check=False)
+        try:
+            result = subprocess.run(command, cwd=REPO_ROOT, env=env, check=False)
+        except OSError as error:
+            print(f"[validation] cannot launch {command[0]}: {error.strerror or error}", file=sys.stderr)
+            return 1
         if result.returncode:
             return result.returncode
     return 0

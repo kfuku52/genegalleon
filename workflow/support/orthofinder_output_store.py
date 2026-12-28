@@ -19,17 +19,22 @@ import tempfile
 import time
 import uuid
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 try:
     from . import species_tree_output_store as DIRECTORY
     from .directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
-    from .shared_namespace_lock import inspect_lock, namespace_lock
+    from .filesystem_io import exclusive_partial, publish_verified_file, strict_descendants
+    from .filesystem_io import strict_fsync_directory as _sync_directory
+    from .shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 except ImportError:
     import species_tree_output_store as DIRECTORY
     from directory_storage_policy import ALL_DIRECTORIES, DIRECTORY_SCOPES, ORTHOFINDER_DIRECTORIES
-    from shared_namespace_lock import inspect_lock, namespace_lock
+    from filesystem_io import exclusive_partial, publish_verified_file, strict_descendants
+    from filesystem_io import strict_fsync_directory as _sync_directory
+    from shared_namespace_lock import NamespaceLockError, inspect_lock, namespace_lock
 
 MANAGED_DIRECTORIES = ORTHOFINDER_DIRECTORIES
 MANIFEST = "__gg_orthofinder_manifest__.json"
@@ -88,15 +93,6 @@ def storage_lock(root, *, exclusive=True, producer_lock_token=None, namespace="o
         return
     with namespace_lock(lock_path(root, namespace), exclusive=exclusive, timeout=300):
         yield
-
-
-def _sync_directory(path):
-    """A failed durability barrier must prevent deletion of the recovery form."""
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 class _StreamingWriter:
@@ -166,11 +162,21 @@ def _same_inventory(first, second):
 
 @contextlib.contextmanager
 def _source(path, expected):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    _require(stat.S_ISREG(expected.st_mode), f"Non-regular source: {path}")
+    # A replacement FIFO must not block open before fstat can detect the swap.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         _require(_signature(os.fstat(handle.fileno())) == _signature(expected), f"Source changed: {path}")
         yield handle
         _require(_signature(os.fstat(handle.fileno())) == _signature(expected), f"Source changed: {path}")
+
+
+@contextlib.contextmanager
+def _read_archive(path, expected):
+    with _source(path, expected) as handle, zipfile.ZipFile(handle) as archive:
+        yield archive
+    # A rename can replace the path while the open descriptor still refers to the original ZIP.
+    _require(_signature(path.lstat()) == _signature(expected), f"Archive changed during read: {path}")
 
 
 def _metadata(path, value, raw):
@@ -264,9 +270,9 @@ def _manifest(archive, path, name):
 def archive_records(root, name, *, deep=False, progress_callback=None):
     _, path = _paths(root, name)
     _require(path.is_file(), f"Archive is not a regular file: {path}")
-    before = _signature(path.stat())
+    before = path.lstat()
     try:
-        with zipfile.ZipFile(path) as archive:
+        with _read_archive(path, before) as archive:
             data = _manifest(archive, path, name)
             if deep or progress_callback is not None:
                 prefix = Path(name).name + "/"
@@ -283,7 +289,6 @@ def archive_records(root, name, *, deep=False, progress_callback=None):
                         )
     except (KeyError, ValueError, TypeError, OSError, zipfile.BadZipFile) as exc:
         raise OrthoFinderStorageError(f"Invalid OrthoFinder archive {path}: {exc}") from exc
-    _require(before == _signature(path.stat()), f"Archive changed during read: {path}")
     return data
 
 
@@ -347,10 +352,8 @@ def _pack(
     partial = path.with_name("." + path.name + ".partial." + uuid.uuid4().hex)
     data = dict(schema_version=1, directory=name, files=[], directories=[_metadata(p, s, raw) for p, s in directories])
     DIRECTORY._validate_options(compression, compression_level)
-    try:
-        with partial.open("xb", buffering=CHUNK) as output, zipfile.ZipFile(
-            _StreamingWriter(output), "w", allowZip64=True
-        ) as archive:
+    with exclusive_partial(partial, buffering=CHUNK) as output:
+        with zipfile.ZipFile(_StreamingWriter(output), "w", allowZip64=True) as archive:
             for index, (source, value) in enumerate(files):
                 info = zipfile.ZipInfo.from_file(
                     source, arcname=raw.name + "/" + source.relative_to(raw).as_posix(), strict_timestamps=False
@@ -371,21 +374,19 @@ def _pack(
             archive.writestr(manifest_name, json.dumps(data, sort_keys=True).encode(), compress_type=zipfile.ZIP_DEFLATED)
             archive.comment = marker + name.encode()
         # Reuse the exact public verifier before publication, without changing its scope.
-        with zipfile.ZipFile(partial) as archive:
+        output.flush()
+        verified = os.fstat(output.fileno())
+        with zipfile.ZipFile(output) as archive:
             _manifest(archive, partial, name)
             for record in data["files"]:
                 with archive.open(raw.name + "/" + record["path"]) as handle:
                     _require(_hash(handle) == (record["sha256"], record["size"]), "New ZIP payload mismatch")
         _require(_same_inventory((directories, files), _inventory(raw)), f"Source inventory changed: {raw}")
-        with partial.open("rb") as handle:
-            os.fsync(handle.fileno())
-        _require(not path.exists(), f"Archive appeared during conversion: {path}")
-        os.replace(partial, path)
+        published = publish_verified_file(
+            output, path, verified, sync_directory=_sync_directory, error_type=OrthoFinderStorageError
+        )
+        _retire(raw, data, recovery=(path, _signature(published)), packed_inventory=(directories, files))
         _sync_directory(path.parent)
-        _retire(raw, data, recovery=(path, _signature(path.stat())), packed_inventory=(directories, files))
-        _sync_directory(path.parent)
-    finally:
-        partial.unlink(missing_ok=True)
     return dict(directory=name, state="archived", files=len(files), zip_bytes=path.stat().st_size)
 
 
@@ -460,9 +461,10 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
     raw, path = _paths(root, name)
     if not path.exists():
         return dict(directory=name, state="raw" if raw.exists() else "absent")
-    archive_signature = _signature(path.stat())
+    before = path.lstat()
+    archive_signature = _signature(before)
     data = archive_records(root, name, progress_callback=progress_callback)
-    _require(_signature(path.stat()) == archive_signature, "Archive changed during restoration validation")
+    _require(_signature(path.lstat()) == archive_signature, "Archive changed during restoration validation")
     _space(
         root,
         sum(max(4096, ((row["size"] + 4095) // 4096) * 4096) for row in data["files"])
@@ -491,7 +493,7 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
     else:
         raw.mkdir(parents=True)
     with _restore_failure_cleanup(raw, data, was_raw=was_raw):
-        with zipfile.ZipFile(path) as archive:
+        with _read_archive(path, before) as archive:
             _extract_tree(archive, raw, data, private=False)
         # Read every restored byte before removing its recovery ZIP.
         restored_directories, files = _inventory(raw)
@@ -519,7 +521,7 @@ def _materialize(root, name, *, available_bytes=None, progress_callback=None, **
             _same_inventory((restored_directories, files), _inventory(raw)),
             "Restored inventory changed before commit",
         )
-        _require(_signature(path.stat()) == archive_signature, "Archive changed before restoration commit")
+        _require(_signature(path.lstat()) == archive_signature, "Archive changed before restoration commit")
     path.unlink()
     _sync_directory(path.parent)
     return dict(directory=name, state="raw", files=len(files))
@@ -674,14 +676,12 @@ def _logical_members(archive, path, name):
 
 def _logical_archive_records(root, name):
     _, path = _paths(root, name)
-    before = _signature(path.stat())
+    before = path.lstat()
     try:
-        with zipfile.ZipFile(path) as archive:
-            rows = _logical_members(archive, path, name)
+        with _read_archive(path, before) as archive:
+            return _logical_members(archive, path, name)
     except (KeyError, ValueError, TypeError, OSError, zipfile.BadZipFile) as exc:
         raise OrthoFinderStorageError(f"Invalid logical directory archive {path}: {exc}") from exc
-    _require(_signature(path.stat()) == before, f"Archive changed during read: {path}")
-    return rows
 
 
 def _marked_name(archive):
@@ -698,10 +698,14 @@ def _archive_location(path, *, observe=lambda _path: None):
         return None
     observe(path)
     _physical(path)
-    if not path.is_file():
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return None  # A logical lookup may probe an absent sibling ZIP.
+    if not stat.S_ISREG(before.st_mode):
         return None
     try:
-        with zipfile.ZipFile(path) as archive:
+        with _read_archive(path, before) as archive:
             name = _marked_name(archive)
             if name is None:
                 return None
@@ -722,7 +726,7 @@ def logical_records(root, *, observe=lambda _path: None, children=None):
     manifest claims alone, prove logical contents. Unmarked ZIPs remain ordinary
     files. This also preserves digests of core/ and ancestor output directories.
     """
-    inventory = children if children is not None else sorted(root.rglob("*"))
+    inventory = children if children is not None else strict_descendants(root)
     archives = {}
     for path in inventory:
         if path.name not in ARCHIVE_BASENAMES:
@@ -740,13 +744,14 @@ def logical_records(root, *, observe=lambda _path: None, children=None):
     rows = []
     for path in inventory:
         observe(path)
-        _require(not path.is_symlink(), f"Symlinked provenance member: {path}")
         if path in archives:
             base, name, prefix = archives[path]
             records = _logical_archive_records(base, name)
             rows.extend((prefix + "/" + row["path"], row["sha256"], row["size"]) for row in records)
-        elif path.is_file():
-            before = path.stat()
+            continue
+        before = path.lstat()
+        _require(not stat.S_ISLNK(before.st_mode), f"Symlinked provenance member: {path}")
+        if stat.S_ISREG(before.st_mode):
             with _source(path, before) as handle:
                 digest, size = _hash(handle)
             rows.append((path.relative_to(root).as_posix(), digest, size))
@@ -767,17 +772,16 @@ def materialized_directory(root, name, scratch, *, namespace="orthofinder"):
             return
         _require(not raw.exists(), f"Incomplete conversion: {raw}")
         _require(path.is_file(), f"Archive is not a regular file: {path}")
-        before = _signature(path.stat())
+        before = path.lstat()
         with tempfile.TemporaryDirectory(prefix="gg-orthofinder-", dir=scratch) as temporary:
             native = Path(temporary) / name
             _physical(native)
             try:
-                with zipfile.ZipFile(path) as archive:
+                with _read_archive(path, before) as archive:
                     data = _manifest(archive, path, name)
                     _extract_tree(archive, native, data, private=True)
             except (KeyError, ValueError, TypeError, zipfile.BadZipFile) as exc:
                 raise OrthoFinderStorageError(f"Invalid OrthoFinder archive {path}: {exc}") from exc
-            _require(before == _signature(path.stat()), f"Archive changed during read: {path}")
             yield native
 
 
@@ -802,27 +806,35 @@ def open_binary(root, relative, *, namespace="orthofinder"):
             prefix = PurePosixPath(name)
             if prefix in relative.parents:
                 _, archive_path = _paths(root, name)
-                before = _signature(archive_path.stat())
-                with zipfile.ZipFile(archive_path) as archive:
+                with _read_archive(archive_path, archive_path.lstat()) as archive:
                     _manifest(archive, archive_path, name)
                     with archive.open(Path(name).name + "/" + relative.relative_to(prefix).as_posix()) as handle:
                         yield handle
-                _require(before == _signature(archive_path.stat()), f"Archive changed during read: {archive_path}")
                 return
         raise FileNotFoundError(path)
 
 
-def main():
+def main(namespace=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("pack", "materialize", "verify", "status"))
-    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--root", required=True, type=Path, help="Existing OrthoFinder result directory")
     parser.add_argument("--directory", choices=MANAGED_DIRECTORIES, action="append")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--progress-interval", type=float, default=30)
     parser.add_argument("--producer-lock-token", help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    reporter = DIRECTORY.ProgressReporter(args.progress_interval)
+    args = parser.parse_args(namespace=namespace)
+    try:
+        DIRECTORY.validate_progress_interval(args.progress_interval)
+    except DIRECTORY.SpeciesTreeArchiveError as exc:
+        parser.exit(2, f"{parser.prog}: error: {exc}\n")
+
+    # Acquiring the storage lock can create the root's parent.
+    _require(args.root.is_dir(), f"--root must be an existing directory: {args.root}")
+    if args.operation in ("pack", "materialize"):
+        _require(1 <= args.workers <= 4, "--workers must be between 1 and 4")
+
     started = time.monotonic()
+    reporter = DIRECTORY.ProgressReporter(args.progress_interval)
     if args.operation in ("pack", "materialize"):
         result = convert(
             args.root,
@@ -846,4 +858,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    cli = argparse.Namespace()
+    try:
+        main(cli)
+    except (OrthoFinderStorageError, NamespaceLockError, DIRECTORY.SpeciesTreeArchiveError, OSError) as exc:
+        raise SystemExit(f"error: {exc}") from None
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"error: Cannot decode {cli.root / 'Log.txt'} or lock metadata: {exc}") from None
+    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        raise SystemExit(f"error: Invalid ZIP in {cli.root}: {exc}") from None

@@ -1,17 +1,22 @@
 """Deterministic, standard-library-only plant demo data, built from the curated input."""
 
 import csv
+import errno
 import gzip
+import hashlib
 import itertools
 import json
+import os
 import random
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
+import zlib
 from collections import Counter, defaultdict
-from contextlib import ExitStack
-from io import BufferedWriter
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from io import SEEK_END, BufferedWriter
 from pathlib import Path
 
 from workflow.support.build_minimal_test_dataset import open_text
@@ -23,6 +28,7 @@ from workflow.support.extend_real_test_dataset import (
     read_records,
     sha256,
 )
+from workflow.support.filesystem_io import strict_descendants
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1] / "workspace/input"
@@ -49,6 +55,42 @@ def write_table(path, header, rows):
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
         writer.writerow(header)
         writer.writerows(rows)
+
+
+def convergence_panel(dest):
+    """Ten dispersed positive tips, including six source-confounded losses."""
+    check_destination(dest, SOURCE)
+    dest.mkdir(parents=True)
+    species = [f"{letter}{i:02d}" for i in range(1, 11) for letter in "FBCD"]
+
+    def subtree(tips):
+        if len(tips) == 1:
+            return tips[0] + ":1"
+        # Split between quartets wherever possible. F and B are always sisters.
+        middle = 4 * (len(tips) // 8) if len(tips) > 4 else len(tips) // 2
+        return f"({subtree(tips[:middle])},{subtree(tips[middle:])}):0.1"
+
+    write(dest / "tree.nwk", subtree(species).rsplit(":", 1)[0] + ";\n")
+    write_table(dest / "traits.tsv", ["species", "status"], [[s, int(s[0] == "F")] for s in reversed(species)])
+    up = {"F01", "F03", "F06", "F07", "F10"}
+    down = {"F02", "F03", "F04", "F06", "F08", "F09"}
+    # OG 1 has zero recorded copies in exactly the six transcriptomes.
+    write_table(
+        dest / "quality.tsv",
+        ["species", "source_type"],
+        [[s, "transcriptome" if s in down else "genome"] for s in species],
+    )
+    rows = [
+        ["five gains", "001", *(15 if s in up else 3 for s in species)],
+        ["six losses", "1", *(0 if s in down else 3 for s in species)],
+        ["all gains", "full", *(15 if s[0] == "F" else 3 for s in species)],
+        ["opposing", "mixed", *(15 if s in up else 0 if s[0] == "F" else 3 for s in species)],
+        ["constant", "NA", *([3] * len(species))],
+        ["single gain", "NULL", *(255 if s == "F05" else 3 for s in species)],
+        ["background", "nan", *(15 if s[0] == "C" else 3 for s in species)],
+        ["one ancestral shift", "neutral", *(15 if int(s[1:]) <= 5 else 3 for s in species)],
+    ]
+    write_table(dest / "orthogroup_copy_number.tsv", ["besthit_0.95", "Orthogroup", *species], rows)
 
 
 def real_loci(source, recipe, species):
@@ -282,26 +324,62 @@ def generate(root, recipe, source):
     write(root / "manifest.json", json.dumps(inventory(root), indent=2, sort_keys=True) + "\n")
 
 
+def _regular_files(paths):
+    """Check each member just before use, after reads of earlier members."""
+    for path in paths:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("Demo data must not contain symbolic links")
+        if stat.S_ISREG(info.st_mode):
+            yield path, info.st_size
+        elif not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Expected a regular file or directory in demo data: {path}")
+
+
+def _inventory(root, paths, *, read_metadata=False):
+    checksums = {}
+    manifest = recipe = None
+    for path, _ in _regular_files(paths):
+        name = path.relative_to(root).as_posix()
+        if name == "manifest.json":
+            if read_metadata:
+                manifest = path.read_text()
+        elif read_metadata and name == "recipe.json":
+            # Parse the same bytes we hash, without reopening the path later.
+            recipe = path.read_bytes()
+            checksums[name] = hashlib.sha256(recipe).hexdigest()
+        else:
+            checksums[name] = sha256(path)
+    return checksums, manifest, recipe
+
+
 def inventory(root):
-    return {
-        p.relative_to(root).as_posix(): sha256(p)
-        for p in root.rglob("*")
-        if p.is_file() and p != root / "manifest.json"
-    }
+    return _inventory(root, strict_descendants(root))[0]
 
 
 def verify(root):
-    if any(p.is_symlink() for p in root.rglob("*")):
-        raise ValueError("Demo data must not contain symbolic links")
-    allowed = {"assets", "truth", "input", "fractionation", "README.md", "recipe.json", "manifest.json"}
-    require(
-        {p.name for p in root.iterdir()} == allowed
-        and {p.name for p in (root / "fractionation").iterdir()} == {"input"},
-        "Expected fresh demo data",
-    )
-    if inventory(root) != json.loads((root / "manifest.json").read_text()):
+    paths = strict_descendants(root)
+    expected = {
+        "assets",
+        "truth",
+        "input",
+        "fractionation",
+        "fractionation/input",
+        "README.md",
+        "recipe.json",
+        "manifest.json",
+    }
+    parents = {root, root / "fractionation"}
+    if {p.relative_to(root).as_posix() for p in paths if p.parent in parents} != expected:
+        # Preserve specific stat and link errors even for unexpected members.
+        for _ in _regular_files(paths):
+            pass
+        raise ValueError("Expected fresh demo data")
+    checksums, manifest, recipe_data = _inventory(root, paths, read_metadata=True)
+    require(manifest is not None and recipe_data is not None, "Expected fresh demo data")
+    if checksums != json.loads(manifest):
         raise ValueError("Demo file inventory or checksum mismatch")
-    recipe = json.loads((root / "recipe.json").read_text())
+    recipe = json.loads(recipe_data.decode())
     check_inputs(root, recipe)
     return recipe
 
@@ -317,13 +395,11 @@ def rebuild(dest, recipe=RECIPE, source=SOURCE, *, archive=None):
         check_destination(archive, source, dest)
         require(not dest.resolve().is_relative_to(archive.resolve()), "Archive cannot contain the dataset directory")
     dest.parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as td:
+    with _archive_layer(tempfile.TemporaryDirectory(dir=dest.parent)) as td:
         root = Path(td) / "data"
         generate(root, json.loads(recipe.read_text()), source)
         verified = verify(root)
-        if archive:
-            _write_archive(root, archive)
-        root.rename(dest)
+        _publish_directory(root, dest, archive)
         return verified
 
 
@@ -439,24 +515,72 @@ def pack(root, dest):
     _write_archive(root, dest)
 
 
+@contextmanager
+def _archive_layer(manager):
+    """Report close failures unless an earlier error is already propagating."""
+    resource = manager.__enter__()
+    try:
+        yield resource
+    except BaseException as exc:
+        # A full disk can cause both the write and the final flush to fail.
+        with suppress(Exception):
+            manager.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        manager.__exit__(None, None, None)
+
+
 def _write_archive(root, dest):
+    with _stage_archive(root, dest) as staged:
+        os.link(staged, dest)
+
+
+@contextmanager
+def _stage_archive(root, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with (
-        dest.open("xb") as raw,
-        gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as zipped,
-        tarfile.open(fileobj=zipped, mode="w|") as tar,
-    ):
-        for path in sorted(root.rglob("*")):
-            if path.is_file():
+    paths = strict_descendants(root)
+    with _archive_layer(tempfile.TemporaryDirectory(dir=dest.parent)) as td:
+        staged = Path(td) / "archive"
+        with (
+            _archive_layer(staged.open("xb")) as raw,
+            _archive_layer(gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9)) as zipped,
+            _archive_layer(tarfile.open(fileobj=zipped, mode="w|")) as tar,
+        ):
+            for path, size in _regular_files(paths):
                 member = tarfile.TarInfo(path.relative_to(root).as_posix())
-                member.size = path.stat().st_size
-                with path.open("rb") as stream:
+                member.size = size
+                with _archive_layer(path.open("rb")) as stream:
                     tar.addfile(member, stream)
+        yield staged
 
 
-def unpack(archive, root):
+def _publish_directory(data, dest, archive=None):
+    with _stage_archive(data, archive) if archive else nullcontext() as staged:
+        # Reserve the name exclusively. A bare rename can replace an empty directory.
+        dest.mkdir()
+        reserved = dest.lstat()
+        linked = False
+        try:
+            if archive:
+                os.link(staged, archive)
+                linked = True
+                if not os.path.samestat(reserved, dest.lstat()):
+                    raise FileExistsError(errno.EEXIST, "File exists", dest)
+            data.rename(dest)
+        except BaseException:
+            # Remove only our own entries and preserve the publication error.
+            if linked:
+                with suppress(OSError):
+                    if os.path.samestat(staged.stat(), archive.lstat()):
+                        archive.unlink()
+            with suppress(OSError):
+                if os.path.samestat(reserved, dest.lstat()):
+                    dest.rmdir()
+            raise
+
+
+def _extract_archive(archive, root):
     """Only unpack regular data files, even on Python versions without tar filters."""
-    root.mkdir()
     with tarfile.open(archive, "r:gz") as tar:
         for member in tar:
             path = Path(member.name)
@@ -466,4 +590,25 @@ def unpack(archive, root):
             target.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as src, target.open("xb") as dest:
                 shutil.copyfileobj(src, dest)
-    return verify(root)
+        # tarfile also stops on a malformed later header, before checking the gzip trailer.
+        tar.fileobj.seek(tar.offset)
+        end = bytes(2 * tarfile.BLOCKSIZE)
+        if tar.fileobj.read(len(end)) != end:
+            raise tarfile.ReadError("invalid or truncated tar end marker")
+        tar.fileobj.seek(0, SEEK_END)
+
+
+def unpack(archive, root):
+    """Publish a new demo directory only after extraction and verification succeed."""
+    if root.exists() or root.is_symlink():
+        raise FileExistsError(errno.EEXIST, "File exists", root)
+    with _archive_layer(tempfile.TemporaryDirectory(dir=root.parent)) as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        try:
+            _extract_archive(archive, data)
+        except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise ValueError(f"Invalid demo archive {archive}: {exc}") from exc
+        recipe = verify(data)
+        _publish_directory(data, root)
+        return recipe

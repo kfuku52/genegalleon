@@ -83,6 +83,7 @@ MAX_SNAPSHOT_ZIP_DIRECTORY_BYTES = 32 * 1024 * 1024
 MAX_SNAPSHOT_ZIP_MEMBERS = 262144
 TOMBSTONE_LOG_COMPACT_BYTES = 4 * 1024 * 1024
 DEFAULT_LARGE_ZIP_WARNING_BYTES = 20 * 1024 * 1024 * 1024
+_PROGRESS_JOIN_MARGIN_SECONDS = 1.0
 MATERIALIZATION_RECEIPT_NAME = ".gg_materialized.jsonl"
 ORTHOGROUP_ID_RE = re.compile(r"^(OG\d+|HOG\d+|SP\d+)(?=$|[._-])")
 EXCLUDED_SUBDIRS = {"tmp", ACTIVE_ARCHIVE_DIR_NAME}
@@ -783,11 +784,24 @@ def resolve_archive_mode(
     return resolved
 
 
+def validate_progress_interval(interval_seconds: float) -> float:
+    """Keep both the heartbeat wait and the longer join timeout in range."""
+    maximum = threading.TIMEOUT_MAX - _PROGRESS_JOIN_MARGIN_SECONDS
+    message = f"--progress-interval must be non-negative, finite, and at most {maximum} seconds"
+    try:
+        interval = float(interval_seconds)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not 0.0 <= interval <= maximum:
+        raise ValueError(message)
+    return interval
+
+
 class ProgressReporter:
     """Emit line-buffered conversion progress and periodic heartbeats."""
 
     def __init__(self, interval_seconds: float = 30.0):
-        self.interval_seconds = max(0.0, float(interval_seconds))
+        self.interval_seconds = validate_progress_interval(interval_seconds)
         self.started = time.monotonic()
         self._state: Dict[str, object] = {"phase": "starting"}
         self._lock = threading.Lock()
@@ -824,7 +838,7 @@ class ProgressReporter:
     def close(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=max(1.0, self.interval_seconds + 1.0))
+            self._thread.join(timeout=self.interval_seconds + _PROGRESS_JOIN_MARGIN_SECONDS)
         self._emit()
 
 
@@ -7406,6 +7420,9 @@ def _validate_zip_write_options(args: argparse.Namespace) -> None:
 
 
 def run_cli(args: argparse.Namespace) -> int:
+    if hasattr(args, "progress_interval"):
+        validate_progress_interval(args.progress_interval)
+
     if args.command == "cleanup-materialized":
         for removed_path in cleanup_materialization_receipt(
             args.receipt,
@@ -7503,8 +7520,6 @@ def run_cli(args: argparse.Namespace) -> int:
         return 0
     if args.command == "archive-completed":
         _validate_zip_write_options(args)
-        if args.progress_interval < 0:
-            raise ValueError("--progress-interval must be non-negative")
         if args.max_final_zip_bytes < 0:
             raise ValueError("--max-final-zip-bytes must be non-negative")
         mode = _resolve_cli_mode(args, root)
@@ -7602,8 +7617,6 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.command in {"convert-storage", "storage-status"}:
         if args.command == "convert-storage":
             _validate_zip_write_options(args)
-            if args.progress_interval < 0:
-                raise ValueError("--progress-interval must be non-negative")
             if args.available_bytes is not None and args.available_bytes < 0:
                 raise ValueError("--available-bytes must be non-negative")
             if args.large_zip_warning_bytes < 0:
@@ -7802,8 +7815,6 @@ def run_cli(args: argparse.Namespace) -> int:
         return 0
     if args.command == "finalize":
         _validate_zip_write_options(args)
-        if args.progress_interval < 0:
-            raise ValueError("--progress-interval must be non-negative")
         if args.max_final_zip_bytes < 0:
             raise ValueError("--max-final-zip-bytes must be non-negative")
         mode = _resolve_cli_mode(args, root)
@@ -7833,8 +7844,6 @@ def run_cli(args: argparse.Namespace) -> int:
             print(f"finalized\t{zip_path}")
         return 0
     if args.command == "repair":
-        if args.progress_interval < 0:
-            raise ValueError("--progress-interval must be non-negative")
         reporter = ProgressReporter(args.progress_interval)
         reporter.start()
         try:
@@ -7969,8 +7978,6 @@ def run_cli(args: argparse.Namespace) -> int:
         )
         return 0
     if args.command == "verify":
-        if args.progress_interval < 0:
-            raise ValueError("--progress-interval must be non-negative")
         reporter = ProgressReporter(args.progress_interval)
         reporter.start()
         try:

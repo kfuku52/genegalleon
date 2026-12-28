@@ -131,10 +131,197 @@ def test_focused_batch_uses_complete_bundled_package_over_incompatible_installed
     assert not list(tmp_path.glob('treevis-library-*'))
 
 
+@pytest.fixture
+def stub_batch(tmp_path):
+    batch = tmp_path / 'tree_plot_batch.r'
+    batch.write_bytes((SUPPORT / batch.name).read_bytes())
+    (tmp_path / 'stat_branch2tree_plot.r').write_text(
+        "cat('ran\\n', file='../renders', append=TRUE)\n"
+        "if ('--change-panel' %in% .gg_tree_plot_args) writeLines('changed', '../panel.tsv')\n"
+        "writeLines('pdf', 'stat_branch2tree_plot.pdf')\n"
+    )
+    return batch
+
+
+@pytest.mark.parametrize('directory', [False, True], ids=['missing', 'directory'])
+def test_batch_requires_plan_file(tmp_path, stub_batch, directory):
+    plan = tmp_path / 'plan.json'
+    if directory:
+        plan.mkdir()
+    result = subprocess.run(['Rscript', stub_batch, plan], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'Plot plan is missing or is a directory' in result.stderr, result.stderr
+    assert not (tmp_path / 'plan.json.results.json').exists()
+
+
+@pytest.mark.parametrize(('problem', 'message'), [
+    ('named-jobs', 'Expected a JSON array'),
+    ('named-args', 'Expected an args array'),
+    ('receipt-directory', 'Plot result path is a directory'),
+])
+def test_batch_rejects_plan_before_any_render(tmp_path, stub_batch, problem, message):
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    jobs = [dict(id=name, cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                 output=str(tmp_path / f'{name}.pdf'), check_ggimage=False) for name in ('first', 'last')]
+    (tmp_path / 'first.pdf').write_text('prior PDF')
+    receipt = tmp_path / 'plan.json.results.json'
+    if problem == 'receipt-directory':
+        receipt.mkdir()
+    else:
+        receipt.write_text('prior receipt')
+    if problem == 'named-jobs':
+        jobs = {job['id']: job for job in jobs}
+    elif problem == 'named-args':
+        jobs[-1]['args'] = {'stat': f'--stat_branch={stat}'}
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and message in result.stderr, result.stderr
+    assert not (tmp_path / 'renders').exists()
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+
+@pytest.mark.parametrize(('first', 'last', 'conflict'), [
+    ('new.pdf', 'plan.json.results.json/family.pdf', True),
+    ('new.pdf', 'new.pdf/sub/child.pdf', True),
+    ('new.pdf/sub/child.pdf', 'new.pdf', True),
+    ('new.pdf', 'new.pdf2/child.pdf', False),
+])
+def test_batch_destination_parents(tmp_path, stub_batch, first, last, conflict):
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    jobs = [dict(id=name, cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                 output=str(tmp_path / name), check_ggimage=False) for name in (first, last)]
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    receipt = tmp_path / 'plan.json.results.json'
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    if conflict:
+        assert result.returncode != 0 and 'Conflicting plot batch paths' in result.stderr, result.stderr
+        assert not (tmp_path / 'renders').exists()
+        assert not receipt.exists() and not (tmp_path / 'new.pdf').exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / first).read_bytes() == (tmp_path / last).read_bytes() == b'pdf\n'
+        assert [row['id'] for row in json.loads(receipt.read_text())['results']] == [first, last]
+
+
+def test_batch_late_receipt_conflict_keeps_pdf_and_cleans_only_its_stage(tmp_path, stub_batch):
+    folder = tmp_path / 'batch[1]'
+    folder.mkdir()
+    plan = folder / 'plan.json'
+    other = folder / '.gg-plot-results-other'
+    other.write_text('unrelated')
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    receipt = folder / 'plan.json.results.json'
+    with (tmp_path / 'stat_branch2tree_plot.r').open('a') as renderer:
+        renderer.write(f'dir.create({json.dumps(str(receipt))})\n')
+    output = tmp_path / 'family.pdf'
+    plan.write_text(json.dumps([dict(id='family', cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                                     output=str(output), check_ggimage=False)]))
+    result = subprocess.run(['Rscript', stub_batch, plan], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'Result publication failed' in result.stderr, result.stderr
+    assert output.read_bytes() == b'pdf\n'
+    assert receipt.is_dir()
+    assert set(folder.iterdir()) == {plan, receipt, other}
+    assert other.read_text() == 'unrelated'
+
+
+@pytest.mark.parametrize(('middle_output', 'last_arg'), [
+    ('middle,stat.tsv', None),
+    ('last.tsv', None),
+    ('panel.tsv', '--panel2=domain,{root}/linked.tsv'),
+    ('panel.tsv', '--panel2=alignment,{root}/last.tsv,{root}/panel.tsv'),
+    ('missing.tsv', '--convergence={root}/panel.tsv,{root}/missing.tsv'),
+    ('plan.json', None),
+    ('tree_plot_batch.r', None),
+    ('stat_branch2tree_plot.r', None),
+    ('plan.json.results.json', None),
+    ('middle.pdf', '--panel2=domain,{root}/plan.json.results.json'),
+    ('./first.pdf', None),
+    ('new/../first.pdf', None),
+    ('new/../alias/first.pdf', None),
+    ('alias/new/last.pdf', None),
+])
+def test_batch_path_conflict_precedes_all_rendering_and_publication(tmp_path, stub_batch, middle_output, last_arg):
+    (tmp_path / 'alias').symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / 'linked.tsv').symlink_to(tmp_path / 'panel.tsv')
+    for name in ('first.pdf', 'first.tsv', 'middle,stat.tsv', 'last.tsv', 'panel.tsv', 'plan.json.results.json'):
+        (tmp_path / name).write_text('original ' + name)
+    jobs = [
+        dict(id=family, cwd=str(tmp_path), args=[f'--stat_branch={tmp_path}/{stat}'],
+             output=f'{tmp_path}/{output}', check_ggimage=False)
+        for family, stat, output in [('first', 'first.tsv', 'first.pdf'), ('middle', 'middle,stat.tsv', middle_output),
+                                     ('last', 'last.tsv', 'new/last.pdf')]
+    ]
+    if last_arg:
+        jobs[-1]['args'].append(last_arg.format(root=tmp_path))
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'Conflicting plot batch paths' in result.stderr, result.stderr
+    assert not (tmp_path / 'renders').exists()
+    assert not (tmp_path / 'new').exists()
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+
+def test_batch_shared_inputs_new_directories_and_panel_change(tmp_path, stub_batch):
+    stat = tmp_path / 'stat,branch.tsv'
+    stat.write_text('shared')
+    (tmp_path / 'panel.tsv').write_text('original panel')
+    prior = tmp_path / 'prior.pdf'
+    prior.write_bytes(b'prior')
+    jobs = [dict(id=family, cwd=str(tmp_path), args=[f'--stat_branch={stat}'],
+                 output=f'{tmp_path}/{output}', check_ggimage=False)
+            for family, output in [('one', 'new/./one.pdf'), ('bad', 'prior.pdf'), ('two', 'two.pdf')]]
+    jobs[1]['args'].extend([f'--panel2=domain,{tmp_path}/panel.tsv', '--change-panel'])
+    # An existing comma filename is one input. Its prefix can be a distinct PDF.
+    colors = tmp_path / 'two.pdf,colors.tsv'
+    colors.write_text('colors')
+    jobs[2]['args'].append(f'--species_color_table={colors}')
+    (tmp_path / 'plan.json').write_text(json.dumps(jobs))
+    result = subprocess.run(['Rscript', stub_batch, 'plan.json'], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1, result.stderr
+    report = json.loads((tmp_path / 'plan.json.results.json').read_text())
+    assert report['schema'] == 'genegalleon-plot-batch-result-v1'
+    assert report['completion_evidence'] is False
+    assert [(row['id'], row['output'], row['exit_code']) for row in report['results']] == [
+        (job['id'], job['output'], code) for job, code in zip(jobs, [0, 1, 0], strict=True)]
+    assert report['results'][1]['detail'] == 'Plot input changed before publication'
+    assert prior.read_bytes() == b'prior'
+    assert (tmp_path / 'new/one.pdf').read_bytes() == (tmp_path / 'two.pdf').read_bytes() == b'pdf\n'
+
+
+def test_batch_failed_publication_cleans_scratch_and_stage_in_bracketed_cwd(tmp_path):
+    import shutil
+    batch = shutil.copy2(SUPPORT / 'tree_plot_batch.r', tmp_path)
+    (tmp_path / 'stat_branch2tree_plot.r').write_text(
+        "sibling = file.path(dirname(dirname(getwd())), 'family1', basename(getwd()))\n"
+        "dir.create(sibling, recursive=TRUE)\n"
+        "writeLines('unrelated', file.path(sibling, 'sentinel'))\n"
+        "writeLines('pdf', 'stat_branch2tree_plot.pdf')\n"
+    )
+    stat = tmp_path / 'stat.tsv'
+    stat.write_text('input')
+    cwd = tmp_path / 'family[1]'
+    output = cwd / 'blocked.pdf'
+    output.mkdir(parents=True)  # A staged PDF cannot replace a directory.
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps([{'id': 'family', 'cwd': str(cwd), 'args': [f'--stat_branch={stat}'],
+                                 'output': str(output), 'check_ggimage': False}]))
+    result = subprocess.run(['Rscript', batch, str(plan)], cwd=tmp_path, capture_output=True)
+    assert result.returncode == 1, result.stderr.decode()
+    receipts = json.loads(Path(str(plan) + '.results.json').read_text())
+    assert receipts['results'][0]['detail'] == 'PDF publication failed'
+    sentinels = (tmp_path / 'family1').glob('gg-plot-*/sentinel')
+    assert [path.read_text() for path in sentinels] == ['unrelated\n']
+    assert list(cwd.iterdir()) == [output]
+
+
 def test_batch_render_matches_cli_and_recovers_from_one_family_error(tmp_path):
     (tmp_path/'identity').write_text('a file named like a scalar option')
     (tmp_path/'tree').mkdir()
-    stat = tmp_path / 'stat.tsv'
+    stat = tmp_path/'stat.tsv'
     stat.write_text('branch_id\tparent\tsister\tchild1\tchild2\tnode_name\tbl_rooted\tso_event\tso_event_parent\n'
         '4\t-999\t-999\t2\t3\troot\t0\tS\tS\n2\t4\t3\t0\t1\tn4\t1\tS\tS\n'
         '0\t2\t1\t\t\tg1\t1\tL\tS\n1\t2\t0\t\t\tg2\t1\tL\tS\n3\t4\t2\t\t\tg3\t2\tL\tS\n')

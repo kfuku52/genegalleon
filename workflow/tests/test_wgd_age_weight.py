@@ -2,7 +2,10 @@
 
 import json
 import math
+import subprocess
+import sys
 from itertools import combinations
+from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
@@ -110,6 +113,17 @@ def test_trees_only_disjoint_projected_and_replicated():
     assert out["A,C"]["assessment"] == "missing_genome"
     with pytest.raises(ValueError, match="ultrametric"):
         age.node_ages(tree("((A:1,B:1):1,C:4);"))
+
+
+def test_stage_calibration_exception_identity_with_support_on_path():
+    code = """
+import sys
+sys.path[:0] = ["workflow/support", "."]
+from workflow.support import wgd_ssd, wgd_age_weight
+
+assert wgd_ssd.wgd_age_weight.CalibrationUnavailable is wgd_age_weight.CalibrationUnavailable
+"""
+    subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2], check=True)
 
 
 def test_stage_calibration_native_precedence_and_modes(monkeypatch):

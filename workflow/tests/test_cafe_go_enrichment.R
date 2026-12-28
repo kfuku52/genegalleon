@@ -129,17 +129,28 @@ cat('CAFE GO default CLI equivalence passed\n')
 # A bad new input must not leave old optional GO summaries published.
 tmp <- tempfile('cafe-go-failure-'); dir.create(tmp)
 tryCatch({
-  names <- c('family_branch_flags.tsv', 'branch_flags_metadata.tsv',
-    'enrichment_significant_both_A<1>_all_go.tsv',
-    'enrichment_significant_both_A<1>_significant_go.tsv')
-  for (name in names) writeLines('old success', file.path(tmp, name))
-  dir.create(file.path(tmp, 'source_evidence'))
-  writeLines('retained native evidence', file.path(tmp, 'source_evidence', 'cache.txt'))
+  out <- file.path(tmp, 'out[2]')
+  sibling <- file.path(tmp, 'out2')
+  dir.create(out); dir.create(sibling)
+  target <- 'A[1]<1>'
+  summaries <- function(branch) paste0('enrichment_significant_both_', branch,
+    c('_all_go.tsv', '_significant_go.tsv'))
+  results <- c('family_branch_flags.tsv', 'branch_flags_metadata.tsv', summaries(target))
+  stale <- file.path(out, results)
+  # Protect the neighbors matched by expanding either or both bracket expressions.
+  other_branch <- summaries('A1<1>')
+  neighbors <- c(file.path(out, other_branch), file.path(sibling, c(results, other_branch)))
+  for (path in stale) writeLines('old success', path)
+  for (path in neighbors) writeLines('unrelated result', path)
+  dir.create(file.path(out, 'source_evidence'))
+  evidence <- file.path(out, 'source_evidence', 'cache.txt')
+  writeLines('retained native evidence', evidence)
   argv <- c(file.path(root, 'workflow/support/cafe_go_enrichment.r'),
-    rep(file.path(tmp, 'missing.tsv'), 4), tmp, 'A<1>', 'both', 'BP', 'cafe_branch_flags')
+    rep(file.path(tmp, 'missing.tsv'), 4), out, target, 'both', 'BP', 'cafe_branch_flags')
   result <- suppressWarnings(system2(file.path(R.home('bin'), 'Rscript'), shQuote(argv), stdout=TRUE, stderr=TRUE))
-  stopifnot(!is.null(attr(result, 'status')), !any(file.exists(file.path(tmp, names))),
-    file.exists(file.path(tmp, 'source_evidence', 'cache.txt')))
+  stopifnot(!is.null(attr(result, 'status')), !any(file.exists(stale)),
+    identical(readLines(evidence), 'retained native evidence'))
+  for (path in neighbors) stopifnot(identical(readLines(path), 'unrelated result'))
 }, finally=unlink(tmp, recursive=TRUE))
 cat('CAFE GO failed-input publication regression passed\n')
 

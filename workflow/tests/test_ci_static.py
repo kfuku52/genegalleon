@@ -996,8 +996,9 @@ def test_parallel_python_lanes_install_the_same_prebuilt_offline_wheels():
     assert "GG_SOURCE_LOCUSKIT_REPO_REF" in step_run(wheel_job, "Resolve moving test dependencies once")
     assert "--locuskit-sha" in step_run(wheel_job, "Build missing test wheels")
     sequence_tools = step_run(jobs["python-fast-shards"], "Install required sequence tools")
-    assert "apt-get install -y seqkit" in sequence_tools
+    assert "apt-get install -y seqkit paml" in sequence_tools
     assert "seqkit version" in sequence_tools
+    assert "command -v codeml" in sequence_tools
 
 
 @pytest.mark.parametrize("invalid", [None, "mutable_tag", "sha_alias", "missing_hash", "missing_image", "unsafe_image"])

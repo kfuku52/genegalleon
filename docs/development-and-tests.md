@@ -7,6 +7,19 @@ no separate CONTRIBUTING guide or standalone type-check command is configured.
 Read the affected test before executing it: lane names describe selection, not a
 guarantee of duration or lack of network activity.
 
+Use `bash ./dev build --help` or `bash ./dev check --help` to see usage locally
+without starting a build or selecting a runtime. Both accept `-h` as well.
+The help flag must be the only argument after the command. Plain `bash ./dev build`
+starts the full build. Any other arguments, including `--dry-run`, make `build`
+print a usage error and exit with status 2 before starting work.
+
+Run `lint`, `version` and `config-check` without arguments. `config-schema`
+accepts one optional format, `json` (default) or `markdown`. All four accept
+`-h` or `--help` alone. For example, `bash ./dev lint --help` and
+`bash ./dev config-schema -h` print usage to stdout and exit 0 without
+running tools or reading project inputs. Invalid or extra arguments, as in
+`bash ./dev config-schema json extra`, print usage to stderr and exit 2.
+
 | Changed surface | Minimum relevant verification |
 | --- | --- |
 | Documentation or agent instructions only | Check referenced paths and CLI help, run newly documented bounded commands, and `git diff --check`. No full scientific run is needed. |
@@ -26,19 +39,36 @@ For a focused Python test without lane filtering, use:
 bash workflow/tests/run_in_runtime.sh python -m pytest -q workflow/tests/test_validation_runner.py -x
 ```
 
-`dev check fast FILE` filters by file membership in `conftest.py`; selecting a
-runtime file in the fast lane can collect nothing. Inspect the selection before
-an unfamiliar run:
+Explicit paths and node IDs still respect lane membership. For example,
+`dev check fast` deselects tests from a runtime file even when you name it
+explicitly. To preview any suite without starting a container or running
+commands, call `run_checks.py` directly with `--list`. It prints the command
+list as JSON, including any R checks.
 
 ```bash
 python3 workflow/tests/run_checks.py fast --list workflow/tests/test_validation_runner.py -x
+python3 workflow/tests/run_checks.py runtime --list --collect-only
+```
+
+**`--collect-only` applies only to pytest.** Both `runtime` and `full` append
+all declared R checks even with `--collect-only` or an explicit Python path.
+Without `--list`, those checks run if pytest succeeds.
+
+To see selected Python tests, use `--collect-only` with a Python-only lane
+such as `fast`, `runtime-python` (main runtime tests), or `runtime-extra`
+(manifest extras). This starts the runtime and imports test modules without
+running the test functions.
+
+```bash
 bash ./dev check fast workflow/tests/test_validation_runner.py --collect-only
 ```
 
-`--list` prints commands only; collection imports test modules but does not run
-tests. Success means the intended tests were collected and then passed, not merely
-that a command printed or tests were skipped. `runtime` and `full` append all R
-checks even with an explicit Python path. Suite membership comes from
+After lane and path selection, `--gg-shard INDEX/COUNT` assigns each node ID
+to one shard by stable hash
+(`1 <= INDEX <= COUNT`). An empty shard or a selection with no matching tests
+makes pytest exit nonzero.
+
+Verify that the intended tests ran and passed. Suite membership comes from
 `conftest.py` and `validation_manifest.json`, not from this table.
 
 Use `bash ./dev check smoke` for the existing small main-path preflight. Freshness
@@ -244,13 +274,12 @@ commits remain temporary build metadata, never repository defaults.
 The fast lane also installs Ubuntu's `seqkit` package for the real per-species
 genetic-code translation regression; these tool-dependent assertions remain enabled.
 
-Commit CI uses one four-worker job per complete fast, workflow-integration and
-SIF Python suite, plus a separate download/traits job. This avoids repeated
-collection, dependency installation and SIF setup in many short partitions.
-Local and publication validation retain their existing worker defaults.
-R, extra runtime and real 3Di checks retain their independent execution and
-resource requirements. Fewer concurrent runners favor total Actions minutes;
-the complete SIF Python job may finish later than the former eight-way split.
+Commit CI runs `fast`, `integration-download`, `integration-workflow` and SIF
+`runtime-python` as separate jobs, each with four pytest-xdist workers
+(`-n 4 --dist load`) and one complete shard (`1/1`). This avoids repeated
+collection, dependency installation and SIF setup across smaller shards.
+SIF `runtime-extra`, R and real 3Di checks run independently.
+
 Default-branch and manual runs finish their active validation so a long runtime
 build can populate the exact cache. GitHub keeps one pending run per ref and
 replaces intermediate waiting first attempts with the latest. An explicit rerun
@@ -262,11 +291,7 @@ still cancels. This avoids repeatedly discarding cold builds before they finish.
 Main-branch runtime selection compares against the last ancestor whose complete
 SIF check succeeded, so coalescing cannot hide an intermediate code change behind
 a documentation-only push. If that proof is unavailable, all runtime checks run.
-`--gg-shard INDEX/COUNT`
-assigns each selected pytest node ID to exactly one partition using a stable hash;
-lane selection and explicit paths still apply first. Each job reports slow test
-durations so uneven partitions can be identified. R, extra runtime scenarios, and
-real 3Di predictor checks run independently alongside the SIF Python partitions.
+
 CI prepares the exact SIF once, then shares its runtime-input hash and either the
 validated cache or a one-day artifact. Every consumer verifies that identity.
 The aggregate SIF check fails if any partition fails or is incomplete, and only
@@ -314,12 +339,28 @@ python3 workflow/tests/run_checks.py runtime --list
 `runtime-python` and `runtime-extra` expose the Python portions for CI partitioning;
 they retain strict integration/skip checks but do not append R commands. Use
 `runtime`, `full`, or the complete CI result as evidence for all required checks.
-Local `runtime` and `full` commands keep their existing complete coverage.
 
-When you pass a Python path, node ID, or pytest filter to `dev check runtime`,
-pytest applies it once across the main runtime files and the additional cases
-in the manifest. The declared R checks still follow. Parallel filtered runs group
-tests by file, keeping the HGT cases on one worker.
+Locally, `bash ./dev check` defaults to two workers for `fast`, both integration
+lanes, `runtime-python` and `full`. `runtime` defaults to serial execution.
+Set `GG_PYTEST_WORKERS` to a positive integer or `auto` to choose the worker
+count for these suites. Standalone `runtime-extra` and R checks run serially.
+
+In `run_checks.py`, an explicit `--workers` overrides `GG_PYTEST_WORKERS`.
+The runner exits with status 2 for an invalid count, even with `--list`.
+If a command cannot start, the runner reports the executable and OS error
+and exits with status 1. If a command starts and exits nonzero, the runner
+stops and returns that command's status.
+
+Without extra pytest arguments, `runtime` runs the main Python files and the
+manifest extras in separate passes. Parallel runs use `--dist load` and cap
+the extras at two workers because each HGT case can use two CPUs.
+
+Any forwarded pytest argument, including a path, node ID, `-k`, `-x` or
+`--durations`, switches `runtime` to one `runtime-filtered` Python pass over
+both sets. Parallel runs use `--dist loadfile` to keep the HGT cases on one
+worker. The daily publisher uses this combined pass with four workers in
+both Docker (`-x` and `--durations`) and SIF (`--durations`). The declared R
+checks follow in either mode.
 
 For just the full Python suite, with the same mandatory integration policy:
 
@@ -358,10 +399,22 @@ Use `runtime-python` for a file in the main runtime Python lane. For example:
 bash ./dev check runtime-python workflow/tests/test_iqtree_ml_outputs.py::test_summary_contract_invalidates_older_statistics
 ```
 
+Use `runtime-extra` to focus on the extra cases in `validation_manifest.json`.
+With no pytest arguments or only `--durations` and `--durations-min` timing
+options, pytest receives every declared target explicitly. A missing file or
+renamed node therefore fails validation, including in SIF CI. With other pytest
+arguments, paths, node IDs and filters such as `--ignore` and `-k` narrow the
+selection to matching manifest extras.
+
+```bash
+bash ./dev check runtime-extra --collect-only workflow/tests/test_format_species_inputs_provider_pages.py
+```
+
 Arguments after the suite are forwarded to pytest, including explicit paths,
 `-k`, `-x`, and `--lf`; no extra test-directory argument expands an explicitly
-selected file back to the full suite. Runtime/full commands still run their
-declared R checks; use a focused Python lane when only Python feedback is needed.
+selected file back to the full suite. Even with `--collect-only`, `runtime` and
+`full` still run their declared R checks after successful Python collection.
+Use a Python-only lane for collection or `run_checks.py SUITE --list` to inspect commands.
 
 ```bash
 bash workflow/tests/run_in_sif.sh python -m pytest -q workflow/tests/test_shell_static_safety.py
@@ -407,13 +460,6 @@ Keep tests that execute container tools in a separate file registered under
 The commit smoke lane and the GHCR publisher both run the tool-free input
 generation refinement finisher tests. The publisher runs them before resolving
 upstream sources or starting either architecture's build.
-The fast and integration CI lanes use two pytest-xdist workers. The daily
-publisher uses four workers for the main runtime Python lane and two for its
-additional HGT and download checks in Docker and SIF. The combined runtime
-suite defaults to serial execution in `bash ./dev`. Set `GG_PYTEST_WORKERS=N`
-or `GG_PYTEST_WORKERS=auto` to opt in. The additional checks use at most two
-workers because each HGT case can use two CPUs. R checks run serially.
-Other parallel Python lanes default to two workers.
 
 For timing feedback, append `--durations=25 --durations-min=0.5` to a focused
 `dev check` command. Keep regression fixtures small while preserving the failure
@@ -489,8 +535,12 @@ bash ./dev config-schema json
 bash ./dev config-schema markdown
 ```
 
-Use `bash ./dev bump patch` (or `minor`/`major`) for an atomic Semantic Version
-update. Preview it with `bash ./dev bump patch --dry-run`.
+Use `bash ./dev bump patch` (or `minor`/`major`) to replace `VERSION` atomically
+and preserve its permissions. Add `--dry-run` to print the next version without
+writing. Both modes require an existing regular file containing ASCII
+`MAJOR.MINOR.PATCH` with no leading zeros (for example, `1.2.3`). Missing or
+invalid markers, including symlinks and FIFOs, are left untouched. The command
+reports the path and reason on stderr and exits with status 2.
 
 `gg_gene_evolution_core.sh`, `gg_genome_annotation_core.sh` and `gg_transcriptome_generation_core.sh`
 support `GG_CORE_SOURCE_ONLY=1` when a

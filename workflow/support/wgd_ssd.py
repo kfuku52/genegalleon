@@ -20,7 +20,7 @@ from functools import partial
 from math import isfinite
 from pathlib import Path
 
-try:
+if not __package__:
     import wgd_age_weight
     import wgd_busco_detection
     import wgd_depth
@@ -100,7 +100,7 @@ try:
         scan_duplications,
     )
     from wgd_tree_scan import COVERAGE_FIELDS as DUPLICATION_COVERAGE_FIELDS
-except ImportError:
+else:
     from . import wgd_age_weight, wgd_busco_detection, wgd_depth, wgd_depth_reference, wgd_joint_evidence, wgd_self_tree
     from .content_digest_cache import cached_sha256_file
     from .pairwise_synteny import digest, prepare_genome, safe_token, source_file, write_json

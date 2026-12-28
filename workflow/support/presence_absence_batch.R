@@ -56,9 +56,9 @@ gg_render_presence_batch <- function(arguments, renderer) {
           retained <- c(retained, backups[[path]])
           warning("Could not restore plot; previous bytes retained at: ", backups[[path]])
         }
-      } else unlink(path)
+      } else unlink(path, expand = FALSE)
     }
-    unlink(c(staged, setdiff(backups, retained)))
+    unlink(c(staged, setdiff(backups, retained)), expand = FALSE)
   }, add = TRUE)
   for (job in jobs) {
     inputs <- grepl("^--(species_tree|species_tree_ci|support_tree|species_mapping_tree|busco_table|long_table|label_map|taxonomy_lineage|ortholog_[a-z_]+_table)=", job)

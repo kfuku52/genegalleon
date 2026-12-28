@@ -11,6 +11,7 @@ import hashlib
 import json
 import shutil
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from itertools import chain
@@ -64,10 +65,13 @@ FUNCTIONS = {
     'input_generation_array_state.py': ('FreshDigestBatch', 'digest', 'digest_paths', 'atomic_json'),
     'gene_model_catalog.py': ('indexed_genome', 'create_index'),
 }
+# Architecture nominations and both projection publications are rebuilt here.
+# None of the producer's architecture decisions are admission evidence.
 ALLOWED_TOOL_CHANGES = frozenset({'implementation', 'model_store_implementation', 'resolve_coding_paths_implementation',
                                 'annevo_candidate_implementation', 'state_implementation',
                                 'comparison_copy_proof_implementation', 'output_hashes_implementation',
                                 'admission_replay_implementation', 'admission_patch_implementation', 'model_protein_correspondence',
+                                'architecture_implementation',
                                 'genome_index_implementation'})
 
 
@@ -88,11 +92,10 @@ def qc_implementation_equivalent(filename, previous, current):
     return previous == current or (qualified is not None and current == qualified[-1] and previous in qualified[:-1])
 
 
-def replay_repair_targets(r, worker, files, tmp, targets, existing, ownership, proteins, genome, code, params, cpus):
+def replay_repair_targets(r, worker, files, tmp, targets, existing, ownership, proteins, genome, code, params, cpus, *, counts=None):
     """Reuse receipted local projections and align only newly nominated donor/locus pairs."""
-    def key(row):
-        return row['species'], row['gene_id'], row['donor'], row['query']
-
+    key = r.rescue_architecture.target_identity
+    options = {} if counts is None else {'counts': counts}
     pending = {key(row): row for row in targets}
     checked = []
     archives = sorted({Path(member).parent for member in files if member.startswith('model_repair_search/')
@@ -104,7 +107,10 @@ def replay_repair_targets(r, worker, files, tmp, targets, existing, ownership, p
             recorded = {key(row) for row in json.loads((worker / archive / 'targets.json').read_text())}
             common = [pending.pop(k) for k in sorted(pending.keys() & recorded)]
             if common:
-                checked.extend(r.replay_model_repair_search(worker / archive, common, ownership, proteins, genome, code, params))
+                checked.extend(r.replay_model_repair_search(worker / archive, common, ownership, proteins, genome,
+                                                            code, params, **options))
+                if counts is not None:
+                    counts['reused_local_queries'] += len(common)
     if pending:
         archive = Path('model_repair_search')
         if archive in archives:
@@ -112,7 +118,7 @@ def replay_repair_targets(r, worker, files, tmp, targets, existing, ownership, p
             label = hashlib.sha256(json.dumps(sorted(pending)).encode()).hexdigest()
             archive /= 'additional-' + label
         checked.extend(r.search_model_repair_targets(tmp, list(pending.values()), existing, ownership, proteins,
-                                                     genome, code, params, cpus, archive_name=archive))
+                                                     genome, code, params, cpus, archive_name=archive, **options))
     return checked
 
 
@@ -573,14 +579,14 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
                     if fresh['problems'] or fresh['cds'] != model['cds'] or fresh['sequence'] != model['sequence']:
                         raise ValueError('Admitted historical CDS failed fresh genomic QC')
                 model['quality_evidence'] = r.model_quality(model, source['genetic_code'])
-            r.atomic_json(tmp / 'split_model_candidates.json', r.split_model_candidates(
-                models, ownership, name, genome=genome, code=source['genetic_code'], params=params, proteins=proteins))
+            architecture_counts = defaultdict(int)
             targets = [*r.verify_model_repair_targets(plan).get(name, []),
-                       *r.automatic_model_repair_targets(root, plan, name, proteins, params)]
+                       *r.automatic_model_repair_targets(root, plan, name, proteins, params, architecture_counts)]
             targeted = replay_repair_targets(r, old_worker, old_receipt['files'], tmp, targets, existing,
-                                             ownership, proteins, genome, source['genetic_code'], params, cpus)
-            r.atomic_json(tmp / 'model_repair_candidates.json',
-                          r.model_repair_candidates(chain(models, targeted), ownership, name, source['gff']))
+                                             ownership, proteins, genome, source['genetic_code'], params, cpus,
+                                             counts=architecture_counts)
+            r.publish_projections(tmp, models, targeted, ownership, name, genome, source, params,
+                                  proteins, architecture_counts)
             r.verify_model_repair_targets(plan)
         if native_audit is not None:
             import rescue_native_genomewide
@@ -605,7 +611,7 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
         # Copy every other receipt member without truncating a shared inode.
         mutable = {'audit.tsv', 'quality_flags.tsv', 'audit.tsv.gz', 'quality_flags.tsv.gz',
                    diagnostic.SUMMARY, 'search_inputs.json', 'placement_audit.json',
-                   'split_model_candidates.json', 'model_repair_candidates.json',
+                   'split_model_candidates.json', 'model_repair_candidates.json', r.rescue_architecture.PUBLICATION,
                    'retained_path_revalidation.json', 'retained_annotation_sources.json', 'admission_replay.json'}
         if native_audit is not None:
             mutable.add('oriongeno_genomewide.json')

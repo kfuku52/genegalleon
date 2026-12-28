@@ -68,6 +68,10 @@ def scope(path):
     return None
 
 
+def _is_owned_root(root):
+    return scope(root) == root and root.stat().st_uid == os.getuid()
+
+
 def _validate_key(raw):
     if not isinstance(raw, str) or "\x00" in raw or any(part in {"", ".", ".."} for part in raw.split("/")):
         raise ValueError("Unsafe metadata key")
@@ -78,10 +82,15 @@ def _key(root, path):
     return _validate_key(Path(path).relative_to(root).as_posix())
 
 
-def _db_signature(path):
+def _db_file_signature(path):
     value = signature(path)
     if not stat.S_ISREG(value[2]) or value[6] != os.getuid() or value[7] != 1 or value[2] & 0o022:
         raise ValueError(f"Metadata database must be an owned regular file: {path}")
+    return value
+
+
+def _db_signature(path):
+    value = _db_file_signature(path)
     if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("Published metadata must be a closed, standalone SQLite database")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -206,13 +215,16 @@ def _connection(root, observe=None):
     return opened
 
 
-def _query(root, sql, values=(), observe=None):
+def _query(root, sql, values=(), observe=None, *, require_database=False):
     opened = _connection(root, observe)
     if opened is None:
+        if require_database:
+            raise FileNotFoundError(f"Missing metadata database at {root / DATABASE}")
         return []
     db, path, before = opened
     rows = db.execute(sql, values).fetchall()
-    if _snapshot() is None and _db_signature(path) != before:
+    # Restore must finish its identity check under lock even inside a read snapshot.
+    if (_snapshot() is None or require_database) and _db_signature(path) != before:
         raise ValueError("Metadata database changed during read")
     return rows
 
@@ -388,10 +400,15 @@ def _closed_observations(root):
     return closed
 
 
+def _raise_walk_error(error):
+    """An unreadable subtree must never count as an empty one."""
+    raise error
+
+
 def _inventory(root, max_files):
     selected = []
     closed = _closed_observations(root) if root.name == "observations" else {}
-    for directory, dirs, files in os.walk(root, followlinks=False):
+    for directory, dirs, files in os.walk(root, onerror=_raise_walk_error, followlinks=False):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in dirs:
             if (Path(directory) / name).is_symlink():
@@ -540,7 +557,7 @@ def pack(root, *, scratch=None, delete_originals=False, writers_stopped=False, m
     if not isinstance(operation_id, str) or len(operation_id) > 128 or (operation_id and re.fullmatch(r"[A-Za-z0-9_.:-]+", operation_id) is None):
         raise ValueError("Invalid metadata operation identity")
     root = Path(root).absolute()
-    if scope(root) != root or root.stat().st_uid != os.getuid():
+    if not _is_owned_root(root):
         raise ValueError("Only an owned, registered metadata root can be packed")
     if not writers_stopped:
         raise ValueError("Stop all workspace writers, including older runtimes, before packing")
@@ -729,6 +746,10 @@ def restore(root, *, writers_stopped=False):
     root = Path(root).absolute()
     if not writers_stopped:
         raise ValueError("Stop all workspace writers before restoration")
+    if not _is_owned_root(root):
+        raise ValueError("Restore requires an existing registered metadata root owned by the current user")
+    # Namespace locks persist. Check the file type without opening the DB before locking.
+    _db_file_signature(root / DATABASE)
     with namespace_lock(root / ".gg-metadata.guard", exclusive=True), contextlib.ExitStack() as locks:
         logical = None
         if root.name == "artifact_provenance":
@@ -743,10 +764,14 @@ def restore(root, *, writers_stopped=False):
             locks.enter_context(all_family_bucket_locks(logical.archive_root))
             locks.enter_context(producer_quiescence_lock(logical.archive_root))
             locks.enter_context(archive_lock(logical.archive_root))
-        rows = _query(root, "SELECT path,mode,mtime_ns FROM files ORDER BY path")
+        rows = _query(root, "SELECT path,mode,mtime_ns FROM files ORDER BY path", require_database=True)
         restored = 0
-        for key, _mode, _mtime in rows:
-            _key(root, root / key)
+        for key, mode, mtime in rows:
+            _validate_key(key)
+            if type(mode) is not int or not 0 <= mode <= 0o7777:
+                raise ValueError("Invalid archived metadata mode")
+            if type(mtime) is not int:
+                raise ValueError("Invalid archived metadata mtime_ns")
         for key, mode, mtime in rows:
             path = root / key
             scope(path)  # Reject redirected ancestors before creating anything.
@@ -756,6 +781,8 @@ def restore(root, *, writers_stopped=False):
                 if artifact is None or artifact.metadata_path is None:
                     continue  # Preserve native deletion or a newer ZIP generation.
             raw = archived_bytes(path)
+            if raw is None:
+                raise ValueError(f"Missing archived metadata body: {path}")
             if path.exists() or path.is_symlink():
                 if _read_source(path)[0] != raw:
                     raise ValueError(f"Restoration refuses to overwrite changed metadata: {path}")
@@ -802,7 +829,10 @@ def main():
                       writers_stopped=args.writers_stopped, max_files=args.max_files,
                       operation_id=args.operation_id, cache_limit=args.cache_limit)
     elif args.command == "restore":
-        result = restore(args.root, writers_stopped=args.writers_stopped)
+        try:
+            result = restore(args.root, writers_stopped=args.writers_stopped)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, zlib.error) as exc:
+            parser.exit(1, f"{parser.prog} restore failed for {args.root} ({exc})\n")
     else:
         raw = _read_source(args.path)[0] if args.path.exists() else archived_bytes(args.path)
         if raw is None:

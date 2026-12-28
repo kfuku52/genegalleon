@@ -5,6 +5,7 @@ import concurrent.futures
 import hashlib
 import json
 import math
+import os
 import stat
 import sys
 import threading
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from artifact_audit_guards import AuditCapacityError, DigestSpill, GuardSpill
 from artifact_audit_guards import encode as encode_guard
+from filesystem_io import strict_descendants
 from workflow_observation import atomic_json
 
 PROGRESS_SCHEMA = "genegalleon-step-progress-v1"
@@ -27,7 +29,10 @@ MAX_SOURCE_FILE_BYTES = 4 * 1024 * 1024
 
 def source_identity(support):
     hashes = {}
-    for path in sorted(Path(support).glob("*.py")):
+    root = Path(support)
+    with os.scandir(root) as entries:
+        sources = sorted(root / entry.name for entry in entries if entry.name.endswith(".py"))
+    for path in sources:
         before = signature(path)
         if len(hashes) >= MAX_SOURCE_FILES or before[3] > MAX_SOURCE_FILE_BYTES:
             raise ValueError("Audit source closure exceeds bound")
@@ -103,7 +108,8 @@ def signature(path):
 
 def directory_signature(path):
     root = Path(path)
-    return tuple((str(child.relative_to(root)), signature(child)) for child in sorted(root.rglob("*")))
+    prefix_len = len(root.parts)
+    return tuple((os.sep.join(child.parts[prefix_len:]), signature(child)) for child in strict_descendants(root))
 
 
 def _validation_results(executor, check, values, window):

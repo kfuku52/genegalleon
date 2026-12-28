@@ -35,16 +35,19 @@ def _directory(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise ValueError("Storage plan requires owned physical directories")
-    return maintenance._identity(path)
+    return maintenance._identity_from_stat(info)
 
 
 def _inventory(root, limit):
     """Fence every visible source directory, including ineligible live attempts."""
     identities = {}
     files = directories = 0
-    for directory, dirs, names in os.walk(root, followlinks=False):
+    for directory, dirs, names in os.walk(root, onerror=metadata._raise_walk_error, followlinks=False):
         parent = Path(directory)
-        identities[parent] = _directory(parent)
+        # Children were first observed in their parent, before os.walk descended.
+        observed = _directory(parent)
+        if identities.setdefault(parent, observed) != observed:
+            raise ValueError("Storage plan source changed during observation")
         dirs[:] = sorted(name for name in dirs if not name.startswith("."))
         names = sorted(name for name in names if not name.startswith("."))
         directories += len(dirs)
@@ -52,13 +55,14 @@ def _inventory(root, limit):
         if files + directories > limit:
             raise ValueError("Storage plan inventory exceeds bound")
         for name in dirs:
-            _directory(parent / name)
+            path = parent / name
+            identities[path] = _directory(path)
         for name in names:
             path = parent / name
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise ValueError("Storage plan source must be an owned regular file")
-            identities[path] = maintenance._identity(path)
+            identities[path] = maintenance._identity_from_stat(info)
     return identities, files, directories
 
 
@@ -108,8 +112,11 @@ def plan(root, *, operation="collect", max_entries=500000,
             selected = [(root / row["path"], row["kind"]) for row in rows]
         if len(selected) > max_entries:
             raise ValueError("Storage plan selection exceeds bound")
-        # Include directory identities for maintenance and file identities for pack.
-        evidence = [(str(path.relative_to(root)), kind, maintenance._identity(path)) for path, kind in selected]
+        # Selection must be backed by the physical inventory, even for maintenance directories.
+        try:
+            evidence = [(str(path.relative_to(root)), kind, identities[path]) for path, kind in selected]
+        except KeyError as error:
+            raise ValueError("Storage plan source changed during observation: missing inventory evidence") from error
         latest = max((max(row[2][7:9]) for row in evidence), default=0)
         if not selected:
             reasons.append("no-eligible-entries")

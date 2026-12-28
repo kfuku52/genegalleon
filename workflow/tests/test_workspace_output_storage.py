@@ -1,5 +1,8 @@
 import json
+import threading
 from pathlib import Path
+
+import pytest
 
 import workflow.support.gene_family_output_store as FAMILY
 import workflow.support.workspace_output_storage as WORKSPACE
@@ -45,6 +48,76 @@ def _parse(*values: str):
     return WORKSPACE.build_parser().parse_args(list(values))
 
 
+def _snapshot(root: Path):
+    return {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("command", [("audit",), ("convert", "--to", "zip")])
+@pytest.mark.parametrize("interval", ["-1", "nan", "-inf", "inf", "1e300", str(threading.TIMEOUT_MAX)])
+def test_invalid_progress_interval_leaves_workspace_unchanged(tmp_path: Path, capsys, command, interval):
+    workspace = _workspace(tmp_path)
+    before = _snapshot(tmp_path)
+
+    exit_code = WORKSPACE.main([*command, "--workspace", str(workspace), f"--progress-interval={interval}"])
+
+    output = capsys.readouterr()
+    assert _snapshot(tmp_path) == before
+    assert exit_code == 1
+    assert output.out == ""
+    assert output.err.startswith("Error: --progress-interval")
+    assert len(output.err.splitlines()) == 1
+
+
+def test_progress_interval_checked_before_workspace_discovery(tmp_path: Path):
+    args = _parse(
+        "audit", "--workspace", str(tmp_path / "missing"),
+        "--progress-interval", str(threading.TIMEOUT_MAX - 0.5),
+    )
+    with pytest.raises(WORKSPACE.WorkspaceStorageError, match="--progress-interval"):
+        WORKSPACE.run(args)
+
+
+@pytest.mark.parametrize("case", ["bad-prefix", "file", "ancestor", "json", "tsv", "long-prefix"])
+def test_invalid_report_paths_leave_workspace_unchanged(tmp_path: Path, case: str):
+    workspace = _workspace(tmp_path)
+    report_dir = tmp_path / "reports"
+    prefix = "run"
+    if case == "bad-prefix":
+        prefix = "bad/name"
+    elif case == "long-prefix":
+        prefix = "x" * 260
+    elif case in {"file", "ancestor"}:
+        report_dir.write_bytes(b"regular file")
+        if case == "ancestor":
+            report_dir = report_dir / "nested"
+    else:
+        (report_dir / f"{prefix}.{case}").mkdir(parents=True)
+        if case == "tsv":
+            (report_dir / f"{prefix}.json").write_bytes(b'{"old": true}')
+
+    before = _snapshot(tmp_path)
+    exit_code = WORKSPACE.main(
+        [
+            "convert",
+            "--workspace",
+            str(workspace),
+            "--to",
+            "zip",
+            "--continue-on-error",
+            "--report-dir",
+            str(report_dir),
+            "--report-prefix",
+            prefix,
+        ]
+    )
+
+    assert exit_code != 0
+    assert _snapshot(tmp_path) == before
+
+
 def test_workspace_dry_run_reports_all_targets_without_conversion(tmp_path: Path):
     workspace = _workspace(tmp_path)
     args = _parse(
@@ -85,7 +158,8 @@ def test_project_root_discovers_nested_workspace(tmp_path: Path):
     assert input_root == (workspace / "input").resolve()
 
 
-def test_workspace_convert_zip_and_raw_roundtrip(tmp_path: Path):
+@pytest.mark.parametrize("progress_args", [(), ("--progress-interval", "0"), ("--progress-interval", "0.25")])
+def test_workspace_convert_zip_and_raw_roundtrip(tmp_path: Path, progress_args):
     workspace = _workspace(tmp_path)
     genecount = (
         workspace
@@ -105,6 +179,7 @@ def test_workspace_convert_zip_and_raw_roundtrip(tmp_path: Path):
         "quick",
         "--report-prefix",
         "to-zip",
+        *progress_args,
     )
 
     exit_code, report, _, _ = WORKSPACE.run(to_zip)
@@ -136,6 +211,7 @@ def test_workspace_convert_zip_and_raw_roundtrip(tmp_path: Path):
         "--pure-raw",
         "--report-prefix",
         "to-raw",
+        *progress_args,
     )
     exit_code, report, _, _ = WORKSPACE.run(to_raw)
 

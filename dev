@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-runtime_runner="${repo_root}/workflow/tests/run_in_runtime.sh"
-
 usage() {
   cat <<'EOF'
 Usage: bash ./dev <command> [args...]
@@ -34,12 +31,66 @@ Environment:
 EOF
 }
 
+help_only() {
+  [[ $# -eq 1 && ( "${1:-}" == "-h" || "${1:-}" == "--help" ) ]]
+}
+
+validate_local_args() {
+  local name="$1"
+  shift
+  if [[ $# -eq 0 ]]; then
+    return 0
+  fi
+
+  local usage_line="Usage: bash ./dev ${name}"
+  if [[ "${name}" == "config-schema" ]]; then
+    if [[ $# -eq 1 && ( "$1" == "json" || "$1" == "markdown" ) ]]; then
+      return 0
+    fi
+    usage_line+=" [json|markdown]"
+  fi
+  if help_only "$@"; then
+    printf '%s\n' "${usage_line}"
+    exit 0
+  fi
+  printf '%s\n' "${usage_line}" >&2
+  exit 2
+}
+
+build_usage() {
+  cat <<'EOF'
+Usage: bash ./dev build [-h|--help]
+
+Run without arguments to build local/genegalleon:dev. There is no --dry-run option.
+Set BUILD_TARGET (default: development) and GG_BUILD_JOBS (default: 2)
+in the environment to customize the build.
+EOF
+}
+
+check_usage() {
+  cat <<'EOF'
+Usage: bash ./dev check [suite] [pytest args...]
+       bash ./dev check -h|--help
+
+Run a suite in the test runtime (default: fast). See bash ./dev --help
+for the list of suites. Pass pytest arguments after the suite name.
+EOF
+}
+
 command_name="${1:-}"
 if [[ -z "${command_name}" ]]; then
   usage >&2
   exit 2
 fi
+
+# Handle local usage before even invoking dirname to locate the repository.
+case "${command_name}" in
+  lint|version|config-check|config-schema) validate_local_args "$@" ;;
+esac
 shift
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+runtime_runner="${repo_root}/workflow/tests/run_in_runtime.sh"
 
 case "${command_name}" in
   demo)
@@ -47,6 +98,10 @@ case "${command_name}" in
     exec python3 -B -m workflow.demo "$@"
     ;;
   check)
+    if help_only "$@"; then
+      check_usage
+      exit 0
+    fi
     suite="${1:-fast}"
     if [[ $# -gt 0 ]]; then shift; fi
     check_args=("${suite}")
@@ -101,6 +156,15 @@ case "${command_name}" in
     exec python3 "${repo_root}/workflow/support/bump_version.py" "$@"
     ;;
   build)
+    if help_only "$@"; then
+      build_usage
+      exit 0
+    fi
+    if [[ $# -gt 0 ]]; then
+      echo "dev build accepts no arguments except -h or --help alone." >&2
+      build_usage >&2
+      exit 2
+    fi
     exec env BUILD_SIF=0 IMAGE_SOURCE=local IMAGE=local/genegalleon TAG=dev \
       BUILD_TARGET="${BUILD_TARGET:-development}" \
       bash "${repo_root}/gg_container_build_entrypoint.sh"

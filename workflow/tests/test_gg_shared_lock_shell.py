@@ -328,6 +328,87 @@ def test_shared_semaphore_releases_slot_when_term_arrives_during_acquire_return(
             completed.wait(timeout=5)
 
 
+def test_shared_semaphore_term_during_heartbeat_owner_lookup(tmp_path):
+    script = r'''
+set -euo pipefail
+source "$1/gg_shared_lock.sh"
+eval "$(declare -f gg_shared_lock_owner_index | sed '1s/gg_shared_lock_owner_index/original_owner_index/')"
+gg_shared_lock_owner_index() {
+  if [[ "${FUNCNAME[1]}" == gg_shared_lock_start_heartbeat ]]; then
+    # The slot exists, but startup hasn't spawned the helper or assigned its PID.
+    [[ -s "$1" ]] || exit 1
+    echo startup
+    kill -TERM "$$"
+  fi
+  original_owner_index "$@"
+}
+gg_run_with_shared_semaphore "$TMPDIR" 1 test echo unexpected
+'''
+    result = subprocess.run(
+        ["bash", "-c", script, "test", str(SUPPORT_DIR)],
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.stdout.strip() == "startup", result.stderr
+    assert "unbound variable" not in result.stderr
+    assert result.returncode == -signal.SIGTERM, result.stderr
+    assert not (tmp_path / "slot.1.lock").exists()
+
+
+@pytest.mark.parametrize("phase", ["before_acquire", "busy_slot", "heartbeat_started", "command", "exit"])
+def test_shared_semaphore_cleanup_preserves_previous_slot_and_heartbeat(tmp_path, phase):
+    script = r'''
+set -euo pipefail
+source "$1/gg_shared_lock.sh"
+gg_shared_semaphore_acquire "$TMPDIR" 1 previous
+gg_shared_lock_start_heartbeat "$GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE"
+previous_pid=$GG_SHARED_LOCK_HEARTBEAT_PID
+started_pid=""
+phase=$2
+on_term() {
+  kill -0 "$previous_pid" || exit 1
+  if [[ -n "$started_pid" ]] && kill -0 "$started_pid" 2>/dev/null; then
+    echo "semaphore heartbeat still running" >&2
+    exit 1
+  fi
+  gg_shared_lock_stop_heartbeat "$previous_pid"
+  exit 42
+}
+trap on_term TERM
+interrupt_command() {
+  [[ "$phase" == command || "$phase" == exit ]] || exit 1
+  started_pid=$GG_SHARED_LOCK_HEARTBEAT_PID
+  local heartbeat_pid=$previous_pid slot_lock="$TMPDIR/slot.1.lock"
+  GG_SHARED_LOCK_HEARTBEAT_PID=$heartbeat_pid
+  GG_SHARED_SEMAPHORE_SLOT_LOCK_FILE=$slot_lock
+  if [[ "$phase" == exit ]]; then exit 29; fi
+  kill -TERM "$$"
+}
+case "$phase" in
+  before_acquire) gg_shared_semaphore_acquire() { kill -TERM "$$"; } ;;
+  busy_slot) gg_shared_lock_try_create() { kill -TERM "$$"; } ;;
+  heartbeat_started)
+    eval "$(declare -f gg_shared_lock_start_heartbeat | sed '1s/gg_shared_lock_start_heartbeat/original_start/')"
+    gg_shared_lock_start_heartbeat() {
+      original_start "$@" || exit 1
+      started_pid=$GG_SHARED_LOCK_HEARTBEAT_PID
+      kill -TERM "$$"
+    } ;;
+esac
+gg_run_with_shared_semaphore "$TMPDIR" 2 test interrupt_command
+'''
+    result = subprocess.run(
+        ["bash", "-c", script, "test", str(SUPPORT_DIR), phase],
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == (29 if phase == "exit" else 42), result.stderr
+    assert "unbound variable" not in result.stderr
+    assert (tmp_path / "slot.1.lock").exists()
+    assert not (tmp_path / "slot.2.lock").exists()
+    assert not list(tmp_path.glob("gg-lock-heartbeat.*"))
+
+
 def test_waiting_reader_can_finish_without_claiming_or_releasing_writer_lock(tmp_path):
     lock = tmp_path / "projection.lock"
     ready = tmp_path / "cache ready"

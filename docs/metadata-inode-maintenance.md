@@ -5,10 +5,16 @@ Default performance traces use 64 append stripes under
 The JSONL record schema is unchanged. Offline `metadata_store.py pack`
 losslessly moves legacy PID files and stripes into that root's immutable SQLite
 DB. A new collection generation gives subsequent stripes new names, so a later
-collection cannot overwrite historical records. `performance_metrics.py read
---directory DIR` streams archived and live records. Custom `GG_PERFORMANCE_DIR`
+collection cannot overwrite historical records. Custom `GG_PERFORMANCE_DIR`
 locations retain their historical per-process layout. Annotation/statistics TSV
 files are excluded.
+
+`performance_metrics.py read --directory DIR` streams archived and live records.
+An empty directory succeeds with no output. Missing or unreadable directories,
+non-directory paths and invalid data cause a nonzero exit, possibly after some
+records have been printed. Reads, help and usage errors leave logs and locks
+untouched even when `GG_PERFORMANCE_DIR` is set. If SQLite fails while appending
+optional telemetry, the logger warns and preserves the workload's result or exception.
 
 With all project writers stopped, the owning maintenance CLI can retire only
 empty directories whose archived observation says the process exited at least

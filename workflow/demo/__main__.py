@@ -25,17 +25,45 @@ def load(data, dest, recipe):
     return dataset.verify(dest)
 
 
+def _input_paths(args):
+    return [path for path in (dataset.SOURCE, args.data, args.resources) if path is not None]
+
+
+def _temporary_parent(args):
+    parent = Path(tempfile.gettempdir()).resolve()
+    for source in _input_paths(args):
+        if parent.is_relative_to(source.resolve()):
+            alternative = "" if args.action == "verify" else " or specify --out"
+            raise ValueError(
+                f"The temporary directory {parent} must be outside the input directory {source}. "
+                f"Set TMPDIR to a different directory{alternative}."
+            )
+    return parent
+
+
 def execute(args, config, rows):
     if args.out:
-        sources = [dataset.SOURCE]
-        if args.data:
-            sources.append(args.data)
-        if args.resources:
-            sources.append(args.resources)
-        dataset.check_destination(args.out, *sources)
-    folder = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="gg-demo-")).resolve()
+        dataset.check_destination(args.out, *_input_paths(args))
+    cases = None
+    if args.action == "full":
+        from workflow.demo.extended import load_cases, run_extended
+
+        if args.cases:
+            cases = load_cases(args.cases, config, rows)
+
+    # mkdtemp creates the directory immediately, so check and use the same parent.
+    destination = args.out.resolve() if args.out else _temporary_parent(args)
+    for i, (_, source, _, _) in enumerate(cases or (), 1):
+        if destination.is_relative_to(source.resolve()):
+            option = "--out" if args.out else "temporary directory"
+            raise ValueError(
+                f"{args.cases}: case {i}.workspace: {option} must be outside the fixture {source} (got {destination})"
+            )
     if args.out:
+        folder = destination
         folder.mkdir(parents=True)
+    else:
+        folder = Path(tempfile.mkdtemp(prefix="gg-demo-", dir=destination))
     print("Demo workspace", folder, flush=True)
     started = time.monotonic()
     report = {"status": "failed", "steps": {}, "cpus": args.cpus, "suite": args.action}
@@ -53,9 +81,7 @@ def execute(args, config, rows):
             runner.run_demo(ws, config, rows, report, args.cpus)
         report["demo_seconds"] = round(time.monotonic() - started, 3)
         if args.action == "full":
-            from workflow.demo.extended import run_extended
-
-            run_extended(folder, config, rows, report, args)
+            run_extended(folder, config, rows, report, args, cases=cases)
         report["status"] = "passed"
     except Exception as exc:
         report["error"] = str(exc)
@@ -76,7 +102,7 @@ def execute(args, config, rows):
         )
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(prog="bash ./dev demo", description=__doc__)
     parser.add_argument("action", choices=["run", "verify", "rebuild", "wide", "full"], nargs="?", default="run")
     source = parser.add_mutually_exclusive_group()
@@ -88,25 +114,43 @@ def main():
     parser.add_argument("--cases", type=Path, help="Extended cases JSON for full")
     parser.add_argument("--resources", type=Path, help="Local reference directory for full")
     args = parser.parse_args()
-    if (
-        args.cpus < 1
-        or ((args.cases or args.resources) and args.action != "full")
-        or (args.archive and args.action != "rebuild")
-    ):
-        parser.error("Check --cpus, --resources and --archive")
+    if args.cpus < 1:
+        parser.error("--cpus must be at least 1")
+    if args.cases and args.action != "full":
+        parser.error("--cases requires full")
+    if args.resources and args.action != "full":
+        parser.error("--resources requires full")
+    if args.archive and args.action != "rebuild":
+        parser.error("--archive requires rebuild")
+    if args.action == "rebuild":
+        if args.data:
+            parser.error("rebuild does not accept --data")
+        if not args.out:
+            parser.error("rebuild requires --out")
+    if args.action == "verify" and args.out:
+        parser.error("verify does not accept --out")
+
+    # Even runs with --data use dataset.write() to generate report.json.
+    if sys.version_info < (3, 10) and not (args.action == "verify" and args.data):
+        major, minor = sys.version_info[:2]
+        parser.error(
+            f"Generating demo data or running the demo requires Python 3.10+ (found {major}.{minor}). "
+            "Put the directory containing a compatible python3 first on PATH."
+        )
+    return args
+
+
+def main():
+    args = parse_args()
     config = runner.schema()
     rows = runner.coverage(config)
     if args.action == "rebuild":
-        if not args.out or args.data:
-            parser.error("rebuild requires --out and uses --recipe")
         dataset.rebuild(args.out, args.recipe, archive=args.archive)
         if args.archive:
             print(args.archive, args.archive.stat().st_size, "bytes", dataset.sha256(args.archive))
         print("Built", args.out)
     elif args.action == "verify":
-        if args.out:
-            parser.error("verify uses temporary data. Omit --out")
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=_temporary_parent(args)) as td:
             root = Path(td) / "data"
             recipe = load(args.data, root, args.recipe)
             print(

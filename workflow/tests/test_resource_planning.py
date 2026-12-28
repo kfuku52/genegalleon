@@ -3,6 +3,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,83 @@ def test_gene_species_and_array_input_are_per_member(tmp_path):
     assert result["features"]["species"] == 3
     assert result["task_count"] == 75000
     assert result["features"]["sequences"] == 3
+
+
+@pytest.mark.parametrize("metadata", [
+    {"species": -1}, {"species": True}, {"species": 1.0}, {"species": "1"},
+    {"settings": {"nested": [float("nan")]}}, {"settings": [float("inf")]},
+])
+def test_profile_rejects_invalid_metadata_before_scan(tmp_path, monkeypatch, metadata):
+    fasta = tmp_path / "a.fa"
+    fasta.write_text(">a\nAC\n")
+    monkeypatch.setattr("resource_profile.scan", lambda *_: pytest.fail("unexpected input scan"))
+    with pytest.raises(ValueError):
+        profile("gg_genome_evolution", [fasta], **metadata)
+
+
+def _profile_cli(cwd, workflow, *args):
+    return subprocess.run(
+        [sys.executable, ROOT / "support/resource_profile.py", "--workflow", workflow, *args],
+        cwd=cwd, capture_output=True, text=True,
+    )
+
+
+@pytest.mark.parametrize("workflow, species", [("gg_genome_evolution", 0), ("gg_gene_evolution", 2)])
+def test_profile_cli_fastq_only_species_default(tmp_path, workflow, species):
+    reads = tmp_path / "reads.fq"
+    reads.write_text("@a\nAC\n+\n!!\n@b\nG\n+\n!\n")
+    result = _profile_cli(tmp_path, workflow, "--fastq", reads)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == profile(workflow, fastq=[reads], species=species)
+
+
+def _profile_cli_error(tmp_path, *args):
+    (tmp_path / "valid.fa").write_text(">a\nAC\n")
+    result = _profile_cli(tmp_path, "gg_genome_evolution", "--fasta", "valid.fa", *args)
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "usage:" in result.stderr and "Traceback" not in result.stderr
+    return result.stderr.partition(": error: ")[2]
+
+
+@pytest.mark.parametrize("option, value, content, message", [
+    ("--species", "-1", None, "species"),
+    ("--task-count", "75001", None, "task count"),
+    ("--settings", "bad.json", b"{", "bad.json"),
+    ("--settings", "overflow.json", b'{"rate": 1e999}', "settings"),
+    ("--fasta", "missing.fa", None, "missing.fa"),
+    ("--fasta", ".", None, "directory"),
+    ("--fastq", "bad.fq", b"@a\nAC\n+\n!\n", "FASTQ"),
+])
+def test_profile_cli_reports_input_errors(tmp_path, option, value, content, message):
+    if content is not None:
+        (tmp_path / value).write_bytes(content)
+    assert message in _profile_cli_error(tmp_path, option, value)
+
+
+def test_profile_cli_reports_symlink_loop(tmp_path):
+    loop = tmp_path / "loop.fa"
+    loop.symlink_to(loop.name)
+    assert loop.name in _profile_cli_error(tmp_path, "--fasta", loop)
+
+
+@pytest.mark.parametrize("content, error_type", [
+    (b"invalid", gzip.BadGzipFile),
+    # A valid gzip header followed by a reserved DEFLATE block type raises zlib.error.
+    (gzip.compress(b"", mtime=0)[:10] + b"\x07", zlib.error),
+    (gzip.compress(b">a\nAC\n", mtime=0)[:-4], EOFError),
+], ids=["bad-header", "bad-deflate", "truncated"])
+def test_profile_cli_identifies_bad_gzip_input(tmp_path, content, error_type):
+    broken = tmp_path / "z-broken.fa.gz"
+    broken.write_bytes(content)
+    with pytest.raises(error_type):
+        scan(broken, "fasta")
+    with pytest.raises(error_type) as exc:
+        profile("gg_genome_evolution", [broken])
+    assert str(broken.resolve()) in str(exc.value)
+    error = _profile_cli_error(tmp_path, "--fasta", broken)
+    assert "gzip" in error and str(broken.resolve()) in error
 
 
 def test_bad_fastq_and_duplicate_inputs_are_rejected(tmp_path):

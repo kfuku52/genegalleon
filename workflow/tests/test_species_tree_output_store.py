@@ -90,6 +90,189 @@ def test_pack_and_materialize_visible_named_archive(tmp_path: Path, monkeypatch)
     assert (raw / "nested" / "BUSCO2.dna.nwk").read_text(encoding="utf-8") == "(A,C);\n"
 
 
+@pytest.mark.parametrize("outside_link", [False, True])
+def test_pack_and_materialize_hardlinks_across_directories(tmp_path: Path, outside_link: bool):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "sub"
+    nested.mkdir(parents=True)
+    paths = [raw / "a", nested / "first", nested / "second"]
+    paths[0].write_bytes(b"original")
+    for path in paths[1:]:
+        path.hardlink_to(paths[0])
+    outside = tmp_path / "outside"
+    if outside_link:
+        outside.hardlink_to(paths[0])
+    original = paths[0].stat()
+
+    result = STORE.pack_directory(tmp_path, raw.name)
+    assert result == {"directory": raw.name, "state": "archived", "files": 3}
+    assert not raw.exists()
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 3
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+    for path in paths:
+        assert path.read_bytes() == b"original"
+    if outside_link:
+        assert os.path.samestat(outside.stat(), original)
+        assert outside.stat().st_nlink == 1
+        assert outside.read_bytes() == b"original"
+
+
+def test_pack_hashes_twice_the_logical_bytes_with_hardlinks(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    paths = [raw / name for name in ("a", "b", "c")]
+    payload = b"before"
+    paths[0].write_bytes(payload)
+    for path in paths[1:]:
+        path.hardlink_to(paths[0])
+
+    sha256 = STORE.hashlib.sha256
+    hashed_bytes = 0
+
+    def counted_sha256():
+        digest = sha256()
+
+        def update(chunk):
+            nonlocal hashed_bytes
+            hashed_bytes += len(chunk)
+            digest.update(chunk)
+
+        return SimpleNamespace(update=update, hexdigest=digest.hexdigest)
+
+    monkeypatch.setattr(STORE, "hashlib", SimpleNamespace(sha256=counted_sha256))
+    STORE.pack_directory(tmp_path, raw.name)
+    assert hashed_bytes == 2 * len(paths) * len(payload)
+
+
+def test_pack_compares_each_hardlink_archive_digest(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    first, second = raw / "a", raw / "b"
+    first.write_bytes(b"before")
+    second.hardlink_to(first)
+    copy = STORE.shutil.copyfileobj
+
+    def copy_different_bytes_for_second(source, destination, length):
+        if source.name == str(second):
+            destination.write(b"edited")
+        else:
+            copy(source, destination, length)
+
+    monkeypatch.setattr(STORE.shutil, "copyfileobj", copy_different_bytes_for_second)
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed"):
+        STORE.pack_directory(tmp_path, raw.name)
+
+    assert first.read_bytes() == second.read_bytes() == b"before"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+
+
+def test_pack_and_materialize_through_root_symlink(tmp_path: Path):
+    root = tmp_path / "species_tree"
+    raw = root / "single_copy_iqtree_dna"
+    raw.mkdir(parents=True)
+    source = raw / "BUSCO1.dna.nwk"
+    source.write_bytes(b"(A,B);\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    archive = root / f"{raw.name}.zip"
+
+    assert STORE.pack_directory(alias, raw.name)["state"] == "archived"
+    assert archive.is_file()
+    assert not raw.exists()
+
+    assert STORE.materialize_directory(alias, raw.name)["state"] == "raw"
+    assert source.read_bytes() == b"(A,B);\n"
+    assert not archive.exists()
+    assert alias.is_symlink()
+    assert alias.samefile(root)
+
+
+def test_materialize_resolves_staging_root_once_and_checks_every_member(tmp_path, monkeypatch):
+    name = "single_copy_mafft"
+    members = [(f"{name}/", b""), (f"{name}/nested/", b"")]
+    members.extend((f"{name}/nested/{index}", b"payload") for index in range(60))
+    _write_marked_archive(tmp_path, name, members)
+    calls = []
+    resolve = Path.resolve
+
+    def track_resolve(path, *args, **kwargs):
+        calls.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", track_resolve)
+    assert STORE.materialize_directory(tmp_path, name)["files"] == 60
+    roots = [path for path in calls if path.name.startswith(f".{name}.materialize.partial.")]
+    assert len(roots) == 1
+    assert {roots[0] / member for member, _ in members} <= set(calls)
+
+
+def test_extract_rejects_staging_root_redirected_by_initial_progress(tmp_path):
+    name = "single_copy_mafft"
+    archive = _write_marked_archive(tmp_path, name, [(f"{name}/nested/", b"")])
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def redirect_root(**progress):
+        assert progress["files_completed"] == progress["bytes_completed"] == 0
+        staging.rmdir()
+        staging.symlink_to(outside, target_is_directory=True)
+
+    with zipfile.ZipFile(archive) as source:
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="escapes its extraction root"):
+            STORE._extract_members(source, name, staging, [], source.infolist(), progress_callback=redirect_root)
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("redirect", ["directory", "file"])
+def test_materialize_rechecks_destination_after_progress_and_retries(tmp_path, redirect):
+    name = "single_copy_mafft"
+    root = tmp_path / "species_tree"
+    raw = root / name
+    raw.mkdir(parents=True)
+    (raw / "first").write_bytes(b"live")
+    nested = zipfile.ZipInfo(f"{name}/nested/", (2022, 5, 6, 12, 30, 0))
+    nested.external_attr = (stat.S_IFDIR | 0o750) << 16
+    archive = _write_marked_archive(
+        root, name, [(nested, b""), (f"{name}/first", b"one"), (f"{name}/nested/second", b"two")]
+    )
+    original = archive.read_bytes()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+
+    def redirect_second(**progress):
+        if progress["bytes_completed"] == len(b"one"):
+            (staging,) = root.glob(f".{name}.materialize.partial.*")
+            target = staging / name / "nested"
+            if redirect == "directory":
+                target.rmdir()
+                target.symlink_to(outside, target_is_directory=True)
+            else:
+                (target / "second").symlink_to(outside / "second")
+
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="escapes its extraction root"):
+        STORE.materialize_directory(alias, name, progress_callback=redirect_second)
+    assert not list(outside.iterdir())
+    assert archive.read_bytes() == original
+    assert not list(root.glob(f".{name}.materialize.partial.*"))
+    assert (raw / "first").read_bytes() == b"live"
+    assert not (raw / "nested").exists()
+
+    assert STORE.materialize_directory(alias, name)["files"] == 2
+    assert (raw / "first").read_bytes() == b"live"
+    assert (raw / "nested" / "second").read_bytes() == b"two"
+    restored = (raw / "nested").stat()
+    assert stat.S_IMODE(restored.st_mode) == 0o750
+    assert time.localtime(restored.st_mtime)[:6] == nested.date_time
+    assert not archive.exists()
+    assert not list(root.glob(f".{name}.materialize.partial.*"))
+
+
 def test_materialize_quota_preflight_preserves_archive(tmp_path: Path):
     root = tmp_path / "species_tree"
     name = "single_copy_iqtree_dna"
@@ -253,6 +436,137 @@ def test_materialize_keeps_live_file_when_recovering_mixed_state(tmp_path: Path)
     assert not (root / "single_copy_cds_fasta.zip").exists()
 
 
+@pytest.mark.parametrize("kind", ["regular", "symlink", "fifo", "directory"])
+def test_materialize_preserves_leaf_created_at_install(tmp_path, monkeypatch, kind):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    leaf = raw / "nested" / "file"
+    archive = _write_marked_archive(tmp_path, raw.name, [(f"{raw.name}/nested/file", b"archived")])
+    arrival = tmp_path / "arrival"
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+    if kind == "regular":
+        arrival.write_bytes(b"live")
+    elif kind == "symlink":
+        arrival.symlink_to(outside)
+    elif kind == "fifo":
+        os.mkfifo(arrival)
+    else:
+        arrival.mkdir()
+    original = arrival.lstat()
+
+    def race(install):
+        def install_after_arrival(source, destination, **kwargs):
+            if destination == leaf:
+                arrival.rename(leaf)
+            return install(source, destination, **kwargs)
+
+        return install_after_arrival
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "replace", race(os.replace))
+        scoped.setattr(os, "link", race(os.link))
+        if kind == "regular":
+            STORE.materialize_directory(tmp_path, raw.name)
+        else:
+            with pytest.raises(STORE.SpeciesTreeArchiveError, match="conflicts with an archived file"):
+                STORE.materialize_directory(tmp_path, raw.name)
+
+    assert os.path.samestat(leaf.lstat(), original)
+    assert outside.read_bytes() == b"outside"
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+    if kind == "regular":
+        assert leaf.read_bytes() == b"live"
+    else:
+        assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+        leaf.rename(arrival)
+        STORE.materialize_directory(tmp_path, raw.name)
+        assert leaf.read_bytes() == b"archived"
+    assert not archive.exists()
+
+
+def test_materialize_mixed_preserves_metadata_under_read_only_directory(tmp_path):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    timestamp = (2022, 5, 6, 12, 30, 0)
+    directory = zipfile.ZipInfo(f"{raw.name}/nested/", timestamp)
+    directory.external_attr = (stat.S_IFDIR | 0o550) << 16
+    member = zipfile.ZipInfo(f"{raw.name}/nested/file", timestamp)
+    member.external_attr = (stat.S_IFREG | 0o640) << 16
+    _write_marked_archive(tmp_path, raw.name, [(directory, b""), (member, b"payload")])
+
+    STORE.materialize_directory(tmp_path, raw.name)
+
+    nested = raw / "nested"
+    try:
+        for path, mode in [(nested, 0o550), (nested / "file", 0o640)]:
+            entry = path.stat()
+            assert stat.S_IMODE(entry.st_mode) == mode
+            assert time.localtime(entry.st_mtime)[:6] == timestamp
+    finally:
+        nested.chmod(0o700)
+
+
+def test_materialize_retries_partial_merge_after_link_failure(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    archive = _write_marked_archive(tmp_path, raw.name, [(f"{raw.name}/a", b"first"), (f"{raw.name}/b", b"second")])
+    link = os.link
+
+    def fail_second_link(source, destination, **kwargs):
+        if destination == raw / "b":
+            raise OSError("injected link failure")
+        return link(source, destination, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "link", fail_second_link)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="injected link failure"):
+            STORE.materialize_directory(tmp_path, raw.name)
+
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 2
+    assert (raw / "a").read_bytes() == b"first"
+    assert (raw / "a").stat().st_nlink == 1
+    assert not (raw / "b").exists()
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+    (raw / "a").write_bytes(b"edited")
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert (raw / "a").read_bytes() == b"edited"
+    assert (raw / "b").read_bytes() == b"second"
+    assert not archive.exists()
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_materialize_keeps_zip_when_raw_directory_sync_fails(tmp_path, monkeypatch, mixed):
+    raw = tmp_path / "single_copy_mafft"
+    if mixed:
+        raw.mkdir()
+    archive = _write_marked_archive(tmp_path, raw.name, [(f"{raw.name}/file", b"archived")])
+    fsync = os.fsync
+
+    def fail_raw_sync(fd):
+        entry = os.fstat(fd)
+        if stat.S_ISDIR(entry.st_mode) and os.path.samestat(entry, raw.stat()):
+            raise OSError("injected raw directory sync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fsync", fail_raw_sync)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="injected raw directory sync failure"):
+            STORE.materialize_directory(tmp_path, raw.name)
+
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    assert (raw / "file").read_bytes() == b"archived"
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+    (raw / "file").write_bytes(b"edited")
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert (raw / "file").read_bytes() == b"edited"
+    assert not archive.exists()
+    assert not list(tmp_path.glob(f".{raw.name}.materialize.partial.*"))
+
+
 def test_verify_rejects_unmarked_zip(tmp_path: Path):
     root = tmp_path / "species_tree"
     root.mkdir()
@@ -407,6 +721,75 @@ def test_corrupt_archive_is_preserved_when_verify_and_materialize_fail(tmp_path:
     assert not list(root.glob(f".{name}.materialize.partial.*"))
 
 
+@pytest.mark.parametrize("root_kind", ["missing", "file"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("status",),
+        ("count", "--pattern", "*.nwk"),
+        ("verify",),
+        ("pack",),
+        ("materialize",),
+        ("convert-storage", "--to", "zip"),
+        ("convert-storage", "--to", "raw", "--dry-run"),
+    ],
+)
+def test_cli_rejects_invalid_root_without_writing(tmp_path: Path, capsys, command, root_kind):
+    root = tmp_path / "output" / "species_tree"
+    if root_kind == "file":
+        root.parent.mkdir()
+        root.write_bytes(b"preserved")
+
+    assert STORE.main([*command, "--root", str(root), "--directory", "single_copy_iqtree_dna"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--root" in captured.err and str(root) in captured.err
+    if root_kind == "file":
+        assert root.read_bytes() == b"preserved"
+        assert list(root.parent.iterdir()) == [root]
+    else:
+        assert not root.parent.exists()
+
+
+def test_cli_accepts_empty_root(tmp_path: Path, capsys):
+    args = ["--root", str(tmp_path), "--directory", "single_copy_iqtree_dna"]
+    for command in ("status", "verify"):
+        assert STORE.main([command, *args]) == 0
+        assert json.loads(capsys.readouterr().out)[0]["state"] == "absent"
+    assert STORE.main(["count", *args, "--pattern", "*.nwk"]) == 0
+    assert capsys.readouterr().out == "0\n"
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("interval", ["nan", "inf", "-inf", "-0.5"])
+@pytest.mark.parametrize(
+    "command",
+    [("pack",), ("materialize",), ("verify", "--quick"), ("convert-storage", "--to", "zip", "--dry-run")],
+)
+def test_cli_rejects_invalid_progress_interval(tmp_path: Path, capsys, command, interval):
+    name = "single_copy_mafft"
+    raw = tmp_path / name / "marker.txt"
+    raw.parent.mkdir()
+    raw.write_bytes(b"original")
+    args = [*command, "--root", str(tmp_path), "--directory", name, f"--progress-interval={interval}"]
+
+    assert STORE.main(args) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert len(captured.err.splitlines()) == 1 and "--progress-interval" in captured.err
+    assert raw.read_bytes() == b"original"
+    assert not (tmp_path / f"{name}.zip").exists()
+
+
+@pytest.mark.parametrize("interval", ["0", "0.25", "1e300"])
+def test_pack_accepts_valid_progress_interval(tmp_path: Path, interval):
+    name = "single_copy_mafft"
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "marker.txt").write_bytes(b"original")
+    assert STORE.main(["pack", "--root", str(tmp_path), "--directory", name, f"--progress-interval={interval}"]) == 0
+    assert (tmp_path / f"{name}.zip").is_file()
+
+
 def test_convert_storage_dry_run_reports_space_without_writing(tmp_path: Path):
     root = tmp_path / "species_tree"
     name = "single_copy_iqtree_dna"
@@ -488,7 +871,7 @@ def test_next_operation_removes_stale_same_directory_partials(tmp_path: Path):
     assert not (root / ".gg_species_tree_archive.lock").exists()
 
 
-def test_pack_keeps_raw_when_atomic_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_pack_keeps_raw_when_atomic_link_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "species_tree"
     name = "single_copy_iqtree_dna"
     raw = root / name
@@ -496,21 +879,357 @@ def test_pack_keeps_raw_when_atomic_replace_fails(tmp_path: Path, monkeypatch: p
     source = raw / "BUSCO1.dna.nwk"
     source.write_text("(A,B);\n", encoding="utf-8")
     archive_path = root / f"{name}.zip"
-    real_replace = STORE.os.replace
+    real_link = STORE.os.link
 
-    def fail_archive_replace(source_path, destination_path):
+    def fail_archive_link(source_path, destination_path, **kwargs):
         if Path(destination_path) == archive_path:
-            raise OSError("injected replace failure")
-        return real_replace(source_path, destination_path)
+            raise OSError("injected link failure")
+        return real_link(source_path, destination_path, **kwargs)
 
-    monkeypatch.setattr(STORE.os, "replace", fail_archive_replace)
+    monkeypatch.setattr(STORE.os, "link", fail_archive_link)
 
-    with pytest.raises(OSError, match="injected replace failure"):
+    with pytest.raises(OSError, match="injected link failure"):
         STORE.pack_directory(root, name)
 
     assert source.read_text(encoding="utf-8") == "(A,B);\n"
     assert not archive_path.exists()
     assert not list(root.glob(f".{name}.zip.partial.*"))
+
+
+def test_pack_keeps_raw_when_directory_sync_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    raw = tmp_path / "single_copy_iqtree_dna"
+    raw.mkdir()
+    source = raw / "BUSCO1.dna.nwk"
+    source.write_bytes(b"(A,B);")
+    fsync = os.fsync
+
+    def fail_directory_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("injected directory sync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fsync", fail_directory_sync)
+        with pytest.raises(OSError, match="injected directory sync failure"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert source.read_bytes() == b"(A,B);"
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert source.read_bytes() == b"(A,B);"
+
+
+def _replace_with_same_size_and_mtime(source: Path, replacement: Path, content: bytes):
+    original = source.stat()
+    assert len(content) == original.st_size
+    replacement.write_bytes(content)
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(source)
+
+
+@pytest.mark.parametrize("attempt", [1, 2], ids=["packing", "revalidation"])
+@pytest.mark.parametrize("change", ["fifo", "symlink", "replace", "rewrite"])
+def test_pack_rejects_source_change_at_open_before_reading(tmp_path, monkeypatch, attempt, change):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    source = raw / "marker"
+    source.write_bytes(b"original")
+    edited = b"new data"
+    outside = tmp_path / "outside"
+    archive = tmp_path / f"{raw.name}.zip"
+    real_open = os.open
+    opens = 0
+    changed = None
+
+    def change_at_open(path, flags, *args, **kwargs):
+        nonlocal opens, changed
+        if Path(path) == source:
+            opens += 1
+            if opens == attempt:
+                if change == "fifo":
+                    # Never install a writerless FIFO in front of a blocking open.
+                    assert flags & os.O_NONBLOCK
+                    source.unlink()
+                    os.mkfifo(source)
+                elif change == "symlink":
+                    assert flags & os.O_NOFOLLOW
+                    source.rename(outside)
+                    source.symlink_to(outside)
+                elif change == "replace":
+                    _replace_with_same_size_and_mtime(source, outside, edited)
+                else:
+                    source.write_bytes(edited)
+                    os.utime(source, (1, 1))
+                changed = source.lstat()
+        return real_open(path, flags, *args, **kwargs)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("Changed source reached the content reader")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "open", change_at_open)
+        if attempt == 1:
+            scoped.setattr(STORE.shutil, "copyfileobj", unexpected_read)
+        else:
+            scoped.setattr(STORE, "_source_digest", unexpected_read)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert opens == attempt
+    assert changed is not None and os.path.samestat(source.lstat(), changed)
+    assert not archive.exists()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+    if change == "symlink":
+        assert source.readlink() == outside
+        assert outside.read_bytes() == b"original"
+    if change in {"fifo", "symlink"}:
+        source.unlink()
+        source.write_bytes(edited)
+    assert source.read_bytes() == edited
+    assert STORE.pack_directory(tmp_path, raw.name)["state"] == "archived"
+    assert not raw.exists()
+    with zipfile.ZipFile(archive) as packed:
+        assert packed.read(f"{raw.name}/marker") == edited
+
+
+@pytest.mark.parametrize("change", ["file", "directory"])
+def test_pack_rechecks_earlier_sources_after_hashing_later_file(tmp_path, monkeypatch, change):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "sub"
+    nested.mkdir(parents=True)
+    first, last = nested / "a", raw / "z"
+    first.write_bytes(b"original")
+    last.write_bytes(b"last")
+    digest = STORE._source_digest
+
+    def change_during_hash(source):
+        if source.name == str(last):
+            if change == "file":
+                first.write_bytes(b"updated in place")
+            else:
+                os.utime(nested, (1, 1))
+        return digest(source)
+
+    monkeypatch.setattr(STORE, "_source_digest", change_during_hash)
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed while archiving") as error:
+        STORE.pack_directory(tmp_path, raw.name)
+
+    assert str(first if change == "file" else nested) in str(error.value)
+    assert first.read_bytes() == (b"updated in place" if change == "file" else b"original")
+    assert last.read_bytes() == b"last"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+
+
+def test_pack_limits_source_path_stats_before_publication(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "sub"
+    nested.mkdir(parents=True)
+    paths = [raw / "a", nested / "b", nested / "c"]
+    paths[0].write_bytes(b"original")
+    paths[1].hardlink_to(paths[0])
+    paths[2].write_bytes(b"other")
+    calls = dict.fromkeys(paths, 0)
+    lstat = Path.lstat
+    publish = STORE.publish_verified_file
+
+    def count_lstat(path):
+        if path in calls:
+            calls[path] += 1
+        return lstat(path)
+
+    def check_and_publish(*args, **kwargs):
+        assert all(0 < count <= 3 for count in calls.values()), calls
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", count_lstat)
+    monkeypatch.setattr(STORE, "publish_verified_file", check_and_publish)
+    assert STORE.pack_directory(tmp_path, raw.name)["files"] == len(paths)
+
+
+@pytest.mark.parametrize("change", ["new-file", "new-directory", "rewrite", "replace"])
+def test_pack_preserves_changes_during_publication_sync(tmp_path, monkeypatch, change):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "marker"
+    source.write_bytes(b"original")
+    late = nested / "late"
+    archive_path = tmp_path / f"{raw.name}.zip"
+    sync = STORE._fsync_directory
+
+    def change_during_sync(root):
+        sync(root)
+        if not raw.exists():  # The final sync follows successful removal.
+            return
+        assert archive_path.is_file()
+        if change == "new-directory":
+            late.mkdir()
+        elif change == "new-file":
+            late.write_bytes(b"new")
+        elif change == "rewrite":
+            source.write_bytes(b"updated in place")
+        else:
+            _replace_with_same_size_and_mtime(source, root / "replacement", b"replaced")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(STORE, "_fsync_directory", change_during_sync)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained") as error:
+            STORE.pack_directory(tmp_path, raw.name)
+        assert str(archive_path.resolve()) in str(error.value)
+
+    def check_live_change():
+        if change == "new-directory":
+            assert late.is_dir()
+        elif change == "new-file":
+            assert late.read_bytes() == b"new"
+        else:
+            assert source.read_bytes() == (b"replaced" if change == "replace" else b"updated in place")
+
+    check_live_change()
+    assert not list(tmp_path.glob(f".{raw.name}.zip.partial.*"))
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.read(f"{raw.name}/nested/marker") == b"original"
+    STORE.materialize_directory(tmp_path, raw.name)
+    check_live_change()
+    assert source.is_file()
+    assert not archive_path.exists()
+
+
+def test_pack_rejects_managed_directory_symlink_after_publication(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    (raw / "marker").write_bytes(b"original")
+    moved = tmp_path / "moved"
+    sync = STORE._fsync_directory
+
+    def substitute_directory(root):
+        sync(root)
+        raw.rename(moved)
+        raw.symlink_to(moved, target_is_directory=True)
+
+    monkeypatch.setattr(STORE, "_fsync_directory", substitute_directory)
+    with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed"):
+        STORE.pack_directory(tmp_path, raw.name)
+    assert raw.is_symlink()
+    assert (moved / "marker").read_bytes() == b"original"
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+
+
+@pytest.mark.parametrize("change", ["new-file", "new-in-sibling", "rewrite", "replace"])
+def test_pack_preserves_changes_during_raw_removal(tmp_path, monkeypatch, change):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "nested"
+    nested.mkdir(parents=True)
+    first = nested / "a"
+    second = nested / "b"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    late = nested / "late"
+    if change == "new-in-sibling":
+        late = raw / "pending" / "late"
+        late.parent.mkdir()
+    unlink = os.unlink
+
+    def change_after_unlink(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
+        if path != first.name:
+            return
+        if change == "rewrite":
+            second.write_bytes(b"edited")
+            os.utime(second, (1, 1))
+        elif change == "replace":
+            _replace_with_same_size_and_mtime(second, tmp_path / "replacement", b"edited")
+        else:
+            late.write_bytes(b"live")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", change_after_unlink)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert not first.exists()
+    changed_file = change in {"rewrite", "replace"}
+    if changed_file:
+        assert second.read_bytes() == b"edited"
+    else:
+        assert late.read_bytes() == b"live"
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 2
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == (b"edited" if changed_file else b"second")
+    if not changed_file:
+        assert late.read_bytes() == b"live"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
+
+
+@pytest.mark.parametrize("hardlinked", [False, True])
+def test_pack_keeps_same_size_edit_with_restored_mtime_during_cleanup(tmp_path, monkeypatch, hardlinked):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    first = raw / "a"
+    remaining = raw / "b"
+    first.write_bytes(b"before")
+    if hardlinked:
+        remaining.hardlink_to(first)
+    else:
+        remaining.write_bytes(b"before")
+    original = remaining.stat()
+    unlink = os.unlink
+
+    def edit_after_unlink(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
+        if path == first.name:
+            remaining.write_bytes(b"edited")
+            # Some filesystems reuse ctime within one clock tick.
+            if remaining.stat().st_ctime_ns == original.st_ctime_ns:
+                time.sleep(0.02)
+            os.utime(remaining, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", edit_after_unlink)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert not first.exists()
+    assert remaining.stat().st_mtime_ns == original.st_mtime_ns
+    assert remaining.read_bytes() == b"edited"
+    archive_path = tmp_path / f"{raw.name}.zip"
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.read(f"{raw.name}/b") == b"before"
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert first.read_bytes() == b"before"
+    assert remaining.read_bytes() == b"edited"
+    assert not archive_path.exists()
+
+
+def test_pack_rechecks_empty_directory_before_rmdir(tmp_path, monkeypatch):
+    raw = tmp_path / "single_copy_mafft"
+    nested = raw / "nested"
+    nested.mkdir(parents=True)
+    source = nested / "marker"
+    source.write_bytes(b"original")
+    moved = tmp_path / "moved"
+    unlink = os.unlink
+
+    def substitute_after_unlink(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
+        if path == source.name:
+            nested.rename(moved)
+            nested.mkdir()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", substitute_after_unlink)
+        with pytest.raises(STORE.SpeciesTreeArchiveError, match="Source changed.*ZIP retained"):
+            STORE.pack_directory(tmp_path, raw.name)
+
+    assert nested.is_dir() and moved.is_dir()
+    assert STORE.verify_archive(tmp_path, raw.name)["files"] == 1
+    STORE.materialize_directory(tmp_path, raw.name)
+    assert source.read_bytes() == b"original"
+    assert not (tmp_path / f"{raw.name}.zip").exists()
 
 
 def test_pack_keeps_raw_and_removes_partial_when_archive_write_fails(
@@ -575,22 +1294,25 @@ def test_failed_raw_removal_leaves_recoverable_mixed_state(
     raw.mkdir(parents=True)
     source = raw / "BUSCO1.dna.nwk"
     source.write_text("(A,B);\n", encoding="utf-8")
-    real_rmtree = STORE.shutil.rmtree
+    real_unlink = os.unlink
 
-    def fail_raw_removal(path, *args, **kwargs):
-        if Path(path) == raw:
+    def fail_raw_removal(path, *, dir_fd=None):
+        if path == source.name and os.path.samestat(os.fstat(dir_fd), raw.stat()):
             raise OSError("injected removal failure")
-        return real_rmtree(path, *args, **kwargs)
+        return real_unlink(path, dir_fd=dir_fd)
 
-    monkeypatch.setattr(STORE.shutil, "rmtree", fail_raw_removal)
-    with pytest.raises(OSError, match="injected removal failure"):
-        STORE.pack_directory(root, name)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "unlink", fail_raw_removal)
+        with pytest.raises(OSError, match="injected removal failure"):
+            STORE.pack_directory(root, name)
 
     archive_path = root / f"{name}.zip"
     assert archive_path.is_file()
     assert source.is_file()
+    assert source.read_text(encoding="utf-8") == "(A,B);\n"
+    assert STORE.verify_archive(root, name)["files"] == 1
+    assert not list(root.glob(f".{name}.zip.partial.*"))
 
-    monkeypatch.setattr(STORE.shutil, "rmtree", real_rmtree)
     STORE.materialize_directory(root, name)
     assert source.read_text(encoding="utf-8") == "(A,B);\n"
     assert not archive_path.exists()
@@ -751,6 +1473,29 @@ def test_pre_1980_timestamp_is_clamped_to_standard_zip_range(tmp_path: Path):
 
     assert path.read_bytes() == b"old"
     assert time.localtime(path.stat().st_mtime).tm_year == 1980
+
+
+def test_pack_matches_zipfile_metadata_for_files_and_directories(tmp_path):
+    raw = tmp_path / "single_copy_mafft"
+    raw.mkdir()
+    source = raw / "marker"
+    source.write_bytes(b"data")
+    os.utime(source, (1_700_000_001, 1_700_000_001))
+    os.utime(raw, (4_500_000_000, 4_500_000_000))  # Beyond ZIP's upper limit.
+    expected = [
+        zipfile.ZipInfo.from_file(path, path.relative_to(tmp_path), strict_timestamps=False)
+        for path in (raw, source)
+    ]
+
+    STORE.pack_directory(tmp_path, raw.name)
+
+    with zipfile.ZipFile(tmp_path / f"{raw.name}.zip") as archive:
+        for original in expected:
+            packed = archive.getinfo(original.filename)
+            assert packed.external_attr == original.external_attr
+            assert packed.file_size == original.file_size
+            # DOS timestamps store whole pairs of seconds.
+            assert packed.date_time == (*original.date_time[:5], original.date_time[5] & ~1)
 
 
 def test_concurrent_pack_and_materialize_are_serialized(tmp_path: Path):

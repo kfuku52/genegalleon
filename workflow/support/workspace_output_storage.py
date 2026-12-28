@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -13,7 +14,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence, TextIO
 
 try:
     from . import gene_family_output_store as FAMILY
@@ -559,12 +560,16 @@ def _verify_orthofinder(root: Path, args: argparse.Namespace, names=None) -> dic
     return {"mode": args.verification, "zip_files": count}
 
 
-def _atomic_write(path: Path, contents: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+@contextlib.contextmanager
+def _staged_report(path: Path, *, publish: bool) -> Iterator[TextIO]:
+    """Use the writer's exact temporary name and creation mode for preflight."""
     temporary = path.with_name(f".{path.name}.partial.{os.getpid()}.{uuid.uuid4().hex}")
+    handle = temporary.open("x", encoding="utf-8", newline="")
     try:
-        with temporary.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(contents)
+        with handle:
+            yield handle
+            if not publish:
+                return
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -664,14 +669,60 @@ def _report_totals(report: dict) -> dict:
     }
 
 
-def write_report(report: dict, report_dir: Path, prefix: Optional[str]) -> tuple[Path, Path]:
-    report_dir = report_dir.resolve()
+def _report_paths(report_dir: Path, prefix: Optional[str]) -> tuple[Path, Path]:
+    """Validate both destinations, then probe staging before processing targets."""
     stem = prefix or f"gg_storage_{_filename_timestamp()}_{os.getpid()}"
-    if "/" in stem or stem in {"", ".", ".."}:
+    if "/" in stem or "\x00" in stem or stem in {"", ".", ".."}:
         raise WorkspaceStorageError("--report-prefix must be a filename stem")
+
+    report_dir = report_dir.resolve()
+    missing = []
+    for directory in (report_dir, *report_dir.parents):
+        if directory.is_dir():
+            break
+        if directory.exists():
+            raise WorkspaceStorageError(f"--report-dir path component is not a directory: {directory}")
+        missing.append(directory)
+
     json_path = report_dir / f"{stem}.json"
     tsv_path = report_dir / f"{stem}.tsv"
-    _atomic_write(json_path, json.dumps(report, indent=2, sort_keys=True) + "\n")
+    for path in (json_path, tsv_path):
+        if path.is_dir():
+            raise WorkspaceStorageError(f"Report destination is a directory: {path}")
+
+    # A custom report directory under output/ must not affect target discovery.
+    created = []
+    staged = False
+    try:
+        for directory in reversed(missing):
+            directory.mkdir()
+            created.append((directory, directory.lstat()))
+        for path in (json_path, tsv_path):
+            try:
+                with _staged_report(path, publish=False):
+                    pass
+            except OSError as exc:
+                raise WorkspaceStorageError(f"Cannot create temporary report for {path}: {exc.strerror or exc}") from exc
+        staged = True
+    finally:
+        for directory, identity in reversed(created):
+            try:
+                if os.path.samestat(directory.lstat(), identity):
+                    directory.rmdir()
+            except OSError:
+                if staged:  # Otherwise preserve the original preflight error.
+                    raise
+    return json_path, tsv_path
+
+
+def write_report(report: dict, report_dir: Path, prefix: Optional[str]) -> tuple[Path, Path]:
+    return _write_report_files(report, *_report_paths(report_dir, prefix))
+
+
+def _write_report_files(report: dict, json_path: Path, tsv_path: Path) -> tuple[Path, Path]:
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    with _staged_report(json_path, publish=True) as handle:
+        handle.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
     rows = _tsv_rows(report)
     columns = (
         list(rows[0])
@@ -691,18 +742,10 @@ def write_report(report: dict, report_dir: Path, prefix: Optional[str]) -> tuple
             "error",
         ]
     )
-    temporary = tsv_path.with_name(f".{tsv_path.name}.partial.{os.getpid()}.{uuid.uuid4().hex}")
-    try:
-        temporary.parent.mkdir(parents=True, exist_ok=True)
-        with temporary.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
-            writer.writeheader()
-            writer.writerows(rows)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, tsv_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with _staged_report(tsv_path, publish=True) as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
     return json_path, tsv_path
 
 
@@ -766,7 +809,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--progress-interval",
             type=float,
             default=30.0,
-            help="Minimum seconds between periodic progress messages; 0 is unthrottled",
+            help=(
+                "Finite, non-negative seconds between updates, up to threading.TIMEOUT_MAX minus 1. "
+                "Zero disables gene-family heartbeats and leaves other updates unthrottled."
+            ),
         )
         subparser.add_argument(
             "--workers",
@@ -873,8 +919,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
-    if args.progress_interval < 0:
-        raise WorkspaceStorageError("--progress-interval must be non-negative")
+    try:
+        FAMILY.validate_progress_interval(args.progress_interval)
+    except ValueError as exc:
+        raise WorkspaceStorageError(str(exc)) from exc
     if not 1 <= args.workers <= 4:
         raise WorkspaceStorageError("--workers must be between 1 and 4")
     for name in ("large_zip_warning_bytes", "max_final_zip_bytes", "available_bytes"):
@@ -896,6 +944,8 @@ def _validate_args(args: argparse.Namespace) -> None:
 def run(args: argparse.Namespace) -> tuple[int, dict, Path, Path]:
     _validate_args(args)
     workspace, output_root, input_root = resolve_workspace_layout(args.workspace)
+    report_dir = args.report_dir if args.report_dir is not None else output_root.parent / "storage_reports"
+    report_paths = _report_paths(report_dir, args.report_prefix)
     selected = set(args.target or TARGET_NAMES)
     specs = _target_specs(output_root, selected)
     if not specs:
@@ -1060,10 +1110,7 @@ def run(args: argparse.Namespace) -> tuple[int, dict, Path, Path]:
     failed = any(target["status"] in {"failed", "not-run"} for target in report["targets"])
     report["status"] = "failed" if failed else "complete"
     report["totals"] = _report_totals(report)
-    report_dir = (
-        args.report_dir.resolve() if args.report_dir is not None else (output_root.parent / "storage_reports").resolve()
-    )
-    json_path, tsv_path = write_report(report, report_dir, args.report_prefix)
+    json_path, tsv_path = _write_report_files(report, *report_paths)
     return (1 if failed else 0), report, json_path, tsv_path
 
 

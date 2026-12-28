@@ -1,13 +1,17 @@
 """Real genomic admission from frozen evidence, without another prediction run."""
 import copy
 import csv
+import gzip
 import importlib
 import json
 import shutil
 import subprocess
 import sys
+import zipfile
+from collections import defaultdict
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -471,3 +475,44 @@ def test_repair_replay_searches_only_missing_donor_windows(tmp_path, monkeypatch
     monkeypatch.setattr(rescue,'search_model_repair_targets',project)
     assert replay.replay_repair_targets(rescue,worker,files,destination,rows,[],None,{},None,1,{},1) == ['old','new']
     assert calls == [('reuse',['old']),('align',['new'])]
+
+
+def test_replayed_merge_publication_keeps_each_search_origin(tmp_path):
+    worker, destination = tmp_path / 'normal', tmp_path / 'replay'
+    archive = worker / 'model_repair_search'
+    archive.mkdir(parents=True)
+    destination.mkdir()
+    dna = 'ATG' + 'GCT' * 38 + 'TAA'
+    genome = SimpleNamespace(fetch=lambda seqid, start, end: dna[start:end],
+                             get_reference_length=lambda seqid: len(dna))
+    proteins = {donor: {'q': 'M' + 'A' * 38} for donor in ('d1', 'd2')}
+    existing = [dict(gene_id=g, seqid='c', strand='+', start=i, end=i+60, cds=[[i, i+60]])
+                for g, i in [('a', 0), ('b', 60)]]
+    ownership = rescue.OwnershipIndex(existing)
+    ordinary = dict(species='target', gene_id='a', donor='d1', query='q', syntenic_locus='a')
+    widened = dict(species='target', gene_id='a', donor='d1', query='q', architecture_owners=['a', 'b'])
+    targets = [ordinary, widened, dict(widened, donor='d2')]
+    queries = {str(i): dict(t, id=str(i), seqid='c', start=0, end=len(dna)) for i, t in enumerate(targets)}
+    # The same donor and window can occur in two searches. Archived nomination flags are stale.
+    rescue.atomic_json(archive / 'targets.json', [dict(q, ambiguous_projection=True) for q in queries.values()])
+    with gzip.open(archive / rescue.LOCAL_RECORDS, 'wt') as stream:
+        rescue.write_record(stream, rescue.local_record(1, ('c', 0, len(dna)), queries.values(), proteins, dna))
+    gff = ''.join(f'##PAF\t{i}\t39\t0\t39\t+\tc\t120\t0\t117\t39\t39\t60\tcg:Z:39M\n'
+                  f'c\ttest\tmRNA\t1\t120\t.\t+\t.\tID=m{i};Target={i} 1 39;Identity=1\n'
+                  f'c\ttest\tCDS\t1\t120\t.\t+\t0\tParent=m{i}\n' for i in queries)
+    with zipfile.ZipFile(archive / rescue.INTERVAL_ARCHIVE, 'w') as handle:
+        handle.writestr('intervals/1/models.gff', gff)
+    params = {'minimum_identity': .50, 'minimum_coverage': .70}
+    normal = rescue.validate_model_repair_predictions(
+        rescue.iter_miniprot(gff.splitlines()), queries, ownership, genome, 1, params)
+    restored = replay.replay_repair_targets(rescue, worker, rescue.hash_outputs(worker), destination,
+                                             targets[::-1], existing, ownership, proteins, genome, 1, params, 1)
+    for directory, models in [(worker, normal), (destination, restored)]:
+        rescue.publish_projections(directory, [], models, ownership, 'target', genome,
+                                   {'genetic_code': 1, 'gff': 'unused'}, params, proteins, defaultdict(int))
+    leaf = 'split_model_candidates.json'
+    assert (worker / leaf).read_bytes() == (destination / leaf).read_bytes()
+    row, = json.loads((destination / leaf).read_text())
+    assert [(h['donor'], h['projection_origin']) for h in row['support']] == [
+        ('d1', 'architecture'), ('d1', 'model_repair'), ('d2', 'architecture')]
+    assert not any(h.get('ambiguous_projection') for h in row['support'])

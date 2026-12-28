@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -13,6 +14,80 @@ import run_checks
 import subprocess_helpers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_validation_cli(tmp_path, *args, **overrides):
+    # Only commands installed by the test can be found, even on a host with R.
+    env = os.environ.copy()
+    env.pop("GG_PYTEST_WORKERS", None)
+    return subprocess.run(
+        [sys.executable, run_checks.__file__, *args], cwd=tmp_path,
+        env=env | {"PATH": str(tmp_path)} | overrides,
+        capture_output=True, text=True, check=False,
+    )
+
+
+@pytest.mark.parametrize("workers", ["0", "-1", "1_0", "²", pytest.param("9" * 641, id="over-int-limit")])
+@pytest.mark.parametrize("source", ["cli", "environment"])
+def test_invalid_workers_fail_before_listing_or_running_commands(tmp_path, workers, source):
+    args = ["--workers", workers] if source == "cli" else []
+    env = {"GG_PYTEST_WORKERS": workers} if source == "environment" else {}
+    for action in (["fast", "--list"], ["r"]):
+        result = _run_validation_cli(tmp_path, *action, *args, PYTHONINTMAXSTRDIGITS="640", **env)
+        assert result.returncode == 2, result.stderr
+        assert result.stdout == ""
+        assert "usage:" in result.stderr
+        assert "--workers must be a positive integer or auto" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("env, args, expected", [
+    ({}, [], "2"),
+    ({"GG_PYTEST_WORKERS": ""}, [], "2"),
+    ({"GG_PYTEST_WORKERS": "03"}, [], "03"),
+    ({"GG_PYTEST_WORKERS": "auto"}, [], "auto"),
+    ({"GG_PYTEST_WORKERS": "²"}, ["--workers", "4"], "4"),
+    ({"GG_PYTEST_WORKERS": "0"}, ["--workers", "auto"], "auto"),
+])
+def test_worker_defaults_and_explicit_override(tmp_path, env, args, expected):
+    result = _run_validation_cli(tmp_path, "fast", "--list", *args, **env)
+    assert result.returncode == 0, result.stderr
+    command, = json.loads(result.stdout)
+    assert command[command.index("-n") + 1] == expected
+
+
+@pytest.mark.parametrize("suite", ["runtime", "full"])
+def test_list_previews_r_checks_even_with_collect_only(tmp_path, suite):
+    result = _run_validation_cli(tmp_path, suite, "--list", "--collect-only")
+    assert result.returncode == 0, result.stderr
+    python, *remaining = json.loads(result.stdout)
+    assert "--gg-strict-runtime" in python
+    assert python[-1] == "--collect-only"
+    assert remaining == run_checks.load_manifest()["r_commands"]
+
+
+@pytest.mark.parametrize("error", [errno.ENOENT, errno.EACCES])
+def test_rscript_launch_error_stops_validation(tmp_path, error):
+    if error == errno.EACCES:
+        script = tmp_path / "Rscript"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o644)
+    result = _run_validation_cli(tmp_path, "r")
+    assert result.returncode == 1
+    assert result.stdout.count("[validation]") == 1
+    assert "Rscript" in result.stderr
+    assert os.strerror(error) in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_child_failure_preserves_status_and_stops_validation(tmp_path):
+    script = tmp_path / "Rscript"
+    script.write_text("#!/bin/sh\necho 'child failed' >&2\nexit 37\n")
+    script.chmod(0o755)
+    result = _run_validation_cli(tmp_path, "r")
+    assert result.returncode == 37
+    assert result.stdout.count("[validation]") == 1
+    assert result.stderr == "child failed\n"
 
 
 def test_focused_validation_keeps_explicit_file_and_pytest_arguments():
@@ -84,16 +159,18 @@ def test_suite_selection_honors_pytest_ignore_options(tmp_path, suite, option):
 
 
 @pytest.mark.parametrize("suite, expected_count", [("fast", 4), ("runtime", 11)])
-def test_promoter_unit_and_tool_checks_are_collected_in_separate_lanes(tmp_path, suite, expected_count):
+@pytest.mark.parametrize("explicit", [False, True], ids=["directory", "files"])
+def test_promoter_unit_and_tool_checks_are_collected_in_separate_lanes(tmp_path, suite, expected_count, explicit):
     test_dir = tmp_path / "workflow/tests"
     test_dir.mkdir(parents=True)
-    for name in ("conftest.py", "validation_manifest.json", "test_get_promoter_fasta.py",
-                 "test_get_promoter_fasta_runtime.py"):
+    files = ("test_get_promoter_fasta.py", "test_get_promoter_fasta_runtime.py")
+    for name in ("conftest.py", "validation_manifest.json", *files):
         shutil.copyfile(REPO_ROOT / "workflow/tests" / name, test_dir / name)
+    targets = [test_dir / name for name in files] if explicit else [test_dir]
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "--collect-only", f"--gg-suite={suite}",
          "-c", str(REPO_ROOT / "pyproject.toml"), "--rootdir", str(tmp_path),
-         "--confcutdir", str(tmp_path), str(test_dir)],
+         "--confcutdir", str(tmp_path), *targets],
         cwd=tmp_path, capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -102,7 +179,16 @@ def test_promoter_unit_and_tool_checks_are_collected_in_separate_lanes(tmp_path,
     for name in ("test_batched_promoters_match_legacy_bytes_and_use_custom_seqkit_once",
                  "test_batched_promoters_reject_source_replacement_before_accepting_output"):
         assert (name in result.stdout) == (suite == "runtime")
-    assert f"{expected_count} tests collected" in result.stdout
+    assert sum("::" in line for line in result.stdout.splitlines()) == expected_count, result.stdout
+
+
+def test_fast_deselects_explicit_runtime_node():
+    node = "workflow/tests/test_get_promoter_fasta_runtime.py::test_promoter_cli_preserves_chromosome_identifiers"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "--collect-only", "--gg-suite=fast", "-p", "no:cacheprovider", node],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("suite", ["fast", "runtime"])
@@ -185,6 +271,8 @@ def test_split_runtime_commands_preserve_the_complete_validation_contract():
     python = run_checks.commands_for("runtime-python", "2", [])
     extra = run_checks.commands_for("runtime-extra", "2", [])
     r = run_checks.commands_for("r", "2", [])
+    assert extra == [[sys.executable, "-m", "pytest", "-q", "--gg-strict-runtime",
+                      *run_checks.load_manifest()["runtime_extra_python"]]]
     worker_index = python[0].index("-n")
     assert python[0][worker_index:worker_index + 4] == ["-n", "2", "--dist", "load"]
     extra_parallel = extra[0][:5] + ["-n", "2", "--dist", "load"] + extra[0][5:]
@@ -198,8 +286,8 @@ def test_split_runtime_commands_preserve_the_complete_validation_contract():
     )
 
 
-@pytest.mark.parametrize("focused", [False, True])
-def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, focused):
+@pytest.fixture
+def runtime_targets(tmp_path):
     test_dir = tmp_path / "workflow/tests"
     test_dir.mkdir(parents=True)
     for filename in ("conftest.py", "validation_manifest.json"):
@@ -216,6 +304,13 @@ def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, foc
     )
     unrelated = "workflow/tests/test_unrelated.py"
     (tmp_path / unrelated).write_text("def test_unrelated(): pass\n")
+    return main, extra_file, extra_node, unrelated
+
+
+@pytest.mark.parametrize("focused", [False, True])
+def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, runtime_targets, focused):
+    main, extra_file, extra_node, unrelated = runtime_targets
+    extra_path = extra_node.partition("::")[0]
     args = ["--collect-only"]
     if focused:
         args += [main + "::test_main"]
@@ -232,6 +327,68 @@ def test_filtered_runtime_collects_only_declared_python_cases_once(tmp_path, foc
     if not focused:
         expected.extend([extra_file + "::test_hgt", extra_node + "[1]", extra_node + "[2]"])
     assert sorted(line for line in result.stdout.splitlines() if "::" in line) == sorted(expected)
+
+
+def _check_runtime_extra_collection(tmp_path, args, expected):
+    extra = [*args, "--collect-only"]
+    command, = run_checks.commands_for("runtime-extra", "4", extra)
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    code = pytest.ExitCode.OK if expected else pytest.ExitCode.NO_TESTS_COLLECTED
+    assert result.returncode == code, result.stdout + result.stderr
+    assert sorted(line for line in result.stdout.splitlines() if "::" in line) == sorted(expected)
+    assert command == [sys.executable, "-m", "pytest", "-q", "--gg-suite=runtime-extra", "--gg-strict-runtime", *extra]
+
+
+def test_runtime_extra_limits_explicit_files_to_manifest_cases(tmp_path, runtime_targets):
+    main, extra_file, extra_node, unrelated = runtime_targets
+    extra_path = extra_node.partition("::")[0]
+    _check_runtime_extra_collection(tmp_path, [extra_file], [extra_file + "::test_hgt"])
+    _check_runtime_extra_collection(tmp_path, [main, extra_path, unrelated], [extra_node + "[1]", extra_node + "[2]"])
+
+
+def test_runtime_extra_respects_explicit_parameterized_nodes(tmp_path, runtime_targets):
+    _, _, extra_node, _ = runtime_targets
+    _check_runtime_extra_collection(tmp_path, [extra_node], [extra_node + "[1]", extra_node + "[2]"])
+    _check_runtime_extra_collection(tmp_path, [extra_node + "[2]"], [extra_node + "[2]"])
+    _check_runtime_extra_collection(tmp_path, ["--durations=25", extra_node + "[2]"], [extra_node + "[2]"])
+
+
+def test_runtime_extra_deselects_unrelated_nodes(tmp_path, runtime_targets):
+    main, _, extra_node, unrelated = runtime_targets
+    other = extra_node.partition("::")[0] + "::test_other"
+    _check_runtime_extra_collection(tmp_path, [main + "::test_main", other, unrelated + "::test_unrelated"], [])
+
+
+def test_runtime_extra_flags_only_select_manifest_cases(tmp_path, runtime_targets):
+    main, extra_file, extra_node, unrelated = runtime_targets
+    for path in (main, unrelated):
+        (tmp_path / path).write_text('raise RuntimeError("wrong lane imported")\n')
+    cases = [extra_node + "[1]", extra_node + "[2]"]
+    _check_runtime_extra_collection(tmp_path, [], [extra_file + "::test_hgt", *cases])
+    _check_runtime_extra_collection(tmp_path, ["-k", "test_hgt"], [extra_file + "::test_hgt"])
+    (tmp_path / extra_file).write_text('raise RuntimeError("ignored module imported")\n')
+    _check_runtime_extra_collection(tmp_path, ["--ignore", extra_file], cases)
+
+
+@pytest.mark.parametrize("args", [
+    [],
+    ["--durations=25", "--durations-min=0.5"],
+    ["--durations", "25", "--durations-min", "0.5"],
+])
+@pytest.mark.parametrize("missing", ["file", "node"])
+def test_runtime_extra_requires_every_manifest_target(tmp_path, runtime_targets, args, missing):
+    _, extra_file, extra_node, _ = runtime_targets
+    if missing == "file":
+        (tmp_path / extra_file).unlink()
+        expected = extra_file
+    else:
+        extra_path, expected = extra_node.split("::")
+        (tmp_path / extra_path).write_text("def test_other(): pass\n")
+    command, = run_checks.commands_for("runtime-extra", None, args)
+    assert command == [sys.executable, "-m", "pytest", "-q", "--gg-strict-runtime", extra_file, extra_node, *args]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
+    assert expected in result.stderr
 
 
 def test_shards_partition_the_selected_lane_without_missing_or_repeating_cases(tmp_path):
@@ -260,7 +417,18 @@ def test_shards_partition_the_selected_lane_without_missing_or_repeating_cases(t
     assert collect(["--gg-shard", "2/4"]) == partitions[1]
 
 
-@pytest.mark.parametrize("shard", ["0/8", "9/8", "1/0", "bad"])
+@pytest.mark.parametrize("shard", ["3/8", ""])
+def test_validation_runner_forwards_explicit_shard_to_pytest(shard):
+    result = subprocess.run(
+        [sys.executable, run_checks.__file__, "fast", "--list", "--gg-shard", shard],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    command, = json.loads(result.stdout)
+    assert f"--gg-shard={shard}" in command
+
+
+@pytest.mark.parametrize("shard", ["", "0/8", "9/8", "1/0", "bad"])
 def test_invalid_shard_cannot_silently_run_partial_validation(tmp_path, shard):
     test_dir = tmp_path / "workflow/tests"
     test_dir.mkdir(parents=True)
@@ -268,7 +436,7 @@ def test_invalid_shard_cannot_silently_run_partial_validation(tmp_path, shard):
         shutil.copyfile(REPO_ROOT / "workflow/tests" / name, test_dir / name)
     (test_dir / "test_sentinel.py").write_text("def test_sentinel(): pass\n")
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--gg-shard", shard,
+        [sys.executable, "-m", "pytest", "-q", f"--gg-shard={shard}",
          "-c", str(REPO_ROOT / "pyproject.toml"), "--rootdir", str(tmp_path),
          "--confcutdir", str(tmp_path), str(test_dir)],
         cwd=tmp_path, capture_output=True, text=True, check=False,

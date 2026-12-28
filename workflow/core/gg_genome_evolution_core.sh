@@ -1099,7 +1099,7 @@ run_shared_species_omark_stage() {
   local task="OMArk analysis of species-wise protein input files"
   local source_species_input_dir=""
   local -a source_species_input_fasta=()
-  local -a omark_args=() legacy_args=()
+  local -a omark_args=() legacy_args=() legacy_species=()
   local source species status=0 legacy=0 needs_update=0
   if [[ ${shared_species_omark_stage_done} -eq 1 ]]; then
     return 0
@@ -1124,6 +1124,7 @@ run_shared_species_omark_stage() {
   for source in "${source_species_input_fasta[@]}"; do
     species=$(gg_species_name_from_path "$(basename "${source}")") || return $?
     omark_args+=(--input "${species}" "${source}")
+    legacy_species+=("${species}")
     if [[ -d "${dir_species_omark}/${species}" && ! -L "${dir_species_omark}/${species}" ]]; then legacy=1; fi
     legacy_args+=(
       --output "omamer_${species}=${dir_species_omamer}/${species}.omamer"
@@ -1141,6 +1142,10 @@ run_shared_species_omark_stage() {
     gg_artifact_add_input_if_present contract "species_genetic_code" "${file_species_genetic_code}"
     gg_artifact_prepare_stage needs_update run_species_omark "${contract[@]}" "${legacy_args[@]}" || return $?
     if [[ ${needs_update} -eq 0 ]]; then
+      if [[ ${#legacy_species[@]} -gt 1 ]]; then
+        python "${gg_support_dir}/summarize_omark.py" --omark_outdir "${dir_species_omark}" \
+          --check-legacy "${legacy_species[@]}" || return $?
+      fi
       for source in "${source_species_input_fasta[@]}"; do echo "Skipped OMArk: $(basename "${source}")"; done
       return 0
     fi
@@ -2903,8 +2908,10 @@ cleanup_genome_evolution_on_exit() {
     if [[ -n "${tree_attempt}" ]]; then
       rm -rf -- "${tree_attempt}" || cleanup_status=1
     fi
-    species_tree_archive_managed_directories
-    archive_status=$?
+    if [[ ${exit_status} -eq 0 || -e "${dir_species_tree}" ]]; then
+      species_tree_archive_managed_directories
+      archive_status=$?
+    fi
   fi
   genome_evolution_storage_finish
   cleanup_status=$((cleanup_status + $?))

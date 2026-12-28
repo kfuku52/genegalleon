@@ -156,15 +156,28 @@ take and checksum-verify a recovery archive, recheck ownership, path identity an
 job inactivity, then remove only the inventoried paths. Do not apply wildcard
 deletion to `workspace/output`, `workspace/downloads`, or another user's data.
 
-Generate a read-only JSON inventory without launching a workflow:
+Run the read-only inventory from the repository root. The first command uses a
+workspace containing `output/` and `downloads/`. For a legacy layout, the second
+command treats `gfe_data` itself as the output directory.
 
 ```bash
-python workflow/support/workspace_cleanup_inventory.py --workspace /absolute/project/workspace
+python3 workflow/support/workspace_cleanup_inventory.py --workspace /absolute/project/workspace
+python3 workflow/support/workspace_cleanup_inventory.py --workspace /absolute/project/gfe_data --legacy-output-root
 ```
 
-For an older `gfe_data` layout, pass that directory with `--legacy-output-root`.
-The report distinguishes scratch, quarantines and retained results/caches, records
-foreign-owned entries and inaccessible paths, and never follows symlinks. It does
-not establish job inactivity or authorize deletion. Nested cache/quarantine records
-can overlap; do not sum their counts as independent storage. Configured external scratch
-and FASTQ caches must be inventoried separately at their recorded host paths.
+In either mode, `--workspace` must name an existing directory, which may be empty.
+Use `--workspace .` to scan the current directory explicitly. An empty argument
+(`--workspace ''`), a file, a missing path or a symlink loop produces a usage
+error on stderr and exit status 2 before scanning, with no output on stdout.
+
+The tool resolves symlinks in the chosen root path and reports the resolved
+directory in the JSON on stdout. Below that root it does not follow symlinks.
+An inventoried symlink contributes to `symlinks` without counting the target's
+files or bytes. If a parent such as `output` is a symlink, the tool records
+warnings in `errors` without probing paths beneath the link.
+
+The report distinguishes scratch, quarantines and retained results/caches and
+records foreign-owned entries and inaccessible paths. It does not establish job
+inactivity or authorize deletion. Nested cache/quarantine records can overlap.
+Do not sum their counts as independent storage. Inventory configured external
+scratch and FASTQ caches separately at their recorded host paths.

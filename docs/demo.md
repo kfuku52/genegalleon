@@ -8,10 +8,30 @@ bash ./dev demo verify
 bash ./dev demo --out /tmp/my-plant-run
 ```
 
+The `dev` script uses the first `python3` on `PATH`. Check `python3 --version`
+and, if needed, put the `bin` directory of a Python 3.10+ installation first
+on `PATH`. Plain `verify` generates fresh inputs and requires Python 3.10+.
+On Python 3.9 you can still use `--help` and check existing inputs with
+`verify --data`.
+
+For the standalone [copy-number convergence example](copy-number-convergence.md#try-a-synthetic-panel),
+`workflow.demo.dataset.convergence_panel` creates a separate synthetic tree,
+trait table, copy matrix and `quality.tsv` with ten foreground clades and
+known subsets. All six transcriptomes have zero copies of OG `1`. Compare
+the ordinary search with `--quality` to see why that signal disappears when
+the positive counts by source are fixed. The panel needs no curated inputs.
+The CLI runtime tests check it separately from entrypoint flag coverage.
+
 Omit `--out` for a new temporary directory. Keep the printed path to inspect the
 outputs. Paths must be new. The command never runs an entrypoint in your project
 workspace. It reads the original seven-species inputs from this checkout, with the
 [existing example](test-dataset.md) left intact.
+
+`verify` always uses the system temporary directory, as do `run`, `wide` and
+`full` without `--out`. After resolving symlinks, this directory must be outside
+`workspace/input`, any `--data` directory and `--resources`. Set `TMPDIR` to a
+safe sibling or, for the three run modes, choose a new `--out` directory
+outside the inputs.
 
 `GG_TEST_RUNTIME=auto` prefers a local `GENEGALLEON_SIF` (default
 `genegalleon.sif`) with Apptainer or Singularity, then the local Docker image
@@ -38,6 +58,11 @@ bash ./dev demo rebuild --recipe workflow/demo/recipe.json \
 bash ./dev demo verify --data /tmp/plants.tar.gz
 bash ./dev demo --data /tmp/plants.tar.gz
 ```
+
+`rebuild` requires `--out` to name a directory that does not yet exist.
+For `--archive`, choose a destination directory that supports hard links.
+`rebuild` uses a hard link there to publish the finished archive without
+overwriting an existing file.
 
 Pass the archive or a pristine extracted directory to `--data`. Share the
 archive together with the checkout revision and the SHA-256 printed by
@@ -215,12 +240,30 @@ external services. Continue to use the dedicated
 GPU qualification, multi-task arrays, recovery, failure and numerical tests.
 
 For site-specific cases pass `--cases /path/to/cases.json` to `full`. The
-file is a JSON array. Each entry names a trusted workspace relative to the
-JSON file. It must contain all inputs and prerequisite caches. The runner
-copies each workspace and enables the flags in `expect`. Use exact editable
-parameter names for non-flag `settings`. Each flag needs a fresh nonempty
-output and either a recorded stage name or new producer JSON with a matching
-output digest. Optional `rows` and `sha256` add exact checks.
+runner reads this file once and checks the entire nonempty JSON array before
+creating the run directory or starting the runtime. If the file is missing
+or malformed, a workspace is missing, or any case has an invalid structure,
+the command exits without writing a report. Case errors identify the file,
+case number (starting at 1) and offending field.
+
+Keep `--out` outside every case workspace. If you omit `--out`, the system
+temporary directory must also be outside every workspace. The runner resolves
+symlinks before checking these paths. A sibling directory is fine.
+
+Each case names a registered `entrypoint` and an existing trusted `workspace`
+directory. Relative workspace paths start at the directory containing the
+JSON file. Supply all inputs and prerequisite caches there. Optional
+`settings` map exact editable parameter names to strings, numbers or booleans.
+Enable run flags only in `expect`, which must contain at least one flag
+registered for that entrypoint.
+
+Each flag needs an `output` path and a recorded `stage` name, a `producer`
+JSON path, or both. Use paths relative to the case workspace. Optional
+`rows` (a nonnegative integer) and `sha256` (64 lowercase hexadecimal digits)
+add exact checks. Just before copying each fixture, the runner checks for
+symlinks and verifies that the declared files are inside the workspace and
+do not already exist. After execution it checks the nonempty output, any
+named stage and the matching output digest in any declared producer record.
 
 ```json
 [

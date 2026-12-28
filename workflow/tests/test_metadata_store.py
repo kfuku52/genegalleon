@@ -1,4 +1,6 @@
 """Lossless metadata retirement and public read/restart compatibility."""
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -38,6 +40,51 @@ def pack(root, **kwargs):
     return store.pack(root, writers_stopped=True, delete_originals=True, **kwargs)
 
 
+@contextlib.contextmanager
+def expect_scandir_error(monkeypatch, target, walk):
+    scandir = os.scandir
+    error = OSError(errno.EIO, "injected scan failure", str(target))
+    visits = 0
+
+    def fail_scan(path):
+        nonlocal visits
+        if str(path) == str(target):
+            visits += 1
+            if visits >= walk:
+                raise error
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", fail_scan)
+        with pytest.raises(OSError) as caught:
+            yield
+    assert caught.value is error
+    assert (caught.value.errno, caught.value.filename) == (errno.EIO, str(target))
+    assert visits == walk
+
+
+@pytest.mark.parametrize("walk", [1, 2], ids=["initial", "final"])
+@pytest.mark.parametrize("directory", [".", "group", "empty"])
+def test_pack_scan_error_preserves_database_and_sources(tmp_path, monkeypatch, walk, directory):
+    root = tmp_path / "resource_metrics"
+    root.mkdir()
+    (root / "prior.json").write_text("{}")
+    pack(root)
+    (root / "group").mkdir()
+    (root / "empty").mkdir()
+    (root / "metric.json").write_text('{"cpus": 1}')
+    (root / "group" / "metric.json").write_text('{"cpus": 2}')
+
+    def files():
+        return {p: (store.signature(p), p.read_bytes()) for p in root.rglob("*") if p.is_file()}
+
+    before = files()
+    assert root / store.DATABASE in before
+    with expect_scandir_error(monkeypatch, root / directory, walk):
+        pack(root)
+    assert files() == before
+
+
 def test_pack_restore_and_idempotent_reimport(tmp_path):
     root = tmp_path / "resource_metrics"
     root.mkdir()
@@ -54,10 +101,10 @@ def test_pack_restore_and_idempotent_reimport(tmp_path):
     with sqlite3.connect((root / store.DATABASE).as_uri() + "?mode=ro", uri=True) as db:
         assert db.execute("SELECT workflow,cpus,wall_seconds FROM records").fetchone() == ("gg_gene_evolution", 4, 12.25)
     assert pack(root)["removed_files"] == 0
-    assert store.restore(root, writers_stopped=True)["restored_files"] == 1
+    assert store.restore(root, writers_stopped=True) == {"restored_files": 1, "database_retained": True}
     assert path.read_bytes() == raw and path.stat().st_mtime_ns == original_mtime
     assert path.stat().st_mode & 0o777 == 0o640
-    assert store.restore(root, writers_stopped=True)["restored_files"] == 0
+    assert store.restore(root, writers_stopped=True) == {"restored_files": 0, "database_retained": True}
     path.write_bytes(b'{"cpus":8}')
     assert observer.read_regular_bytes(path) == b'{"cpus":8}'
     pack(root)
@@ -144,6 +191,139 @@ def test_corrupt_body_stops_reads(tmp_path):
         store.archived_bytes(path)
 
 
+def unexpected_lock(*args, **kwargs):
+    pytest.fail("Restore tried to lock an invalid input")
+
+
+@pytest.mark.parametrize("case", ["missing", "unrelated", "nested", "index", "symlink", "file", "unowned"])
+def test_restore_rejects_invalid_root_before_lock(tmp_path, monkeypatch, case):
+    root = tmp_path / "versions"
+    if case == "file":
+        root.touch()
+    elif case == "symlink":
+        root.symlink_to(tmp_path, target_is_directory=True)
+    elif case != "missing":
+        if case in {"unrelated", "index"}:
+            root = tmp_path / case
+        elif case == "nested":
+            root /= "subdir"
+        root.mkdir(parents=True)
+        (root / store.DATABASE).touch()
+        if case == "unowned":
+            other_uid = root.stat().st_uid + 1
+            monkeypatch.setattr(store.os, "getuid", lambda: other_uid)
+    monkeypatch.setattr(store, "namespace_lock", unexpected_lock)
+    with pytest.raises(ValueError, match="registered metadata root|physical directory"):
+        store.restore(root, writers_stopped=True)
+    if case == "missing":
+        assert not root.exists()
+
+
+@pytest.mark.parametrize("case", ["directory", "symlink", "dangling", "hardlink", "writable", "fifo"])
+def test_restore_rejects_unsafe_database_before_lock(tmp_path, monkeypatch, case):
+    root = tmp_path / "versions"
+    root.mkdir()
+    database = root / store.DATABASE
+    target = tmp_path / "other"
+    if case == "directory":
+        database.mkdir()
+    elif case == "fifo":
+        os.mkfifo(database)
+    elif case == "hardlink":
+        target.touch()
+        os.link(target, database)
+    elif case == "writable":
+        database.touch()
+        database.chmod(0o666)
+    else:
+        if case == "symlink":
+            target.touch()
+        database.symlink_to(target)
+    monkeypatch.setattr(store, "namespace_lock", unexpected_lock)
+    with pytest.raises(ValueError, match="regular file"):
+        store.restore(root, writers_stopped=True)
+
+
+def test_restore_requires_database_but_ordinary_reads_remain_optional(tmp_path, monkeypatch):
+    root = tmp_path / "artifact_provenance"
+    root.mkdir()
+    monkeypatch.setattr(store, "namespace_lock", unexpected_lock)
+    with pytest.raises(FileNotFoundError, match=store.DATABASE):
+        store.restore(root, writers_stopped=True)
+    assert store.archived_children(root) == []
+    assert store.archived_bytes(root / "OG1.json") is None
+    assert not store.archived_exists(root / "OG1.json")
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_restore_requires_database_when_lock_acquired(tmp_path, monkeypatch, snapshot):
+    root = tmp_path / "versions"
+    root.mkdir()
+    pack(root)
+    original = store.namespace_lock
+
+    @contextlib.contextmanager
+    def remove_database(path, *, exclusive):
+        assert exclusive
+        with original(path, exclusive=exclusive):
+            (root / store.DATABASE).unlink()
+            yield
+
+    monkeypatch.setattr(store, "namespace_lock", remove_database)
+    with pytest.raises(FileNotFoundError, match=store.DATABASE):
+        with store.read_snapshot() if snapshot else contextlib.nullcontext():
+            assert store.archived_children(root) == []
+            store.restore(root, writers_stopped=True)
+    assert not (root / store.DATABASE).exists()
+
+
+def restore_cli(root, *args):
+    return subprocess.run([sys.executable, str(SUPPORT / "metadata_store.py"), "restore", "--root", str(root), *args],
+                          capture_output=True, text=True)
+
+
+def test_restore_cli_accepts_empty_database(tmp_path):
+    root = tmp_path / "versions"
+    root.mkdir()
+    assert pack(root)["archived_files"] == 0
+    result = restore_cli(root, "--writers-stopped")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == {"restored_files": 0, "database_retained": True}
+    assert (root / store.DATABASE).is_file()
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("writers", "Stop all workspace writers"),
+    ("missing_root", "registered metadata root"),
+    ("missing_db", store.DATABASE),
+    ("invalid_db", "header"),
+    ("schema", "no such table"),
+    ("body", "decompress"),
+])
+def test_restore_cli_reports_errors_without_success(tmp_path, case, reason):
+    root = tmp_path / "versions"
+    if case != "missing_root":
+        root.mkdir()
+    if case == "invalid_db":
+        (root / store.DATABASE).write_bytes(b"invalid")
+    elif case in {"schema", "body"}:
+        (root / "run.log").write_bytes(b"original")
+        pack(root)
+        with sqlite3.connect(root / store.DATABASE) as db:
+            db.execute("DROP TABLE files" if case == "schema" else "UPDATE files SET body=x'FF00'")
+    before = set(tmp_path.rglob("*"))
+    result = restore_cli(root) if case == "writers" else restore_cli(root, "--writers-stopped")
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    assert "restore" in result.stderr and str(root) in result.stderr
+    assert reason in result.stderr
+    if case in {"writers", "missing_root", "missing_db"}:
+        assert set(tmp_path.rglob("*")) == before
+
+
 def test_restore_does_not_overwrite_or_escape(tmp_path):
     root = tmp_path / "versions"
     root.mkdir()
@@ -160,6 +340,50 @@ def test_restore_does_not_overwrite_or_escape(tmp_path):
     with pytest.raises(ValueError, match="Unsafe metadata key"):
         store.restore(root, writers_stopped=True)
     assert not (tmp_path / "outside.log").exists()
+
+
+@pytest.mark.parametrize("key,mode,mtime_ns", [
+    ("z//file.log", 0o640, 1),
+    ("z/./file.log", 0o640, 1),
+    ("z/file.log/", 0o640, 1),
+    (b"z/file.log", 0o640, 1),
+    ("z.log", -1, 1),
+    ("z.log", 0o10000, 1),
+    ("z.log", 0.5, 1),
+    ("z.log", 0o640, "invalid"),
+])
+def test_restore_preflights_later_rows_before_creating_files_or_parents(tmp_path, key, mode, mtime_ns):
+    root = tmp_path / "versions"
+    root.mkdir()
+    for name in ("a.log", "z.log"):
+        (root / name).write_bytes(b"exact")
+    assert pack(root)["removed_files"] == 2
+    with sqlite3.connect(root / store.DATABASE) as db:
+        db.execute("UPDATE files SET path=?,mode=?,mtime_ns=? WHERE path='z.log'", (key, mode, mtime_ns))
+    before = set(root.iterdir())
+    with pytest.raises(ValueError):
+        store.restore(root, writers_stopped=True)
+    assert set(root.iterdir()) == before
+
+
+def test_restore_missing_body_leaves_nested_parent_absent_until_retry(tmp_path, monkeypatch):
+    root = tmp_path / "resource_metrics"
+    path = root / "group/metrics.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    path.chmod(0o1640)
+    os.utime(path, ns=(-1_000_000_000, -1_000_000_000))
+    pack(root)
+    path.parent.rmdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "archived_bytes", lambda path: None)
+        with pytest.raises(ValueError, match="Missing archived metadata"):
+            store.restore(root, writers_stopped=True)
+    assert not path.parent.exists()
+    assert store.restore(root, writers_stopped=True)["restored_files"] == 1
+    assert path.read_bytes() == b""
+    assert path.stat().st_mode & 0o7777 == 0o1640
+    assert path.stat().st_mtime_ns == -1_000_000_000
 
 
 def test_symlink_hardlink_and_non_metadata_roots_rejected(tmp_path):

@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -18,16 +20,18 @@ import time
 import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable, Iterator, Sequence
+from typing import BinaryIO, Callable, Iterable, Iterator, NamedTuple, Sequence
 
 SUPPORT_DIR = Path(__file__).resolve().parent
 if str(SUPPORT_DIR) not in sys.path:
     sys.path.insert(0, str(SUPPORT_DIR))
 
 try:
-    from .filesystem_io import fsync_directory as _fsync_directory
+    from .filesystem_io import exclusive_partial, fsync_directory, publish_verified_file
+    from .filesystem_io import strict_fsync_directory as _fsync_directory
 except ImportError:  # direct script execution
-    from filesystem_io import fsync_directory as _fsync_directory
+    from filesystem_io import exclusive_partial, fsync_directory, publish_verified_file
+    from filesystem_io import strict_fsync_directory as _fsync_directory
 
 
 SCHEMA_VERSION = 1
@@ -57,6 +61,11 @@ ALREADY_COMPRESSED_SUFFIXES = {
 
 class SpeciesTreeArchiveError(RuntimeError):
     """Raised when a managed species-tree archive is unsafe or inconsistent."""
+
+
+def validate_progress_interval(interval: float) -> None:
+    if not math.isfinite(interval) or interval < 0:
+        raise SpeciesTreeArchiveError("--progress-interval must be finite and non-negative")
 
 
 class ProgressReporter:
@@ -108,12 +117,12 @@ def _assert_regular_path(path: Path, description: str) -> None:
 
 
 @contextlib.contextmanager
-def _store_lock(root: Path) -> Iterator[None]:
+def _store_lock(root: Path) -> Iterator[int]:
     root.mkdir(parents=True, exist_ok=True)
     directory_fd = os.open(root, os.O_RDONLY)
     fcntl.flock(directory_fd, fcntl.LOCK_EX)
     try:
-        yield
+        yield directory_fd
     finally:
         fcntl.flock(directory_fd, fcntl.LOCK_UN)
         os.close(directory_fd)
@@ -143,28 +152,90 @@ def _compression_for(path: Path, compression: str) -> int:
     return zipfile.ZIP_DEFLATED
 
 
-def _source_inventory(raw_path: Path, *, validate_only: bool = False) -> tuple[list[Path], list[Path]]:
-    _assert_regular_path(raw_path, "managed directory")
+class _Signature(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    mode: int
+    nlink: int
+
+
+def _stat_signature(value: os.stat_result) -> _Signature:
+    return _Signature(
+        value.st_dev,
+        value.st_ino,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+        value.st_mode,
+        value.st_nlink,
+    )
+
+
+def _signature(path: Path) -> _Signature:
+    return _stat_signature(path.stat())
+
+
+def _source_inventory(
+    raw_path: Path,
+    *,
+    validate_only: bool = False,
+    signatures: dict[Path, _Signature] | None = None,
+    expected_signatures: dict[Path, _Signature] | None = None,
+) -> tuple[list[Path], list[Path]]:
     directories: list[Path] = [raw_path]
     files: list[Path] = []
+    remaining = expected_signatures.copy() if expected_signatures is not None else None
+    shape_changed = False
+    changed_path: Path | None = None
+
+    def check_entry(path: Path, description: str) -> int:
+        nonlocal shape_changed, changed_path
+        try:
+            entry = path.lstat()
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise SpeciesTreeArchiveError(f"Source changed during inventory: {path}") from exc
+        if stat.S_ISLNK(entry.st_mode):
+            raise SpeciesTreeArchiveError(f"Symlinked {description} is not supported: {path}")
+        if signatures is not None:
+            signatures[path] = _stat_signature(entry)
+        if remaining is not None:
+            original = remaining.pop(path, None)
+            if _stat_signature(entry) != original:
+                if original is None or stat.S_IFMT(entry.st_mode) != stat.S_IFMT(original.mode):
+                    shape_changed = True
+                elif changed_path is None:
+                    changed_path = path
+        return entry.st_mode
 
     def raise_walk_error(exc: OSError) -> None:
         raise SpeciesTreeArchiveError(f"Failed to scan {raw_path}: {exc}") from exc
 
+    if not stat.S_ISDIR(check_entry(raw_path, "managed directory")):
+        raise SpeciesTreeArchiveError(f"Managed path is not a directory: {raw_path}")
     for current_root, directory_names, file_names in os.walk(raw_path, onerror=raise_walk_error):
         current = Path(current_root)
         for directory_name in directory_names:
             directory = current / directory_name
-            _assert_regular_path(directory, "source directory")
+            if not stat.S_ISDIR(check_entry(directory, "source directory")):
+                raise SpeciesTreeArchiveError(f"Source directory changed: {directory}")
             if not validate_only:
                 directories.append(directory)
         for file_name in file_names:
             path = current / file_name
-            _assert_regular_path(path, "source file")
-            if not path.is_file():
+            if not stat.S_ISREG(check_entry(path, "source file")):
                 raise SpeciesTreeArchiveError(f"Non-regular source file is not supported: {path}")
             if not validate_only:
                 files.append(path)
+    # Report added or missing names before their parent directory's timestamp change.
+    if remaining or shape_changed:
+        raise SpeciesTreeArchiveError(f"Source inventory changed while {raw_path.name} was being archived")
+    if changed_path is not None:
+        raise SpeciesTreeArchiveError(f"Source changed while archiving: {changed_path}")
+    if validate_only:
+        return directories, files
     return (
         sorted(
             directories,
@@ -181,9 +252,8 @@ def _iter_source_files(raw_path: Path) -> list[Path]:
     return _source_inventory(raw_path)[1]
 
 
-def _raw_to_zip_peak_bytes(files: Sequence[Path]) -> int:
-    logical_bytes = sum(int(path.stat().st_size) for path in files)
-    return logical_bytes + max(64 * 1024, (logical_bytes + 99) // 100) + len(files) * 512 + 1024 * 1024
+def _raw_to_zip_peak_bytes(logical_bytes: int, file_count: int) -> int:
+    return logical_bytes + max(64 * 1024, (logical_bytes + 99) // 100) + file_count * 512 + 1024 * 1024
 
 
 def _zip_to_raw_requirements(
@@ -210,15 +280,141 @@ def _zip_to_raw_requirements(
     )
 
 
-def _signature(path: Path) -> tuple[int, int, int, int, int]:
-    value = path.stat()
-    return (
-        value.st_dev,
-        value.st_ino,
-        value.st_size,
-        value.st_mtime_ns,
-        value.st_ctime_ns,
-    )
+def _check_source(path: Path, original: _Signature, *, dir_fd: int | None = None) -> None:
+    try:
+        current = os.lstat(path.name, dir_fd=dir_fd) if dir_fd is not None else path.lstat()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise SpeciesTreeArchiveError(f"Source changed while archiving: {path}") from exc
+    if _stat_signature(current) != original:
+        raise SpeciesTreeArchiveError(f"Source changed while archiving: {path}")
+
+
+def _open_source(path: Path, original: _Signature) -> BinaryIO:
+    def checked_opener(name: str, flags: int) -> int:
+        # Don't wait for a FIFO writer before fstat can reject a replacement.
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if _stat_signature(os.fstat(fd)) != original:
+                raise SpeciesTreeArchiveError(f"Source changed while archiving: {path}")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    try:
+        return open(path, "rb", opener=checked_opener)
+    except OSError as exc:
+        raise SpeciesTreeArchiveError(f"Source changed or inaccessible while archiving: {path}: {exc}") from exc
+
+
+def _source_digest(source: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _revalidate_sources(
+    name: str, signatures: dict[Path, _Signature], archived_digests: dict[Path, str]
+) -> None:
+    for path, signature in signatures.items():
+        _check_source(path, signature)
+
+    # Share only a freshly verified digest for identical hardlink signatures.
+    # Cleanup must read remaining links again after each unlink changes ctime.
+    shared_digests: dict[_Signature, str] = {}
+    for path, archived_digest in archived_digests.items():
+        original = signatures[path]
+        current_digest = shared_digests.get(original) if original.nlink > 1 else None
+        if current_digest is None:
+            with _open_source(path, original) as source:
+                current_digest = _source_digest(source)
+        if current_digest != archived_digest:
+            raise SpeciesTreeArchiveError(f"Source changed while {name} was being archived: {path}")
+        if original.nlink > 1:
+            shared_digests[original] = current_digest
+
+
+def _verify_remaining_hardlink(
+    path: Path, dir_fd: int, expected: _Signature, archived_digest: str
+) -> _Signature:
+    # Our earlier unlink changed ctime. Verify the expected link count and
+    # archived bytes before trusting the new ctime for the final name check.
+    def open_link(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+
+    try:
+        with open(path.name, "rb", opener=open_link) as source:
+            current = _stat_signature(os.fstat(source.fileno()))
+            if current != expected._replace(ctime_ns=current.ctime_ns) or _source_digest(source) != archived_digest:
+                raise SpeciesTreeArchiveError(f"Source changed during cleanup: {path}")
+            return current
+    except OSError as exc:
+        raise SpeciesTreeArchiveError(f"Source changed or inaccessible during cleanup: {path}: {exc}") from exc
+
+
+def _remove_archived_sources(
+    root_fd: int,
+    directories: Sequence[Path],
+    files: Sequence[Path],
+    signatures: dict[Path, _Signature],
+    archived_digests: dict[Path, str],
+) -> None:
+    # Traverse only the archived names. Pin each directory before operating on
+    # its children so a replacement cannot redirect an unlink through a symlink.
+    children: dict[Path, list[Path]] = {directory: [] for directory in directories}
+    for directory in directories[1:]:
+        children[directory.parent].append(directory)
+    for path in files:
+        children[path.parent].append(path)
+
+    remaining_links: dict[_Signature, int] = {}
+
+    def remove_file(path: Path, dir_fd: int) -> None:
+        original = signatures[path]
+        expected = original
+        if original.nlink > 1 and original in remaining_links:
+            expected = _verify_remaining_hardlink(
+                path, dir_fd, original._replace(nlink=remaining_links[original]), archived_digests[path]
+            )
+        _check_source(path, expected, dir_fd=dir_fd)
+        os.unlink(path.name, dir_fd=dir_fd)
+        if expected.nlink > 1:
+            remaining_links[original] = expected.nlink - 1
+
+    def remove_directory(directory: Path, parent_fd: int) -> None:
+        original = signatures[directory]
+        try:
+            fd = os.open(directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError as exc:
+            raise SpeciesTreeArchiveError(f"Source changed or inaccessible during cleanup: {directory}: {exc}") from exc
+        try:
+            if _stat_signature(os.fstat(fd)) != original:
+                raise SpeciesTreeArchiveError(f"Source changed during cleanup: {directory}")
+            for child in children[directory]:
+                if child in children:
+                    remove_directory(child, fd)
+                else:
+                    remove_file(child, fd)
+
+            # Our own unlinks can change size and timestamps. Check identity
+            # while the inode is still pinned and let rmdir reject new entries.
+            current = os.lstat(directory.name, dir_fd=parent_fd)
+            if (
+                current.st_dev != original.device
+                or current.st_ino != original.inode
+                or current.st_mode != original.mode
+            ):
+                raise SpeciesTreeArchiveError(f"Source changed during cleanup: {directory}")
+            os.rmdir(directory.name, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT, errno.ENOTDIR}:
+                raise
+            raise SpeciesTreeArchiveError(f"Source changed during cleanup: {directory}: {exc}") from exc
+        finally:
+            os.close(fd)
+
+    remove_directory(directories[0], root_fd)
 
 
 def _archive_comment(name: str, file_count: int, directory_count: int) -> bytes:
@@ -413,6 +609,22 @@ def verify_archive(
     }
 
 
+def _source_zip_info(archive_name: str, original: _Signature) -> zipfile.ZipInfo:
+    # Match ZipInfo.from_file(strict_timestamps=False) without following the path again.
+    date_time = time.localtime(original.mtime_ns / 1_000_000_000)[:6]
+    if date_time[0] < 1980:
+        date_time = (1980, 1, 1, 0, 0, 0)
+    elif date_time[0] > 2107:
+        date_time = (2107, 12, 31, 23, 59, 59)
+    info = zipfile.ZipInfo(archive_name, date_time)
+    info.external_attr = (original.mode & 0xFFFF) << 16
+    if info.is_dir():
+        info.external_attr |= 0x10
+    else:
+        info.file_size = original.size
+    return info
+
+
 def pack_directory(
     root: Path,
     name: str,
@@ -425,9 +637,10 @@ def pack_directory(
 ) -> dict:
     name = _directory_name(name)
     _validate_options(compression, compression_level)
+    root = root.resolve()
     raw_path = _raw_path(root, name)
     archive_path = _archive_path(root, name)
-    with _store_lock(root):
+    with _store_lock(root) as root_fd:
         _cleanup_stale_partials(root, name)
         _assert_regular_path(archive_path, "ZIP archive")
         if not raw_path.exists():
@@ -443,8 +656,10 @@ def pack_directory(
                 "merge them safely before packing again."
             )
 
-        directories, files = _source_inventory(raw_path)
-        estimated_peak_new_bytes = _raw_to_zip_peak_bytes(files)
+        signatures: dict[Path, _Signature] = {}
+        directories, files = _source_inventory(raw_path, signatures=signatures)
+        total_source_bytes = sum(signatures[path].size for path in files)
+        estimated_peak_new_bytes = _raw_to_zip_peak_bytes(total_source_bytes, len(files))
         filesystem_free_bytes = int(shutil.disk_usage(root).free)
         effective_available_bytes = filesystem_free_bytes
         if available_bytes is not None:
@@ -461,10 +676,8 @@ def pack_directory(
                 f"effective_available_bytes={effective_available_bytes}. "
                 "Pass quota remaining as --available-bytes for a quota-aware preflight."
             )
-        signatures = {path: _signature(path) for path in directories + files}
         archived_digests: dict[Path, str] = {}
         partial_path = root / f".{name}.zip.partial.{os.getpid()}.{uuid.uuid4().hex}"
-        total_source_bytes = sum(int(path.stat().st_size) for path in files)
         completed_source_bytes = 0
         completed_files = 0
         if progress_callback is not None:
@@ -477,9 +690,9 @@ def pack_directory(
                 bytes_completed=0,
                 bytes_total=total_source_bytes,
             )
-        try:
+        with exclusive_partial(partial_path) as output:
             with zipfile.ZipFile(
-                partial_path,
+                output,
                 "w",
                 compression=zipfile.ZIP_DEFLATED,
                 compresslevel=compression_level,
@@ -488,19 +701,16 @@ def pack_directory(
                 for path in directories:
                     relative = path.relative_to(raw_path).as_posix()
                     archive_name = f"{name}/" if relative == "." else f"{name}/{relative}/"
-                    info = zipfile.ZipInfo.from_file(path, arcname=archive_name, strict_timestamps=False)
+                    info = _source_zip_info(archive_name, signatures[path])
                     info.compress_type = zipfile.ZIP_STORED
                     archive.writestr(info, b"")
                 for path in files:
                     digest = hashlib.sha256()
                     relative = path.relative_to(raw_path).as_posix()
-                    info = zipfile.ZipInfo.from_file(
-                        path,
-                        arcname=f"{name}/{relative}",
-                        strict_timestamps=False,
-                    )
+                    original = signatures[path]
+                    info = _source_zip_info(f"{name}/{relative}", original)
                     info.compress_type = _compression_for(path, compression)
-                    with path.open("rb") as source, archive.open(info, "w", force_zip64=True) as destination:
+                    with _open_source(path, original) as source, archive.open(info, "w", force_zip64=True) as destination:
 
                         class ProgressDestination:
                             def write(
@@ -534,7 +744,9 @@ def pack_directory(
                     completed_files += 1
                 archive.comment = _archive_comment(name, len(files), len(directories))
 
-            with zipfile.ZipFile(partial_path, "r") as archive:
+            output.flush()
+            verified = os.fstat(output.fileno())
+            with zipfile.ZipFile(output, "r") as archive:
                 members, _ = _validated_members(
                     archive,
                     partial_path,
@@ -546,32 +758,18 @@ def pack_directory(
                     members,
                     progress_callback=progress_callback,
                 )
-            for path, signature in signatures.items():
-                if not path.exists() or path.is_symlink() or _signature(path) != signature:
-                    raise SpeciesTreeArchiveError(f"Source changed while {name} was being archived: {path}")
-            for path, archived_digest in archived_digests.items():
-                current_digest = hashlib.sha256()
-                with path.open("rb") as source:
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                        current_digest.update(chunk)
-                if (
-                    current_digest.hexdigest() != archived_digest
-                    or path.is_symlink()
-                    or _signature(path) != signatures[path]
-                ):
-                    raise SpeciesTreeArchiveError(f"Source changed while {name} was being archived: {path}")
-            current_directories, current_files = _source_inventory(raw_path)
-            if current_directories != directories or current_files != files:
-                raise SpeciesTreeArchiveError(f"Source inventory changed while {name} was being archived")
+            _revalidate_sources(name, signatures, archived_digests)
+            # Check every name again after all hashing, including earlier files and shared hardlinks.
+            _source_inventory(raw_path, validate_only=True, expected_signatures=signatures)
 
-            with partial_path.open("rb") as handle:
-                os.fsync(handle.fileno())
-            os.replace(partial_path, archive_path)
+            publish_verified_file(
+                output, archive_path, verified, sync_directory=_fsync_directory, error_type=SpeciesTreeArchiveError
+            )
+            try:
+                _remove_archived_sources(root_fd, directories, files, signatures, archived_digests)
+            except SpeciesTreeArchiveError as exc:
+                raise SpeciesTreeArchiveError(f"{exc}. ZIP retained for recovery: {archive_path}") from exc
             _fsync_directory(root)
-            shutil.rmtree(raw_path)
-            _fsync_directory(root)
-        finally:
-            partial_path.unlink(missing_ok=True)
     result = {
         "directory": name,
         "state": "archived",
@@ -589,10 +787,12 @@ def pack_directory(
     return result
 
 
-def _safe_destination(base: Path, member_name: str) -> Path:
+def _safe_destination(base: Path, member_name: str, *, resolved_base: Path | None = None) -> Path:
     destination = base.joinpath(*PurePosixPath(member_name).parts)
     try:
-        destination.resolve().relative_to(base.resolve())
+        if resolved_base is None:
+            resolved_base = base.resolve()
+        destination.resolve().relative_to(resolved_base)
     except ValueError as exc:
         raise SpeciesTreeArchiveError(f"ZIP member escapes its extraction root: {member_name!r}") from exc
     return destination
@@ -646,6 +846,14 @@ def _check_materialization_space(
     }
 
 
+def _restore_member_metadata(target: Path, info: zipfile.ZipInfo) -> None:
+    mode = info.external_attr >> 16
+    if mode:
+        target.chmod(stat.S_IMODE(mode))
+    modified = time.mktime((*info.date_time, 0, 0, -1))
+    os.utime(target, (modified, modified))
+
+
 def _extract_members(
     archive: zipfile.ZipFile,
     name: str,
@@ -654,8 +862,14 @@ def _extract_members(
     directory_members: Sequence[zipfile.ZipInfo],
     *,
     progress_callback: Callable[..., None] | None = None,
-) -> None:
-    directory_metadata: list[tuple[Path, int, tuple[int, ...]]] = []
+) -> dict[Path, zipfile.ZipInfo]:
+    # Fix the containment boundary before callbacks can redirect the staging path.
+    # Keep lexical paths for writes and directory metadata lookups.
+    resolved_base = destination.resolve()
+
+    # Keep staging directories writable. TemporaryDirectory may otherwise chmod
+    # a staged file during cleanup, changing its live hard link as well.
+    directory_metadata: dict[Path, zipfile.ZipInfo] = {}
     total_bytes = sum(int(info.file_size) for info in members)
     completed_bytes = 0
     completed_files = 0
@@ -673,11 +887,11 @@ def _extract_members(
         directory_members,
         key=lambda item: len(PurePosixPath(item.filename).parts),
     ):
-        target = _safe_destination(destination, info.filename)
+        target = _safe_destination(destination, info.filename, resolved_base=resolved_base)
         target.mkdir(parents=True, exist_ok=True)
-        directory_metadata.append((target, info.external_attr >> 16, info.date_time))
+        directory_metadata[target] = info
     for info in members:
-        target = _safe_destination(destination, info.filename)
+        target = _safe_destination(destination, info.filename, resolved_base=resolved_base)
         target.parent.mkdir(parents=True, exist_ok=True)
         with archive.open(info, "r") as source, target.open("wb") as output:
 
@@ -709,17 +923,9 @@ def _extract_members(
             )
             output.flush()
             os.fsync(output.fileno())
-        mode = info.external_attr >> 16
-        if mode:
-            target.chmod(stat.S_IMODE(mode))
-        modified = time.mktime((*info.date_time, 0, 0, -1))
-        os.utime(target, (modified, modified))
+        _restore_member_metadata(target, info)
         completed_files += 1
-    for target, mode, date_time in reversed(directory_metadata):
-        if mode:
-            target.chmod(stat.S_IMODE(mode))
-        modified = time.mktime((*date_time, 0, 0, -1))
-        os.utime(target, (modified, modified))
+    return directory_metadata
 
 
 def materialize_directory(
@@ -761,7 +967,9 @@ def materialize_directory(
                 temporary = Path(cleanup.enter_context(staging))
                 extracted = temporary / name
                 extracted.mkdir()
-                _extract_members(archive, name, temporary, members, directory_members, progress_callback=progress_callback)
+                directory_metadata = _extract_members(
+                    archive, name, temporary, members, directory_members, progress_callback=progress_callback
+                )
             if _signature(archive_path) != archive_signature:
                 raise SpeciesTreeArchiveError(f"Archive changed during materialization: {archive_path}")
             if raw_path.exists():
@@ -785,19 +993,29 @@ def materialize_directory(
                     relative = source.relative_to(extracted)
                     destination = raw_path / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
-                        raise SpeciesTreeArchiveError(f"Live path conflicts with an archived file: {destination}")
-                    if not destination.exists():
-                        os.replace(source, destination)
+                    try:
+                        # Claim only a missing name. Staging cleanup drops the temporary link.
+                        os.link(source, destination, follow_symlinks=False)
+                    except FileExistsError as exc:
+                        if not stat.S_ISREG(destination.lstat().st_mode):
+                            raise SpeciesTreeArchiveError(
+                                f"Live path conflicts with an archived file: {destination}"
+                            ) from exc
                 for source_directory, destination_directory in reversed(new_directories):
-                    shutil.copystat(source_directory, destination_directory)
+                    info = directory_metadata.get(source_directory)
+                    if info is None:
+                        shutil.copystat(source_directory, destination_directory)
+                    else:
+                        _restore_member_metadata(destination_directory, info)
             else:
+                for target, info in reversed(directory_metadata.items()):
+                    _restore_member_metadata(target, info)
                 os.replace(extracted, raw_path)
             _fsync_directory(raw_path)
             if _signature(archive_path) != archive_signature:
                 raise SpeciesTreeArchiveError(f"Archive changed during materialization: {archive_path}")
             archive_path.unlink()
-            _fsync_directory(root)
+            fsync_directory(root)
         except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
             raise SpeciesTreeArchiveError(f"Failed to materialize {archive_path}: {exc}") from exc
     result = {"directory": name, "state": "raw", "files": len(members)}
@@ -820,7 +1038,7 @@ def status(root: Path, names: Iterable[str]) -> list[dict]:
                 raw_inventory = _iter_source_files(raw_path)
                 raw_files = len(raw_inventory)
                 raw_bytes = sum(int(path.stat().st_size) for path in raw_inventory)
-                estimated_peak_new_bytes = _raw_to_zip_peak_bytes(raw_inventory)
+                estimated_peak_new_bytes = _raw_to_zip_peak_bytes(raw_bytes, raw_files)
             else:
                 raw_files = 0
                 raw_bytes = 0
@@ -939,9 +1157,10 @@ def _run_each(names: Iterable[str], operation: Callable[[str], dict]) -> tuple[l
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+    root_help = "Existing species_tree directory. Managed directories and ZIPs may be absent."
 
     def add_common(subparser: argparse.ArgumentParser) -> None:
-        subparser.add_argument("--root", required=True, type=Path)
+        subparser.add_argument("--root", required=True, type=Path, help=root_help)
         subparser.add_argument("--directory", action="append", choices=MANAGED_DIRECTORIES)
         subparser.add_argument(
             "--json",
@@ -1000,13 +1219,17 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser = subparsers.add_parser("status", help="Show raw/ZIP state")
     add_common(status_parser)
     count = subparsers.add_parser("count", help="Count matching top-level files without materializing a ZIP")
-    count.add_argument("--root", required=True, type=Path)
+    count.add_argument("--root", required=True, type=Path, help=root_help)
     count.add_argument("--directory", required=True, choices=MANAGED_DIRECTORIES)
     count.add_argument("--pattern", required=True)
     return parser
 
 
 def run_cli(args: argparse.Namespace) -> int:
+    if not args.root.is_dir():
+        raise SpeciesTreeArchiveError(f"--root must be an existing directory: {args.root}")
+    if hasattr(args, "progress_interval"):
+        validate_progress_interval(args.progress_interval)
     root = args.root.resolve()
     if args.command == "count":
         print(count_matching_files(root, args.directory, args.pattern))
@@ -1017,12 +1240,6 @@ def run_cli(args: argparse.Namespace) -> int:
             _validate_options(args.compression, args.compression_level)
         if args.available_bytes is not None and args.available_bytes < 0:
             raise SpeciesTreeArchiveError("--available-bytes must be non-negative")
-        if args.progress_interval < 0:
-            raise SpeciesTreeArchiveError("--progress-interval must be non-negative")
-    if args.command == "verify" and args.progress_interval < 0:
-        raise SpeciesTreeArchiveError("--progress-interval must be non-negative")
-    if args.command == "materialize" and args.progress_interval < 0:
-        raise SpeciesTreeArchiveError("--progress-interval must be non-negative")
     if args.command == "convert-storage" and args.dry_run:
         records = status(root, names)
         filesystem_free_bytes = int(shutil.disk_usage(root).free)

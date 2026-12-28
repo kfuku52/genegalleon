@@ -3,6 +3,15 @@
 Genome evolution has two independently enabled stages. Both use the shared
 orthogroup copy-number matrix and species traits; neither runs by default.
 
+For a standalone search for increases or decreases in a subset of phenotype
+lineages, see [directional copy-number convergence](copy-number-convergence.md).
+It scores each OG on the stems of maximal foreground clades and calibrates
+the choice of supporting clades, sizes and signs. Its optional
+[`--quality` comparison](copy-number-convergence.md#condition-on-data-source)
+also fixes the number of positive genome and transcriptome tips. This
+standalone helper uses only the species key and `source_type` from the
+quality table. It does not adjust branch scores for BUSCO or expression.
+
 ## Prespecified orthogroup-by-trait tests
 
 ```bash
@@ -528,6 +537,9 @@ supply calibrated P values for coevolution. Check recovery in independent
 tip subsets and inspect source audits before expanding a module.
 
 ### Joint association of fixed runs
+
+For individual families without a module fit, use the
+[five or six out of ten recipe](copy-number-convergence.md#five-or-six-out-of-ten).
 
 Supply one or more runs on the same tree and catalog. For example:
 

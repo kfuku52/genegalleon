@@ -596,7 +596,8 @@ if (go_method %in% c("event", "event_all_go", "cafe_branch_flags", "cafe_branch_
       stop("Frozen GO input must not alias an output table.")
     }
   }
-  unlink(file.path(outdir, result_names))
+  # Expand a leading tilde, but treat directory and branch names literally.
+  unlink(file.path(path.expand(outdir), result_names), expand = FALSE)
 }
 validated_tables <- validate_event_cafe_tables(read_tsv_base(args[1]), read_tsv_base(args[2], na = c("N/A")))
 change_df <- validated_tables$changes

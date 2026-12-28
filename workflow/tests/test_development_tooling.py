@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -72,26 +73,156 @@ def test_generated_config_schema_matches_registry_and_effective_defaults():
         assert summary[parameter]["environment"] == "GG_GENE_SUMMARY_" + parameter.upper()
 
 
-def test_dev_bump_previews_and_preserves_version_permissions(tmp_path: Path):
-    dev = tmp_path / "dev"
-    shutil.copy2(REPO_ROOT / "dev", dev)
+@pytest.fixture
+def bump_repo(tmp_path: Path):
+    shutil.copy2(REPO_ROOT / "dev", tmp_path / "dev")
     support = tmp_path / "workflow/support"
     support.mkdir(parents=True)
     shutil.copy2(VERSION_TOOL, support)
-    version_file = tmp_path / "VERSION"
+    return tmp_path
+
+
+def _run_bump(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "./dev", "bump", *args], cwd=repo, capture_output=True, text=True, timeout=5, check=False
+    )
+
+
+@pytest.mark.parametrize(("component", "expected"), [("major", "2.0.0"), ("minor", "1.3.0"), ("patch", "1.2.4")])
+def test_dev_bump_previews_and_preserves_version_permissions(bump_repo, component, expected):
+    version_file = bump_repo / "VERSION"
     version_file.write_text("1.2.3\n", encoding="utf-8")
     version_file.chmod(0o640)
+    original = version_file.stat()
 
-    preview = _run("bash", str(dev), "bump", "minor", "--dry-run")
+    preview = _run_bump(bump_repo, component, "--dry-run")
     assert preview.returncode == 0, preview.stderr
-    assert preview.stdout.strip() == "1.3.0"
+    assert preview.stdout == expected + "\n"
     assert version_file.read_text(encoding="utf-8") == "1.2.3\n"
+    assert os.path.samestat(original, version_file.stat())
 
-    updated = _run("bash", str(dev), "bump", "patch")
+    updated = _run_bump(bump_repo, component)
     assert updated.returncode == 0, updated.stderr
-    assert updated.stdout.strip() == "1.2.4"
-    assert version_file.read_text(encoding="utf-8") == "1.2.4\n"
+    assert updated.stdout == expected + "\n"
+    assert version_file.read_text(encoding="utf-8") == expected + "\n"
+    assert not os.path.samestat(original, version_file.stat())
     assert stat.S_IMODE(version_file.stat().st_mode) == 0o640
+
+
+def test_dev_bump_hidden_version_file(bump_repo):
+    help_result = _run_bump(bump_repo, "--help")
+    assert help_result.returncode == 0, help_result.stderr
+    assert "--version-file" not in help_result.stdout
+    marker = bump_repo / "custom version"
+    marker.write_bytes(b"0.10.99\n")
+    result = _run_bump(bump_repo, "patch", "--version-file", str(marker))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "0.10.100\n"
+    assert marker.read_bytes() == b"0.10.100\n"
+    assert not (bump_repo / "VERSION").exists()
+
+
+def _assert_bump_error(result, marker, reason):
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    assert str(marker) in result.stderr
+    assert reason in result.stderr.lower()
+
+
+@pytest.mark.parametrize("options", [(), ("--dry-run",)], ids=["update", "preview"])
+@pytest.mark.parametrize("data", [
+    b"", b"1.2", b"1.02.3\n", b"1.2.3-rc1\n", b"1.2.3\n4.5.6\n", b"1.2.\xff\n",
+    "1\u0662.2.3".encode(), "1.2\uff13.3".encode(), "1.2.3\u0664".encode(),
+])
+def test_dev_bump_rejects_invalid_contents(bump_repo, data, options):
+    marker = bump_repo / "VERSION"
+    marker.write_bytes(data)
+    original = marker.stat()
+    result = _run_bump(bump_repo, "patch", *options)
+    _assert_bump_error(result, marker, "utf-8" if b"\xff" in data else "major.minor.patch")
+    assert os.path.samestat(original, marker.lstat())
+    assert marker.read_bytes() == data
+    assert not list(bump_repo.glob(".VERSION.*"))
+
+
+@pytest.mark.parametrize("options", [(), ("--dry-run",)], ids=["update", "preview"])
+@pytest.mark.parametrize("kind", ["missing", "directory", "fifo", "symlink", "dangling"])
+def test_dev_bump_requires_regular_file(bump_repo, kind, options):
+    marker = bump_repo / "custom version"
+    target = bump_repo / "target"
+    if kind == "directory":
+        marker.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(marker)
+    elif kind in {"symlink", "dangling"}:
+        if kind == "symlink":
+            target.write_bytes(b"1.2.3\n")
+        marker.symlink_to(target)
+    original = marker.lstat() if kind != "missing" else None
+
+    result = _run_bump(bump_repo, "patch", "--version-file", str(marker), *options)
+    _assert_bump_error(result, marker, "no such file" if kind == "missing" else "regular file")
+    if original is None:
+        assert not os.path.lexists(marker)
+    else:
+        assert os.path.samestat(original, marker.lstat())
+    if kind in {"symlink", "dangling"}:
+        assert marker.readlink() == target
+        if kind == "symlink":
+            assert target.read_bytes() == b"1.2.3\n"
+        else:
+            assert not target.exists()
+
+
+@pytest.mark.parametrize("failure", ["replace", "symlink", "rewrite", "chmod"])
+def test_dev_bump_reports_failed_replacement_and_cleans_up(bump_repo, monkeypatch, capsys, failure):
+    marker = bump_repo / "VERSION"
+    marker.write_bytes(b"1.2.3\n")
+    marker.chmod(0o640)
+    # Make a same-size rewrite visible even on filesystems with coarse timestamps.
+    os.utime(marker, (1_600_000_000, 1_600_000_000))
+    original = marker.stat()
+    target = bump_repo / "original"
+    fchmod = os.fchmod
+
+    def fail_replace(source, destination):
+        raise PermissionError("replacement denied")
+
+    def change_marker(fd, mode):
+        fchmod(fd, mode)
+        if failure == "symlink":
+            marker.rename(target)
+            marker.symlink_to(target)
+        elif failure == "rewrite":
+            marker.write_bytes(b"1.2.9\n")
+        elif failure == "chmod":
+            marker.chmod(0o600)
+
+    if failure == "replace":
+        monkeypatch.setattr(os, "replace", fail_replace)
+    else:
+        monkeypatch.setattr(os, "fchmod", change_marker)
+    monkeypatch.setattr(sys, "argv", ["bump_version.py", "patch"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(bump_repo / "workflow/support/bump_version.py"), run_name="__main__")
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert str(marker) in captured.err
+    if failure == "replace":
+        assert "replacement denied" in captured.err
+    elif failure == "symlink":
+        assert "regular file" in captured.err
+        assert marker.readlink() == target
+    else:
+        assert "version file changed during update" in captured.err
+        current = marker.lstat()
+        assert os.path.samestat(original, current)
+        assert stat.S_IMODE(current.st_mode) == (0o600 if failure == "chmod" else 0o640)
+    assert marker.read_bytes() == (b"1.2.9\n" if failure == "rewrite" else b"1.2.3\n")
+    assert not list(bump_repo.glob(".VERSION.*"))
 
 
 @pytest.mark.parametrize("image_id", ["sha256:" + "a" * 64, "", "invalid-id"])
@@ -192,6 +323,107 @@ def test_runtime_runner_executes_the_image_checked_before_a_tag_replacement(tmp_
     assert result.returncode == 0, result.stderr
     assert checked.read_text().strip() == original
     assert executed.read_text().strip() == original
+
+
+@pytest.fixture
+def dev_with_stubs(tmp_path, monkeypatch):
+    dev = tmp_path / "dev"
+    shutil.copy2(REPO_ROOT / "dev", dev)
+    runner = tmp_path / "workflow" / "tests" / "run_in_runtime.sh"
+    runner.parent.mkdir(parents=True)
+    log = tmp_path / "dispatch"
+    monkeypatch.setenv("DEV_DISPATCH_LOG", str(log))
+    for script in (tmp_path / "gg_container_build_entrypoint.sh", runner):
+        script.write_text('printf "%s\\n" "$0" "$@" > "$DEV_DISPATCH_LOG"\n')
+    return dev, log
+
+
+@pytest.mark.parametrize("command", ["build", "check"])
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_dev_local_help_does_not_dispatch(dev_with_stubs, command, flag):
+    dev, log = dev_with_stubs
+    result = _run("bash", str(dev), command, flag)
+    assert not log.exists()
+    assert result.returncode == 0, result.stderr
+    assert f"Usage: bash ./dev {command}" in result.stdout
+
+
+@pytest.mark.parametrize("command", ["lint", "version", "config-check", "config-schema"])
+@pytest.mark.parametrize("args", [
+    ("-h",), ("--help",), ("",), ("typo",), ("--help", "extra"), ("-h", "--help"),
+    ("json", "extra"), ("markdown", "-h"), ("json", "markdown"),
+])
+def test_dev_local_usage_before_tools(dev_with_stubs, tmp_path, command, args):
+    dev, log = dev_with_stubs
+    for name in ("dirname", "lint-bash", "git", "ruff", "python3", "sed"):
+        tool = tmp_path / name
+        tool.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" >> "$DEV_DISPATCH_LOG"\nexit 1\n')
+        tool.chmod(0o755)
+    env = os.environ | {"PATH": str(tmp_path), "GG_LINT_BASH": str(tmp_path / "lint-bash")}
+    result = _run(shutil.which("bash"), str(dev), command, *args, env=env)
+    assert not log.exists(), log.read_text()
+    usage = f"Usage: bash ./dev {command}"
+    if command == "config-schema":
+        usage += " [json|markdown]"
+    if args in (("-h",), ("--help",)):
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(usage)
+        assert result.stderr == ""
+    else:
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert result.stderr.startswith(usage)
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (("config-check",), ["--check"]),
+    (("config-schema",), ["--format", "json"]),
+    (("config-schema", "json"), ["--format", "json"]),
+    (("config-schema", "markdown"), ["--format", "markdown"]),
+])
+def test_dev_config_dispatch(dev_with_stubs, tmp_path, monkeypatch, args, expected):
+    dev, _ = dev_with_stubs
+    python = tmp_path / "python3"
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    python.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    result = _run("bash", str(dev), *args)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout.splitlines() == [str(tmp_path / "workflow/support/entrypoint_config_schema.py"), *expected]
+
+
+def test_dev_version_prints_only_first_line(dev_with_stubs, tmp_path):
+    dev, _ = dev_with_stubs
+    (tmp_path / "VERSION").write_text("1.2.3\nsecond line\n")
+    result = _run("bash", str(dev), "version")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == "1.2.3\n"
+
+
+@pytest.mark.parametrize("args", [("--dry-run",), ("extra",), ("",), ("--help", "extra")])
+def test_dev_build_rejects_arguments_before_dispatch(dev_with_stubs, args):
+    dev, log = dev_with_stubs
+    result = _run("bash", str(dev), "build", *args)
+    assert not log.exists()
+    assert result.returncode == 2
+    assert "Usage: bash ./dev build" in result.stderr
+
+
+@pytest.mark.parametrize(("args", "workers", "expected"), [
+    ([], "", ["fast"]),
+    (["--help", "extra"], "", ["--help", "extra"]),
+    (["static", "-k", "one or two", "--help"], "3", ["static", "--workers", "3", "-k", "one or two", "--help"]),
+])
+def test_dev_check_forwards_suite_and_pytest_args(dev_with_stubs, args, workers, expected):
+    dev, log = dev_with_stubs
+    result = _run("bash", str(dev), "check", *args, env=os.environ | {"GG_PYTEST_WORKERS": workers})
+    assert result.returncode == 0, result.stderr
+    tests = dev.parent / "workflow" / "tests"
+    assert log.read_text().splitlines() == [
+        str(tests / "run_in_runtime.sh"), "python", str(tests / "run_checks.py"), *expected
+    ]
 
 
 @pytest.mark.parametrize("target", [None, "runtime"])
@@ -447,6 +679,80 @@ def test_docker_runtime_freshness_uses_exact_runtime_hash_and_fails_closed(tmp_p
     assert stale.returncode == 1
     assert "runtime is stale" in stale.stderr
     assert expected.stdout.strip() in stale.stderr
+
+
+@pytest.mark.parametrize(
+    "scope,problem,key",
+    [
+        ("owned", "missing", "KFU52_NWKIT_REPO_SHA"),
+        ("all", "missing", "BUSCO_REPO_SHA"),
+        ("owned", "duplicate", "LOCUSKIT_REPO_SHA"),
+        ("all", "duplicate", "KMC_REPO_SHA"),
+        ("owned", "out-of-scope", "BUSCO_REPO_SHA"),
+        ("all", "unknown", "UNKNOWN_REPO_SHA"),
+        ("owned", "malformed", "KFU52_NWKIT_REPO_SHA"),
+    ],
+)
+def test_docker_runtime_freshness_rejects_corrupt_daily_cache(tmp_path, scope, problem, key):
+    # Exercise the resolver and runtime hash with a small, offline build context.
+    scripts = tmp_path / "container/scripts"
+    scripts.mkdir(parents=True)
+    resolver = RUNTIME_FRESHNESS_TOOL.with_name("resolve_source_revisions.sh")
+    for tool in (RUNTIME_FRESHNESS_TOOL, resolver, BUILD_HASH_TOOL):
+        shutil.copy2(tool, scripts)
+    shutil.copy2(REPO_ROOT / "container/source_branches.env", scripts.parent)
+    (scripts / "list_build_inputs.py").write_text("print('container/source_branches.env')\n")
+    (scripts / "python3").symlink_to(sys.executable)
+    cache_dir = tmp_path / "cache"
+    manifest_read = tmp_path / "manifest-read"
+    revisions = {name: f"{i:040x}" for i, name in enumerate(SOURCE_SHA_VARS, start=1)}
+    env = os.environ | revisions | {
+        "PATH": f"{scripts}:/usr/bin:/bin",
+        "GG_BUILD_TARGET": "runtime",
+        "GG_RUNTIME_FRESHNESS": "daily",
+        "GG_RUNTIME_FRESHNESS_SCOPE": scope,
+        "GG_RUNTIME_FRESHNESS_CACHE_DIR": str(cache_dir),
+        "MANIFEST_READ": str(manifest_read),
+    }
+    expected = _run("bash", str(scripts / BUILD_HASH_TOOL.name), "--runtime", "2026-08-27", env=env)
+    assert expected.returncode == 0, expected.stderr
+    # Include every source so a mistaken fallback could make the runtime look fresh.
+    manifest = _run("bash", str(scripts / resolver.name), "--format", "tsv", env=env)
+    assert manifest.returncode == 0, manifest.stderr
+    env["MOCK_MANIFEST"] = manifest.stdout
+    docker = scripts / "docker"
+    docker.write_text(
+        "#!/bin/bash\n"
+        'case "$1" in\n'
+        f"  image) echo 'amd64|{expected.stdout.strip()}|2026-08-27|runtime' ;;\n"
+        '  run) touch "$MANIFEST_READ"; printf "%s" "$MOCK_MANIFEST" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
+    )
+    docker.chmod(0o755)
+    if scope == "owned":
+        env["BUSCO_REPO_SHA"] = "f" * 40  # Only the manifest should supply this revision.
+    command = ("bash", str(scripts / RUNTIME_FRESHNESS_TOOL.name), "--docker", "local/test:dev")
+    cold = _run(*command, env=env)
+    assert cold.returncode == 0, cold.stderr
+    assert manifest_read.exists() == (scope == "owned")
+    manifest_read.unlink(missing_ok=True)
+
+    (cache_file,) = cache_dir.glob("*.env")
+    original = cache_file.read_text()
+    row = f"{key}={revisions.get(key, 'a' * 40)}\n"
+    if problem == "malformed":
+        row = f"{key}=abc"  # Interrupted final record with no newline.
+    assert (row in original) == (problem in {"missing", "duplicate"})
+    cache_file.write_text(original.replace(row, "") if problem == "missing" else original + row)
+
+    checked = _run(*command, env=env)
+    assert checked.returncode == 1, checked.stdout + checked.stderr
+    assert "runtime freshness cache" in checked.stderr
+    assert problem in checked.stderr and key in checked.stderr
+    assert str(cache_file) in checked.stderr
+    assert "GG_RUNTIME_FRESHNESS=always" in checked.stderr
+    assert not manifest_read.exists()
 
 
 def test_docker_runtime_freshness_daily_cache_honors_one_off_revision_overrides(

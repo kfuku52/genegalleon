@@ -19,24 +19,16 @@ from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 
-import numpy as np
-from ete4.parser.newick import make_parser
-from nwkit import _sequence
-from nwkit import nj as nwkit_nj
-from nwkit.tree_features import nearest_tips
-
 try:
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, safe_token
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
     from input_generation_stage_resume import copy_atomic, reject_output_overlap
-    from species_labeling import assembly_only_species, extract_species_label
 except ImportError:
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, safe_token
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
     from .input_generation_stage_resume import copy_atomic, reject_output_overlap
-    from .species_labeling import assembly_only_species, extract_species_label
 
 SCHEMA = 1
 # Earlier cache producers did not fence concurrent cache/tool changes before
@@ -215,6 +207,9 @@ def execute(command, root, label):
 
 
 def nj(matrix, names, root, label):
+    from ete4.parser.newick import make_parser
+    from nwkit import nj as nwkit_nj
+
     start = time.perf_counter()
     tree = nwkit_nj.neighbor_joining(matrix, names, method="bionj", negative_lengths="clip", overwrite=True)
     if not any(node.dist > 0 for node in tree.descendants()):
@@ -227,10 +222,14 @@ def nj(matrix, names, root, label):
 def neighbors(tree, names, count, qualities):
     if count == 0:
         return {name: [] for name in names}
+    from nwkit.tree_features import nearest_tips
+
     return nearest_tips(tree, count, priority={name: qualities[name]["complete_pct"] for name in names})
 
 
 def _read_pairwise_distances(path, names, marker_count, minimum_required):
+    import numpy as np
+
     species_count = len(names)
     expected_rows = species_count * (species_count - 1) // 2
     shape = (species_count, species_count)
@@ -290,6 +289,16 @@ def build(args):
     kernel = shutil.which("gg-kmer-distance")
     if not kernel:
         raise ValueError("BUSCO guide tree requires gg-kmer-distance in the GeneGalleon runtime")
+    # Even a frozen guide must match the installed tree implementations.
+    from nwkit import _sequence
+    from nwkit import nj as nwkit_nj
+    from nwkit.tree_features import nearest_tips
+
+    if __package__:
+        from .species_labeling import assembly_only_species, extract_species_label
+    else:
+        from species_labeling import assembly_only_species, extract_species_label
+
     sources = {}
     excluded = assembly_only_species(getattr(args, 'transcriptome_assembly_dir', None),
                                      getattr(args, 'gff_dir', None), getattr(args, 'genome_dir', None))
