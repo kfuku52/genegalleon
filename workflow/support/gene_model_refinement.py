@@ -46,6 +46,7 @@ try:
     import refinement_native_splits
     import refinement_protein_boundaries
     import refinement_rna
+    import refinement_split_busco
     import refinement_transcript_repairs as transcript_repairs_module
     import refinement_transcriptome_edges
     import rescue_gene_models as rescue
@@ -89,6 +90,7 @@ except ImportError:
         refinement_native_splits,
         refinement_protein_boundaries,
         refinement_rna,
+        refinement_split_busco,
         refinement_transcriptome_edges,
         rescue_split_replay,
     )
@@ -3969,6 +3971,14 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                                              for row in chain(merges, repairs, (row for row, _ in automatic))])
             split_proposals = refinement_native_splits.nominate_fissions(
                 fission_groups or {}, split_originals, genome, code, parameters, blocked)
+            busco = getattr(donor_search, 'split_busco', None)
+            if busco is not None:
+                for proposal in split_proposals.values():
+                    owner = proposal['owner']
+                    if refinement_protein_boundaries.native_pair(proposal):
+                        assessment = busco.assess(name, owners[owner]['gene_id'], split_originals[owner]['cds'], proposal)
+                        if assessment:
+                            proposal['split_busco'] = assessment
             projected = refinement_native_splits.projected_fissions(
                 projected_paths, split_originals, ownership, genome, code, parameters, blocked, name,
                 donor_search.panel['donors'][name], fission_decisions)
@@ -4218,6 +4228,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                                                        if 'native_transcript_id' in p]})
                 if protein_evidence is not None:
                     evidence['protein_evidence'] = architectures[key]
+                if 'split_busco' in proposal:
+                    evidence['split_busco'] = proposal['split_busco']
                 fission_decisions.append({'species': name, 'source_gene_id': proposal['owner'],
                                           **evidence, 'reason': 'competing_model_edit'})
             accession_keys = {key for key in proposals.keys() & anchored.keys()
@@ -4273,6 +4285,13 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 # Evaluate every daughter before retiring a single source locus.
                 admitted = [short_cds.allows(parameters, name, 'fused_model_split', path, short_audit,
                                              support=record.get('support')) for path in proposal['paths']]
+                if record.get('basis') == refinement_split_busco.BASIS and record['reason'] == 'supported_split':
+                    # The two native paths already have one owner each. Also
+                    # protect internal genes absent from the prepared BED.
+                    span = proposal['source_span']
+                    interval = {**span, 'cds': [[span['start'], span['end']]]}
+                    if {g['gene_id'] for g in ownership.overlapping(interval)} != {owner}:
+                        record['reason'] = 'conflicting_source_ownership'
                 if not all(admitted):
                     record['reason'] = short_cds.PROBLEM
                 elif any(introduces_short_intron(path, [original], minimum_intron) for path in proposal['paths']):
@@ -4314,7 +4333,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 decision['reason'] = 'split_applied'
                 loci, audit = adopt_fused_model_split(
                     name, proposal, decision['support'], owners[owner]['gene_id'], code, selected)
-                if decision.get('basis') in (refinement_protein_boundaries.ANCHORED, refinement_protein_boundaries.BOUNDARY, protein_policy.SPLIT_BASIS):
+                if decision.get('basis') in (refinement_protein_boundaries.ANCHORED, refinement_protein_boundaries.BOUNDARY,
+                                              protein_policy.SPLIT_BASIS, refinement_split_busco.BASIS):
                     for locus in loci:
                         selected[locus['gene_id']]['reason'] = decision['basis']
                 new_genes.extend(loci)
@@ -4564,9 +4584,11 @@ def native_fission_blocks(root, request, selection, selection_sha, proof, used_r
     return load_pair
 
 
-def effective_policy_key(request, mode, evidence):
+def effective_policy_key(request, mode, evidence, split_busco=None):
     key = refinement_protein_boundaries.mode_key(mode)
     if evidence is None:
+        if split_busco is not None:
+            raise ValueError('--split-busco requires --protein-evidence')
         return key
     if key:
         raise ValueError('Choose one protein evidence policy')
@@ -4579,11 +4601,20 @@ def effective_policy_key(request, mode, evidence):
         contract = cache.get('contract', {})
         if contract.get('scope') == 'protein_evidence':
             rescue.require_same_key(contract['policy']['databases'], evidence.contract['databases'])
-    return {'protein_evidence': evidence.contract}
+    key['protein_evidence'] = evidence.contract
+    if split_busco is not None:
+        split_busco.check()
+        targets = request['sources'].keys() & set(request.get('target_species', request['sources']))
+        if split_busco.backgrounds.keys() - targets:
+            raise ValueError('Split BUSCO species must be genomic refinement targets')
+        key['split_busco'] = split_busco.contract
+    return key
 
 
-def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_evidence=None):
-    pilot_key = effective_policy_key(value['request'], protein_boundary_mode, protein_evidence)
+def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_evidence=None, split_busco=None):
+    pilot_key = effective_policy_key(value['request'], protein_boundary_mode, protein_evidence, split_busco)
+    if split_busco is not None:
+        split_busco.check(output=root)
     final = select(root, value, predictions=True, cpus=cpus)
     db = catalog_index(root, value, predictions=True, cpus=cpus)
     dependencies = {'selection': digest(final / 'receipt.json'),
@@ -4610,7 +4641,7 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
             donor_search = (refinement_native_splits.DonorSearch(
                 panel, db, Path(scratch) / 'protein_search', cpus, rna_counts,
                 flanking_blocks=flanking_blocks, protein_boundary_mode=protein_boundary_mode,
-                protein_evidence=protein_evidence) if panel else None)
+                protein_evidence=protein_evidence, split_busco=split_busco) if panel else None)
             for name in sorted(targets & request['sources'].keys()):
                 if parameters_for(request, name)['mode'] != 'conservative':
                     continue
@@ -4771,6 +4802,8 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
                     else:
                         predicted_rows.append(candidate_gff(gene, candidate, name))
                     changes.append({**chosen, 'selected_origin': candidate['origin']})
+            if split_busco is not None:
+                split_busco.verify_background(name, paths['cds'], fissions)
             selected_gff = _selected_gff_source_rows(
                 source_graph, original_transcripts, canonical_cds_phases=canonical_cds_phases) + ''.join(predicted_rows)
             del original_transcripts, predicted_rows, canonical_cds_phases
@@ -4867,11 +4900,15 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
                 check_flanking_dependencies()
             if protein_evidence is not None:
                 protein_evidence.check()
+            if split_busco is not None:
+                split_busco.check()
 
         result = stage(root, 'effective', {'dependencies': dependencies, **pilot_key}, build, cpus=cpus,
                        dependency_check=check_dependencies if protein_evidence is not None else check_flanking_dependencies)
         if protein_evidence is not None:
             protein_evidence.check()
+        if split_busco is not None:
+            split_busco.check()
         return result
 
 
@@ -5071,7 +5108,8 @@ def verify_quant_transcripts(inputs, species, output_map):
     return str(reference)
 
 
-def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_boundary_mode='default', protein_evidence=None):
+def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_boundary_mode='default',
+                   protein_evidence=None, split_busco=None):
     """Check the required dependency graph, including absent publications.
 
     A receipt's own key is not evidence that it belongs to this run or its
@@ -5167,7 +5205,8 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_
     final_selection_dependencies['initial'] = prediction_dependencies['initial']
     expected['selection_final'] = {'dependencies': final_selection_dependencies}
     expected['effective'] = {'dependencies': {'selection': receipt_hash(Path('selection_final')), 'catalog': catalogs,
-                                            'index': final_index}, **effective_policy_key(value['request'], protein_boundary_mode, protein_evidence)}
+                                            'index': final_index},
+                             **effective_policy_key(value['request'], protein_boundary_mode, protein_evidence, split_busco)}
     result = {}
     for relative, key in expected.items():
         key = {'plan': plan_hash, **key}
@@ -5185,6 +5224,8 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_
             result[relative] = verify(root / relative, key)
     if protein_evidence is not None:
         protein_evidence.check()
+    if split_busco is not None:
+        split_busco.check()
     return result | anchors
 
 
@@ -5235,6 +5276,7 @@ def parser():
         s.add_argument('--comparison-cache', type=Path)
         if command in ('finalize', 'run', 'status', 'qc'):
             s.add_argument('--protein-evidence', type=Path, help='Pinned Swiss-Prot + OMAmer policy JSON for effective models')
+            s.add_argument('--split-busco', type=Path, help='Pinned paired transcriptome BUSCO JSON (requires --protein-evidence)')
     check = sub.add_parser('verify-inputs')
     check.add_argument('--inputs', required=True, type=Path)
     check.add_argument('--species', help='Return the verified file for one exact species and field')
@@ -5290,6 +5332,11 @@ def _main(args):
     if args.cpus < 1:
         raise ValueError('--cpus must be positive')
     root = args.output.resolve()
+    split_busco = None
+    if getattr(args, 'split_busco', None):
+        if not args.protein_evidence:
+            raise ValueError('--split-busco requires --protein-evidence')
+        split_busco = refinement_split_busco.SplitBusco(args.split_busco)
     value = load(root)
     evidence = None
     if getattr(args, 'protein_evidence', None):
@@ -5297,7 +5344,7 @@ def _main(args):
         if value['request'].get('rescue_output'):
             roots.append(value['request']['rescue_output'])
         evidence = protein_policy.ProteinEvidence(args.protein_evidence, args.cpus, roots=roots)
-        effective_policy_key(value['request'], 'default', evidence)
+        effective_policy_key(value['request'], 'default', evidence, split_busco)
     names = target_species(value) if args.command in {'predict', 'run'} else value['species']
     if args.task_index is not None:
         if not 1 <= args.task_index <= len(names):
@@ -5313,14 +5360,15 @@ def _main(args):
         for name in names:
             predict_species(root, value, name, args.cpus)
     if args.command in {'finalize', 'run'}:
-        finalize(root, value, cpus=args.cpus, protein_evidence=evidence)
+        finalize(root, value, cpus=args.cpus, protein_evidence=evidence, split_busco=split_busco)
         if evidence is not None:
             print(json.dumps({'protein_evidence_searches': evidence.counts}))
     if args.command in {'status', 'qc'}:
         effective_verification = (FreshDigestBatch()
                                   if args.command == 'qc' and set(target_species(value)) & value['request']['sources'].keys()
                                   else None)
-        stages = inspect_stages(root, value, args.cpus, effective_verification=effective_verification, protein_evidence=evidence)
+        stages = inspect_stages(root, value, args.cpus, effective_verification=effective_verification,
+                                protein_evidence=evidence, split_busco=split_busco)
         result = {'species': len(target_species(value)), 'stages': stages}
         if args.command == 'qc' and not all(result['stages'].values()):
             invalid = [name for name, valid in result['stages'].items() if not valid]
@@ -5328,9 +5376,13 @@ def _main(args):
         load(root)
         if effective_verification is not None:
             effective_verification.check()
+        if split_busco is not None:
+            split_busco.check()
         print(json.dumps(result, sort_keys=True))
         return
     load(root)
+    if split_busco is not None:
+        split_busco.check()
 
 
 def main():

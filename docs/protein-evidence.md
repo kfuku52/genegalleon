@@ -149,7 +149,7 @@ Subfamilies of the same root HOG count as one family.
   Structurally invalid or protected alternatives can lack a comparison.
   The top-level reason records the final disposition. Existing panel calls
   stand even when a HOG disagrees. Merge evidence is advisory.
-* The sole added automatic route, `oriongeno_reciprocal_boundaries_swissprot_omamer`,
+* The combined route, `oriongeno_reciprocal_boundaries_swissprot_omamer`,
   requires an unresolved native pair with genuinely absent flanks, two or
   more independent sister groups, the configured species minimum and the
   existing [terminal and reciprocal checks](gene-model-refinement.md#experimental-protein-boundary-modes-in-python).
@@ -173,6 +173,140 @@ Subfamilies of the same root HOG count as one family.
   in force. The evidence sources never count as votes. Inspect `fallback`
   for donor-level exclusions and alignments. Only `split_applied` means adoption.
 
+## Optional paired BUSCO check for native splits
+
+Use `--split-busco` alongside `--protein-evidence` only in refinement. It can
+resolve one more reason for withholding a native OrionGeno pair. An extra
+donor may have ambiguous peripheral anchors even though its two queries
+link exclusively to the source. The usual audit can report
+`rival_target_assignment` in this case. Exact replay of the receipted raw
+anchors must prove just two links across all blocks, one per query, with a
+unique source at this locus. Each query must fit every enclosing interval
+and strand orientation of its own block. Two links in one block must be
+collinear in product order. Independently bracketed links in separate blocks
+may be on different chromosomes. Additional clean windows may contain no
+internal links. Flank reuse or uncertain peripheral orientation can then
+cause an abstention. A competing assignment, internal gene, incompatible
+interval, projection or protein copy still vetoes the route.
+
+The donor never votes. The existing `concordant_split` call, two independent
+sister branches of clean reciprocal pairs with absent flanks, the configured
+species minimum and all normal model checks remain mandatory. BUSCO cannot
+reverse a fusion or TE veto. Existing accepted splits keep their basis.
+Rescue, merges, protein DB pins and both search caches are independent of
+this option. Refinement never runs BUSCO.
+
+### Prepare one comparison
+
+Start with a verified protein-only pilot publication from this implementation.
+Use its `effective/species_cds` FASTA, including terminal stops. Choose one
+withheld row from `effective/fused_model_split_decisions.json`. Set `root` to
+the refinement root, `s` to the exact species, `owner` to the row's
+`source_gene_id` and `source` to the corresponding **representative FASTA ID**
+from the selected locus. These IDs can differ. Set `t1` and `t2` in the row's
+`oriongeno_transcripts` order, including on the minus strand. Set `B` to a
+fresh directory outside the stage and cache trees.
+
+```bash
+mkdir "$B"
+python "$R" qc --output "$root" --protein-evidence "$E" --cpus 4
+PYTHONPATH=workflow/support python - "$root" "$B" "$s" "$owner" "$source" "$t1" "$t2" <<'PY'
+import json, sys
+from pathlib import Path
+from Bio.Seq import Seq
+import gene_model_refinement as r
+
+root, out = map(Path, sys.argv[1:3])
+s, owner, source, t1, t2 = sys.argv[3:]
+req = r.load(root)['request']
+manifest = root / 'effective' / 'inputs.tsv'
+cds = Path(r.verify_inputs(manifest, 'cds', species=s))
+products = [source + '_pilot_1', source + '_pilot_2']
+with r.indexed_genome(req['sources'][s]['genome']) as genome:
+    paths = r.annevo_gene_models.read_paths(req['oriongeno']['predictions'][s]['gff'], genome, engine='oriongeno')
+    def dna(tid):
+        p, = [p for p in paths if p['native_transcript_id'] == tid]
+        parts = [Seq(genome.fetch(p['seqid'], a, b)) for a, b, phase in p['cds']]
+        return ''.join(str(x.reverse_complement() if p['strand'] == '-' else x) for x in parts).upper()
+    replacements = [dna(t1), dna(t2)]
+with (out/'before.fa').open('x') as old, (out/'after.fa').open('x') as new:
+    for key, _, seq in r.fasta_records(cds):
+        old.write(f'>{key}\n{seq}\n')
+        if key == source:
+            for label, product in zip(products, replacements, strict=True):
+                new.write(f'>{label}\n{product}\n')
+        else:
+            new.write(f'>{key}\n{seq}\n')
+pair = dict(species=s, source_gene_id=owner, source_id=source, products=products)
+(out/'pair.json').write_text(json.dumps(pair))
+PY
+```
+
+Use two trusted local BUSCO transcriptome runs on **these exact files** with
+the same software, settings and lineage release. Keep the unedited full
+tables as `$B/before.tsv` and `$B/after.tsv`. Check the producer records
+before pinning. A full table alone cannot authenticate which FASTA was run.
+The following command creates the separate configuration with paths relative
+to the JSON. Use one pair per source, each against the same unmodified
+species background. For multiple comparisons combine the `pairs` arrays
+using distinct paths relative to the combined file or absolute paths. All
+comparisons in the file must share one BUSCO version, dated lineage release
+and marker inventory, including comparisons for different species.
+
+```bash
+PYTHONPATH=workflow/support python - "$B" <<'PY'
+import json, sys
+from pathlib import Path
+from input_generation_array_state import digest
+from refinement_split_busco import SplitBusco
+
+out = Path(sys.argv[1])
+pair = json.loads((out/'pair.json').read_text())
+for phase in ('before', 'after'):
+    cds, table = phase + '.fa', phase + '.tsv'
+    pair[phase] = dict(cds=cds, cds_sha256=digest(out/cds), table=table, table_sha256=digest(out/table))
+path = out/'split.json'
+with path.open('x') as stream:
+    json.dump(dict(schema=1, pairs=[pair]), stream, indent=2)
+print(SplitBusco(path).pairs)
+PY
+python "$R" finalize --output "$root" --protein-evidence "$E" --split-busco "$B/split.json" --cpus 4
+python "$R" qc --output "$root" --protein-evidence "$E" --split-busco "$B/split.json" --cpus 4
+```
+
+Use the same flags for `run` and `status`. Only the effective receipt binds
+the BUSCO policy, configuration and four file hashes. A changed pin or
+omitted option requires a new finalize. Targets without a pair follow the
+existing policy. A changed file under an old pin fails verification.
+
+The reader expects representative DNA with unique, bare FASTA IDs and BUSCO
+6.1-style transcriptome tables with the version, dated lineage, complete
+marker inventory and seven-column header. Coordinates in `ID:0-2483` are
+zero-based inclusive nucleotides. Unrelated Missing, Duplicated and Fragmented
+markers are allowed. The source must have exactly two distinct single-copy
+Complete markers on disjoint regions. At least 90% of each marker's source
+codons must fall in its corresponding product's in-frame window, with at
+least two matching codons. A marker crossing into the other window is
+ambiguous, with one exception. The first marker may end on the exact
+in-frame ATG that begins the second product. That product must match the
+entire contiguous source CDS suffix through the stop and translate to the
+full remaining source protein. No other cross-window codon is allowed.
+In source-coordinate order each marker must remain individually Complete
+on its named product with no other markers there and no score decrease.
+Product IDs are arbitrary. The ordered DNA hashes must match the two
+validated native paths. Every other representative ID and DNA must match
+between inputs and, for a new adoption, the published background.
+
+Inspect `split_busco` in the split decisions for the IDs, DNA hashes, regions,
+scores and reason even when the panel vetoes adoption. `marker_coverage`
+reports matched and total codons for each assessed region. `terminal_touch`
+identifies the first marker and zero-based source start codon when present.
+The added basis is
+`oriongeno_reciprocal_boundaries_swissprot_omamer_busco`. Its `fallback`
+retains the earlier decision, reciprocal votes and excluded donors.
+Look for `busco_original_exclusion` and `same_source_links` on each affected
+pair. Only `split_applied` retires the original.
+
 ## Small benchmark
 
 Use one target first. Time with `/usr/bin/time -p` and record CPUs, database
@@ -195,6 +329,7 @@ unfiltered pytest wrapper so the fast and runtime files both run.
 bash workflow/tests/run_in_runtime.sh python -m pytest -q -ra \
   workflow/tests/test_protein_evidence.py \
   workflow/tests/test_refinement_protein_boundaries.py \
+  workflow/tests/test_refinement_split_busco.py \
   workflow/tests/test_rescue_model_store_patch.py \
   workflow/tests/test_rescue_swissprot_evidence.py \
   workflow/tests/test_rescue_admission_replay.py \

@@ -3920,3 +3920,255 @@ def test_protein_evidence_only_invalidates_effective_stage(tmp_path):
     for option in (session, None):
         stages = refinement.inspect_stages(root, value, protein_evidence=option)
         assert [name for name, valid in stages.items() if not valid] == ['effective']
+
+
+@pytest.mark.parametrize('case', [
+    'flank_orientation', 'cross_block', 'reuse', 'no_busco', 'already_accepted', 'synonymous', 'noncanonical',
+    'empty_window', 'cross_chr_touch', 'cross_chr_no_busco', 'cross_chr_wrong_strand', 'cross_chr_off_locus',
+    'cross_chr_tied_bounds', 'cross_chr_internal', 'cross_chr_unexamined', 'cross_chr_bad_raw', 'cross_chr_projection',
+    'cross_chr_rival', 'cross_chr_one_branch', 'cross_chr_low_coverage',
+    'rival', 'third_partner', 'duplicate', 'unverified', 'bad_raw', 'internal', 'unlinked_internal', 'internal_gff', 'alias',
+    'off_locus', 'wrong_order', 'wrong_strand', 'projection', 'copy', 'fusion', 'one_branch', 'minimum',
+    'missing_reverse', 'fusion_hog', 'hog_only', 'te', 'competing', 'length', 'lower_score',
+])
+def test_busco_only_resolves_exclusive_peripheral_ambiguity(tmp_path, flanked_native_pair, monkeypatch, case):
+    from workflow.tests.test_refinement_split_busco import paired_files, pin
+
+    f = flanked_native_pair
+    n = refinement.refinement_native_splits
+    busco = refinement.refinement_split_busco
+    fixture = import_module('test_projected_refinement')
+    first = 'ATGATG' + 'AAA' * 98 + 'GTTTAA'
+    second = ('TTG' if case == 'noncanonical' else 'ATG') + 'TTT' * 99 + 'TAA'
+    fused = first[:-6] + second
+    genome = 'C' * 1000 + first + 'AC' * 70 + 'AG' + second
+    a, b = [1000, 1000 + len(first), 0], [len(genome) - len(second), len(genome), 0]
+    original = fixture.source_model('g', [[1000, a[1]-6, 0], b], fused, '+')
+    loci = [dict(gene_id='target_g', candidates=[original])]
+    monkeypatch.setattr(refinement, 'iter_loci', lambda *_: iter(loci))
+    paths = [dict(seqid='c', strand='+', start=block[0], end=block[1], cds=[block],
+                  native_gene_id=q, native_transcript_id=q + '.1') for q, block in [('x', a), ('y', b)]]
+    if case == 'competing':
+        paths.append(dict(paths[0], start=1003, cds=[[1003, a[1], 0]], native_gene_id='alt', native_transcript_id='alt.1'))
+    other = dict(source_gene_id='other', strand='+', blocks=[[1340, 1400, 0]])
+    ownership = fixture.ownership([original, other] if case == 'internal_gff' else [original])
+    _, groups = n.native_paths_by_ownership(paths, ownership, include_merges=False)
+    f.candidate.update(proteins=[str(fixture.Seq(s).translate())[:-1] for s in (first, second)],
+                       source_protein=original['protein'])
+    f.hits.clear()
+    _combined_panel(f, monkeypatch, case)
+    if case == 'te':
+        scores = f.search.protein_evidence.search(f.candidate['proteins'])
+        scores[original['protein']]['swissprot']['group'] = 'both'
+    if case == 'competing':
+        from workflow.tests.test_protein_evidence import evidence
+
+        scores = f.search.protein_evidence.search(f.candidate['proteins'])
+        scores[f.candidate['proteins'][0][1:]] = evidence()
+    for donor in ('near', 'far', 'third'):
+        for p, q in zip(f.candidate['proteins'], 'xy', strict=True):
+            hit = f.alignment(p, donor, q)
+            hit[1]['bounds'] = (0, len(p), len(p), 0, len(p), len(p))
+            f.hits.append(hit)
+    f.target.update(l=('l', 'c', '-', 20, 120), r=('r', 'c', '+', 2100, 2200),
+                    target_g=('g', 'c', '+', 1000, len(genome)))
+    pos = f.search.positions['third'] = dict(
+        x=('x', 'd', '+', 10, 310), y=('y', 'd', '+', 12000, 12300),
+        lo=('lo', 'd', '+', 0, 5), hi=('hi', 'd', '+', 13000, 13100),
+        z=('z', 'd', '+', 11000, 11300))
+    local = [('l', 'lo', 100), ('target_g', 'x', 100), ('target_g', 'y', '80L'), ('r', 'hi', 100)]
+    blocks = [local]
+    if case == 'cross_block':
+        blocks.append([local[0], local.pop(2), local[-1]])
+    if case.startswith('cross_chr') or case == 'empty_window':
+        # The third chromosome brackets the target without assigning either product.
+        pos.update(low=('low', 'f', '+', 0, 5), high=('high', 'f', '+', 14000, 14100))
+        empty = [('l', 'low', 100), ('r', 'high', 100)]
+        blocks.append(empty)
+    if case.startswith('cross_chr'):
+        # An inverted block independently brackets y. Its bounds do not apply to x.
+        pos.update(y=('y', 'e', '-', 12000, 12300), lo2=('lo2', 'e', '-', 10, 20),
+                   hi2=('hi2', 'e', '-', 13000, 13100))
+        other_block = [('l', 'hi2', 100), local.pop(2), ('r', 'lo2', 100)]
+        blocks.append(other_block)
+        if case == 'cross_chr_wrong_strand':
+            pos['y'] = ('y', 'e', '+', 12000, 12300)
+        if case == 'cross_chr_off_locus':
+            # y fits the unrelated empty window but lies outside its own.
+            pos.update(lo2=('lo2', 'e', '-', 12400, 12500), low=('low', 'e', '-', 14000, 14100),
+                       high=('high', 'e', '-', 0, 5))
+        if case == 'cross_chr_tied_bounds':
+            pos['lo3'] = ('lo3', 'e', '-', 12400, 12500)
+            other_block.append(('r', 'lo3', 100))
+        if case in ('cross_chr_internal', 'cross_chr_unexamined'):
+            f.target['other'] = ('other', 'c', '+', 1340, 1400)
+            if case == 'cross_chr_internal':
+                pos['internal'] = ('internal', 'f', '+', 500, 800)
+                empty.insert(1, ('other', 'internal', 100))
+            else:
+                blocks.append([('other', 'missing', 100)])
+    if case in ('already_accepted', 'reuse'):
+        f.target['l'] = ('l', 'c', '+', 20, 120)
+    if case == 'reuse':
+        f.target['u'] = ('u', 'c', '+', 0, 10)
+        pos.update(up=('up', 'remote', '+', 0, 10), left=('left', 'remote', '+', 50, 80))
+        blocks.append([('u', 'up', 100), ('l', 'left', 100)])
+    if case in ('rival', 'cross_chr_rival'):
+        blocks.append([('remote', 'y', 100)])
+    if case == 'third_partner':
+        blocks.append([('target_g', 'z', 100)])
+    if case == 'duplicate':
+        blocks.append([local[1]])
+    if case in ('internal', 'unlinked_internal'):
+        f.target['other'] = ('other', 'c', '+', 1100, 1200)
+        if case == 'internal':
+            local.insert(2, ('other', 'z', 100))
+    if case == 'alias':
+        f.target['g'] = f.target['target_g']
+    if case == 'off_locus':
+        pos['y'] = ('y', 'other', '+', 12000, 12300)
+    if case == 'wrong_order':
+        pos.update(x=('x', 'd', '+', 12000, 12300), y=('y', 'd', '+', 10, 310))
+    if case == 'wrong_strand':
+        pos['y'] = ('y', 'd', '-', 12000, 12300)
+    if case == 'copy':
+        f.hits.append(f.alignment(f.candidate['proteins'][1], 'third', 'z', 95, coverage=.2))
+    if case in ('projection', 'cross_chr_projection'):
+        monkeypatch.setattr(n, 'merge_projection_claims', lambda *a, **kw: {('third', 'y'): 'conflicting_projection_query'})
+    if case == 'fusion':
+        f.hits.append(f.alignment(original['protein'], 'third', 'fused'))
+    if case in ('one_branch', 'cross_chr_one_branch'):
+        f.panel['sister_clades']['target'] = [[['near', 'far'], ['third']]]
+    if case == 'minimum':
+        f.params['min_support'] = 3
+    if case == 'missing_reverse':
+        monkeypatch.setattr(n.boundaries, 'reverse_search', lambda *a, **kw: {})
+    if case == 'length':
+        f.params['min_cds_nt'] = len(first)
+    links, raw = _anchor_data(*blocks, swap=True)
+    if case in ('bad_raw', 'cross_chr_bad_raw'):
+        raw = raw.replace(b'80L', b'80LL')
+    f.blocks['third'] = n.scored_anchor_blocks(links, raw, swap=True)
+    if case == 'unverified':
+        f.blocks['third'] = list(f.blocks['third'])
+    if case not in ('no_busco', 'cross_chr_no_busco'):
+        product = first.replace('AAA', 'AAG', 1) if case == 'synonymous' else first
+        regions = {'cross_chr_touch': ('0-302', '303-602'),
+                   'cross_chr_low_coverage': ('0-2', '300-602')}.get(case, ('0-299', '300-602'))
+        config = paired_files(tmp_path, species='target', owner='g', source='target_g', dna=fused,
+                              products=(product, second), regions=regions)
+        if case == 'lower_score':
+            after = tmp_path / 'after.tsv'
+            after.write_text(after.read_text().replace('\t44\t', '\t40\t'))
+            pin(config, json.loads(config.read_text()))
+        f.search.split_busco = busco.SplitBusco(config)
+    selected = {'target_g': {'candidate_id': original['candidate_id']}}
+    request = dict(sources={'target': dict(gff='unused', genetic_code=1)}, parameters=f.params)
+    decisions = []
+    genes, _, _, _, audit = refinement._prepare_reviewed_models(
+        request, 'target', None, selected, donor_search=f.search, genome=fixture.Genome(genome),
+        ownership=ownership, fission_groups=groups, fission_decisions=decisions)
+    record, = [row for row in decisions if row['oriongeno_transcripts'] == ['x.1', 'y.1']]
+    json.dumps(decisions)
+    if case in ('no_busco', 'cross_chr_no_busco'):
+        assert 'split_busco' not in record
+        assert record['fallback']['protein_boundary']['excluded_donors']['third'] == 'rival_target_assignment'
+    else:
+        assert record['split_busco']['reason'] == {'synonymous': 'ordered_product_cds_mismatch',
+                                                  'cross_chr_low_coverage': 'insufficient_source_marker_coverage',
+                                                  'lower_score': 'lower_product_score'}.get(case, busco.SUPPORTED)
+    if case in ('flank_orientation', 'cross_block', 'reuse', 'already_accepted', 'empty_window', 'cross_chr_touch'):
+        assert record['reason'] == 'split_applied' and len(genes) == 2 and len(audit) == 1
+        basis = refinement.protein_policy.SPLIT_BASIS if case == 'already_accepted' else busco.BASIS
+        assert record['basis'] == audit[0]['basis'] == basis
+        assert all(selected[g['gene_id']]['reason'] == basis for g in genes)
+        assert {p['species'] for p in record['support']} == {'near', 'far'}
+        assert all(p['first']['terminal_alignment'] and p['second']['reverse_hit'] for p in record['support'])
+        fallback = record['fallback']
+        assert fallback['excluded_donors'] == {'third': 'ambiguous_flanks'}
+        pair = fallback['checked_pairs']['third']
+        assert pair['same_source_links'] == [['target_g', 'x'], ['target_g', 'y']]
+        assert 'pair_role' not in pair and 'reverse_hit' not in pair['second']
+        if case != 'already_accepted':
+            assert pair['busco_original_exclusion'] == 'rival_target_assignment'
+        if case == 'cross_chr_touch':
+            assert record['split_busco']['terminal_touch']['source_codon'] == 100
+            assert pair['gap_bases'] is None and pair['relative_locus'] == 'ambiguous'
+    else:
+        assert not genes and not audit and record['reason'] != 'split_applied'
+        if case == 'noncanonical':
+            assert record['fallback']['reason'] == 'noncanonical_start_codon'
+        if case == 'te':
+            assert record['protein_evidence']['reason'] == 'te_support'
+        if case == 'internal_gff':
+            assert record['reason'] == 'conflicting_source_ownership'
+        if case in ('projection', 'cross_chr_projection', 'copy'):
+            assert record['fallback']['protein_boundary']['excluded_donors']['third'] == (
+                'ambiguous_protein_hit' if case == 'copy' else 'conflicting_projection_query')
+        elif case == 'cross_chr_one_branch':
+            assert record['fallback']['protein_boundary']['reason'] == 'insufficient_independent_reciprocal_pairs'
+        elif case.startswith('cross_chr'):
+            assert record['fallback']['protein_boundary']['excluded_donors']['third'] == 'rival_target_assignment'
+        if case in ('length', 'competing'):
+            assert record['reason'] == ('short_complete_cds' if case == 'length' else 'competing_splits')
+
+
+def test_split_busco_effective_receipt_and_cli(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from workflow.tests.test_refinement_split_busco import paired_files
+
+    inputs, edges, _ = tiny_inputs(tmp_path)
+    root = tmp_path / 'run'
+    config = paired_files(tmp_path, species='Species_target')
+    value = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    session = SimpleNamespace(contract={'schema': 1}, check=lambda: None, counts={})
+    monkeypatch.setattr(refinement.protein_policy, 'ProteinEvidence', lambda *args, **kwargs: session)
+    parser = refinement.parser()
+
+    def invoke(command, options):
+        args = parser.parse_args([command, '--output', str(root), *options])
+        with refinement.invocation_context():
+            refinement._main(args)
+        return capsys.readouterr().out
+
+    protein = ['--protein-evidence', 'pins.json']
+    paired = ['--split-busco', str(config)]
+    with pytest.raises(ValueError, match='requires --protein-evidence'):
+        invoke('run', paired)
+    invoke('run', protein + paired)
+    effective = root / 'effective' / 'receipt.json'
+    key = json.loads(effective.read_text())['key']
+    assert key['split_busco']['config_sha256'] == refinement.digest(config)
+    assert key['protein_evidence'] == session.contract
+    for command in ('status', 'qc'):
+        assert all(json.loads(invoke(command, protein + paired))['stages'].values())
+    assert not json.loads(invoke('status', protein))['stages']['effective']
+    with pytest.raises(ValueError, match='effective'):
+        invoke('qc', protein)
+    config.write_text(config.read_text() + '\n')
+    stages = json.loads(invoke('status', protein + paired))['stages']
+    assert [k for k, v in stages.items() if not v] == ['effective']
+    invoke('finalize', protein + paired)
+    updated = json.loads(effective.read_text())['key']
+    assert updated['dependencies'] == key['dependencies'] and updated['split_busco'] != key['split_busco']
+    assert not refinement.inspect_stages(root, value, protein_evidence=session)['effective']
+    previous = effective.read_bytes()
+    hash_outputs = refinement.rescue.hash_outputs
+
+    def mutate_after_hash(directory, **kwargs):
+        hashes = hash_outputs(directory, **kwargs)
+        if (directory / 'inputs.tsv').is_file():
+            config.write_text(config.read_text() + '\n')
+        return hashes
+
+    config.write_text(config.read_text() + '\n')
+    with monkeypatch.context() as patch:
+        patch.setattr(refinement.rescue, 'hash_outputs', mutate_after_hash)
+        with pytest.raises(OSError, match='changed'):
+            invoke('finalize', protein + paired)
+    assert effective.read_bytes() == previous
+    (tmp_path / 'before.tsv').write_text('stale')
+    for command in ('run', 'finalize', 'status', 'qc'):
+        with pytest.raises(ValueError, match='hash mismatch'):
+            invoke(command, protein + paired)

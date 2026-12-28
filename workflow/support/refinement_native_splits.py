@@ -15,6 +15,7 @@ from Bio.Seq import Seq
 try:
     import protein_evidence as protein_policy
     import refinement_protein_boundaries as boundaries
+    import refinement_split_busco as busco
     from fasta_sequence_store import fasta_records
     from gene_model_store import iter_loci
     from rescue_architecture import ORDINARY_SEARCHES, _has_rival, _offer
@@ -25,6 +26,7 @@ try:
 except ImportError:
     from . import protein_evidence as protein_policy
     from . import refinement_protein_boundaries as boundaries
+    from . import refinement_split_busco as busco
     from .fasta_sequence_store import fasta_records
     from .gene_model_store import iter_loci
     from .rescue_architecture import ORDINARY_SEARCHES, _has_rival, _offer
@@ -943,6 +945,10 @@ class _UnverifiedBlocks(list):
     """Keep the ordinary pair lists when raw links could not be replayed."""
 
 
+class _ReplayedBlocks(list):
+    """Distinguish exact raw replays from plain legacy block lists."""
+
+
 def scored_anchor_blocks(blocks, raw, *, swap=False):
     """Use scores only for exact, complete replays of the published block list."""
     if swap:
@@ -950,7 +956,7 @@ def scored_anchor_blocks(blocks, raw, *, swap=False):
     if not raw:
         return _UnverifiedBlocks(blocks)
     rows = io.BytesIO(raw)
-    scored = []
+    scored = _ReplayedBlocks()
     try:
         for block in blocks:
             if not block or next(rows).rstrip(b'\r\n') != b'###':
@@ -1057,6 +1063,7 @@ def outer_anchor_blocks(blocks, target, donor, *, track_assignments=False, track
         # Only retain unique queries of two-partner sources. Repeated edges
         # were marked unsafe before the per-query sets collapsed them.
         degree = Counter(t for ids in targets.values() for t in ids)
+        index.raw_replayed = isinstance(blocks, _ReplayedBlocks)
         index.pair_sources = {}
         for q, ids in targets.items():
             if len(ids) == 1 and q not in unsafe_donors:
@@ -1233,6 +1240,59 @@ def _same_source_pair(index, source, span, positions, queries):
             found += len(linked)
         windows.append((block, a, b, internal, None))
     return found == 2 and _consistent_bounds(index, span, positions, windows, require_local_reuse=True)
+
+
+def _exclusive_source_pair(index, species, owner, span, positions, queries):
+    """Prove the two local assignments without using peripheral markers as votes."""
+    if not getattr(index, 'raw_replayed', False) or len(queries) != 2 or queries[0] == queries[1]:
+        return None
+    source = _source_anchor(index.target, species, owner)
+    # pair_sources counts every link across the comparison, including repeats,
+    # remote assignments and links that did not produce an interval.
+    if (not source or source == '.' or any(index.pair_sources.get(q) != source for q in queries)
+            or ({owner, species + '_' + owner} - {source}) & index.assigned_targets):
+        return None
+    locus, chrom, strand, start, stop = index.target[source]
+    if (locus in index.target_aliases or strand not in ('+', '-') or (chrom, strand) != (span['seqid'], span['strand'])
+            or not 0 <= start < stop or start >= span['end'] or stop <= span['start']):
+        return None
+    # Inspect the BED too. An unlinked internal gene, alias or overlapping
+    # copy must not disappear simply because the block reader dropped it.
+    lo, hi = min(start, span['start']), max(stop, span['end'])
+    for key, (gene, seqid, _, a, b) in index.target.items():
+        if key != source and (gene in (owner, locus) or (seqid == chrom and a < hi and b > lo)):
+            return None
+    for q in queries:
+        gene, seqid, _, a, b = positions[q]
+        if any(k != q and (p[0] == gene or (p[1] == seqid and p[3] < b and p[4] > a))
+               for k, p in positions.items()):
+            return None
+    blocks = index.overlapping(span)
+    if not _all_bounds_examined(index, span, span['start'], span['end'], len(blocks)):
+        return None
+    found = []
+    for block in blocks:
+        flanks = _block_flanks(block, span, 500_000)
+        if not flanks or not block['clean']:
+            return None
+        left, right, internal = flanks
+        linked = block['links'].get(source, ())
+        if internal != len(linked):
+            return None
+        if len(linked) == 2 and collinear_gap(*(positions[q] for q in queries)) is None:
+            return None
+        # As in _same_source_pair, each link must fit every enclosing
+        # interval of its own block. Empty windows cannot place either query.
+        for a in left:
+            for b in right:
+                region = _outer_region(block, a, b, strand, 500_000)
+                if (not region or start < a[1] or stop > b[0]
+                        or any(not within_flanks(region[:3], positions[q]) or positions[q][2] != region[3]
+                               for q in linked)):
+                    return None
+        found.extend(linked)
+    if sorted(found) == sorted(queries):
+        return [[source, q] for q in queries]
 
 
 def _outer_region(block, a, b, strand, limit):
@@ -1499,10 +1559,13 @@ class DonorSearch:
     """Share one lazily built protein database across the finalization targets."""
 
     def __init__(self, panel, db, directory, cpus, rna_counts=None, *, flanking_blocks=None,
-                 protein_boundary_mode='default', protein_evidence=None):
+                 protein_boundary_mode='default', protein_evidence=None, split_busco=None):
         boundaries.mode_key(protein_boundary_mode)
         if protein_evidence is not None and protein_boundary_mode != 'default':
             raise ValueError('Choose one protein evidence policy')
+        if split_busco is not None and protein_evidence is None:
+            raise ValueError('--split-busco requires --protein-evidence')
+        self.split_busco = split_busco
         self.protein_evidence = protein_evidence
         self.protein_boundary_mode = protein_boundary_mode
         self.panel = panel
@@ -2593,6 +2656,13 @@ class DonorSearch:
             return 'incompatible_anchor_order'
         combined = self.protein_evidence is not None
         abstain = self._boundary_flanks(species, donor, candidate, queries, pair)
+        if (combined and abstain == 'rival_target_assignment' and self.split_busco is not None
+                and candidate.get('split_busco', {}).get('reason') == busco.SUPPORTED):
+            links = _exclusive_source_pair(self._outer_index(species, donor), species, candidate['owner'],
+                                           candidate['source_span'], positions, queries)
+            if links:
+                pair.update(same_source_links=links, busco_original_exclusion=abstain)
+                abstain = 'ambiguous_flanks'
         if abstain and (not combined or abstain != 'ambiguous_flanks'):
             return abstain
         # For the combined route a weak first hit or unclear flanks must
@@ -2688,7 +2758,20 @@ class DonorSearch:
                                                          'off_locus_projection', 'conflicting_projection_query'}))
             support_groups = _support_groups(groups, votes)
             if self.protein_evidence is not None:
+                pairs = audit['checked_pairs']
+                extra = {d for d, p in pairs.items() if 'busco_original_exclusion' in p}
+                if extra:
+                    # A new adoption must also prove any other assigned
+                    # abstentions, even those the original policy tolerated.
+                    for d, pair in pairs.items():
+                        if d not in extra and excluded.get(d) == 'ambiguous_flanks' and 'same_source_links' in pair:
+                            queries = [pair[part]['query'] for part in ('first', 'second')]
+                            if not _exclusive_source_pair(self._outer_index(species, d), species, candidate['owner'],
+                                                          candidate['source_span'], self._positions(d), queries):
+                                excluded[d] = 'unverified_same_source_links'
                 audit.update(protein_policy.boundary_decision(record, audit, votes, support_groups))
+                if extra:
+                    audit['route'] = busco.BASIS
             else:
                 audit.update(boundaries.route_decision(self.protein_boundary_mode, votes, support_groups,
                                                       record['minimum_species'], evidence))
@@ -2915,6 +2998,8 @@ class DonorSearch:
                            'ambiguous_donor_species': sorted(ambiguous | (support.keys() & opposed.keys()))}
             if self.protein_evidence is not None:
                 result[key]['protein_evidence'] = architectures[key]
+                if 'split_busco' in candidate:
+                    result[key]['split_busco'] = candidate['split_busco']
             if insufficient and key not in accession_keys:
                 if shared_hits is None:
                     shared_hits = _shared_split_hits(candidates, best, pair_policy)
