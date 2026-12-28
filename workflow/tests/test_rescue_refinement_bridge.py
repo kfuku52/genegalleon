@@ -32,7 +32,7 @@ def fixture(*, intact=False):
 
 
 def classify(catalog, models, edges, rna=()):
-    return refinement.classify_predictions(models, catalog, edges, refinement.DEFAULTS, list(rna), 'assembly')
+    return refinement.classify_predictions(models, catalog, edges, dict(refinement.DEFAULTS, min_cds_nt=0), list(rna), 'assembly')
 
 
 class Genome:
@@ -177,7 +177,7 @@ def test_split_model_proposal_requires_adjacent_same_strand_coding_owners(case):
                 sequence='ATG' + 'AAA' * 18 + 'TAA', coverage=1.0, identity=1.0,
                 problems=['frameshift' if case == 'frameshift' else 'unanchored_genome_search'],
                 evidence={'donor': 'Species_donor', 'query': 'donor_gene'})
-    models = rescue.consolidate([path], owners, 'Species_target')
+    models = rescue.consolidate([path], owners, 'Species_target', params={'min_cds_nt': 0})
     assert models[0]['status'] == 'unresolved'
     proposals = rescue.split_model_candidates(models, rescue.OwnershipIndex(owners), 'Species_target')
     assert len(proposals) == (1 if case == 'adjacent' else 0)
@@ -203,7 +203,7 @@ def test_split_model_proposal_uses_one_path_for_all_fragments(widths, gap_gene):
     path = dict(seqid='chr1', strand='+', cds=blocks, sequence='ATG' + 'AAA' * (sum(widths) // 3 - 2) + 'TAA',
                 coverage=1.0, identity=1.0, problems=[],
                 evidence={'donor': 'Species_donor', 'query': 'donor_gene'})
-    models = rescue.consolidate([path], owners, 'Species_target')
+    models = rescue.consolidate([path], owners, 'Species_target', params={'min_cds_nt': 0})
     assert models[0]['status'] == 'unresolved'
     proposals = rescue.split_model_candidates(models, rescue.OwnershipIndex(owners), 'Species_target')
     if gap_gene:
@@ -341,7 +341,7 @@ def test_gene_level_primary_fasta_does_not_mark_rescue_alternative_as_mismatched
     for mode, evidence, admitted in [('rna_required', None, False), ('conservation_supported', None, True),
                                     ('rna_required', rna, True)]:
         root = tmp_path / ('catalog_' + mode + ('_rna' if evidence else ''))
-        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode)
+        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode, min_cds_nt=0)
         directory = refinement.catalog_species(root, value, 'Species_target')
         row = json.loads((directory / 'loci.jsonl').read_text())
         candidate, = [c for c in row['candidates'] if c.get('rescue_alternative_coding_path')]
@@ -353,13 +353,26 @@ def test_gene_level_primary_fasta_does_not_mark_rescue_alternative_as_mismatched
         assert len(full['loci'][0]['candidates']) == 2
         assert all(c['quality']['usable'] for c in full['loci'][0]['candidates'])
         assert refinement.verify_inputs(effective / 'inputs.tsv')
+    # A frozen alternative with full RNA evidence still requires a length exception.
+    root = tmp_path / 'length_gate'
+    value = refinement.plan(root, inputs=inputs, edges=edges, rna=rna, mode='off', min_cds_nt=18)
+    effective = refinement.finalize(root, value)
+    decision, = refinement.read_table(effective / 'short_cds.tsv')
+    assert decision['cds_nt'] == '12' and decision['decision'] == 'withhold'
+    assert json.loads(decision['support'])['rna_paths']
+    with refinement.open_text(effective / 'full_annotation/Species_target.gff3.gz') as stream:
+        full_text = stream.read()
+    assert 'ID=primary;' in full_text and 'ID=alternative;' not in full_text
+    with refinement.open_text(effective / 'source_annotation/Species_target.gff3.gz') as stream:
+        assert stream.read() == gff.read_text()
+    assert refinement.verify_inputs(effective / 'inputs.tsv')
     # A marker supplied through explicit inputs cannot waive a partial ORF,
     # even when target RNA follows exactly that incomplete coding path.
     gff.write_text(gff.read_text().replace('CDS\t21\t26', 'CDS\t21\t23'))
     rna.write_text(rna.read_text().replace('[[0,6],[20,26]]', '[[0,6],[20,23]]'))
     for mode, evidence in [('conservation_supported', None), ('rna_required', rna)]:
         root = tmp_path / ('partial_' + mode)
-        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode)
+        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode, min_cds_nt=0)
         directory = refinement.catalog_species(root, value, 'Species_target')
         locus = json.loads((directory / 'loci.jsonl').read_text())
         candidate, = [c for c in locus['candidates'] if c.get('rescue_alternative_coding_path')]
@@ -399,7 +412,7 @@ def test_refinement_prediction_completes_genomic_terminus_before_normal_acceptan
                 for regions in windows.values() for region in regions]
     monkeypatch.setattr(refinement.rescue, 'search_intervals', local_search)
     root = tmp_path / 'refinement'
-    value = refinement.plan(root, inputs=inputs, edges=edges)
+    value = refinement.plan(root, inputs=inputs, edges=edges, min_cds_nt=0)
     directory = refinement.predict_species(root, value, 'Species_target')
     predicted, = json.loads((directory / 'predictions.json').read_text())
     assert predicted['status'] == 'accepted' and predicted['change_type'] == 'model_revision'
@@ -407,6 +420,18 @@ def test_refinement_prediction_completes_genomic_terminus_before_normal_acceptan
     assert predicted['candidate']['blocks'] == [[0, 18, 0]]
     assert predicted['candidate']['quality']['representative_eligible']
     assert all(a['terminal_completion']['status'] == 'completed' for a in predicted['alignments'])
+
+    current = tmp_path / 'default'
+    plan = refinement.plan(current, inputs=inputs, edges=edges)
+    assert plan['request']['parameters']['min_cds_nt'] == 93
+    directory = refinement.predict_species(current, plan, 'Species_target')
+    proposal, = json.loads((directory / 'predictions.json').read_text())
+    assert proposal['status'] == 'proposal' and 'short_complete_cds' in proposal['problems']
+    decision, = refinement.read_table(directory / 'short_cds.tsv')
+    assert decision['decision'] == 'withhold' and decision['cds_nt'] == '18'
+    assert json.loads(decision['support'])['donors'] == names[1:]
+    with pytest.raises(ValueError):
+        refinement.plan(current, inputs=inputs, edges=edges, min_cds_nt=0)
 
 
 def test_rescue_query_resolution_requires_usable_exact_frozen_protein(tmp_path):

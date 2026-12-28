@@ -64,6 +64,8 @@ gene_model_rescue_minimum_broad_coverage="${gene_model_rescue_minimum_broad_cove
 gene_model_rescue_minimum_lower_coverage_identity="${gene_model_rescue_minimum_lower_coverage_identity:-0.70}"
 gene_model_rescue_minimum_identity="${gene_model_rescue_minimum_identity:-0.5}"
 gene_model_rescue_max_interval="${gene_model_rescue_max_interval:-200000}"
+gene_model_min_cds_nt="${gene_model_min_cds_nt-93}"
+gene_model_short_cds_exceptions="${gene_model_short_cds_exceptions-}"
 gene_model_rescue_max_intron="${gene_model_rescue_max_intron:-20000}"
 gene_model_species_profiles="${gene_model_species_profiles:-}"
 gene_model_genome_index_cache="${gene_model_genome_index_cache:-}"
@@ -2737,6 +2739,7 @@ prepare_gene_model_rescue() {
   }
   rescue_args=(plan "${rescue_args[@]}" --cds-dir "${species_cds_dir}" --gff-dir "${species_gff_dir}"
     --genome-dir "${species_genome_dir}" --busco-dir "${species_busco_short_dir}"
+    --min-cds-nt "${gene_model_min_cds_nt}"
     --tree "${rescue_tree}" --output "${gene_model_rescue_dir}" --model-storage "${gene_model_rescue_model_storage}"
     --common-references "${gene_model_rescue_common_references}" --nearest-references "${gene_model_rescue_nearest_references}"
     --minimum-busco "${gene_model_rescue_minimum_busco}" --minimum-coverage "${gene_model_rescue_minimum_coverage}"
@@ -2748,6 +2751,7 @@ prepare_gene_model_rescue() {
     --unanchored-min-species "${gene_model_rescue_unanchored_min_species}"
     --terminal-max-extension "${gene_model_rescue_terminal_max_extension}"
     --terminal-max-unaligned-c-overhang "${gene_model_rescue_terminal_max_unaligned_c_overhang}")
+  [[ -z "${gene_model_short_cds_exceptions}" ]] || rescue_args+=(--short-cds-exceptions "${gene_model_short_cds_exceptions}")
   [[ -z "${assembly_dir}" ]] || rescue_args+=(--transcriptome-assembly-dir "${assembly_dir}")
   [[ -z "${gene_model_rescue_model_repair_targets}" ]] || rescue_args+=(--model-repair-targets "${gene_model_rescue_model_repair_targets}")
   [[ -z "${gene_model_rescue_prediction_cache}" ]] || rescue_args+=(--prediction-cache "${gene_model_rescue_prediction_cache}")
@@ -2836,7 +2840,9 @@ prepare_gene_model_refinement() {
     --minimum-coverage "${gene_model_rescue_minimum_coverage}" --minimum-identity "${gene_model_rescue_minimum_identity}"
     --minimum-broad-coverage "${gene_model_rescue_minimum_broad_coverage}"
     --minimum-lower-coverage-identity "${gene_model_rescue_minimum_lower_coverage_identity}"
+    --min-cds-nt "${gene_model_min_cds_nt}"
     --max-intron "${gene_model_rescue_max_intron}" --max-interval "${gene_model_rescue_max_interval}")
+  [[ -z "${gene_model_short_cds_exceptions}" ]] || refinement_args+=(--short-cds-exceptions "${gene_model_short_cds_exceptions}")
   if [[ -n "${gene_model_rescue_donor_plan:-}" ]]; then
     refinement_args+=(--donor-plan "${gene_model_rescue_donor_plan}")
   fi

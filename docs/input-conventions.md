@@ -200,6 +200,36 @@ Important behavior:
   because GeneGalleon does not translate CDS in that path; the trade-off is
   that codon-sequence-based analyses are unavailable.
 
+### Reviewed short CDS exceptions
+
+To retain a particular short predicted CDS, review its `short_cds.tsv` record
+and the sequence evidence. Supply a UTF-8 tab-delimited file with this exact
+header and one record per reviewed species and sequence.
+
+```tsv
+species	cds_sha256	justification
+```
+
+Copy the species label and lowercase 64-digit SHA-256 from the audit. The
+digest covers uppercase, spliced DNA in coding orientation including the stop,
+without a FASTA header, spaces or newline. Record the evidence in
+`justification`, such as a curated protein accession and the observation
+confirming the start and stop. Use a single nonempty line without tabs.
+Duplicate keys and malformed rows fail planning. A table may cover multiple
+species. An exception applies to all exact copies of that DNA in that species.
+Changed sequences and other species need their own review. Donor counts, RNA
+matches and prior adoption alone grant no exception.
+
+The [length settings](configuration-and-common-parameters.md#short-predicted-coding-sequences)
+control this review. The audit records species, source, candidate ID where
+available, reference, strand, zero-based half-open CDS blocks with phases,
+length, threshold, digest, decision, reason, support and justification.
+Support is JSON or `none` when absent. An `allow` decision records a length
+exception only. Check the usual QC and selection results for final adoption.
+The audit covers complete short candidates reaching the gate. It can contain
+separate rows for different searches or donors at the same path. A header
+alone means no short decisions were recorded.
+
 ### GFF source and transcript identity
 
 For an explicitly reviewed omission of annotations on references missing from a

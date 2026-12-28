@@ -283,6 +283,14 @@ def test_donor_free_native_uses_genomic_qc_and_one_model_per_gene(tmp_path, stra
                                  rescue.OwnershipIndex([]), models)
         assert second["genes"]["native"]["status"] == "already_rescued"
         assert models == [model]
+        withheld, rows = [], []
+        minimum = len(model["sequence"]) + 1
+        result = admission.admit(frozen, "Target_species", sequence, 1,
+                                 dict(refinement.DEFAULTS, min_cds_nt=minimum),
+                                 rescue.OwnershipIndex([]), withheld, short_audit=rows)
+        assert withheld == [] and result["genes"]["native"]["reasons"] == ["short_complete_cds"]
+        assert {row[2] for row in rows} == {"native.t", "native.alt"}
+        assert all(row[11] == "none" for row in rows)
 
 
 def test_completed_extension_reuses_old_searches_and_publishes_new_native_rescue(hidden_models, monkeypatch):

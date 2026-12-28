@@ -90,6 +90,7 @@ def hit(protein, donor, query, start=0, length=None):
     ('junction', 'possible_target_fusion_replicated_junction'), ('strict', 'insufficient_unambiguous_projections'),
     ('short', 'short_coding_intron'), ('near_tie', 'insufficient_collinear_donor_species'),
     ('missing_hit', 'insufficient_collinear_donor_species'), ('weak_hit', 'insufficient_collinear_donor_species'),
+    ('short_daughter', 'short_complete_cds'),
 ])
 def test_projected_fission_without_native(tmp_path, monkeypatch, case, reason):
     strand = '-' if case == 'minus' else '+'
@@ -155,10 +156,15 @@ def test_projected_fission_without_native(tmp_path, monkeypatch, case, reason):
                 bridge_witnesses['c', strand, head[1], b[0]].update({'r1': (1, 2), 'r2': (2, 3)})
             return {}
         monkeypatch.setattr(refine, 'native_rna_counts', witnesses)
-    decisions = []
+    decisions, short_audit = [], []
+    if case == 'short_daughter':
+        request['parameters'] = dict(refine.DEFAULTS, min_cds_nt=len(left))
     genes, _, _, _, audit = refine._prepare_reviewed_models(
         request, 'target', None, selected, donor_search=search, genome=Genome(dna), ownership=index,
-        fission_decisions=decisions, rna_counts=counts)
+        fission_decisions=decisions, rna_counts=counts, short_audit=short_audit)
+    if case == 'short_daughter':
+        assert len(short_audit) == 1 and short_audit[0][6] == len(right)
+        assert selected == {'target_fusion': {'candidate_id': original['candidate_id']}}
     assert [r['reason'] for r in decisions] == [reason] * (2 if case == 'strict' else 1)
     exclusions = {'fusion': 'competing_fusion', 'tie': 'ambiguous_protein_hit', 'near_tie': 'ambiguous_protein_hit',
                   'missing_hit': 'missing_paired_protein_hit', 'weak_hit': 'insufficient_homology',
@@ -647,6 +653,7 @@ def test_complementary_hits_nominate_but_never_vote(tmp_path, direction, reverse
     ('separate', 'separate_collinear_donor_genes'), ('rna', 'original_fragment_supported_by_rna'),
     ('short', 'short_coding_intron'), ('ambiguous', 'insufficient_unambiguous_projections'),
     ('lost_splice', 'replicated_lost_junction'), ('new_splice', 'merge_applied'),
+    ('short_merge', 'short_complete_cds'),
 ])
 def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
     first, last = 'ATG' + 'GCT' * 119, 'CAA' * 110 + 'TAA'
@@ -697,10 +704,15 @@ def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
                 bridge_witnesses[('c', strand, *site)].update({'r1': (1, 2), 'r2': (2, 3)})
             return {}
         monkeypatch.setattr(refine, 'native_rna_counts', witnesses)
-    decisions = []
+    decisions, short_audit = [], []
+    if case == 'short_merge':
+        request['parameters'] = dict(refine.DEFAULTS, min_cds_nt=len(first + last) + 1)
     genes, _, audit, _, _ = refine._prepare_reviewed_models(
         request, 'target', None, selected, donor_search=search, genome=Genome(dna), ownership=index,
-        merge_decisions=decisions, rna_counts=counts)
+        merge_decisions=decisions, rna_counts=counts, short_audit=short_audit)
+    if case == 'short_merge':
+        assert len(short_audit) == 1 and short_audit[0][6] == len(first + last)
+        assert selected == {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in fragments}
     assert [r['reason'] for r in decisions] == [reason]
     if reason == 'merge_applied':
         assert len(genes) == len(audit) == 1

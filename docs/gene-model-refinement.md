@@ -25,6 +25,32 @@ Frozen rescue publications can be consumed after a downstream helper update:
 their schema, plan, source inputs and dependency receipts are still verified,
 while producer execution continues to require its own recorded tool identities.
 
+## Short genomic coding paths
+
+The [shared length policy](configuration-and-common-parameters.md#short-predicted-coding-sequences)
+applies to complete genomic predictions before representative selection and
+publication of repairs or new transcripts. Without an exception, a short
+prediction remains a proposal even with RNA support or conservation-based
+selection. A merge must pass as a whole. Every daughter in a split must pass
+before the source gene can be retired. A reviewed repair or merge ID alone
+does not waive the length gate.
+
+Refinement rechecks known generated paths in the starting catalog, including
+frozen rescue primaries and alternative isoforms, even with prediction mode
+`off`. Withheld transcripts cannot return through the initial representative,
+longest-CDS fallback or derived full annotation. Source copies under
+`source_cds/` and `source_annotation/` retain the supplied evidence.
+Public and partial input models remain subject to their existing checks.
+
+Use `plan --short-cds-exceptions reviews.tsv` for
+[reviewed exact sequences](input-conventions.md#reviewed-short-cds-exceptions)
+or `plan --min-cds-nt 0` for historical length behavior. Set these explicitly
+when planning from an older rescue. Refinement freezes its own policy,
+review file digest and implementation. Changes require a new output directory.
+Inspect `catalog/<species>/short_cds.tsv` and `predictions/<species>/short_cds.tsv`
+for intermediate decisions. The combined `effective/short_cds.tsv` also covers
+final repair, split and merge decisions.
+
 ## Workflow
 
 ### Re-evaluate UTRs after coding-model completion
@@ -44,6 +70,10 @@ nonempty full coding intron chain, then unique same-strand coding overlap.
 Shared chains and multi-locus coding paths remain ambiguous. The UTR audit
 distinguishes ambiguous overlap, opposite-strand overlap, absence of coding
 overlap and contigs without native predictions.
+
+For a read-only TSV of missing or trimmed ends, structural problems and
+suspicious GFF3 `product` values, see [Review gene annotations](review-gene-annotations.md).
+You can review either file independently before deciding whether to reproject.
 
 To apply a corrected interpreter without rerunning coding selection or BUSCO,
 use a separate derivative publication:

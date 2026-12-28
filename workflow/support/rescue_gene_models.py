@@ -40,6 +40,7 @@ from Bio.Seq import Seq
 
 try:
     import busco_reference_quality as busco_reference_implementation
+    import short_cds_policy as short_cds
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
@@ -103,6 +104,7 @@ try:
     from stage_output_hashes import hash_outputs, hash_paths
 except ImportError:
     from . import busco_reference_quality as busco_reference_implementation
+    from . import short_cds_policy as short_cds
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from .cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
@@ -173,7 +175,7 @@ PARAMETERS = ("common_references", "nearest_references", "minimum_busco", "cscor
               "minimum_coverage", "minimum_identity", "max_intron", "genome_fallback",
               "minimum_broad_coverage", "minimum_lower_coverage_identity",
               "max_genome_queries", "unanchored_min_species", "terminal_max_extension",
-              "terminal_max_unaligned_c_overhang")
+              "terminal_max_unaligned_c_overhang", "min_cds_nt")
 
 
 try:
@@ -231,6 +233,8 @@ def identities():
     for package in ("locuskit", "kffractbias", "jcvi"):
         versions["source_hashes"].update(package_source_hashes(package))
     versions["implementation"] = digest(__file__)
+    versions["short_cds_implementation"] = {name: digest(Path(__file__).with_name(name))
+                                             for name in ("short_cds_policy.py", "short_cds_gff.py")}
     versions["source_verification_implementation"] = digest(Path(__file__).with_name("rescue_source_verification.py"))
     versions["annevo_candidate_implementation"] = digest(Path(__file__).with_name("annevo_gene_models.py"))
     versions["annevo_alignment_implementation"] = digest(Path(__file__).with_name("gene_model_selection.py"))
@@ -431,6 +435,7 @@ def build_plan(args):
         if args.genetic_codes:
             files.append(str(args.genetic_codes.resolve()))
         params = {key: getattr(args, key) for key in PARAMETERS}
+        params.update(short_cds.freeze(params["min_cds_nt"], getattr(args, "short_cds_exceptions", None)))
         profiles_path = getattr(args, "species_profiles", None)
         profiles = read_profiles(profiles_path, sources)
         if profiles_path:
@@ -442,6 +447,9 @@ def build_plan(args):
                    "tools": current_tools if donor_plan is not None else identities(), "tree_metric": "unit_edges" if topology_only else "patristic_distance",
                    "gemoma_jar": str(args.gemoma_jar.resolve()) if args.gemoma_jar else None,
                    "gemoma_java": None}
+        if exceptions := params.get("short_cds_exceptions"):
+            short_cds.verify(params)
+            request["files"][exceptions["path"]] = exceptions["sha256"]
         if donor_plan:
             prior = donor_plan["request"]
             names = donor_plan["species"]
@@ -597,6 +605,8 @@ def load(root, *, inspect_only=False):
     if (plan["request"]["schema"] != SCHEMA
             or (not inspect_only and plan["request"]["tools"] != identities())):
         raise ValueError("Rescue schema/tools changed; use a new output directory")
+    if not inspect_only:
+        short_cds.verify(plan["request"].get("parameters", {}))
     plan_digest(root, plan)
     donor_pool = plan["request"].get("fixed_donor_pool")
     if donor_pool and digest(Path(donor_pool["root"]) / "plan.json") != donor_pool["plan_sha256"]:
@@ -1849,9 +1859,13 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
     def build(tmp):
         native = bool(request.get("annevo") or request.get("oriongeno"))
         with contextlib.closing(DeferredPredictions(tmp, native=native)) as deferred:
-            build_models(tmp, deferred)
+            short_audit = []
+            build_models(tmp, deferred, short_audit)
+            if phase != "predict":
+                short_cds.verify(params)
+                short_cds.write(tmp, short_audit)
 
-    def build_models(tmp, deferred):
+    def build_models(tmp, deferred, short_audit):
         from gene_model_catalog import indexed_genome
         expanded_genome_sha256 = None
         genomewide_audit = None
@@ -2026,7 +2040,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 preview = [{**m, "problems": list(m["problems"])} for m in validated]
                 reassess_unanchored_models(preview, params["unanchored_min_species"], ownership=placement_ownership)
                 preview = consolidate(preview, existing, name, plan.get("nearest_references", {}).get(name, ()),
-                                      retained_paths=retained_paths)
+                                      retained_paths=retained_paths, params=params)
                 resolved = {m["query"] for m in preview if m["status"] in {"accepted", "duplicate_support", "accepted_alternative_path"}}
                 return [r for r in candidate_regions if r["id"] not in resolved]
             # A verified whole-genome cache already covers these queries,
@@ -2214,12 +2228,13 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             atomic_json(tmp / "raw_validation_memo.json", memo)
             placement = reassess_unanchored_models(validated, params["unanchored_min_species"], ownership=placement_ownership)
             models = consolidate(validated, existing, name, plan.get("nearest_references", {}).get(name, ()),
-                                 retained_paths=retained_paths)
+                                 retained_paths=retained_paths, params=params, short_audit=short_audit)
             if request.get('oriongeno_without_donor'):
                 import rescue_oriongeno_admission
                 require_same_key(rescue_oriongeno_admission.contract(), request['oriongeno_without_donor'])
                 standalone = rescue_oriongeno_admission.admit(
-                    request['oriongeno'], name, genome, source['genetic_code'], params, placement_ownership, models)
+                    request['oriongeno'], name, genome, source['genetic_code'], params, placement_ownership, models,
+                    short_audit=short_audit)
                 atomic_json(tmp / rescue_oriongeno_admission.AUDIT, standalone)
             if checkpoint is None:
                 targeted = search_model_repair_targets(tmp, repair_targets, existing, placement_ownership, proteins,
@@ -3056,7 +3071,8 @@ def model_repair_candidates(models, ownership, species, source_gff):
     return published
 
 
-def consolidate(validated, existing, species, nearest=(), *, retained_paths=None, ownership=None):
+def consolidate(validated, existing, species, nearest=(), *, retained_paths=None, ownership=None,
+                params=None, short_audit=None):
     if ownership is None:
         ownership = OwnershipIndex(existing)
     unique = {}
@@ -3078,6 +3094,11 @@ def consolidate(validated, existing, species, nearest=(), *, retained_paths=None
             previous_axis, previous_blocks = axis, blocks
         else:
             model["start"], model["end"] = start, end
+        # Length is admission policy, independent of the reusable raw validation.
+        # Gate before ranking so a withheld path cannot suppress a longer one.
+        if (species and model.get("sequence") and not set(model["problems"]) - placement_problems
+                and not short_cds.allows(params or {}, species, model.get("search") or "rescue", model, short_audit)):
+            model["problems"] = [*model["problems"], short_cds.PROBLEM]
         # Historical status cannot replace current QC. Only source-bound,
         # unchanged complete CDS can retain their existing annotation position.
         model.pop('retained_coding_path', None)
@@ -3227,6 +3248,24 @@ def refine_gemoma(tmp, root, plan, source, regions, genome, validated, cpus):
                 validated.append(check_interval(checked))
 
 
+def admitted_rescue_models(models, species, params, nearest, audit):
+    """Recheck frozen primary and alternative paths before deriving a new bundle."""
+    for model in models:
+        paths = [model, *model.get("alternative_coding_paths", ())]
+        kept = [p for p in paths if short_cds.allows(params, species, "frozen_rescue", p, audit)]
+        if len(kept) == len(paths):
+            yield model
+            continue
+        # The old path ranking and donor counts no longer describe this group.
+        for path in kept:
+            for key in ("alternative_coding_paths", "path_selection", "locus_support", "parent_model_id"):
+                path.pop(key, None)
+            path.update(status="accepted", start=min(a for a, _, _ in path["cds"]),
+                        end=max(b for _, b, _ in path["cds"]))
+        resolve_coding_paths(kept, nearest)
+        yield from (p for p in kept if p["status"] == "accepted")
+
+
 def rescue_selection_attributes(model, path=None):
     """Export locus corroboration without assigning it to every coding path."""
     selection = model.get("path_selection")
@@ -3264,17 +3303,30 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
         for subdir in ("species_cds", "species_gff", "anchor_admission"):
             (tmp / subdir).mkdir()
         rows = []
+        import short_cds_gff
+        short_audit = []
         admission_summaries = {}
         alternative_counts = {}
         for name in names:
             source = plan["request"]["sources"][name]
-            models = list(iter_accepted_models(root / "rescued" / name, verification=source_proof))
+            params = plan["request"].get("parameters", {})
+            worker = root / "rescued" / name
+            models = list(admitted_rescue_models(iter_accepted_models(worker, verification=source_proof),
+                          name, params, plan.get("nearest_references", {}).get(name, ()),
+                          None if (worker / short_cds.AUDIT).is_file() else short_audit))
             alternative_counts[name] = sum(len(m.get("alternative_coding_paths", [])) for m in models)
             cds = final_path(tmp / "species_cds" / (name + ".rescue.cds.fa"))
             gff = final_path(tmp / "species_gff" / (name + ".rescue.gff3"))
+            mapping = json.loads((root / "prepared" / name / "mapping.json").read_text())
+            withheld = short_cds_gff.evaluate(source["gff"], source["genome"], name, source["genetic_code"],
+                                               params, short_audit, mapping=mapping)
+            excluded = {(alias, dna) for aliases, dna in withheld.values() for alias in aliases}
             existing_ids = set()
             with text_writer(cds) as out:
                 for identifier, header, sequence in fasta_records(Path(source["fasta"])):
+                    if excluded and any((key, sequence.upper()) in excluded
+                                        for key in (identifier, identifier.removeprefix(name + "_"))):
+                        continue
                     if identifier in existing_ids:
                         raise ValueError("Duplicate original CDS ID")
                     existing_ids.add(identifier)
@@ -3283,8 +3335,7 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
                     if model["model_id"] in existing_ids:
                         raise ValueError("Rescued ID collides with original")
                     out.write(f">{model['model_id']}\n{model['sequence']}\n")
-            mapping = json.loads((root / "prepared" / name / "mapping.json").read_text())
-            with open_text(Path(source["gff"])) as original, text_writer(gff) as out:
+            with contextlib.closing(short_cds_gff.filtered_lines(source["gff"], withheld)) as original, text_writer(gff) as out:
                 gff_ids = set()
                 embedded_directive, last_line = "", ""
                 for line in original:
@@ -3346,7 +3397,7 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
                                                 model["strand"], str(phase), f"ID={alt_id}.cds{i};Parent={alt_id}"]) + "\n")
                 if embedded_directive:
                     out.write(embedded_directive)
-                    shutil.copyfileobj(original, out)
+                    out.writelines(original)
             # Exercise the same full-ID annotation mapping used by downstream synteny.
             check = tmp / ("check_" + name)
             check.mkdir()
@@ -3362,6 +3413,8 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
             rows.append((name, len(existing_ids), len(models), len(existing_ids) + len(models),
                          source["quality"]["complete_pct"], str(root / destination / "species_cds" / cds.name),
                          str(root / destination / "species_gff" / gff.name), source["genome"]))
+        short_cds.verify(plan["request"].get("parameters", {}))
+        short_cds.write(tmp, short_audit, include=(root / "rescued" / name for name in names))
         write_tsv(tmp / "inputs.tsv", ("species", "original_cds", "rescued_models", "augmented_cds", "busco_before_pct",
                                         "cds", "gff", "genome"), rows)
         atomic_json(tmp / "summary.json", {"counting_unit": "new gene model", "species": len(rows),
@@ -3604,6 +3657,7 @@ def parser():
     plan.add_argument("--guide-tree-receipt", type=Path, help="Optional frozen pre-rescue BUSCO k-mer guide receipt")
     plan.add_argument("--nearest-references", type=int, default=3)
     plan.add_argument("--minimum-busco", type=float, default=90)
+    short_cds.add_arguments(plan)
     plan.add_argument("--genetic-code", type=int, default=1)
     plan.add_argument('--transcriptome-assembly-dir', type=Path,
                       help='Known assembly-only species to omit from genomic rescue')

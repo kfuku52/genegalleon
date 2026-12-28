@@ -1,5 +1,30 @@
 # Synteny-guided gene-model rescue
 
+## Complete CDS length at admission
+
+The [shared floor](configuration-and-common-parameters.md#short-predicted-coding-sequences)
+defaults to 93 nt including the stop. Use `plan --min-cds-nt 0` to disable
+it or `plan --short-cds-exceptions reviews.tsv` for
+[reviewed exact sequences](input-conventions.md#reviewed-short-cds-exceptions).
+Rescue checks the validated spliced sequence after supported terminal
+completion and before ranking primary and alternative paths. This covers
+local and genome-wide searches, native predictions, GeMoMa, retained paths,
+replay and donor-free additions. Prior adoption cannot override the gate.
+A withheld path carries `short_complete_cds` in its admission reasons.
+
+Inspect `rescued/<species>/short_cds.tsv` for worker decisions and
+`augmented/short_cds.tsv` for the combined audit. The augmented view also
+checks complete input CDS paths identified as OrionGeno, ANNEVO or GeneGalleon
+predictions. Matching FASTA records are identified by annotation ID and exact
+DNA. The source files and frozen search evidence remain intact.
+
+The plan binds the threshold, exception contents and implementation. Use a
+fresh output directory to change them. An ordinary plan may reuse compatible
+raw searches via `--prediction-cache` and reassesses adoption. Admission
+replay and extension plans inherit the producer settings, using 93 and no
+exceptions for older plans without this policy. Direct import of a completed
+worker requires matching scientific settings and policy code.
+
 ## Admit OrionGeno models at uncovered loci
 
 The input-generation entrypoint enables this route when OrionGeno inputs
@@ -19,7 +44,7 @@ These models contribute zero donor support and leave orthology and expected
 copy unassigned. Cross-species rescue and refinement retain their own gates.
 To extend a completed rescue with frozen OrionGeno inputs, run
 `rescue_gene_models.py oriongeno-extend --previous-output old --output new`.
-This keeps the audited donor-supported calls, copies the verified prepared and
+This rechecks the length of prior calls, copies the verified prepared and
 synteny stages, and appends the new rows to the compact model store. It does
 not repeat Miniprot, DIAMOND or OrionGeno. Use a separate output directory.
 

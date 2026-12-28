@@ -176,7 +176,7 @@ elif a.command=='run':
 ''')
 
 
-def run_selected_stage(tmp_path, *, backend="annevo", policy="stop", fail=False, no_download=False, manifest="", profile="Magnoliopsida", taxonomy_db="", taxid_map="", oriongeno_profile="plants", native_utrs=False):
+def run_selected_stage(tmp_path, *, backend="annevo", policy="stop", fail=False, no_download=False, manifest="", profile="Magnoliopsida", taxonomy_db="", taxid_map="", oriongeno_profile="plants", native_utrs=False, short_model=False):
     workspace = tmp_path / "workspace"
     support = tmp_path / "support"
     if not support.exists():
@@ -194,6 +194,13 @@ def run_selected_stage(tmp_path, *, backend="annevo", policy="stop", fail=False,
             code = code.replace("p=argparse.ArgumentParser()", "PROFILES={'plants'}\np=argparse.ArgumentParser()")
             code = code.replace("'genegalleon-annevo-native-prediction'", "'genegalleon-oriongeno-native-prediction'")
             code = code.replace("'model_profile':'Magnoliopsida',", "'model_profile':json.loads(Path(a.receipt).read_text())['model_profile'],'inference_settings':{'lineage':json.loads(Path(a.receipt).read_text())['model_profile']},")
+            if short_model:
+                short = ''.join(f"s\tOrionGeno\t{kind}\t322\t411\t.\t+\t{phase}\t{attrs}\n"
+                                for kind, phase, attrs in (("gene", ".", "ID=short"),
+                                                           ("mRNA", ".", "ID=short.t;Parent=short"),
+                                                           ("exon", ".", "Parent=short.t"),
+                                                           ("CDS", "0", "Parent=short.t")))
+                code = code.replace('out.write_text(gff)', f'gff += {short!r}\n    out.write_text(gff)')
             if native_utrs:
                 extra = r'''gff=gff.replace('gene\t1\t306','gene\t1\t321').replace('mRNA\t1\t306','mRNA\t1\t321').replace('exon\t1\t306','exon\t1\t321')
     gff+='s\tGeneGalleon\tthree_prime_UTR\t307\t321\t.\t+\t.\tID=utr1;Parent=gene1.t1\n'
@@ -203,7 +210,8 @@ def run_selected_stage(tmp_path, *, backend="annevo", policy="stop", fail=False,
     genome = workspace / "input/species_genome/Test_species.fa"
     genome.parent.mkdir(parents=True, exist_ok=True)
     if not genome.exists():
-        genome.write_text(">s\n" + "ATG" + "AAA" * 100 + "TAA" + "C" * 15 + "\n")
+        tail = "ATG" + "GCT" * 28 + "TAA" if short_model else ""
+        genome.write_text(">s\n" + "ATG" + "AAA" * 100 + "TAA" + "C" * 15 + tail + "\n")
     task = workspace / "output/tmp/test"
     task.mkdir(parents=True, exist_ok=True)
     log = tmp_path / "native_calls.jsonl"
@@ -548,6 +556,28 @@ def test_auto_default_taxonomy_waits_for_an_existing_builder(tmp_path, backend):
         if writer.poll() is None:
             writer.terminate()
             writer.wait(timeout=5)
+
+
+def test_short_oriongeno_changes_formatted_generation_only(tmp_path, monkeypatch):
+    first, calls, workspace = run_selected_stage(tmp_path, backend='oriongeno', short_model=True)
+    assert first.returncode == 0, first.stdout + first.stderr
+    prediction = workspace / 'output/genome_prediction/oriongeno/Test_species'
+    original = {p.name: p.read_bytes() for p in prediction.iterdir() if p.is_file()
+                and p.name != 'format.provenance.json'}
+    assert b'ID=short.t;Parent=short' in original['Test_species.gff3']
+    assert b'Test_species.gff3' in original['candidate_inputs.tsv']
+    first_dir, = (prediction / 'formatted').iterdir()
+    assert 'short.t' not in (first_dir / 'admitted.gff3').read_text()
+    assert 'ID=gene1.t1' in (first_dir / 'admitted.gff3').read_text()
+    audit = (first_dir / 'short_cds.tsv').read_text()
+    assert 'short.t' in audit and '\t90\t93\t' in audit and 'withhold' in audit
+    monkeypatch.setenv('gene_model_min_cds_nt', '0')
+    second, later, _ = run_selected_stage(tmp_path, backend='oriongeno', policy='rebuild', short_model=True)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert [c['command'] for c in later] == [c['command'] for c in calls] + ['prepare']
+    assert all((prediction / name).read_bytes() == data for name, data in original.items())
+    second_dir, = set((prediction / 'formatted').iterdir()) - {first_dir}
+    assert (second_dir / 'admitted.gff3').read_bytes() == original['Test_species.gff3']
 
 
 def test_oriongeno_stage_runs_formatter_candidate_export_and_offline_resume(tmp_path):

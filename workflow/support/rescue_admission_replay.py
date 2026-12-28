@@ -26,7 +26,7 @@ except ImportError:
     from .rescue_model_store_patch import patch_model_store
     from .stage_output_hashes import hash_paths
 
-POST = frozenset({'overlap_existing_annotation', 'competing_new_models',
+POST = frozenset({'short_complete_cds', 'overlap_existing_annotation', 'competing_new_models',
                   'ambiguous_coding_path_representative', 'ambiguous_annevo_coding_path_representative',
                   'ambiguous_oriongeno_coding_path_representative', 'outside_expected_synteny_interval',
                   'unanchored_genome_search'})
@@ -67,7 +67,7 @@ FUNCTIONS = {
 }
 # Architecture nominations and both projection publications are rebuilt here.
 # None of the producer's architecture decisions are admission evidence.
-ALLOWED_TOOL_CHANGES = frozenset({'implementation', 'model_store_implementation', 'resolve_coding_paths_implementation',
+ALLOWED_TOOL_CHANGES = frozenset({'short_cds_implementation', 'implementation', 'model_store_implementation', 'resolve_coding_paths_implementation',
                                 'annevo_candidate_implementation', 'state_implementation',
                                 'comparison_copy_proof_implementation', 'output_hashes_implementation',
                                 'admission_replay_implementation', 'admission_patch_implementation', 'model_protein_correspondence',
@@ -267,6 +267,8 @@ def build_plan(previous_output, producer_source, output, *, native_extension=Fal
     plan = copy.deepcopy(prior)
     plan['output'] = str(root)
     plan['request']['tools'] = r.identities()
+    plan['request']['parameters'].setdefault('min_cds_nt', r.short_cds.DEFAULT_MIN_CDS_NT)
+    r.short_cds.verify(plan['request']['parameters'])
     plan['request']['prediction_cache'] = frozen
     plan['request']['admission_cache'] = {'root': str(previous), 'plan_sha256': frozen['plan_sha256'],
                                          'contract': proof, 'species': frozen['species'],
@@ -331,6 +333,8 @@ def previous_context(root, plan):
     expected = copy.deepcopy(prior)
     expected['output'] = str(root)
     expected['request']['tools'] = plan['request']['tools']
+    expected['request']['parameters'].setdefault('min_cds_nt', r.short_cds.DEFAULT_MIN_CDS_NT)
+    r.short_cds.verify(expected['request']['parameters'])
     expected['request']['prediction_cache'] = plan['request']['prediction_cache']
     expected['request']['admission_cache'] = cache
     expected['request'].pop('integration_reclassification', None)
@@ -571,8 +575,10 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
                 models.extend(additions)
             placement = r.reassess_unanchored_models(models, params['unanchored_min_species'],
                                                      ownership=ownership)
+            short_audit = []
             r.consolidate(models, existing, name, plan.get('nearest_references', {}).get(name, ()),
-                          retained_paths=retained)
+                          retained_paths=retained, params=params, short_audit=short_audit)
+            r.short_cds.write(tmp, short_audit)
             for model in models:
                 if model['status'] in {'accepted', 'accepted_alternative_path'}:
                     fresh = r.validate_model(model, genome, source['genetic_code'], params)
@@ -609,7 +615,7 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
                                      publication_workers=min(cpus, 4))
         model_store_seconds = time.perf_counter() - writing_started
         # Copy every other receipt member without truncating a shared inode.
-        mutable = {'audit.tsv', 'quality_flags.tsv', 'audit.tsv.gz', 'quality_flags.tsv.gz',
+        mutable = {r.short_cds.AUDIT, 'audit.tsv', 'quality_flags.tsv', 'audit.tsv.gz', 'quality_flags.tsv.gz',
                    diagnostic.SUMMARY, 'search_inputs.json', 'placement_audit.json',
                    'split_model_candidates.json', 'model_repair_candidates.json', r.rescue_architecture.PUBLICATION,
                    'retained_path_revalidation.json', 'retained_annotation_sources.json', 'admission_replay.json'}

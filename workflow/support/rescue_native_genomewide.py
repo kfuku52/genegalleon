@@ -379,6 +379,8 @@ def build_plan(previous_output, output, *, producer_source=None, completed_outpu
     plan = copy.deepcopy(prior)
     plan['output'] = str(root)
     plan['request']['tools'] = r.identities()
+    plan['request']['parameters'].setdefault('min_cds_nt', r.short_cds.DEFAULT_MIN_CDS_NT)
+    r.short_cds.verify(plan['request']['parameters'])
     if any(prior['request']['tools'][key] != plan['request']['tools'][key]
            for key in ('miniprot', 'miniprot_sha256')):
         raise ValueError('Native extension requires the original Miniprot binary for raw cache reuse')
@@ -435,6 +437,8 @@ def _prepare_raw(root, plan, cpus):
     expected = copy.deepcopy(prior)
     expected['output'] = str(root)
     expected['request']['tools'] = plan['request']['tools']
+    expected['request']['parameters'].setdefault('min_cds_nt', r.short_cds.DEFAULT_MIN_CDS_NT)
+    r.short_cds.verify(expected['request']['parameters'])
     if parent.get('compact_diagnostics'):
         expected['request']['output_storage'] = {**r.output_storage(prior), 'diagnostics': 'summary'}
     for key in ('prediction_cache', 'oriongeno_genomewide', 'native_genomewide_parent',

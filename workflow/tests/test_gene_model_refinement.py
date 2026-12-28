@@ -190,7 +190,7 @@ def classification_fixture(*, valid_original=False, other_locus=False):
 
 
 def classify(catalog, models, edges, rna=(), **params):
-    return refinement.classify_predictions(models, catalog, edges, {**refinement.DEFAULTS, **params},
+    return refinement.classify_predictions(models, catalog, edges, {**refinement.DEFAULTS, "min_cds_nt": 0, **params},
                                            list(rna), "assembly-sha256")
 
 
@@ -1322,7 +1322,7 @@ def test_rna_confirmed_addition_expands_canonical_full_gtf_graph_without_changin
               [dict(species=target['species'], seqid='chr1', strand='+', cds_blocks='[[0,3],[44,50]]',
                     transcript_id='mocked_whole_RNA', count=1)])
     root = tmp_path / "run"
-    value = refinement.plan(root, inputs=inputs, edges=edges, rna=rna, mode="conservative")
+    value = refinement.plan(root, inputs=inputs, edges=edges, rna=rna, mode="conservative", min_cds_nt=0)
     effective = refinement.finalize(root, value)
     predictions = json.loads((root / "predictions" / target["species"] / "predictions.json").read_text())
     accepted = [row for row in predictions if row["status"] == "accepted"]
@@ -1388,7 +1388,7 @@ def test_refined_representative_preserves_historical_rescue_locus_without_borrow
                 for (seqid, start, _end), regions in windows.items() for region in regions]
     monkeypatch.setattr(refinement.rescue, 'search_intervals', predicted_paths)
     root = tmp_path / 'run'
-    value = refinement.plan(root, inputs=inputs, edges=edges, mode='conservative',
+    value = refinement.plan(root, inputs=inputs, edges=edges, mode='conservative', min_cds_nt=0,
                             isoform_adoption='conservation_supported', min_margin=.01)
     effective = refinement.finalize(root, value)
     chosen, = [r for r in refinement.read_table(effective / 'representative_map.tsv.gz') if r['species'] == name]
@@ -3395,7 +3395,7 @@ def test_transcript_addition_and_representative_are_independent(monkeypatch):
         evidence={('transcript',str(i)):[{'evidence_accession':'another'}] for i in ids}
         selected={'target_g':{'candidate_id':chosen,'status':'original'}}
         published, audit, repaired = {}, [], {}
-        g.publish_transcript_repairs(proposed,evidence,'target',1,dict(min_support=2),None,{},None,
+        g.publish_transcript_repairs(proposed,evidence,'target',1,dict(min_support=2, min_cds_nt=0),None,{},None,
                                      {g.rna_candidate_key(old,'target'):int(old_rna)}, {'g':gene},
                                      selected,repaired,audit,published,g.rescue.OwnershipIndex([]))
         return [v['representative'] for v in audit],selected['target_g']['candidate_id'],set(published)
@@ -3424,7 +3424,7 @@ def test_previously_withheld_prediction_keeps_its_transcript_id():
     selected = {'target_g':dict(candidate_id='old',status='ambiguous_correspondence')}
     repaired, audit, added = {}, [], {}
     g.publish_transcript_repairs({shape:item},{('transcript','frozen'):[{'evidence_accession':'a'}]},
-                                 'target',1,dict(min_support=2),None,{},None,{}, {'g':gene},
+                                 'target',1,dict(min_support=2, min_cds_nt=0),None,{},None,{}, {'g':gene},
                                  selected,repaired,audit,added,g.rescue.OwnershipIndex([]))
     assert selected['target_g']['candidate_id'] == 'p'
     assert set(added) == {'p.t1'} and audit[0]['rescue_or_native_candidate_id'] == 'frozen'

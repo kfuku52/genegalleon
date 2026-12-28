@@ -87,6 +87,10 @@ def completed(tmp_path, request):
         files.update({str(p): rescue.digest(p) for p in directory.iterdir()})
     defaults = {a.dest: a.default for a in rescue.parser()._subparsers._group_actions[0].choices['plan']._actions}
     params = {key: defaults[key] for key in rescue.PARAMETERS}
+    if getattr(request, 'param', None) == 'pre-length-policy':
+        del params['min_cds_nt']
+    else:
+        params['min_cds_nt'] = 0  # The replay fixture has nine-base coding paths.
     history_case = getattr(request, 'param', None)
     targets = names[:1] if history_case == 'donor-only' else names
     plan = {'output': str(root), 'species': targets, 'common_references': [names[1]],
@@ -516,3 +520,19 @@ def test_replayed_merge_publication_keeps_each_search_origin(tmp_path):
     assert [(h['donor'], h['projection_origin']) for h in row['support']] == [
         ('d1', 'architecture'), ('d1', 'model_repair'), ('d2', 'architecture')]
     assert not any(h.get('ambiguous_projection') for h in row['support'])
+
+
+@pytest.mark.parametrize('completed', ['pre-length-policy'], indirect=True)
+def test_replay_of_pre_policy_evidence_applies_new_default(completed, tmp_path):
+    previous, producer, old, rows = completed
+    output = tmp_path / 'new-policy'
+    plan = replay.build_plan(previous, producer, output)
+    assert 'min_cds_nt' not in old['request']['parameters']
+    assert plan['request']['parameters']['min_cds_nt'] == 93
+    replay.prepare(output, plan, 1)
+    worker = rescue.rescue(output, plan, 'Target_species', 1)
+    current = list(store.iter_models(worker))
+    assert current[0]['status'] == 'unresolved' and 'short_complete_cds' in current[0]['problems']
+    assert current[1] == rows[1] and not list(store.iter_accepted_models(worker))
+    decision, = rescue.table(worker / 'short_cds.tsv')
+    assert decision['decision'] == 'withhold' and decision['cds_nt'] == '9'

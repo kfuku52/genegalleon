@@ -5,6 +5,7 @@ import shutil
 from collections import defaultdict
 from pathlib import Path
 
+import short_cds_policy as short_cds
 from annevo_gene_models import read_paths, verify_inputs
 
 BASIS = "oriongeno_without_donor"
@@ -17,7 +18,7 @@ def contract():
     return {"schema": 1, "implementation_sha256": digest(Path(__file__))}
 
 
-def admit(frozen, species, genome, code, params, original, models):
+def admit(frozen, species, genome, code, params, original, models, *, short_audit=None):
     """Fill uncovered loci after ordinary rescue and audit every native gene."""
     from rescue_gene_models import OwnershipIndex, consolidate, require_same_key, validate_model
 
@@ -57,12 +58,15 @@ def admit(frozen, species, genome, code, params, original, models):
                     {**path, "coverage": 0, "identity": 0, "frameshift": False}, genome, code, qc_params)
                 if candidate["problems"]:
                     problems.update(candidate["problems"])
+                elif not short_cds.allows(params, species, BASIS, candidate, short_audit):
+                    problems.add(short_cds.PROBLEM)
                 else:
                     candidate.update(start=min(a for a, _, _ in candidate["cds"]),
                                      end=max(b for _, b, _ in candidate["cds"]))
                     valid.append(candidate)
             if not valid:
-                audit.update(status="invalid_cds", reasons=sorted(problems))
+                audit.update(status="withheld_short_cds" if short_cds.PROBLEM in problems else "invalid_cds",
+                             reasons=sorted(problems))
             elif any(original.overlapping(path) for path in valid):
                 audit["status"] = "original_cds_overlap"
             elif any(rescued.overlapping(path) for path in valid):
@@ -91,7 +95,7 @@ def admit(frozen, species, genome, code, params, original, models):
                                         "orthology": "unassigned", "expected_copy": "unassigned"})
         additions.append(path)
     # Use the same genomic IDs and accepted-model format as ordinary rescue.
-    consolidate(additions, [], species)
+    consolidate(additions, [], species, params=params)
     for model in additions:
         require_same_key("accepted", model["status"])
         genes[model["native_gene_id"]].update(status="admitted", model_id=model["model_id"])
@@ -135,22 +139,54 @@ def extend_worker(root, plan, species, cpus, dependencies):
         verify_inputs(plan["request"]["oriongeno"], [species], verification=source_proof)
         frozen = store.frozen_model_store_key(producer)
         accepted = list(store.iter_accepted_models(producer, verification=proof))
+        short_audit = []
+        params = rescue.parameters_for(plan["request"], species)
+        # Old compact stores can predate this gate. Re-rank just affected
+        # groups, preserving valid siblings, raw DNA and original ordinals.
+        affected = set()
+        for primary in accepted:
+            group = [primary, *primary.get("alternative_coding_paths", ())]
+            if any(not short_cds.allows(params, species, "frozen_rescue", path) for path in group):
+                affected.update(path["model_id"] for path in group)
+        changes = {}
+        before = diagnostics.new_counts()
+        if affected:
+            changes = dict(store.iter_model_items(
+                producer, frozen_key=frozen, verification=proof,
+                context_filter=lambda row: row.get("model_id") in affected and row.get("status") in {
+                    "accepted", "duplicate_support", "accepted_alternative_path"}))
+            if {row["model_id"] for row in changes.values()} != affected:
+                raise ValueError("Frozen rescue group lacks matching candidate records")
+            if diagnostics.SUMMARY in receipt["files"]:
+                before = diagnostics.summarize(changes.values())
+            retained = {rescue.coding_shape(row): row["retained_coding_path"] for row in changes.values()
+                        if row.get("retained_coding_path")}
+            for row in changes.values():
+                replay.reset_admission(row)
+            rescue.consolidate(list(changes.values()), [], species, plan.get("nearest_references", {}).get(species, ()),
+                               retained_paths=retained, params=params, short_audit=short_audit)
+            accepted = [row for row in accepted if row["model_id"] not in affected]
+            accepted.extend(row for row in changes.values() if row["status"] == "accepted")
         initial = len(accepted)
         with rescue.open_text(Path(source["gff"])) as stream:
             original = rescue.OwnershipIndex(rescue.original_ownership(stream, rescue.attributes))
         with indexed_genome(source["genome"]) as genome:
             audit = admit(plan["request"]["oriongeno"], species, genome, source["genetic_code"],
-                          rescue.parameters_for(plan["request"], species), original, accepted)
+                          params, original, accepted, short_audit=short_audit)
+        if short_cds.AUDIT in receipt["files"]:
+            path = producer / short_cds.AUDIT
+            rescue.require_same_key(receipt["files"][short_cds.AUDIT], proof.read([path])[str(path)])
+        short_cds.write(tmp, short_audit, include=[producer] if short_cds.AUDIT in receipt["files"] else [])
         additions = accepted[initial:]
         rescue.atomic_json(tmp / AUDIT, audit)
-        if additions:
-            for model in additions:
+        if changes or additions:
+            for model in [*changes.values(), *additions]:
                 model["quality_evidence"] = rescue.model_quality(model, source["genetic_code"])
-            patch_model_store(producer, tmp, {}, appended=additions, frozen_key=frozen,
+            patch_model_store(producer, tmp, changes, appended=additions, frozen_key=frozen,
                               revisions=store.iter_revision_models(producer), publication_workers=min(cpus, 4))
-        copy_store = bool(additions) or copy_legacy_model_archive(producer, tmp, frozen)
+        copy_store = bool(changes or additions) or copy_legacy_model_archive(producer, tmp, frozen)
 
-        mutable = {"search_inputs.json", diagnostics.SUMMARY, "audit.tsv", "audit.tsv.gz",
+        mutable = {short_cds.AUDIT, "search_inputs.json", diagnostics.SUMMARY, "audit.tsv", "audit.tsv.gz",
                    "quality_flags.tsv", "quality_flags.tsv.gz"}
 
         def copy_member(src):
@@ -171,7 +207,7 @@ def extend_worker(root, plan, species, cpus, dependencies):
 
         if diagnostics.SUMMARY in receipt["files"]:
             summary = read_sidecar(diagnostics.SUMMARY)
-            updated = diagnostics.replace_counts(summary, diagnostics.new_counts(), diagnostics.summarize(additions))
+            updated = diagnostics.replace_counts(summary, before, diagnostics.summarize([*changes.values(), *additions]))
             rescue.atomic_json(tmp / diagnostics.SUMMARY, updated)
         else:
             n = store._manifest(producer / "model_store")[0]["counts"]["models"]
@@ -180,7 +216,7 @@ def extend_worker(root, plan, species, cpus, dependencies):
                 path = diagnostics.legacy_table(producer, name)
                 if path is not None:
                     rescue.require_same_key(receipt["files"][path.name], proof.read([path])[str(path)])
-                    replay._rewrite_table(path, tmp / path.name, {}, additions, row, n, allow_tail=allow_tail)
+                    replay._rewrite_table(path, tmp / path.name, changes, additions, row, n, allow_tail=allow_tail)
         if "search_inputs.json" in receipt["files"]:
             search = read_sidecar("search_inputs.json")
             search.update(plan_sha256=key["plan"], prepared_receipts=key["prepared"],

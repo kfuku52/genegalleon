@@ -48,6 +48,7 @@ try:
     import refinement_transcriptome_edges
     import rescue_gene_models as rescue
     import rescue_split_replay
+    import short_cds_policy as short_cds
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from filesystem_io import (
         copy_final_file,
@@ -91,6 +92,7 @@ except ImportError:
     from . import gene_model_transcriptome as transcriptome
     from . import refinement_transcript_repairs as transcript_repairs_module
     from . import rescue_gene_models as rescue
+    from . import short_cds_policy as short_cds
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from .filesystem_io import (
         copy_final_file,
@@ -130,7 +132,7 @@ OWNERSHIP_ATTRIBUTES = frozenset(('ID', 'Parent', 'gene_id', 'transcript_id'))
 DEFAULTS = dict(policy='conserved', mode='conservative', isoform_adoption='rna_required', min_margin=0.10, min_support=2,
                 minimum_coverage=0.70, minimum_identity=0.50, minimum_broad_coverage=0.90,
                 minimum_lower_coverage_identity=0.70, max_intron=20000,
-                padding=2000, max_interval=200000, candidate_limit=32)
+                padding=2000, max_interval=200000, candidate_limit=32, min_cds_nt=short_cds.DEFAULT_MIN_CDS_NT)
 
 
 # Invocation-local reuse avoids re-reading every catalog for every target worker.
@@ -181,7 +183,7 @@ def implementation():
                sys.modules[rescue.validate_model.__module__], sys.modules[atomic_json.__module__],
                sys.modules[build_store.__module__])
     support = Path(__file__).parent
-    dependencies = ('cds_model_normalisation.py', 'gff_feature_structure.py', 'gff_attribute_syntax.py',
+    dependencies = ('short_cds_policy.py', 'short_cds_gff.py', 'cds_model_normalisation.py', 'gff_feature_structure.py', 'gff_attribute_syntax.py',
                     'fasta_sequence_store.py', 'filesystem_io.py', 'species_labeling.py', 'pairwise_synteny.py',
                     'representative_selection.py', 'rescue_anchor_admission.py', 'gene_model_species_profiles.py',
                     'format_species_writers.py', 'format_species_common.py', 'format_species_constants.py',
@@ -345,7 +347,7 @@ def freeze_native_split_panel(oriongeno, sources, anchor_root, anchor_sha, rescu
 
 def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_profiles=None, annevo_inputs=None, oriongeno_inputs=None, *, split_model_merges=None, model_repairs=None, transcriptome_inputs=None, rna_bam_dir=None, transcriptome_assembly_dir=None,
          assembly_genetic_codes=None, assembly_cpus=1, donor_plan=None, target=None, species_tree=None, accession_rna=None,
-         cpus=1, **parameters):
+         cpus=1, min_cds_nt=short_cds.DEFAULT_MIN_CDS_NT, short_cds_exceptions=None, **parameters):
     if type(cpus) is not int or cpus < 1:
         raise ValueError('--cpus must be positive')
     root = Path(output).resolve()
@@ -507,7 +509,9 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             files.extend(s[k] for s in transcriptome_sources.values()
                          for k in ('fasta', 'transcript_gene_map', 'transcript') if k in s)
         inherited = {k: v for k, v in anchors['request']['parameters'].items() if k.startswith('terminal_')} if anchor_root else {}
-        params = {**DEFAULTS, **inherited, **parameters}
+        params = {**DEFAULTS, **inherited, **parameters, **short_cds.freeze(min_cds_nt, short_cds_exceptions)}
+        if short_cds_exceptions:
+            files.append(params['short_cds_exceptions']['path'])
         if params['policy'] not in {'longest', 'conserved'} or params['mode'] not in {'off', 'audit', 'conservative'}:
             raise ValueError('Unknown selection policy/refinement mode')
         if params['isoform_adoption'] not in {'rna_required', 'conservation_supported'}:
@@ -666,6 +670,9 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
                    'revision_model_stores': revision_model_stores,
                    'revision_donor_maps': revision_donor_maps,
                    'miniprot': {'path': tool, 'sha256': digest(tool)} if tool else None}
+        if short_cds_exceptions:
+            table = params['short_cds_exceptions']
+            rescue.require_same_key(table['sha256'], request['files'][table['path']])
         if anchor_root:
             rescue.require_same_key(anchor_plan_sha, request['files'][str(anchor_root / 'plan.json')])
         if any(request['files'][path] != expected for path, expected in publications.items()):
@@ -920,6 +927,9 @@ def catalog_species(root, value, name):
                     candidate['quality']['rna_supported'] = bool(paths)
                     candidate.setdefault('support', {})['rna_paths'] = paths
         params = parameters_for(value['request'], name)
+        short_audit = []
+        short_cds.filter_catalog(catalog, params, short_audit)
+        short_cds.write(tmp, short_audit)
         for gene in catalog['loci']:
             for candidate in gene['candidates']:
                 if candidate.get('rescue_alternative_coding_path'):
@@ -1191,15 +1201,22 @@ def _correspondence(root, value, db, cpus, comparison_cache, anchor_plan=None, p
         sequence_edges = set()
         if request['edges']:
             valid = defaultdict(set)
+            excluded = set()
+            for species in set(target_species(value)) & request['sources'].keys():
+                metadata = json.loads((catalog_directory(root, value, species) / 'catalog_metadata.json').read_text())
+                excluded.update((species, gene) for gene in metadata.get('withheld_short_loci', ()))
             for species, gene in iter_locus_keys(db):
                 valid[species].add(gene)
             for row in read_table(request['edges']):
                 a, b, ga, gb = (row[k] for k in ('species_a', 'species_b', 'gene_a', 'gene_b'))
-                if a == b or ga not in valid.get(a, set()) or gb not in valid.get(b, set()):
+                if a == b or ((a, ga) not in excluded and ga not in valid.get(a, set())) or (
+                        (b, gb) not in excluded and gb not in valid.get(b, set())):
                     raise ValueError('Correspondence references absent locus or same species: ' + str(row))
                 weight = float(row.get('weight') or 1)
                 if not math.isfinite(weight) or weight <= 0 or weight > 1:
                     raise ValueError('Invalid correspondence weight')
+                if (a, ga) in excluded or (b, gb) in excluded:
+                    continue
                 sequence_only = any(n in request.get('transcriptome_sources', {}) for n in (a, b))
                 ambiguity = (row.get('ambiguous') or '').strip().lower()
                 if sequence_only:
@@ -1609,7 +1626,7 @@ def introduces_short_intron(path, originals, minimum):
     return True
 
 
-def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
+def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash, *, short_audit=None):
     """Require target ownership, intact genomic ORF and independent support."""
     rna_rows = rna_path_index(rna_rows)
     models = iter(models)
@@ -1794,6 +1811,10 @@ def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
             row['problems'].append('no_qualifying_donor_alignment')
         if len(row['donors']) < params['min_support'] and not row['rna_paths']:
             row['problems'].append('insufficient_independent_support')
+        if (row['candidate']['quality'].get('valid_orf')
+                and not short_cds.allows(params, catalog['species'], 'refinement_prediction', row['candidate'],
+                                         short_audit, support={'donors': row['donors'], 'rna_paths': row['rna_paths']})):
+            row['problems'].append(short_cds.PROBLEM)
         row['status'] = 'accepted' if not row['problems'] and params['mode'] == 'conservative' else 'proposal'
         valid_original = any(c['quality'].get('valid_orf') for c in loci[row['gene_id']]['candidates'])
         row['change_type'] = ('model_revision' if row.get('same_coordinate_source_repair')
@@ -2198,7 +2219,10 @@ def predict_species(root, value, name, cpus=1):
                                                value['request'].get('rna_bams', {}).get(name, []), validated, tmp))
         if validated:
             catalog['annotation_spans'] = annotation_ownership_spans(source['gff'], catalog)
-        predictions = classify_predictions(validated, catalog, edges, params, rna, value['request']['files'][source['genome']])
+        short_audit = []
+        predictions = classify_predictions(validated, catalog, edges, params, rna, value['request']['files'][source['genome']],
+                                           short_audit=short_audit)
+        short_cds.write(tmp, short_audit)
         atomic_json(tmp / 'predictions.json', predictions)
         atomic_json(tmp / 'nominations.json', {'queries': list(queries.values()), 'proposals': proposals})
         atomic_json(tmp / 'summary.json', {'queries': len(queries), 'windows': len(windows), 'alignments': len(validated),
@@ -3498,7 +3522,7 @@ def reusable_transcript_prediction(gene, shape, selected_id):
 
 
 def publish_transcript_repairs(proposals, anchored, name, code, params, genome, request, search,
-                               supplied, owners, selected, repaired, audit, transcript_repairs, blocked):
+                               supplied, owners, selected, repaired, audit, transcript_repairs, blocked, short_audit=None):
     """Publish supported isoforms; promotion is a separate, per-gene decision."""
     sites, paths = {}, {}
     translations = defaultdict(set)
@@ -3574,6 +3598,9 @@ def publish_transcript_repairs(proposals, anchored, name, code, params, genome, 
             candidate['support']['oriongeno'] = [{'native_transcript_id': t} for t in sorted(set(row['oriongeno_transcripts']))]
         candidate['quality'] = validate_candidate(candidate, code)
         if not candidate['quality']['valid_orf']:
+            continue
+        if not short_cds.allows(params, name, 'transcript_repair', candidate, short_audit,
+                                support={'donors': sorted(independent), 'rna_witnesses': rna, 'accession_rna': accession}):
             continue
         record = {**row, 'species': name, 'gene_id': gene['gene_id'], 'derived_from_transcripts': tids,
                   'source_transcript_id': candidate['source_transcript_id'], 'basis': basis,
@@ -3727,17 +3754,18 @@ def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
             decisions[key]['reason'] = 'competing_model_edit'
 
 
-def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, rna_counts=None, fission_decisions=None, merge_decisions=None, transcript_repairs=None):
+def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, rna_counts=None, fission_decisions=None,
+                            merge_decisions=None, transcript_repairs=None, short_audit=None):
     """Recheck merge and repair paths against the frozen target inputs."""
     native = request.get('oriongeno', {}).get('predictions', {}).get(name)
     if donor_search is None or name not in donor_search.panel['donors']:
         return _prepare_reviewed_models(request, name, db, selected, rna_counts=rna_counts,
                                         fission_decisions=fission_decisions, merge_decisions=merge_decisions,
-                                        transcript_repairs=transcript_repairs)
+                                        transcript_repairs=transcript_repairs, short_audit=short_audit)
     if not native:
         return _prepare_reviewed_models(request, name, db, selected, donor_search=donor_search,
                                         rna_counts=rna_counts, fission_decisions=fission_decisions,
-                                        merge_decisions=merge_decisions, transcript_repairs=transcript_repairs)
+                                        merge_decisions=merge_decisions, transcript_repairs=transcript_repairs, short_audit=short_audit)
     source = request['sources'][name]
     with open_text(Path(source['gff'])) as handle:
         ownership = rescue.OwnershipIndex(rescue.original_ownership(handle, rescue.attributes))
@@ -3750,13 +3778,13 @@ def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, r
                                         genome=genome, ownership=ownership, native_paths=native_paths,
                                         fission_groups=fission_groups, extensions=extensions, rna_counts=rna_counts,
                                         fission_decisions=fission_decisions, merge_decisions=merge_decisions, single_paths=single_paths,
-                                        transcript_repairs=transcript_repairs)
+                                        transcript_repairs=transcript_repairs, short_audit=short_audit)
 
 
 def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                              genome=None, ownership=None, native_paths=None, fission_groups=None,
                              extensions=None, rna_counts=None, fission_decisions=None, merge_decisions=None,
-                             single_paths=None, transcript_repairs=None):
+                             single_paths=None, transcript_repairs=None, short_audit=None):
     if transcript_repairs is None:
         transcript_repairs = {}
     single_paths = single_paths or {}
@@ -3981,11 +4009,19 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                        if model['origin'] == 'original')
             return not introduces_short_intron(row, parents, minimum_intron)
 
-        automatic = [(row, checked) for row, checked in automatic if eligible_path(row)]
+        def length_allowed(row, checked):
+            kind = 'model_repair' if row.get('kind') else 'split_model_merge'
+            allowed = short_cds.allows(parameters, name, kind, {**checked, 'candidate_id': row['candidate_id']},
+                                       short_audit, support=row.get('support'))
+            if not allowed and coding_shape(row) in merge_records:
+                merge_records[coding_shape(row)]['reason'] = short_cds.PROBLEM
+            return allowed
+
+        automatic = [(row, checked) for row, checked in automatic if eligible_path(row) and length_allowed(row, checked)]
         other_edits = chain(merges, repairs, (row for row, _ in automatic))
         for choice in _uncontested_bridges(bridges, native, other_edits, split_proposals.values(),
                                             split_originals, projected_transcripts.values()):
-            if eligible_path(choice[0]):
+            if eligible_path(choice[0]) and length_allowed(*choice):
                 automatic.append(choice)
                 native_choices.append(choice)
         owner_groups = {row['candidate_id']: frozenset(h['gene_id'] for h in row['owner_overlap'])
@@ -3999,7 +4035,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             kind = review.get('kind')
             blocks = review['cds']
             coordinates = repair_coordinates(review)
-            if checked is not None:
+            manual = checked is None
+            if not manual:
                 conflicts = automatic_paths.overlapping(coordinates, owner=identifier)
                 group = owner_groups.get(identifier)
                 if group in preferred:
@@ -4031,6 +4068,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             if (checked['problems'] or checked['cds'] != blocks
                     or hashlib.sha256(sequence.encode()).hexdigest() != review['cds_sha256']):
                 raise ValueError('Approved model no longer has a complete validated CDS: ' + identifier)
+            if manual and not length_allowed(review, checked):
+                continue
 
             source_id, gene_id, gene_token, transcript = identifier, identifier, identifier, identifier + '.t1'
             audit = {**review, 'species': name}
@@ -4161,7 +4200,12 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 if proposal.get('projection_paths'):
                     record.setdefault('basis', 'miniprot_and_collinear_donor_gene_pairs')
                     record['projection_paths'] = proposal['projection_paths']
-                if any(introduces_short_intron(path, [original], minimum_intron) for path in proposal['paths']):
+                # Evaluate every daughter before retiring a single source locus.
+                admitted = [short_cds.allows(parameters, name, 'fused_model_split', path, short_audit,
+                                             support=record.get('support')) for path in proposal['paths']]
+                if not all(admitted):
+                    record['reason'] = short_cds.PROBLEM
+                elif any(introduces_short_intron(path, [original], minimum_intron) for path in proposal['paths']):
                     record['reason'] = 'short_coding_intron'
                 elif key in checked:
                     count = counts.get(witness_key, 0)
@@ -4223,7 +4267,7 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             if eligible:
                 remaining[shape] = {**proposal, 'prediction': prediction}
         publish_transcript_repairs(remaining, anchored, name, code, parameters, genome, request, donor_search,
-                                   rna_counts, owners, selected, repaired, repair_audit, transcript_repairs, blocked)
+                                   rna_counts, owners, selected, repaired, repair_audit, transcript_repairs, blocked, short_audit)
         for owner, tid in sorted(phase_options.keys() & independent):
             model = phase_models[owner, tid][0]
             row = phase_options[owner, tid][0]
@@ -4243,6 +4287,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                          'blocks': row['cds'], 'repair_kind': 'phase_only', 'derived_from_transcripts': [tid]}
             candidate['quality'] = validate_candidate(candidate, code)
             if not candidate['quality']['valid_orf']:
+                continue
+            if not short_cds.allows(parameters, name, 'phase_repair', candidate, short_audit, support=row.get('support')):
                 continue
             chosen = selected[gene_id]
             promote = chosen['candidate_id'] == model['candidate_id']
@@ -4466,6 +4512,7 @@ def finalize(root, value, *, cpus=1):
                                  if s['status'] == 'ambiguous_correspondence'}
         new_genes_by_species, repaired_by_species, retired_by_species = {}, {}, {}
         merges, repairs, fissions, fission_decisions, merge_decisions = [], [], [], [], []
+        short_audit = []
         rna_counts = rna_witness_counts(read_table(request['rna'])) if request.get('rna') else {}
         with tempfile.TemporaryDirectory(prefix='native-split-', dir=tmp) as scratch:
             donor_search = (refinement_native_splits.DonorSearch(
@@ -4478,7 +4525,8 @@ def finalize(root, value, *, cpus=1):
                 all_repairs = {}
                 new_genes, _, merge_audit, repair_audit, fission_audit = prepare_reviewed_models(
                     request, name, db, selected, donor_search=donor_search, rna_counts=rna_counts,
-                    fission_decisions=fission_decisions, merge_decisions=merge_decisions, transcript_repairs=all_repairs)
+                    fission_decisions=fission_decisions, merge_decisions=merge_decisions, transcript_repairs=all_repairs,
+                    short_audit=short_audit)
                 selected_by_species[name] = list(selected.values())
                 new_genes_by_species[name] = new_genes
                 by_gene = defaultdict(list)
@@ -4533,6 +4581,9 @@ def finalize(root, value, *, cpus=1):
             copy_final_file(source['gff'], source_annotation)
             with open_text(source_annotation, newline='') as handle:
                 original = collapse_coge_export_copies(handle.read())
+            if catalog.get('withheld_short_transcripts'):
+                from short_cds_gff import prune
+                original = ''.join(prune(original.splitlines(keepends=True), set(catalog['withheld_short_transcripts'])))
             source_graph = _gff_source_graph(original, retain_attributes=False)
             retired = retired_by_species.get(name, set())
             new_genes = new_genes_by_species.get(name, [])
@@ -4687,6 +4738,8 @@ def finalize(root, value, *, cpus=1):
             rows.append(row)
         rescue.write_tsv(tmp / 'effective_exclusions.tsv', ('species', 'gene_id', 'candidate_id', 'reason'), exclusions)
         atomic_json(tmp / 'gene_bounds_changes.json', gene_bounds_audit)
+        short_cds.write(tmp, short_audit, include=(root / stage_name / name
+                        for name in sorted(targets & request['sources'].keys()) for stage_name in ('catalog', 'predictions')))
         atomic_json(tmp / 'unpublished_candidates.json', unpublished_candidates)
         rescue.write_tsv(tmp / 'utr_summary.tsv', ('species', 'representatives', 'exported_transcripts', 'with_5prime_utr', 'with_3prime_utr', 'with_both_utrs'), utr_summaries)
         rescue.write_tsv(tmp / 'translation_admission.tsv.gz', ('species', 'gene_id', 'candidate_id', 'status', 'quality'), translation_audit)
@@ -5035,6 +5088,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('plan')
+    short_cds.add_arguments(prep)
     prep.add_argument('--output', required=True, type=Path)
     prep.add_argument('--inputs', type=Path)
     prep.add_argument('--transcriptome-assembly-dir', type=Path, help='Discover assemblies in standard transcriptome generation output')
@@ -5056,6 +5110,8 @@ def parser():
     prep.add_argument('--annevo-inputs', type=Path, help='Source-bound native ANNEVO candidate TSV: species,gff,receipt')
     prep.add_argument('--species-profiles', type=Path, help='Explicit target-species prediction parameter overrides (TSV)')
     for key, default in DEFAULTS.items():
+        if key == 'min_cds_nt':
+            continue  # Registered by the shared length policy with strict integer parsing.
         prep.add_argument('--' + key.replace('_', '-'), type=type(default), default=default)
     assembly = sub.add_parser('prepare-transcriptome', help='Extract one CDS per assembled transcript without collapsing isoforms')
     assembly.add_argument('--assembly', type=Path, required=True)
@@ -5122,6 +5178,7 @@ def _main(args):
              transcriptome_assembly_dir=args.transcriptome_assembly_dir,
              assembly_genetic_codes=args.assembly_genetic_codes, assembly_cpus=args.assembly_cpus, donor_plan=args.donor_plan, target=args.target,
              species_tree=args.species_tree, accession_rna=args.accession_rna, cpus=args.cpus,
+             short_cds_exceptions=args.short_cds_exceptions,
              **{k: getattr(args, k) for k in DEFAULTS})
         return
     if args.cpus < 1:

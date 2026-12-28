@@ -221,7 +221,7 @@ def test_new_self_only_alternatives_cannot_revoke_valid_prior_annotation(prior_i
     for row in [*previous, novel]:
         row['evidence']['target'] = 'Self'
     retained = {key: value for row in previous for key, value in retained_path(row).items()}
-    rescue.consolidate([*previous, novel, independent], [], 'Self', retained_paths=retained)
+    rescue.consolidate([*previous, novel, independent], [], 'Self', retained_paths=retained, params={'min_cds_nt': 0})
     assert old['status'] == independent['status'] == 'accepted'
     assert all(row['status'] == 'accepted_alternative_path' for row in previous[1:])
     assert novel['status'] == 'unresolved'
@@ -239,7 +239,7 @@ def test_prior_native_annotation_survives_conflicting_new_transfer_and_independe
     old['evidence']['annevo'] = {'native_transcript_id': 'prior.t'}
     bridge = model('new_bridge', [[30, 150, 0]])
     independent = model('new_independent', [[120, 180, 0]])
-    rescue.consolidate([old, bridge, independent], [], 'Target', retained_paths=retained_path(old))
+    rescue.consolidate([old, bridge, independent], [], 'Target', retained_paths=retained_path(old), params={'min_cds_nt': 0})
     assert old['status'] == independent['status'] == 'accepted'
     assert bridge['status'] == 'unresolved' and bridge['problems'] == ['competing_new_models']
     assert bridge['integration_conflict']['disposition'] == 'retain_previous_validated_annotation'
@@ -252,7 +252,7 @@ def test_existing_valid_annotation_does_not_require_a_new_unique_paralog_assignm
     prior = retained_path(old)
     for row in (old, new):
         row['problems'] = ['unanchored_genome_search']
-    rescue.consolidate([old, new], [], 'Target', retained_paths=prior)
+    rescue.consolidate([old, new], [], 'Target', retained_paths=prior, params={'min_cds_nt': 0})
     assert old['status'] == 'accepted' and old['placement_evidence']['classification'] == 'retained_annotation'
     assert old['placement_evidence']['orthology'] == old['placement_evidence']['expected_copy'] == 'unassigned'
     assert new['status'] == 'unresolved' and new['problems'] == ['unanchored_genome_search']
@@ -262,7 +262,7 @@ def test_a_bad_new_path_does_not_disqualify_another_compatible_alternative():
     old = model('old', [[0, 90, 0]])
     compatible = model('compatible', [[6, 90, 0]])
     shifted = model('shifted', [[1, 91, 0]])
-    rescue.consolidate([old, compatible, shifted], [], 'Target', retained_paths=retained_path(old))
+    rescue.consolidate([old, compatible, shifted], [], 'Target', retained_paths=retained_path(old), params={'min_cds_nt': 0})
     assert old['status'] == 'accepted' and compatible['status'] == 'accepted_alternative_path'
     assert shifted['status'] == 'unresolved'
 
@@ -270,7 +270,7 @@ def test_a_bad_new_path_does_not_disqualify_another_compatible_alternative():
 def test_new_paths_that_compete_with_each_other_cannot_split_a_previous_locus():
     old = model('old', [[0, 180, 0]])
     a, b = model('a', [[0, 90, 0]]), model('b', [[90, 180, 0]])
-    rescue.consolidate([old, a, b], [], 'Target', retained_paths=retained_path(old))
+    rescue.consolidate([old, a, b], [], 'Target', retained_paths=retained_path(old), params={'min_cds_nt': 0})
     assert old['status'] == 'accepted'
     assert a['status'] == b['status'] == 'unresolved'
 
@@ -280,7 +280,7 @@ def test_previous_adoption_cannot_override_current_failed_cds_or_homology_gate(p
     row = model('old', [[0, 60, 0]])
     prior = retained_path(row)
     row['problems'] = ['unanchored_genome_search', problem]
-    rescue.consolidate([row], [], 'Target', retained_paths=prior)
+    rescue.consolidate([row], [], 'Target', retained_paths=prior, params={'min_cds_nt': 0})
     assert row['status'] == 'unresolved' and problem in row['problems']
     assert 'retained_coding_path' not in row
 
@@ -298,7 +298,7 @@ def test_retention_requires_same_sequence_and_coordinates_and_respects_original_
         owners = [{'seqid': 'chr1', 'strand': '+', 'start': 0, 'end': 60,
                    'gene_id': 'original', 'cds': [[0, 60]]}]
     row['problems'] = ['unanchored_genome_search']
-    rescue.consolidate([row], owners, 'Target', retained_paths=prior)
+    rescue.consolidate([row], owners, 'Target', retained_paths=prior, params={'min_cds_nt': 0})
     assert row['status'] == 'unresolved'
     assert 'overlap_existing_annotation' in row['problems'] if change == 'ownership' else 'retained_coding_path' not in row
 
@@ -419,7 +419,7 @@ def test_source_bound_locus_membership_survives_normal_reconsolidation(tmp_path,
         store.write_model_store(directory, [primary, other])
     receipt(directory)
     retained = rescue.read_retained_coding_paths(directory, rescue.digest(directory / 'receipt.json'))
-    rescue.consolidate(current, [], 'Target', retained_paths=retained)
+    rescue.consolidate(current, [], 'Target', retained_paths=retained, params={'min_cds_nt': 0})
     assert current[0]['status'] == current[2]['status'] == 'accepted'
     assert current[1]['status'] == 'accepted_alternative_path'
     assert current[1]['parent_model_id'] == current[0]['model_id']
@@ -592,12 +592,12 @@ def test_retained_history_restores_a_path_lost_before_the_immediate_cache(tmp_pa
     assert len(audit) == 3 and all(row['status'] == 'verified' for row in audit)
     candidate = copy.deepcopy(long)
     candidate['problems'] = ['outside_expected_synteny_interval']
-    rescue.consolidate([candidate], [], 'Target', retained_paths=retained)
+    rescue.consolidate([candidate], [], 'Target', retained_paths=retained, params={'min_cds_nt': 0})
     assert candidate['status'] == 'accepted'
     assert candidate['retained_coding_path']['producer_receipt_sha256'] == rescue.digest(oldest / 'receipt.json')
     failed = copy.deepcopy(long)
     failed['problems'] = ['low_coverage', 'outside_expected_synteny_interval']
-    rescue.consolidate([failed], [], 'Target', retained_paths=retained)
+    rescue.consolidate([failed], [], 'Target', retained_paths=retained, params={'min_cds_nt': 0})
     assert failed['status'] == 'unresolved' and 'retained_coding_path' not in failed
     member = oldest / ('models.json' if legacy else 'model_store/accepted.sqlite')
     member.touch()
@@ -743,7 +743,7 @@ def validated_pair(strand='+'):
 @pytest.mark.parametrize('strand', ['+', '-'])
 def test_actual_genomic_orfs_admit_one_locus_and_preserve_original_ownership(strand):
     rows = validated_pair(strand)
-    rescue.consolidate(rows, [], 'Species', nearest=['Relative', 'Phylogenetic'])
+    rescue.consolidate(rows, [], 'Species', nearest=['Relative', 'Phylogenetic'], params={'min_cds_nt': 0})
     primary, = [row for row in rows if row['status'] == 'accepted']
     assert len(primary['sequence']) == 24 and len(primary['alternative_coding_paths']) == 1
     assert primary['path_selection']['representative_status'] == 'ambiguous'
@@ -751,7 +751,7 @@ def test_actual_genomic_orfs_admit_one_locus_and_preserve_original_ownership(str
     rows = validated_pair(strand)
     owner = {'seqid': 'chr1', 'strand': strand, 'start': min(b[0] for b in rows[0]['cds']),
              'end': max(b[1] for b in rows[0]['cds']), 'gene_id': 'healthy_original', 'cds': rows[0]['cds']}
-    rescue.consolidate(rows, [owner], 'Species', nearest=['Relative', 'Phylogenetic'])
+    rescue.consolidate(rows, [owner], 'Species', nearest=['Relative', 'Phylogenetic'], params={'min_cds_nt': 0})
     assert all(row['status'] == 'unresolved' and row['revision_owner_ids'] == ['healthy_original'] for row in rows)
     assert all('overlap_existing_annotation' in row['problems'] and 'alternative_coding_paths' not in row for row in rows)
 
@@ -764,7 +764,7 @@ def test_unanchored_locus_corroboration_and_path_preference_remain_distinct():
         row['problems'] = ['unanchored_genome_search']
     placement = rescue.reassess_unanchored_models(rows, 2)
     assert placement['counts'] == {'supported_unanchored_annotation': 2}
-    rescue.consolidate(rows, [], 'Species', nearest=['Relative', 'Phylogenetic'])
+    rescue.consolidate(rows, [], 'Species', nearest=['Relative', 'Phylogenetic'], params={'min_cds_nt': 0})
     primary, = [row for row in rows if row['status'] == 'accepted']
     assert primary['placement_evidence']['classification'] == 'unanchored'
     assert primary['path_selection']['representative_status'] == 'ambiguous'
@@ -813,7 +813,7 @@ def test_finalize_exports_alternatives_under_one_gene_and_keeps_original_ids(tmp
         'key': {'plan': 'frozen-plan', 'species': name},
         'files': {'models.json': rescue.digest(worker / 'models.json')},
     }))
-    plan = {'species': [name], 'common_references': [], 'request': {'sources': {name: {
+    plan = {'species': [name], 'common_references': [], 'request': {'parameters': {'min_cds_nt': 0}, 'sources': {name: {
         'species': name, 'fasta': str(cds), 'gff': str(gff), 'genome': str(genome), 'genetic_code': 1,
         'quality': {'complete_pct': 90}}}}}
     plan['request']['files'] = {str(path): rescue.digest(path) for path in (cds, gff, genome)}
@@ -874,3 +874,56 @@ def test_coding_overlap_matches_interval_pairs_on_both_strands():
             path = dict(seqid='chr',strand=strand)
             pairs = [overlap({**path,'cds':[x]}, {**path,'cds':[y]}) for x in a for y in b]
             assert overlap({**path,'cds':a}, {**path,'cds':b}) == tuple(map(sum,zip(*pairs,strict=True)))
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+@pytest.mark.parametrize("size", [90, 93])
+def test_short_cds_measured_after_splicing_and_genomic_stop_extension(tmp_path, strand, size):
+    # Table 6 reads internal TAA as glutamine. Only the adjacent TGA completes the ORF.
+    coding = "ATGTAA" + "GCT" * (size // 3 - 3) + "TGA"
+    dna = coding[:40] + "GT" + "C" * 100 + "AG" + coding[40:]
+    blocks = [[0, 40, 0], [144, len(dna) - 3, 2]]
+    if strand == "-":
+        blocks = [[len(dna) - b, len(dna) - a, p] for a, b, p in blocks]
+        dna = str(Seq(dna).reverse_complement())
+    class Genome:
+        def fetch(self, seqid, start, end):
+            return dna[start:end]
+        def get_reference_length(self, seqid):
+            return len(dna)
+    raw = dict(seqid="c", strand=strand, cds=blocks, frameshift=False, coverage=1., identity=1.,
+               evidence={"target": "S", "donor": "D", "query": "p"}, query="q")
+    params = dict(minimum_coverage=.8, minimum_identity=.8)
+    checked = rescue.validate_model(raw, Genome(), 6, params)
+    assert checked["sequence"] == coding and not checked["problems"]
+    rows = []
+    rescue.consolidate([checked], [], "S", retained_paths=retained_path(checked), params=params, short_audit=rows)
+    if size == 93:
+        assert checked["status"] == "accepted" and not rows
+    else:
+        assert checked["problems"] == ["short_complete_cds"] and checked["status"] == "unresolved"
+        assert len(rows) == 1 and rows[0][6] == 90
+        review = tmp_path / "reviews.tsv"
+        review.write_text(f"species\tcds_sha256\tjustification\nS\t{rows[0][8]}\tpeptide P17\n")
+        params.update(rescue.short_cds.freeze(93, review))
+        reviewed = rescue.validate_model(raw, Genome(), 6, params)
+        rescue.consolidate([reviewed], [], "S", params=params)
+        assert reviewed["status"] == "accepted"
+        invalid = rescue.validate_model({**raw, "frameshift": True}, Genome(), 6, params)
+        rescue.consolidate([invalid], [], "S", params=params)
+        assert invalid["status"] == "unresolved" and "frameshift" in invalid["problems"]
+    without_stop = coding[:-3] + "GCT"
+    dna = without_stop[:40] + "GT" + "C" * 100 + "AG" + without_stop[40:]
+    if strand == "-":
+        dna = str(Seq(dna).reverse_complement())
+    incomplete = rescue.validate_model(raw, Genome(), 6, params)
+    assert "missing_stop" in incomplete["problems"] and incomplete["sequence"] == coding[:-3]
+
+
+def test_short_candidate_cannot_win_or_appear_as_alternative():
+    long, short = validated_pair()
+    rows = []
+    rescue.consolidate([short, long], [], "Species", params={"min_cds_nt": 24}, short_audit=rows)
+    assert long["status"] == "accepted" and not long.get("alternative_coding_paths")
+    assert short["status"] == "unresolved" and short["problems"] == ["short_complete_cds"]
+    assert len(rows) == 1 and rows[0][6] == 18

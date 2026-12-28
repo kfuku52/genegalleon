@@ -15,6 +15,8 @@ gg_source_common_params_from_core "${BASH_SOURCE[0]:-$0}"
 busco_lineage="${busco_lineage:-${GG_COMMON_BUSCO_LINEAGE:-auto}}"
 genetic_code="${genetic_code:-${GG_COMMON_GENETIC_CODE:-1}}"
 representative_inputs="${representative_inputs:-${GG_COMMON_REPRESENTATIVE_INPUTS:-}}"
+gene_model_min_cds_nt="${gene_model_min_cds_nt-93}"
+gene_model_short_cds_exceptions="${gene_model_short_cds_exceptions-}"
 genome_annotation_backend="${genome_annotation_backend:-oriongeno}"
 expected_annotation_species="${expected_annotation_species:-}"
 oriongeno_model_profile="${oriongeno_model_profile:-auto}"
@@ -140,6 +142,10 @@ gg_validate_genome_annotation_backend() {
     return 1
   fi
   if [[ "${genome_annotation_backend}" == oriongeno ]]; then
+    if [[ ! "${gene_model_min_cds_nt}" =~ ^[0-9]+$ ]]; then
+      echo "gene_model_min_cds_nt must be a nonnegative integer." >&2
+      return 1
+    fi
     case "${oriongeno_model_profile}" in
       auto|plants|mammals|birds|fish|other_vertebrates|arthropods|other_invertebrates|fungi) ;;
       *) echo "Unsupported oriongeno_model_profile: ${oriongeno_model_profile}" >&2; return 1 ;;
@@ -173,7 +179,8 @@ gg_validate_genome_annotation_backend() {
 }
 
 gg_annevo_format_generation_key() {
-  python - "$1" "$2" "${genetic_code}" "${gg_support_dir}" <<'PY'
+  python - "$1" "$2" "${genetic_code}" "${gg_support_dir}" "${genome_annotation_backend}" \
+    "${gene_model_min_cds_nt}" "${gene_model_short_cds_exceptions}" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
@@ -182,6 +189,12 @@ digest = hashlib.sha256()
 digest.update(("annevo-formatted-inputs-v1\0" + sys.argv[3]).encode())
 support = Path(sys.argv[4])
 files = [Path(sys.argv[1]), Path(sys.argv[2])]
+if sys.argv[5] == "oriongeno":
+    digest.update(("oriongeno-short-cds-v1\0" + sys.argv[6] + "\0").encode())
+    files.extend(support / name for name in ("short_cds_policy.py", "short_cds_gff.py", "rescue_gene_models.py",
+                                              "gene_model_catalog.py", "rescue_raw_validation.py"))
+    if sys.argv[7]:
+        files.append(Path(sys.argv[7]))
 files += sorted(support.glob("format_species*.py"))
 files.append(support / "genome_sequence_identity.py")
 for package in ("format_species_annotation", "format_species_download"):
@@ -377,10 +390,25 @@ PYPROFILE
       --output "formatted=${format_dir}" --parameter "generation=${format_key}"
       --parameter "genetic_code=${genetic_code}" --parameter "gene_grouping_mode=rescue_overlap" --parameter "gff_repair_mode=safe"
     )
+    local format_gff="${native_gff}"
+    local -a short_cds_args=()
+    if [[ "${genome_annotation_backend}" == oriongeno ]]; then
+      format_gff="${format_dir}/admitted.gff3"
+      format_provenance_args+=(--parameter "min_cds_nt=${gene_model_min_cds_nt}")
+      short_cds_args=(--min-cds-nt "${gene_model_min_cds_nt}")
+      if [[ -n "${gene_model_short_cds_exceptions}" ]]; then
+        format_provenance_args+=(--input "short_cds_exceptions=${gene_model_short_cds_exceptions}")
+        short_cds_args+=(--short-cds-exceptions "${gene_model_short_cds_exceptions}")
+      fi
+    fi
     gg_artifact_prepare_stage format_needs_update run_annevo_format "${format_provenance_args[@]}" || exit $?
     if [[ ${format_needs_update} -eq 1 ]]; then
       ensure_dir "${format_dir}"
-      python - "${format_dir}/source.tsv" "${sp_ub}" "${file_sp_genome}" "${native_gff}" <<'PY'
+      if [[ "${genome_annotation_backend}" == oriongeno ]]; then
+        python "${gg_support_dir}/short_cds_gff.py" --genome "${file_sp_genome}" --gff "${native_gff}" \
+          --species "${sp_ub}" --genetic-code "${genetic_code}" --output "${format_gff}" "${short_cds_args[@]}" || exit $?
+      fi
+      python - "${format_dir}/source.tsv" "${sp_ub}" "${file_sp_genome}" "${format_gff}" <<'PY'
 import csv
 import sys
 from pathlib import Path
