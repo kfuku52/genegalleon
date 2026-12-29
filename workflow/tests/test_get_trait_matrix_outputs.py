@@ -206,6 +206,99 @@ def test_shared_index_build_once_and_rebuild_corrupt_index(tmp_path):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize('identifiers', [{'g2', 'other'}, {'g0', 'g2'}, {'absent'}])
+def test_shared_index_wide_subset_avoids_recasting_ordinary_floats(tmp_path, monkeypatch, identifiers):
+    import pandas as pd
+
+    from workflow.support.trait_table_index import read_subset
+
+    source = tmp_path / 'traits.tsv'
+    cache = tmp_path / 'cache'
+    wide = {f'v{i}': [i + 0.25, 0.0, -0.5, i + 0.75] for i in range(128)}
+    # Excluding 'other' narrows count to int64 and leaves label entirely missing.
+    pd.DataFrame({'gene_id': ['g2', 'other', 'g0', 'g2'], 'count': [2, 2**64 - 2, 3, 5],
+                  'label': ['', 'text', '', ''], **wide},
+                 index=pd.Index([9, 2, 5, 9], name='row')).to_csv(source, sep='\t')
+
+    def loader(path):
+        return pd.read_csv(path, sep='\t', index_col='row')
+
+    expected = read_subset(source, identifiers, loader)
+    assert str(expected['count'].dtype) == 'uint64'
+    read_subset(source, {'other'}, loader, cache)
+    work = {'casts': 0, 'assignments': 0}
+    astype = pd.Series.astype
+    setitem = pd.DataFrame.__setitem__
+
+    def track_cast(series, *args, **kwargs):
+        if series.name in wide:
+            work['casts'] += 1
+        return astype(series, *args, **kwargs)
+
+    def track_assignment(frame, key, value):
+        if key in wide:
+            work['assignments'] += 1
+        return setitem(frame, key, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pd.Series, 'astype', track_cast)
+        patch.setattr(pd.DataFrame, '__setitem__', track_assignment)
+        actual = read_subset(source, identifiers, loader, cache)
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    assert work == {'casts': 0, 'assignments': 0}
+
+
+def test_shared_index_keeps_label_based_casts_for_repeated_columns(tmp_path):
+    import pandas as pd
+
+    from workflow.support.trait_table_index import read_subset
+
+    source = tmp_path / 'traits.tsv'
+    source.write_text('gene_id\ta\tb\ng\t1\t2\nother\t3\t4\ng\t5\t6\n')
+
+    def loader(path):
+        frame = pd.read_csv(path, sep='\t', dtype={'a': 'int32'})
+        frame.columns = ['gene_id', 'value', 'value']
+        return frame
+
+    cache = tmp_path / 'cache'
+    read_subset(source, {'other'}, loader, cache)
+    for identifiers in ({'g'}, set()):
+        expected = read_subset(source, identifiers, loader)
+        # The last assignment by label applies to both value columns.
+        expected['value'] = expected['value'].astype('int64')
+        actual = read_subset(source, identifiers, loader, cache)
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+
+
+@pytest.mark.parametrize('identifiers', [{'g'}, {'absent'}])
+@pytest.mark.parametrize('count', [1, 3])
+def test_shared_index_rejects_mismatched_dtype_count(tmp_path, monkeypatch, identifiers, count):
+    import pandas as pd
+
+    from workflow.support import trait_table_index as indexer
+
+    source = tmp_path / 'traits.tsv'
+    source.write_text('gene_id\tvalue\ng\t1.5\n')
+    cache = tmp_path / 'cache'
+
+    def loader(path):
+        return pd.read_csv(path, sep='\t')
+
+    indexer.read_subset(source, {'g'}, loader, cache)
+    loads = indexer.json.loads
+
+    def mismatched_metadata(payload, *args, **kwargs):
+        value = loads(payload, *args, **kwargs)
+        if isinstance(value, dict) and 'dtypes' in value:
+            value['dtypes'] = (value['dtypes'] + ['unexpected_dtype'])[:count]
+        return value
+
+    monkeypatch.setattr(indexer.json, 'loads', mismatched_metadata)
+    with pytest.raises(ValueError, match='zip'):
+        indexer.read_subset(source, identifiers, loader, cache)
+
+
 @pytest.mark.parametrize('change', ['rewrite', 'replace'])
 def test_shared_index_rejects_source_change_during_parse(tmp_path, change):
     import pandas as pd

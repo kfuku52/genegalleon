@@ -114,8 +114,23 @@ def read_subset(path, identifiers, loader, cache_dir=None, *, source_proof=None)
             frame = pd.DataFrame(decoded_rows(), columns=metadata['columns'])
             frame.index = pd.Index([json.loads(value) for value in index_values],
                                    dtype=metadata['index_dtype'], name=metadata['index_name'])
-        for column, dtype in zip(frame.columns, metadata['dtypes'], strict=True):
-            frame[column] = frame[column].astype(dtype)
+        dtypes = metadata['dtypes']
+        unique = frame.columns.is_unique
+        if unique and not index_values and all(isinstance(dtype, str) for dtype in dtypes):
+            # Empty columns start as object. Convert just once per dtype name.
+            empty = pd.Series(dtype=object)
+            arrays = {}
+            data = {}
+            for column, dtype in zip(frame.columns, dtypes, strict=True):
+                if dtype not in arrays:
+                    arrays[dtype] = empty.astype(dtype).array
+                data[column] = arrays[dtype]
+            frame = pd.DataFrame(data, index=frame.index, columns=frame.columns)
+        else:
+            # With repeated labels an earlier assignment can change later columns.
+            for column, inferred, dtype in zip(frame.columns, frame.dtypes, dtypes, strict=True):
+                if not unique or str(inferred) != dtype:
+                    frame[column] = frame[column].astype(dtype)
         frame = frame.loc[frame.iloc[:, 0].astype(str).isin(identifiers)].copy()
         source.check()
         index_proof.check()
