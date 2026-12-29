@@ -133,8 +133,21 @@ _ALIASED_OUTPUT_SUBDIRS = frozenset(
 SHARED_OUTPUT_SUBDIRS = frozenset({"parameters"})
 
 
+def _index_output_rules(column: int):
+    # Preserve suffix matching order if a directory has more than one rule.
+    grouped = {}
+    for rule in LEGACY_OUTPUT_PATH_RULES:
+        grouped.setdefault(rule[column], []).append(rule)
+    return grouped
+
+
+_RULES_BY_LEGACY_SUBDIR = _index_output_rules(0)
+_RULES_BY_CURRENT_SUBDIR = _index_output_rules(2)
+
+
 def canonical_output_path(subdir: str, name: str) -> Tuple[str, str]:
-    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in LEGACY_OUTPUT_PATH_RULES:
+    rules = _RULES_BY_LEGACY_SUBDIR.get(subdir, ()) if type(subdir) is str else LEGACY_OUTPUT_PATH_RULES
+    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in rules:
         if subdir != legacy_subdir or not name.endswith(legacy_suffix):
             continue
         family_id = name[: -len(legacy_suffix)]
@@ -145,7 +158,8 @@ def canonical_output_path(subdir: str, name: str) -> Tuple[str, str]:
 
 def _legacy_output_candidates(subdir: str, name: str) -> List[Tuple[str, str]]:
     candidates: List[Tuple[str, str]] = []
-    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in LEGACY_OUTPUT_PATH_RULES:
+    rules = _RULES_BY_CURRENT_SUBDIR.get(subdir, ()) if type(subdir) is str else LEGACY_OUTPUT_PATH_RULES
+    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in rules:
         if subdir != current_subdir or not name.endswith(current_suffix):
             continue
         family_id = name[: -len(current_suffix)]
@@ -2363,18 +2377,21 @@ class GeneFamilyOutputStore:
     ) -> List[str]:
         self._refresh_if_index_changed()
 
+        translate = type(subdir) is not str or subdir in _RULES_BY_LEGACY_SUBDIR
+
         def selected_name(name: str) -> bool:
             if family_ids is None:
                 return True
             assert family_from_name is not None
-            _, canonical_name = canonical_output_path(subdir, name)
-            return family_from_name(canonical_name) in family_ids
+            if translate:
+                _, name = canonical_output_path(subdir, name)
+            return family_from_name(name) in family_ids
 
-        live_names: Set[str] = set()
+        names: Set[str] = set()
         live_dir = self.root / subdir
         if live_dir.is_dir():
             with os.scandir(live_dir) as entries:
-                live_names.update(
+                names.update(
                     entry.name
                     for entry in entries
                     if not entry.name.startswith(".")
@@ -2386,7 +2403,7 @@ class GeneFamilyOutputStore:
         else:
             self._load_archives()
             archived_values = (artifact for artifact in self._archived.values() if artifact.subdir == subdir)
-        archived_names = {
+        names.update(
             artifact.name
             for artifact in archived_values
             if (
@@ -2394,12 +2411,11 @@ class GeneFamilyOutputStore:
                 or (artifact.family_id in family_ids if artifact.family_id is not None else selected_name(artifact.name))
             )
             and not self._archived_artifact_is_deleted(artifact)
-        }
-        metadata_names = set()
+        )
         if subdir == "artifact_provenance":
             children = archived_children(live_dir, observe=observe_path, include_name=selected_name)
-            metadata_names = {path.name for path in children if self._artifact_unchecked(subdir, path.name) is not None}
-        return sorted(live_names | archived_names | metadata_names)
+            names.update(path.name for path in children if self._artifact_unchecked(subdir, path.name) is not None)
+        return sorted(names)
 
     def _file_names_unlocked(
         self,
@@ -2424,6 +2440,12 @@ class GeneFamilyOutputStore:
             finally:
                 if discard:
                     self._subdir_archived.pop(physical_subdir, None)
+            if type(physical_subdir) is str and physical_subdir not in _RULES_BY_LEGACY_SUBDIR:
+                # Already sorted and unique. Only legacy sources may rename a file.
+                if len(physical_subdirs) == 1:
+                    return physical_names
+                names.update(physical_names)
+                continue
             for physical_name in physical_names:
                 canonical_subdir, canonical_name = canonical_output_path(
                     physical_subdir,

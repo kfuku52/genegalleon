@@ -448,6 +448,41 @@ def listing_cache_root(tmp_path):
     return root
 
 
+def test_listing_only_translates_names_from_legacy_sources(listing_cache_root, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    reports = listing_cache_root / "reports"
+    reports.mkdir()
+    for name in ("z.tsv", "a.tsv", ".hidden"):
+        (reports / name).write_text("live\n")
+    current = listing_cache_root / "stat_branch"
+    current.mkdir(exist_ok=True)
+    # One name overlaps a legacy path and the other overlaps a current ZIP member.
+    for name in ("OG1_stat.branch.tsv", "OG3_stat.branch.tsv"):
+        (current / name).write_text("live\n")
+    store = GeneFamilyOutputStore(listing_cache_root)
+    translated = []
+    original = module.canonical_output_path
+
+    def observed(subdir, name):
+        translated.append((subdir, name))
+        return original(subdir, name)
+
+    with store.read_snapshot():
+        monkeypatch.setattr(module, "canonical_output_path", observed)
+        assert store.file_names_once("reports") == ["a.tsv", "z.tsv"]
+        assert translated == []
+        assert store.file_names_once("stat_branch") == [f"OG{i}_stat.branch.tsv" for i in (1, 2, 3)]
+        assert translated == [("stat.branch", f"OG{i}.stat.branch.tsv") for i in (1, 2)]
+        assert not store._subdir_archived
+        translated.clear()
+        assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+        assert translated == [("mafft", "OG1.cds.aln.fasta")]
+        translated.clear()
+        assert store.orthogroup_file_names("stat_branch", frozenset({"OG1"})) == ["OG1_stat.branch.tsv"]
+        assert all(d == "stat.branch" for d, _ in translated)
+
+
 def test_tombstone_lookup_skips_alias_expansion_until_first_delete(listing_cache_root, monkeypatch):
     from workflow.support import gene_family_output_store as module
 
@@ -497,6 +532,10 @@ def test_tombstone_lookup_validates_paths(tmp_path, populated):
     if populated:
         store._tombstones["results/OG1.tsv"] = (1, "delete")
         assert store._latest_tombstone(UnhashablePath("results"), "OG1.tsv") == (1, "delete")
+        store._tombstones["stat.branch/OG1.stat.branch.tsv"] = (2, "delete")
+        assert store._latest_tombstone(UnhashablePath("stat_branch"), "OG1_stat.branch.tsv") == (2, "delete")
+        store._tombstones["stat_branch/OG1_stat.branch.tsv"] = (3, "undelete")
+        assert store._latest_tombstone(UnhashablePath("stat.branch"), "OG1.stat.branch.tsv") == (3, "undelete")
     for unsafe in ("", ".hidden", "a/b", r"a\b", [], UnhashablePath(".hidden")):
         with pytest.raises(ArchiveStoreError, match="Unsafe logical subdirectory"):
             store._latest_tombstone(unsafe, "file")
