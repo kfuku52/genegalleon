@@ -44,12 +44,36 @@ nonzero free inodes. Failure stops startup. Space is not reserved. AGE may
 delete the directory at job exit, including failed work and debug files.
 
 `env` fails when `TMPDIR` is unset. An explicit root must be absolute, existing,
-writable and searchable. Commas, colons and newlines are rejected because the
+writable and searchable. The filesystem root `/` and aliases resolving to it
+are rejected, including through `TMPDIR`. Commas, colons and newlines are rejected because the
 container bind syntax cannot represent them safely. Invalid roots fail without
 falling back to workspace or `/tmp`. The selected root is mounted at `/gg_tmp`
 with Apptainer, Singularity, and the Docker-backed runtime. Custom adapters must
 use `exec`; `shell` adapters are rejected for external scratch. Use the entrypoints;
 direct core execution does not set up or supervise external scratch.
+
+### Transcriptome scratch on execution nodes
+
+Use `GG_COMMON_TMP_ROOT` for disposable work in both assembly and
+quantification-only jobs. Check the mount, free bytes, inodes and quota on the
+execution node first. Budget for concurrent downloads, expanded reads and
+assembler intermediates. These are configuration guidelines. Verify the
+actual storage and lock behavior at your site.
+
+- On **audrey1**, select an existing writable private directory on the data
+  volume by absolute path. Verify the volume is mounted before launch so a
+  missing mount cannot redirect work to the system disk. `auto` uses workspace.
+- On **SHIROKANE AGE**, use `GG_COMMON_TMP_ROOT=age:N` inside the job, replacing
+  `N` with the required free GiB. Keep the scheduler's job-specific `TMPDIR`
+  intact for the checks above.
+- On **NIG**, use `GG_COMMON_TMP_ROOT=auto` on the execution node for the
+  checked local `/data1` path. An explicit `/data1` bypasses the NIG auto checks.
+
+Keep the [getfastq coordination directory](configuration-and-common-parameters.md#transcriptome-getfastq-io-admission)
+and any persistent read cache on durable storage. A node-local pool would
+limit jobs only on that node. Changing scratch does not enable admission.
+
+### Storage lifecycle
 
 Each external run uses a private directory scoped by user, workspace, workflow,
 gene-evolution mode (where applicable), and execution. The host path, container path and available bytes are logged.

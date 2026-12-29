@@ -1,3 +1,4 @@
+import gzip
 import subprocess
 import sys
 from pathlib import Path
@@ -48,10 +49,12 @@ def test_transfer_tree_preserves_numeric_internal_branch_labels(tmp_path):
 
 
 @pytest.mark.parametrize("label", ["0042", "1234567890123456789", "1.23456789", "1e3"])
-def test_numeric_branch_names_are_exact_identifiers(tmp_path, label):
+@pytest.mark.parametrize("suffix", [".nwk", ".nwk.gz"])
+def test_numeric_branch_names_are_exact_identifiers(tmp_path, label, suffix):
     from scaffold_taxonomy import recipient_species
-    path = tmp_path / "tree.nwk"
-    path.write_text(f"((A:1,B:1){label}:1,C:2)root;")
+    path = tmp_path / ("tree" + suffix)
+    data = f"((A:1,B:1){label}:1,C:2)root;".encode()
+    path.write_bytes(gzip.compress(data) if suffix.endswith(".gz") else data)
     tree, _, _, labels = plotter.load_species_tree_layout(str(path))
     assert labels[label] == label
     assert recipient_species(path)[label] == {"A", "B"}

@@ -6,7 +6,9 @@ import argparse
 import gzip
 import hashlib
 import json
+import zlib
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 from Bio import Phylo, SeqIO
@@ -15,7 +17,9 @@ from cdskit.sequence_selection import iter_records, select_records
 
 
 def read_tree(path):
-    tree = Phylo.read(path, 'newick')
+    source = gzip.open(path, 'rt', encoding='utf-8') if str(path).endswith('.gz') else nullcontext(path)
+    with source as handle:
+        tree = Phylo.read(handle, 'newick')
     labels = [tip.name for tip in tree.get_terminals()]
     if not labels or any(not label for label in labels):
         raise ValueError('Tree tips must have nonempty names')
@@ -151,7 +155,7 @@ def main():
     args = p.parse_args()
     try:
         run(args)
-    except (ValueError, OSError, NewickError) as error:
+    except (ValueError, OSError, EOFError, zlib.error, NewickError) as error:
         p.exit(2, f'Species-tree constraint error: {error}\n')
 
 

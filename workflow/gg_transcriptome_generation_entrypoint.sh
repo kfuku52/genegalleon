@@ -150,6 +150,12 @@ amalgkit_allow_read_format_fallback="${amalgkit_allow_read_format_fallback:-auto
 amalgkit_sra_strategy_query="${amalgkit_sra_strategy_query:-\"RNA-seq\"[Strategy] OR \"EST\"[Strategy] OR \"CLONE\"[Strategy]}" # Entrez strategy clause appended in mode_transcriptome_assembly=sraid; include CLONE so capillary/Sanger cDNA libraries are eligible. Explicit-accession fallback automatically retries without this clause when transcriptomic runs are missed. Set empty to disable strategy filtering.
 remove_amalgkit_fastq_after_completion=1 # Delete per-species amalgkit FASTQ files after downstream completion.
 
+# Optional admission for each foreground amalgkit getfastq command.
+getfastq_io_slots=0 # 0 disables admission, 1-999 limits concurrent commands per user and pool.
+getfastq_io_dir="" # Existing absolute host directory for coordination when enabled.
+getfastq_io_psi=0 # Linux I/O PSI some avg10 threshold in percent, 0 disables pressure checks.
+getfastq_io_wait_seconds=86400 # Positive admission timeout for each attempt.
+
 # Persistent getfastq cache. When set, completed FASTQ sets are kept outside
 # the per-run assembly workspace and are reused only after their metadata,
 # parameters and completion manifest have been verified.
@@ -265,6 +271,26 @@ if ! transcriptome_metadata_input_root "${gg_workspace_dir%/}/input" \
   exit 1
 fi
 
+# Retained editable blocks may predate these settings. Only forward the
+# container path, and bind the private directory returned by the helper.
+getfastq_io_pool_host=""
+if [[ "${getfastq_io_slots-0}" != 0 ]]; then
+  getfastq_io_python="${GG_BOOTSTRAP_PYTHON:-$(gg_find_python_exec)}" || {
+    echo "getfastq I/O admission requires Python on the host." >&2
+    exit 1
+  }
+  if ! getfastq_io_pool_host=$("${getfastq_io_python}" "${gg_support_dir}/getfastq_io.py" \
+    --slots="${getfastq_io_slots}" --psi="${getfastq_io_psi-0}" \
+    --wait-seconds="${getfastq_io_wait_seconds-86400}" --prepare-pool="${getfastq_io_dir-}") || \
+    [[ "${getfastq_io_pool_host}" != /* ]]; then
+    echo "Cannot prepare the getfastq I/O pool. GG_TRANSCRIPTOME_GETFASTQ_IO_DIR must name an existing absolute host directory." >&2
+    exit 1
+  fi
+  getfastq_io_dir=/gg_getfastq_io
+else
+  getfastq_io_dir=""
+fi
+
 # The container normally binds only the selected workspace. Bind an explicitly
 # configured getfastq cache at a stable in-container path so a cache outside the
 # workspace remains visible to Apptainer/Singularity/Docker jobs.
@@ -308,6 +334,13 @@ if ! gg_entrypoint_prepare_container_runtime 0; then
 fi
 if [[ "${quantification_only:-0}" == 1 ]]; then
   gg_add_container_bind_mount "${quantification_reference_root}:${quantification_reference_root}:ro"
+fi
+if [[ -n "${getfastq_io_pool_host:-}" ]]; then
+  if gg_container_bind_destination_exists "${getfastq_io_pool_host}:${getfastq_io_dir}"; then
+    echo "Reserved getfastq I/O mount ${getfastq_io_dir} is already configured." >&2
+    exit 1
+  fi
+  gg_add_container_bind_mount "${getfastq_io_pool_host}:${getfastq_io_dir}"
 fi
 if [[ -n "${transcriptome_getfastq_cache_dir_host:-}" ]]; then
   mkdir -p -- "${transcriptome_getfastq_cache_dir_host}"

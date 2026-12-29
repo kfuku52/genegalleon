@@ -103,6 +103,10 @@ gg_resolve_tmp_root() {
     echo "Scratch root must be an absolute path without colons, commas or newlines: ${requested}" >&2
     return 1
   fi
+  if [[ "${requested}" -ef / ]]; then
+    echo "GG_COMMON_TMP_ROOT must not resolve to the filesystem root: ${requested}" >&2
+    return 1
+  fi
   if [[ ! -d "${requested}" || ! -w "${requested}" || ! -x "${requested}" ]]; then
     echo "Scratch root must be an existing writable directory: ${requested}" >&2
     return 1

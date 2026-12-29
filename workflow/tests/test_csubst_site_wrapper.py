@@ -8,6 +8,7 @@ import zipfile
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 import pandas
 import pytest
@@ -479,45 +480,76 @@ def test_gene_evolution_artifact_paths_use_current_underscore_names(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("resolver_name", "source_dir", "source_name", "output_name", "payload"),
+    ("resolver_name", "candidates", "payload"),
     [
         (
             "get_alignment_for_tree_plot",
-            "clipkit",
-            "OG0001_cds.clipkit.fa.gz",
-            "OG0001_cds.clipkit.plot.fasta",
+            ["clipkit/OG0001_cds.clipkit"],
             ">gene1\nATG\n",
         ),
         (
             "get_untrimmed_alignment_for_tree_plot",
-            "mafft",
-            "OG0001_cds.aln.fa.gz",
-            "OG0001_cds.untrimmed.plot.fasta",
+            ["mafft/OG0001_cds.aln", "orthogroup_extraction_fasta/OG0001_orthogroup_extraction", "cds_fasta/OG0001_cds"],
             ">gene1\nATG---AAA\n",
         ),
-        ("get_untrimmed_alignment_for_tree_plot", None, None, None, None),
     ],
 )
 def test_alignment_for_tree_plot_resolves_current_and_missing_names(
-    tmp_path, resolver_name, source_dir, source_name, output_name, payload
+    tmp_path, resolver_name, candidates, payload
 ):
     mod = load_module()
     dir_og = tmp_path / "orthogroup"
     dir_out_og = tmp_path / "csubst_site" / "OG0001_1_2"
     dir_og.mkdir(parents=True)
     dir_out_og.mkdir(parents=True)
-    if source_dir is not None:
-        source_path = dir_og / source_dir
-        source_path.mkdir(parents=True)
-        with gzip.open(source_path / source_name, "wt") as handle:
-            handle.write(payload)
-
-    out = getattr(mod, resolver_name)(str(dir_og), "OG0001", str(dir_out_og))
-    if output_name is None:
-        assert out is None
+    resolve = getattr(mod, resolver_name)
+    if resolver_name == "get_alignment_for_tree_plot":
+        with pytest.raises(FileNotFoundError):
+            resolve(str(dir_og), "OG0001", str(dir_out_og))
     else:
-        assert out == str(dir_out_og / output_name)
-        assert Path(out).read_text(encoding="utf-8") == payload
+        assert resolve(str(dir_og), "OG0001", str(dir_out_og)) is None
+
+    # Add candidates in reverse priority, leaving the lower-priority ones in place.
+    for stem in reversed(candidates):
+        for suffix in (".fa", ".fasta", ".fa.gz"):
+            source = dir_og / (stem + suffix)
+            source.parent.mkdir(parents=True, exist_ok=True)
+            data = gzip.compress(payload.encode()) if suffix == ".fa.gz" else payload.encode()
+            source.write_bytes(data)
+            out = resolve(str(dir_og), "OG0001", dir_out_og=str(dir_out_og))
+            assert out == str(source)
+            assert source.read_bytes() == data
+            with mod.open_text_maybe_gzip(out) as handle:
+                assert handle.read() == payload
+            assert not list(dir_out_og.iterdir())
+
+
+@pytest.mark.parametrize("trimmed", [True, False])
+@pytest.mark.parametrize("damage,error", [
+    ("plain", gzip.BadGzipFile), ("truncated", EOFError), ("crc", gzip.BadGzipFile),
+    ("encoding", UnicodeDecodeError), ("empty", ValueError),
+])
+def test_plot_alignment_rejects_invalid_gzip_even_with_stale_copy(tmp_path, trimmed, damage, error):
+    mod = load_module()
+    resolve = mod.get_alignment_for_tree_plot if trimmed else mod.get_untrimmed_alignment_for_tree_plot
+    source = tmp_path / ("clipkit/OG_cds.clipkit.fa.gz" if trimmed else "mafft/OG_cds.aln.fa.gz")
+    source.parent.mkdir()
+    payload = b">gene\n" + b"ATG" * 400000 + b"\n"
+    compressed = gzip.compress(payload)
+    data = {
+        "plain": payload,
+        "truncated": compressed[:-3],
+        "crc": compressed[:-8] + bytes([compressed[-8] ^ 1]) + compressed[-7:],
+        "encoding": gzip.compress(payload + b"\xff"),
+        "empty": gzip.compress(b""),
+    }[damage]
+    source.write_bytes(data)
+    stale = tmp_path / ("OG_cds.clipkit.plot.fasta" if trimmed else "OG_cds.untrimmed.plot.fasta")
+    stale.write_text("unrelated")
+    with pytest.raises(error):
+        resolve(str(tmp_path), "OG", str(tmp_path))
+    assert source.read_bytes() == data
+    assert stale.read_text() == "unrelated"
 
 
 def test_build_alignment_panel_arg_includes_untrimmed_when_available():
@@ -525,6 +557,25 @@ def test_build_alignment_panel_arg_includes_untrimmed_when_available():
 
     assert mod.build_alignment_panel_arg("trim.fa", "untrim.fa") == "--panel11=alignment,trim.fa,untrim.fa"
     assert mod.build_alignment_panel_arg("trim.fa", None) == "--panel11=alignment,trim.fa"
+    assert mod.build_alignment_panel_arg("literal%2C.fa") == "--panel11=alignment,literal%2C.fa"
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_tree_plot_paths_with_commas_are_distinct_panel_fields(paired):
+    mod = load_module()
+    root = "/data/family,1 %2C"
+    domain = root + "/rpsblast/OG_rpsblast.tsv"
+    trimmed = root + "/clipkit/OG_cds.clipkit.fa.gz"
+    untrimmed = root + "/mafft/OG_cds.aln.fa.gz" if paired else None
+    panels = mod.build_tree_plot_panel_args(domain, "csubst.fasta", "5", trimmed, untrimmed)
+    for index, name, paths in (
+        (9, "domain", [domain]),
+        (11, "alignment", [trimmed, untrimmed] if paired else [trimmed]),
+    ):
+        panel = next(arg for arg in panels if arg.startswith(f"--panel{index}="))
+        kind, *fields = panel.split("=", 1)[1].split(",")
+        assert kind == name + "_urlencoded"
+        assert [unquote(field) for field in fields] == paths
 
 
 def test_recode_codon_alignment_preserves_unknown_states_and_record_boundaries():
@@ -614,6 +665,9 @@ def test_write_recoded_site_alignment_uses_csubst_state_symbols(tmp_path):
 
     assert result == str(out)
     assert out.read_text(encoding="utf-8") == ">gene1\nABCDEF\n>gene2\nABCDEF\n"
+    panel = mod.prepare_recoded_site_alignment(str(tmp_path), "OG", None, str(codon_alignment), "dayhoff6")
+    assert Path(panel) == tmp_path / "OG_csubst_sites.dayhoff6.plot.fasta"
+    assert Path(panel).read_bytes() == out.read_bytes()
 
 
 @pytest.mark.parametrize("recoded", [True, False])
@@ -692,8 +746,13 @@ def test_run_stat_branch2tree_plot_accepts_one_explicit_site(monkeypatch, tmp_pa
     (iqtree_dir / "csubst.fasta").write_text(">a\nATG\n", encoding="utf-8")
     monkeypatch.setattr(mod, "get_stat_branch_path", lambda **kwargs: "stat.tsv")
     monkeypatch.setattr(mod, "get_rpsblast_path", lambda **kwargs: "rps.tsv")
-    monkeypatch.setattr(mod, "get_alignment_for_tree_plot", lambda **kwargs: "trim.fa")
-    monkeypatch.setattr(mod, "get_untrimmed_alignment_for_tree_plot", lambda **kwargs: None)
+    trimmed = tmp_path / "clipkit/OG0001_cds.clipkit.fa.gz"
+    untrimmed = tmp_path / "mafft/OG0001_cds.aln.fa.gz"
+    for path, sequence in ((trimmed, b"ATG"), (untrimmed, b"ATG---")):
+        path.parent.mkdir()
+        target = tmp_path / path.parent.name / "data"
+        target.write_bytes(gzip.compress(b">a\n" + sequence + b"\n"))
+        path.symlink_to(target.name)
     monkeypatch.setattr(mod, "get_iqtree_anc_dir", lambda **kwargs: str(iqtree_dir))
     site_artifacts = {"site_table_tsv": str(site_table), "site_dir": str(tmp_path)}
     lookups = []
@@ -733,6 +792,8 @@ def test_run_stat_branch2tree_plot_accepts_one_explicit_site(monkeypatch, tmp_pa
     assert output.read_bytes() == b"focused"
     assert lookups == []
     assert "--panel10=amino_acid_site,2,5," + str(iqtree_dir / "csubst.fasta") in commands[0]
+    assert f"--panel11=alignment,{trimmed},{untrimmed}" in commands[0]
+    assert not list(tmp_path.glob("*_cds.*.plot.fasta"))
     assert not any("amino_acid_site,2,2:5," in token for token in commands[0])
 
     site_table.write_text(
@@ -882,10 +943,14 @@ def test_materialize_csubst_site_inputs_reads_only_requested_family_from_zip(tmp
             ("iqtree_anc", "_iqtree.anc.zip"),
             ("rpsblast", "_rpsblast.tsv"),
             ("clipkit", "_cds.clipkit.fa.gz"),
+            ("mafft", "_cds.aln.fa.gz"),
         ):
             path = dir_og / subdir / f"{family_id}{suffix}"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(f"{family_id}:{subdir}\n".encode())
+            if suffix.endswith(".gz"):
+                path.write_bytes(gzip.compress(f">{family_id}\nATG\n".encode()))
+            else:
+                path.write_bytes(f"{family_id}:{subdir}\n".encode())
     family_ids, family_from_name = family_context("orthogroup", genecount=genecount)
     archive_completed_outputs(dir_og, "orthogroup", family_ids, family_from_name)
 
@@ -898,7 +963,13 @@ def test_materialize_csubst_site_inputs_reads_only_requested_family_from_zip(tmp
 
     assert materialized
     assert (destination / "iqtree_anc" / "OG0001_iqtree.anc.zip").is_file()
-    assert (destination / "clipkit" / "OG0001_cds.clipkit.fa.gz").is_file()
+    for resolve, name in (
+        (mod.get_alignment_for_tree_plot, "clipkit/OG0001_cds.clipkit.fa.gz"),
+        (mod.get_untrimmed_alignment_for_tree_plot, "mafft/OG0001_cds.aln.fa.gz"),
+    ):
+        path = resolve(str(destination), "OG0001", str(tmp_path))
+        assert path == str(destination / name)
+        assert gzip.decompress(Path(path).read_bytes()) == b">OG0001\nATG\n"
     assert not (destination / "stat_branch" / "OG0002_stat.branch.tsv").exists()
 
 
@@ -911,6 +982,9 @@ def test_process_og_batch_materializes_each_family_only_once(tmp_path, monkeypat
 
     def fake_materialize(dir_og, og, destination_root):
         materialize_calls.append((dir_og, og, destination_root))
+        path = Path(destination_root) / "clipkit" / f"{og}_cds.clipkit.fa.gz"
+        path.parent.mkdir()
+        path.write_bytes(gzip.compress(b">gene\nATG\n"))
         return []
 
     def fake_process(
@@ -926,6 +1000,9 @@ def test_process_og_batch_materializes_each_family_only_once(tmp_path, monkeypat
     ):
         assert Path(effective_dir_og).is_dir()
         assert shared_anc_root == effective_dir_og
+        alignment = mod.get_alignment_for_tree_plot(effective_dir_og, og, dir_out)
+        assert Path(alignment).parent == Path(effective_dir_og) / "clipkit"
+        assert gzip.decompress(Path(alignment).read_bytes()) == b">gene\nATG\n"
         process_calls.append((og, branch_id_str, effective_dir_og, annotation_text))
         return og, None
 

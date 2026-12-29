@@ -24,6 +24,7 @@ from mcmctree_calibration_audit import (
     load_tree,
     node_id,
     reviewed_rows,
+    tree_snapshot_name,
     tree_text,
 )
 from mcmctree_chains import paml_control_values
@@ -168,6 +169,18 @@ def compare_results(run_dir, all_rows):
     write_tsv(run_dir / "comparisons.tsv", comparisons)
 
 
+def _snapshot_inputs(inputs, sources, hashes):
+    """Copy verified inputs and return the tree path used for each scenario."""
+    inputs.mkdir()
+    tree_input = inputs / tree_snapshot_name(sources["tree"], "tree")
+    for key, source in sources.items():
+        destination = tree_input if key == "tree" else inputs / key
+        shutil.copyfile(source, destination)
+        if file_hash(destination) != hashes[key]:
+            raise ValueError(f"Input changed while creating experiment snapshot: {source}")
+    return tree_input
+
+
 def run_experiments(args):
     if args.chains < 2 or args.seed < 1 or args.seed + args.chains * 100000 >= 2147483647:
         raise ValueError("Use at least two chains and a positive seed safely below 2^31.")
@@ -226,16 +239,11 @@ def run_experiments(args):
     atomic_text(status_path, json_text(status) + "\n")
     all_rows = []
     try:
-        inputs = run_dir / "inputs"
-        inputs.mkdir()
-        for key, source in sources.items():
-            shutil.copyfile(source, inputs / key)
-            if file_hash(inputs / key) != contract["inputs"][key]:
-                raise ValueError(f"Input changed while creating experiment snapshot: {source}")
+        tree_input = _snapshot_inputs(run_dir / "inputs", sources, contract["inputs"])
         for scenario_index, scenario in enumerate(planned):
             if scenario["status"].startswith("skipped"):
                 continue
-            scenario_tree = load_tree(inputs / "tree")
+            scenario_tree = load_tree(tree_input)
             for node in scenario_tree.traverse():
                 if not node.is_leaf and node_id(node) in scenario["omit_nodes"]:
                     node.name = ""

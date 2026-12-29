@@ -1453,6 +1453,26 @@ stage_getfastq_outputs_for_resume() {
   local published_entry=""
   local resume_entry=""
 
+  # Admission can still time out after staging. Keep published reads and
+  # recovery state in place, even when task scratch disappears at job exit.
+  if [[ "${getfastq_io_slots-0}" != 0 ]]; then
+    local directory first
+    for directory in "${dir_amalgkit_getfastq_sp}" "${dir_tmp}/getfastq"; do
+      if [[ -L "${directory}" || ( -e "${directory}" && ! -d "${directory}" ) ]]; then
+        echo "Refusing unsafe getfastq staging path: ${directory}" >&2
+        return 1
+      fi
+      [[ -d "${directory}" ]] || continue
+      first=$(find "${directory}" -mindepth 1 -print -quit) || return 1
+      if [[ -n "${first}" ]]; then
+        echo "getfastq I/O admission requires fresh staging. Preserve ${directory} and use GG_TRANSCRIPTOME_GETFASTQ_IO_SLOTS=0 for recovery." >&2
+        return 1
+      fi
+    done
+    ensure_dir "${dir_tmp}/getfastq"
+    return $?
+  fi
+
   if [[ ${getfastq_cache_enabled:-0} -eq 1 ]]; then
     # Never move a shared cache into task scratch. Rebuild into scratch and
     # atomically replace the cache only after the new manifest validates.
@@ -2450,6 +2470,11 @@ run_amalgkit_getfastq_attempt() {
 
   require_amalgkit_supported_options "getfastq" "${required_options[@]}" || return $?
 
+  if [[ "${getfastq_io_slots-0}" != 0 ]]; then
+    getfastq_cmd=(python "${gg_support_dir}/getfastq_io.py" --pool "${getfastq_io_dir}"
+      --slots="${getfastq_io_slots}" --psi="${getfastq_io_psi-0}" --wait-seconds="${getfastq_io_wait_seconds-86400}"
+      -- "${getfastq_cmd[@]}")
+  fi
   if "${getfastq_cmd[@]}" > "${log_file}" 2>&1; then
     if amalgkit_getfastq_log_has_fatal_message "${log_file}"; then
       echo "Detected fatal message in amalgkit getfastq log despite a zero exit code: ${log_file}"
@@ -2477,6 +2502,11 @@ run_amalgkit_getfastq_attempt() {
     fi
     if ! mv_out_replace_dir "${dir_tmp}/getfastq" "${dir_amalgkit_getfastq_sp}"; then
       echo "Failed to atomically publish the completed amalgkit getfastq output." >&2
+      return 3
+    fi
+    # Admission defers cleanup of this sibling marker until new reads replace it.
+    if [[ "${getfastq_io_slots-0}" != 0 ]] && ! rm -f -- "${file_amalgkit_getfastq_legacy_safely_removed_flag}"; then
+      echo "Failed to clear the legacy removal marker for the published FASTQs." >&2
       return 3
     fi
     if ! mark_amalgkit_getfastq_content_validated \
@@ -4397,18 +4427,20 @@ if [[ ${run_amalgkit_getfastq} -eq 1 && ${getfastq_needs_update} -eq 1 ]]; then
   require_amalgkit_supported_options getfastq "${getfastq_runtime_options[@]}" || exit $?
   ensure_dir "${dir_amalgkit_getfastq_sp}"
 
-  clear_getfastq_safely_removed_markers
-  if [[ -s "${dir_amalgkit_getfastq_sp}/getfastq_completion.json" ]] && \
-    ! validate_amalgkit_getfastq_completion_manifest_once \
-      "${dir_amalgkit_getfastq_sp}/getfastq_completion.json" \
-      "${file_amalgkit_metadata}"
-  then
-    echo "Published getfastq completion contract changed before resume staging; preserving drifted bytes for bounded recovery." >&2
-    if ! prepare_amalgkit_getfastq_contract_recovery \
-      "${dir_amalgkit_getfastq_sp}/getfastq_completion.json"
+  if [[ "${getfastq_io_slots-0}" == 0 ]]; then
+    clear_getfastq_safely_removed_markers
+    if [[ -s "${dir_amalgkit_getfastq_sp}/getfastq_completion.json" ]] && \
+      ! validate_amalgkit_getfastq_completion_manifest_once \
+        "${dir_amalgkit_getfastq_sp}/getfastq_completion.json" \
+        "${file_amalgkit_metadata}"
     then
-      echo "Failed to preserve the invalid getfastq completion contract. Exiting." >&2
-      exit 1
+      echo "Published getfastq completion contract changed before resume staging; preserving drifted bytes for bounded recovery." >&2
+      if ! prepare_amalgkit_getfastq_contract_recovery \
+        "${dir_amalgkit_getfastq_sp}/getfastq_completion.json"
+      then
+        echo "Failed to preserve the invalid getfastq completion contract. Exiting." >&2
+        exit 1
+      fi
     fi
   fi
   if ! stage_getfastq_outputs_for_resume; then

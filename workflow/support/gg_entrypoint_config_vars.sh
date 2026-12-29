@@ -896,6 +896,10 @@ assembly_method
 assembly_ram_offset
 contamination_removal_rank
 contamination_removal_target_taxon
+getfastq_io_slots
+getfastq_io_dir
+getfastq_io_psi
+getfastq_io_wait_seconds
 kallisto_reference
 max_assembly_input_fastq_size
 mode_transcriptome_assembly

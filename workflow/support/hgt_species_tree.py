@@ -1,5 +1,8 @@
 """Read species-tree branch identifiers without interpreting them as support."""
 
+import gzip
+from contextlib import nullcontext
+
 from Bio import Phylo
 
 
@@ -13,7 +16,9 @@ def read_species_tree(path):
     # values, losing leading zeros and precision. This documented parser mode
     # takes confidence from comments instead and preserves ALL node names.
     # Confidence is not used in either HGT context or transfer plotting.
-    tree = Phylo.read(path, "newick", comments_are_confidence=True)
+    source = gzip.open(path, "rt", encoding="utf-8") if str(path).endswith(".gz") else nullcontext(path)
+    with source as handle:
+        tree = Phylo.read(handle, "newick", comments_are_confidence=True)
     aliases = set()
     for node in tree.find_clades():
         if node.name is None:

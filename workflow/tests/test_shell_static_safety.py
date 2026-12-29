@@ -191,11 +191,14 @@ def test_workflow_and_container_scripts_avoid_nonportable_awk_match_array_captur
         assert pattern.search(text) is None, f"Avoid awk match(..., ..., array) for portability: {script}"
 
 
-def test_safe_directory_clear_helper_is_used_for_mcmctree_dirs():
+def test_iq2mc_cleanup_is_limited_to_the_four_parameter_outputs():
     script = CORE_DIR / "gg_genome_evolution_core.sh"
     text = _read_text(script)
     assert "clear_directory_contents_safe()" in text
-    assert 'clear_directory_contents_safe "$(dirname "${file_iq2mc_ctl}")"' in text
+    stage = text[text.index('task="IQ2MC step 2 ('):text.index('task="IQ2MC step 3 (')]
+    assert "clear_directory_contents_safe" not in stage
+    assert 'iq2mc_outputs=("${file_iq2mc_ctl}" "${file_iq2mc_hessian}" "${file_iq2mc_rooted_tree}" "${file_iq2mc_dummy_phy}")' in stage
+    assert 'rm -f -- "${iq2mc_outputs[@]}"' in stage
     assert '--run-store "${dir_mcmctree2}/runs"' in text
 
 
