@@ -690,13 +690,19 @@ def test_bad_counts_or_absent_metadata_are_not_zero_scores(tmp_path):
 
 @pytest.mark.parametrize("compressed", [False, True])
 def test_same_input_reuses_bound_before_and_detects_tampering(tmp_path, monkeypatch, compressed):
-    source = tmp_path / "Species_a.fa"
-    source.write_text(">a\nATGAAATAA\n")
+    source = tmp_path / ("Species_a.fa.gz" if compressed else "Species_a.fa")
+    data = b">a\nATGAAATAA\n"
+    source.write_bytes(gzip.compress(data) if compressed else data)
     pair = {"species": "Species_a", "before": str(source), "after": str(source)}
     contract = {"lineage_path": "lineage", "download_path": "db"}
     calls = []
     def fake_run(command, **kwargs):
         calls.append(command)
+        staged = Path(command[command.index("--in") + 1])
+        assert staged.read_bytes() == source.read_bytes()
+        if compressed:
+            assert staged.name == "input.fasta.gz" and staged.samefile(source)
+            assert not (staged.parent / "input.fasta").exists()
         target = Path(kwargs["cwd"]) / "busco"
         target.mkdir()
         (target / "short_summary.specific.embryophyta_odb12.busco.txt").write_text(summary())
@@ -725,6 +731,18 @@ def test_same_input_reuses_bound_before_and_detects_tampering(tmp_path, monkeypa
     source.write_text(">a\nATGCCCTAA\n")
     with pytest.raises(ValueError, match="cache changed"):
         busco.run_one(pair, "after", tmp_path, contract, 2)
+
+
+def test_busco_rejects_truncated_second_member_before_prediction(tmp_path, monkeypatch):
+    source = tmp_path / "Species_a.fa.gz"
+    data = gzip.compress(b">a\nATGAAA\n") + gzip.compress(b"TAA\n")[:-4]
+    source.write_bytes(data)
+    monkeypatch.setattr(busco.subprocess, "run", lambda *a, **kw: pytest.fail("BUSCO ran"))
+    with pytest.raises(EOFError):
+        busco.run_one({"species": "Species_a", "before": str(source)}, "before", tmp_path,
+                      {"lineage_path": "lineage", "download_path": "db"}, 1)
+    assert source.read_bytes() == data
+    assert not (tmp_path / "runs/Species_a/before/receipt.json").exists()
 
 
 def test_busco_failure_does_not_publish_complete_receipt(tmp_path, monkeypatch):

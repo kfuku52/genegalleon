@@ -185,6 +185,11 @@ capture_busco_failure_context() {
 
   repro_dir="${dir_transcriptome_assembly_output}/busco_repro/${sp_ub}/${stage_key}"
   echo "Capturing BUSCO repro artifacts to: ${repro_dir}"
+  # Keep a standalone, plain FASTA in the repro bundle, even for linked inputs.
+  if [[ "${input_fasta}" == *.gz ]]; then
+    seqkit seq --threads "${GG_TASK_CPUS}" "${input_fasta}" --out-file "${input_fasta%.gz}" || return 1
+    input_fasta=${input_fasta%.gz}
+  fi
   capture_busco_repro_artifacts \
     "${repro_dir}" \
     "${input_fasta}" \
@@ -197,7 +202,7 @@ capture_busco_failure_context() {
 cleanup_busco_stage_temp_artifacts() {
   local input_fasta=$1
   rm -rf -- "./busco_tmp"
-  rm -f -- "${input_fasta}"
+  rm -f -- "${input_fasta}" "${input_fasta%.gz}"
   rm -f -- "./busco_tmp.stderr.log"
 }
 
@@ -4873,7 +4878,10 @@ if [[ "${effective_assembly_method}" == 'rna-bloom2' && -s "${file_isoform}" && 
 
   recreate_dir "./corset_work"
   cd "./corset_work" || exit 1
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_isoform}" --out-file "assembly.fa"
+  # minimap2 can accept truncated gzip streams without reporting an error.
+  if [[ "${file_isoform}" == *.gz ]]; then
+    gzip -t -- "${file_isoform}" || exit 1
+  fi
 
   corset_bams=()
   corset_names=()
@@ -4892,9 +4900,9 @@ if [[ "${effective_assembly_method}" == 'rna-bloom2' && -s "${file_isoform}" && 
       -N 50 \
       --secondary=yes \
       -t "${GG_TASK_CPUS}" \
-      "assembly.fa" \
+      "${file_isoform}" \
       "${long_fastq}" \
-      | samtools view -@ "${GG_TASK_CPUS}" -b -o "${bam_file}" -
+      | samtools view -S -@ "${GG_TASK_CPUS}" -b -o "${bam_file}" -
     corset_bams+=( "${bam_file}" )
     corset_names+=( "${sample_name}" )
     corset_groups+=( "1" )
@@ -5444,7 +5452,7 @@ if [[ ${busco_isoforms_needs_update} -eq 1 && ${run_busco_isoforms} -eq 1 ]]; th
   busco_stage_status=0
   rm -f -- "${file_busco_full_cdna_isoforms}" "${file_busco_short_cdna_isoforms}"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_isoform}" --out-file "busco_infile_cdna.fa"
+  busco_infile=$(gg_stage_busco_fasta "${file_isoform}" "busco_infile_cdna.fa" "${GG_TASK_CPUS}") || exit $?
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
     echo "Failed to prepare BUSCO dataset: ${busco_lineage_resolved}"
@@ -5453,23 +5461,23 @@ if [[ ${busco_isoforms_needs_update} -eq 1 && ${run_busco_isoforms} -eq 1 ]]; th
   dir_busco_lineage="${dir_busco_db}/lineages/${busco_lineage_resolved}"
 
   set +e
-  run_busco_with_capture "cdna_isoforms" "busco_infile_cdna.fa"
+  run_busco_with_capture "cdna_isoforms" "${busco_infile}"
   busco_stage_status=$?
   set -e
   if [[ ${busco_stage_status} -eq 10 ]]; then
     echo "Skipping BUSCO outputs for cDNA isoforms because BUSCO hit the known MetaEuk transcriptome bug."
-    cleanup_busco_stage_temp_artifacts "busco_infile_cdna.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   elif [[ ${busco_stage_status} -ne 0 ]]; then
     exit 1
   else
     if ! copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_busco_full_cdna_isoforms}" "${file_busco_short_cdna_isoforms}"; then
       echo "Failed to locate normalized BUSCO outputs for cDNA isoforms. Capturing repro artifacts."
-      capture_busco_failure_context "cdna_isoforms" "busco_infile_cdna.fa" "./busco_tmp.stderr.log" || true
+      capture_busco_failure_context "cdna_isoforms" "${busco_infile}" "./busco_tmp.stderr.log" || true
       echo "Failed to locate normalized BUSCO outputs for cDNA isoforms. Exiting."
       exit 1
     fi
-    cleanup_busco_stage_temp_artifacts "busco_infile_cdna.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   fi
   gg_artifact_record "${busco_isoforms_provenance_args[@]}"
@@ -5500,7 +5508,7 @@ if [[ ${busco_longest_cds_needs_update} -eq 1 && ${run_busco_longest_cds} -eq 1 
   busco_stage_status=0
   rm -f -- "${file_busco_full_longest_cds}" "${file_busco_short_longest_cds}"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_longestcds}" --out-file "busco_infile_cds.fa"
+  busco_infile=$(gg_stage_busco_fasta "${file_longestcds}" "busco_infile_cds.fa" "${GG_TASK_CPUS}") || exit $?
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
     echo "Failed to prepare BUSCO dataset: ${busco_lineage_resolved}"
@@ -5509,23 +5517,23 @@ if [[ ${busco_longest_cds_needs_update} -eq 1 && ${run_busco_longest_cds} -eq 1 
   dir_busco_lineage="${dir_busco_db}/lineages/${busco_lineage_resolved}"
 
   set +e
-  run_busco_with_capture "longest_cds" "busco_infile_cds.fa"
+  run_busco_with_capture "longest_cds" "${busco_infile}"
   busco_stage_status=$?
   set -e
   if [[ ${busco_stage_status} -eq 10 ]]; then
     echo "Skipping BUSCO outputs for longest CDS because BUSCO hit the known MetaEuk transcriptome bug."
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   elif [[ ${busco_stage_status} -ne 0 ]]; then
     exit 1
   else
     if ! copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_busco_full_longest_cds}" "${file_busco_short_longest_cds}"; then
       echo "Failed to locate normalized BUSCO outputs for longest CDS. Capturing repro artifacts."
-      capture_busco_failure_context "longest_cds" "busco_infile_cds.fa" "./busco_tmp.stderr.log" || true
+      capture_busco_failure_context "longest_cds" "${busco_infile}" "./busco_tmp.stderr.log" || true
       echo "Failed to locate normalized BUSCO outputs for longest CDS. Exiting."
       exit 1
     fi
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   fi
   gg_artifact_record "${busco_longest_cds_provenance_args[@]}"
@@ -5556,7 +5564,7 @@ if [[ ${busco_filtered_needs_update} -eq 1 && ${run_busco_contamination_removed_
   busco_stage_status=0
   rm -f -- "${file_busco_full_longest_cds_filtered}" "${file_busco_short_longest_cds_filtered}"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_longestcds_contamination_removal_fasta}" --out-file "busco_infile_cds.fa"
+  busco_infile=$(gg_stage_busco_fasta "${file_longestcds_contamination_removal_fasta}" "busco_infile_cds.fa" "${GG_TASK_CPUS}") || exit $?
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
     echo "Failed to prepare BUSCO dataset: ${busco_lineage_resolved}"
@@ -5565,23 +5573,23 @@ if [[ ${busco_filtered_needs_update} -eq 1 && ${run_busco_contamination_removed_
   dir_busco_lineage="${dir_busco_db}/lineages/${busco_lineage_resolved}"
 
   set +e
-  run_busco_with_capture "contamination_removed_longest_cds" "busco_infile_cds.fa"
+  run_busco_with_capture "contamination_removed_longest_cds" "${busco_infile}"
   busco_stage_status=$?
   set -e
   if [[ ${busco_stage_status} -eq 10 ]]; then
     echo "Skipping BUSCO outputs for contamination-removed longest CDS because BUSCO hit the known MetaEuk transcriptome bug."
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   elif [[ ${busco_stage_status} -ne 0 ]]; then
     exit 1
   else
     if ! copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_busco_full_longest_cds_filtered}" "${file_busco_short_longest_cds_filtered}"; then
       echo "Failed to locate normalized BUSCO outputs for contamination-removed longest CDS. Capturing repro artifacts."
-      capture_busco_failure_context "contamination_removed_longest_cds" "busco_infile_cds.fa" "./busco_tmp.stderr.log" || true
+      capture_busco_failure_context "contamination_removed_longest_cds" "${busco_infile}" "./busco_tmp.stderr.log" || true
       echo "Failed to locate normalized BUSCO outputs for contamination-removed longest CDS. Exiting."
       exit 1
     fi
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   fi
   gg_artifact_record "${busco_filtered_provenance_args[@]}"

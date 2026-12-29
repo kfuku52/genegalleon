@@ -477,6 +477,11 @@ provenance. Resume cannot import BUSCO results from a different mode or code;
 formatting, validation and fx2tab remain reusable. Quality comparisons must keep
 BUSCO mode, version and lineage consistent.
 
+Transcriptome mode checks the complete gzip stream and passes a local
+`input.fasta.gz` link to BUSCO. This avoids writing a plain FASTA for each
+species. Protein mode still translates the CDS first. On failure, the task
+replaces the link with an independent compressed copy for diagnosis.
+
 Failed BUSCO attempts retain native scratch files and `failure-context.json`,
 including mode, exit code and available prediction-file sizes. Empty predictions
 remain a failed evaluation and never become a zero-percent completeness result.
