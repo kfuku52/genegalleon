@@ -108,48 +108,37 @@ def inventory(directory, *, pattern=None, directories=False, limit=10000):
 def _attempt_inventory(directory):
     """Collect evidence once, reporting each bound at its original validation step."""
     limits = {"error-": 10000, "contract-": 10000, "progress-": 64, "result-": 64}
-    names = {prefix: set() for prefix in limits}
+    # Keep only basenames. Dicts deduplicate and retain the archive's sorted runs.
+    names = {prefix: {} for prefix in limits}
+    live_counts = dict.fromkeys(limits, 0)
 
-    def prefix_for(name):
-        if name.endswith(".json"):
-            for prefix in limits:
-                if name.startswith(prefix):
-                    return prefix
-        return None
-
-    def collect(entries, *, live):
-        counts = dict.fromkeys(limits, 0)
-        for entry in entries:
-            prefix = prefix_for(entry.name)
-            if prefix is None or names[prefix] is None:
-                continue
-            names[prefix].add(entry.name)
-            # inventory() counts live entries before deduplication, then the merged set.
-            counts[prefix] = counts[prefix] + 1 if live else len(names[prefix])
-            if counts[prefix] > limits[prefix]:
-                if prefix == "error-":
-                    raise ValueError("observation inventory exceeds configured bound")
-                # An invalid earlier receipt must take precedence over a later overflow.
-                names[prefix] = None
+    def collect_name(name, *, live=False):
+        if not name.endswith(".json"):
+            return False
+        # Each evidence prefix ends at the first hyphen. No hyphen gives "".
+        prefix = name[:name.find("-") + 1]
+        group = names.get(prefix)
+        if group is None:
+            return False
+        group[name] = None
+        # Count physical entries before deduplicating the merged inventory.
+        if live:
+            live_counts[prefix] += 1
+        count = live_counts[prefix] if live else len(group)
+        if count > limits[prefix]:
+            if live and prefix == "error-":
+                raise ValueError("observation inventory exceeds configured bound")
+            # Validate remaining archive keys and earlier evidence first.
+            names[prefix] = None
+        return False  # archived_children need not build a second list of paths.
 
     with _physical_entries(directory) as entries:
-        collect(entries, live=True)
-
-    # archived_children validates every key but builds its list before returning.
-    # Admit only new names up to the combined limit plus one to signal overflow.
-    admitted = {prefix: group.copy() for prefix, group in names.items() if group is not None}
-
-    def include_name(name):
-        prefix = prefix_for(name)
-        if prefix not in admitted:
-            return False
-        group = admitted[prefix]
-        if len(group) > limits[prefix] or name in group:
-            return False
-        group.add(name)
-        return True
-
-    collect(archived_children(directory, observe=_metadata_observer.observe_path, include_name=include_name), live=False)
+        for entry in entries:
+            collect_name(entry.name, live=True)
+    for _ in archived_children(directory, observe=_metadata_observer.observe_path, include_name=collect_name):
+        pass
+    if names["error-"] is None:
+        raise ValueError("observation inventory exceeds configured bound")
 
     def paths(prefix):
         if names[prefix] is None:

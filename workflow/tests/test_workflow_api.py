@@ -1427,6 +1427,47 @@ def test_attempt_inventory_scans_once_and_merges_live_and_packed(tmp_path, statu
     assert second["error_evidence"] == []
 
 
+def test_attempt_inventory_defers_archived_paths_until_requested(tmp_path, status_api, monkeypatch):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 1)
+    attempt = next(root.iterdir())
+    names = ["error-z.json", "contract-b.json", "contract-a-1.json", "error-a.json", "contract.json"]
+    for name in names:
+        (attempt / name).write_text("{}")
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    attempt.rmdir()
+    built = []
+    join = type(attempt).__truediv__
+
+    def track(parent, name):
+        if parent == attempt and name in names:
+            built.append(name)
+        return join(parent, name)
+
+    monkeypatch.setattr(type(attempt), "__truediv__", track)
+    paths = status_api._attempt_inventory(attempt)
+    assert not built
+    errors = paths("error-")
+    assert next(errors).name == "error-a.json"
+    assert built == ["error-a.json"]
+    assert [path.name for path in paths("contract-")] == ["contract-a-1.json", "contract-b.json"]
+    assert built == ["error-a.json", "contract-a-1.json", "contract-b.json"]
+
+
+def test_attempt_inventory_checks_late_keys_before_reporting_archive_overflow(tmp_path, status_api, monkeypatch):
+    attempt = next(paged_observations(tmp_path, 1).iterdir())
+
+    def children(directory, *, include_name, **kwargs):
+        for index in range(10001):
+            include_name(f"error-{index}.json")
+        raise ValueError("Unsafe metadata key")
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="Unsafe metadata key"):
+        status_api.attempt_observation(attempt)
+
+
 @pytest.mark.parametrize("prefix,limit,invalid", [
     ("error-", 10000, "invalid error observation"),
     ("contract-", 10000, "invalid contract observation"),
