@@ -226,7 +226,10 @@ def _compression_for(path: Path, compression: str = "adaptive") -> int:
 
 
 def _stat_signature(path: Path) -> Tuple[int, int, int, int, int]:
-    stat_result = path.stat()
+    return _stat_result_signature(path.stat())
+
+
+def _stat_result_signature(stat_result: os.stat_result) -> Tuple[int, int, int, int, int]:
     return (
         int(stat_result.st_dev),
         int(stat_result.st_ino),
@@ -3804,10 +3807,47 @@ def _archive_chunk(
     return final_path, artifacts, signatures
 
 
+def _compaction_eviction_policy(artifacts: Iterable[Artifact]) -> Callable[[Mapping[Path, object], int], Path]:
+    """Keep readers needed soon when interleaved shards exceed the open file limit."""
+    if not isinstance(artifacts, Sequence):
+        # Do not consume a one-pass input ahead of the writer.
+        return lambda readers, position: next(iter(readers))
+
+    future = {}
+    valid_until = 0
+
+    def choose(readers: Mapping[Path, object], position: int) -> Path:
+        nonlocal valid_until
+        # Scan two blocks of paths, then reuse this index while evicting
+        # readers in the first block. Never read ZIP data ahead of time.
+        if position >= valid_until:
+            future.clear()
+            block = 4 * len(readers)
+            valid_until = position + block
+            end = min(len(artifacts), valid_until + block)
+            for i in range(end - 1, position, -1):
+                future.setdefault(artifacts[i].zip_path, []).append(i)
+        # Positions are stacked in reverse order. Prefer the oldest reader
+        # with no more uses in the window, otherwise the one needed last.
+        farthest = position
+        victim = next(iter(readers))
+        for path in readers:
+            uses = future.get(path)
+            while uses and uses[-1] <= position:
+                uses.pop()
+            if not uses:
+                return path
+            if uses[-1] > farthest:
+                farthest, victim = uses[-1], path
+        return victim
+
+    return choose
+
+
 def _compact_artifact_chunk(
     payload_root: Path,
     subdir: str,
-    artifacts: Sequence[Artifact],
+    artifacts: Iterable[Artifact],
     mode: str,
     archive_generation: int,
     *,
@@ -3844,17 +3884,18 @@ def _compact_artifact_chunk(
             ) as destination,
             contextlib.ExitStack() as source_stack,
         ):
-            source_archives: OrderedDict[Path, zipfile.ZipFile] = OrderedDict()
+            source_archives: OrderedDict[Path, Tuple[zipfile.ZipFile, Tuple[int, ...]]] = OrderedDict()
+            choose_victim = _compaction_eviction_policy(artifacts)
 
             def close_source_archives() -> None:
                 # Register only the current pool at cleanup. Per-open callbacks
                 # would keep evicted readers' central directories alive.
                 with contextlib.ExitStack() as closing:
-                    for source_archive in source_archives.values():
+                    for source_archive, _ in source_archives.values():
                         closing.callback(source_archive.close)
 
             source_stack.callback(close_source_archives)
-            for artifact in artifacts:
+            for position, artifact in enumerate(artifacts):
                 if artifact.zip_path is None or artifact.member_name is None:
                     raise ArchiveStoreError(f"Cannot compact live artifact: {artifact.logical_path}")
                 digest = hashlib.sha256()
@@ -3864,17 +3905,28 @@ def _compact_artifact_chunk(
                     zip_info.date_time = max((1980, 1, 1, 0, 0, 0), min((2107, 12, 31, 23, 59, 59), date_time))
                 zip_info.compress_type = _compression_for(Path(artifact.name), compression)
                 zip_info._compresslevel = compression_level
-                if artifact.zip_path.is_symlink() or artifact.zip_path.parent.is_symlink():
+                source_info = artifact.zip_path.lstat()
+                if stat.S_ISLNK(source_info.st_mode) or artifact.zip_path.parent.is_symlink():
                     raise ArchiveStoreError(f"Symlinked ZIP shards are not supported: {artifact.zip_path}")
-                source_archive = source_archives.get(artifact.zip_path)
-                if source_archive is None:
+                identity = _stat_result_signature(source_info)
+                cached = source_archives.get(artifact.zip_path)
+                # A reader kept across an eviction may now refer to an old
+                # file. Reopen it and verify the member against current bytes.
+                if cached is not None and cached[1] != identity:
+                    cached[0].close()
+                    del source_archives[artifact.zip_path]
+                    cached = None
+                if cached is None:
                     if len(source_archives) >= MAX_OPEN_COMPACTION_SOURCES:
-                        old_path, evicted_archive = next(iter(source_archives.items()))
-                        evicted_archive.close()
-                        source_archives.pop(old_path)
+                        old_path = choose_victim(source_archives, position)
+                        source_archives[old_path][0].close()
+                        del source_archives[old_path]
                     source_archive = zipfile.ZipFile(artifact.zip_path, "r")
-                    source_archives[artifact.zip_path] = source_archive
+                    source_archives[artifact.zip_path] = (source_archive, identity)
+                    if _stat_result_signature(os.fstat(source_archive.fp.fileno())) != identity:
+                        raise ArchiveStoreError(f"ZIP shard changed during compaction: {artifact.zip_path}")
                 else:
+                    source_archive = cached[0]
                     source_archives.move_to_end(artifact.zip_path)
                 with source_archive.open(artifact.member_name, "r") as source:
                     with destination.open(zip_info, mode="w", force_zip64=True) as target:
