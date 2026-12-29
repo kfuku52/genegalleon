@@ -13,6 +13,9 @@ else:
 
 def separate(root, paths):
     root = Path(root).resolve()
+    for subdir in ('prepared', 'rescued', 'miniprot_predictions', 'synteny', 'augmented', 'oriongeno_scores', '.locks', '.plan.lock', 'plan.json'):
+        if (root / subdir).is_symlink():
+            raise ValueError('Unsafe rRNA output directory: ' + str(root / subdir))
     for path in paths:
         name = Path(path).absolute()
         if any(p == root or root in p.parents for p in (name, name.resolve())):
@@ -29,7 +32,8 @@ def configure(root, args):
         raise ValueError('Use new prediction stages with --rrna-reference. Resume within their frozen plan.')
     separate(root, [path])
     # No writes to a pre-existing, unrelated output tree.
-    if root.exists() and not (root / 'plan.json').is_file() and any(root.iterdir()):
+    if root.exists() and not (root / 'plan.json').is_file() and any(
+            p.name != '.plan.lock' or not p.is_file() for p in root.iterdir()):
         raise ValueError('Choose an empty output directory for rRNA screening')
     return {**rna.reference(path), 'integration': rna.checksum(__file__)}
 
@@ -45,6 +49,10 @@ def validate(request):
 
 
 def check_panel(directory, spec):
+    files = json.loads((directory / 'receipt.json').read_bytes())['files']
+    required = {f'rrna_{part}.{ext}' for part in ('anchors', 'input', 'corrected') for ext in ('tsv', 'json')}
+    if not required <= files.keys():
+        raise ValueError('Unverified rRNA audit for ' + directory.name)
     info = json.loads((directory / 'rrna_anchors.json').read_bytes())
     if info['reference'] != spec:
         raise ValueError('Incompatible donor rRNA audit for ' + directory.name)
@@ -62,8 +70,7 @@ def anchors(spec, directory, supplied, normalised, proteins):
         writer.writerows(hits[key] for key in sorted(blocked))
     summary = dict(reference=spec, checked=len(proteins), withheld=len(blocked))
     (directory / 'rrna_anchors.json').write_text(json.dumps(summary, sort_keys=True) + '\n')
-    for key in blocked:
-        del proteins[key]
+    return dict.fromkeys(blocked, rna.HOLD)
 
 
 def classify(spec, models, report):
@@ -73,7 +80,8 @@ def classify(spec, models, report):
     groups = {}
     for model in models:
         if not model.get('sequence') or set(model['problems']) - {
-            'overlap_existing_annotation', 'unanchored_genome_search', 'outside_expected_synteny_interval'
+            'overlap_existing_annotation', 'unanchored_genome_search', 'outside_expected_synteny_interval',
+            'low_coverage', 'low_identity'
         }:
             continue
         groups.setdefault(model['sequence'], []).append(model)

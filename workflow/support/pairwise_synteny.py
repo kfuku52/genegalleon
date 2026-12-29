@@ -576,8 +576,9 @@ def prepare_genome(source, directory, side, minimum_mapping_fraction, *, protein
         if not sequence or "*" in sequence:
             raise ValueError(f"Empty translation or internal stop: {gene.gene_id}")
         proteins[gene.gene_id] = sequence
-    if evidence_filter is not None:
-        evidence_filter(sequences, proteins)
+    withheld = evidence_filter(sequences, proteins) if evidence_filter else {}
+    for identifier in withheld:
+        del proteins[identifier]
     selected = set(proteins)
     excluded = {gene.gene_id for gene in mapping.genes} - selected
     mapping = replace(mapping, genes=tuple(g for g in mapping.genes if g.gene_id in selected))
@@ -590,7 +591,7 @@ def prepare_genome(source, directory, side, minimum_mapping_fraction, *, protein
             handle.write(f">{names[gene.gene_id]}\n{proteins[gene.gene_id]}\n")
     write_tsv(directory / f"{side}.id_map.tsv", ("original_id", "locus_id", "jcvi_id", "status"),
               ((identifier, mapping.locus_by_id.get(identifier, ""), names.get(identifier, ""),
-                "selected" if identifier in selected else "translation_excluded" if identifier in excluded else
+                "selected" if identifier in selected else withheld.get(identifier, "translation_excluded") if identifier in excluded else
                 "isoform_excluded" if identifier in matched else "unmapped")
                for identifier in sorted(sequences, key=natural_key)))
     metadata = {**mapping.metadata(), "source": source, "fasta_sha256": digest(source["fasta"]),

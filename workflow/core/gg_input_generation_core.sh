@@ -311,6 +311,9 @@ case "${gene_model_refinement_dir}" in /*) ;; *) gene_model_refinement_dir="${PW
 gene_model_rescue_dir="${gene_model_rescue_dir:-${input_generation_root}/gene_model_rescue}"
 case "${gene_model_rescue_dir}" in /*) ;; *) gene_model_rescue_dir="${PWD}/${gene_model_rescue_dir}" ;; esac
 case "${gene_model_rescue_swissprot_dir}" in ""|/*) ;; *) gene_model_rescue_swissprot_dir="${PWD}/${gene_model_rescue_swissprot_dir}" ;; esac
+if [[ -n "${gene_model_rescue_rrna_reference}" && -z "${gene_model_rescue_guide_dir}" ]]; then
+  gene_model_rescue_guide_dir="${gene_model_rescue_dir%/}.guide_tree"
+fi
 gene_model_rescue_guide_dir="${gene_model_rescue_guide_dir:-${gene_model_rescue_dir}/guide_tree}"
 gene_model_rescue_guide_cache="${gene_model_rescue_guide_cache:-$(dirname "${gene_model_rescue_dir}")/busco_guide_sketch_cache}"
 case "${gene_model_rescue_guide_dir}" in /*) ;; *) gene_model_rescue_guide_dir="${PWD}/${gene_model_rescue_guide_dir}" ;; esac

@@ -188,6 +188,13 @@ def test_screened_replay_retains_reference_and_rechecks_admission(completed, tmp
     assert json.loads((directory / 'rrna_candidates.json').read_text())['flagged'] == 0
     with pytest.raises(ValueError, match='genomewide'):
         replay.build_plan(previous, producer, tmp_path / 'forbidden', native_extension=True)
+    native = importlib.import_module('rescue_native_genomewide')
+    with pytest.raises(ValueError, match='genomewide rRNA'):
+        native.build_plan(previous, tmp_path / 'no-archived-source')
+    assert not (tmp_path / 'no-archived-source').exists()
+    (previous / 'augmented').symlink_to(tmp_path / 'Target_species', target_is_directory=True)
+    with pytest.raises(ValueError, match='Unsafe rRNA output'):
+        rescue.load(previous)
 
 
 @pytest.mark.parametrize('completed', ['legacy', 'full', 'summary'], indirect=True)

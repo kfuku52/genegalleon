@@ -499,6 +499,11 @@ def build_plan(args):
         prediction_cache = getattr(args, "prediction_cache", None)
         if prediction_cache:
             request["prediction_cache"] = frozen_prediction_cache_key(prediction_cache, targets)
+            cache = request["prediction_cache"]
+            raw = (Path(cache["root"]) / "plan.json").read_bytes()
+            require_same_key(cache["plan_sha256"], hashlib.sha256(raw).hexdigest())
+            if json.loads(raw).get("request", {}).get("rrna"):
+                raise ValueError("Cannot use a screened prediction cache to plan unscreened rescue")
         prediction_sources = {name: sources[name] for name in targets}
         if getattr(args, "oriongeno_inputs", None):
             import annevo_gene_models
@@ -615,6 +620,8 @@ def build_plan(args):
 def load(root, *, inspect_only=False):
     plan = json.loads((root / "plan.json").read_text())
     rescue_rrna.validate(plan["request"])
+    if "rrna" in plan["request"]:
+        rescue_rrna.separate(root, plan["request"]["files"])
     if (plan["request"]["schema"] != SCHEMA
             or (not inspect_only and plan["request"]["tools"] != identities())):
         raise ValueError("Rescue schema/tools changed; use a new output directory")

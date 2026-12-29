@@ -235,6 +235,8 @@ def build_plan(previous_output, producer_source, output, *, native_extension=Fal
     if prior['request'].get('admission_cache', {}).get('contract', {}).get('scope') == 'protein_evidence':
         raise ValueError('Start a new comparison from the unfiltered rescue producer')
     if protein_evidence is None and prior['request'].get('oriongeno_without_donor'):
+        if prior['request'].get('rrna'):
+            raise ValueError('Use the original screened plan or rebuild donor-free rescue with --rrna-reference')
         message = 'Donor-free OrionGeno models require ordinary planning with --prediction-cache, not donor admission replay'
         if automatic:
             from rescue_native_genomewide_reuse import IncompatibleEvidence

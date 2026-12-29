@@ -131,7 +131,7 @@ def prepare_rescue_genome(source, directory, side, minimum_mapping_fraction, *, 
                 import rescue_rrna
 
             def filter_anchors(sequences, proteins):
-                rescue_rrna.anchors(rrna, directory, sequences, admission.corrected, proteins)
+                return rescue_rrna.anchors(rrna, directory, sequences, admission.corrected, proteins)
 
             options['evidence_filter'] = filter_anchors
         genes, metadata = prepare_genome(source, directory, side, minimum_mapping_fraction,

@@ -370,6 +370,8 @@ def build_plan(previous_output, output, *, producer_source=None, completed_outpu
     if root.exists() or root == previous or previous in root.parents or root in previous.parents:
         raise ValueError('Native genomewide extension requires a new disjoint output directory')
     prior = r.load(previous, inspect_only=True)
+    if prior['request'].get('rrna'):
+        raise ValueError('Plan genomewide rRNA rescue directly with the frozen panel and --oriongeno-genomewide')
     if (not prior['request'].get('oriongeno') or prior['request'].get('admission_cache')
             or prior['request'].get('oriongeno_genomewide')):
         raise ValueError('Native extension requires an ordinary completed native rescue')

@@ -36,6 +36,8 @@ _NATIVE_SEARCH_EQUIVALENT_SOURCES = (
     'e42807ab37114c5c4e1d687cb333b29f180b0ad21f1a8ed744091a7973490975',
     # Only short-CDS defaulting and verification changed in build_plan and _prepare_raw.
     '68f397f738404ca1092528f778f46f09a1d8242fd9006f1e04a7cc2526c2473c',
+    # Only block raw native extension of a screened plan. Search and scoring are unchanged.
+    '06b4c8534a4abf1b367344956efe6c89444b2515a0e191dedc51ea4e4dbcebda',
 )
 _PRIOR_PROTEIN_SCORERS = {
     (None, None, None),

@@ -29,7 +29,10 @@ This is opt-in. Add `--rrna-reference /project/rrna.fa.gz` to
 each genomic target. Run `prepare` for the panel before planning targets.
 In `gg_input_generation`, the corresponding override for target rescue is
 `GG_INPUT_GENE_MODEL_RESCUE_RRNA_REFERENCE`. Keep this path visible at the
-same location in each container. No reference is bundled.
+same location in each container. No reference is bundled. The screen
+requires a new, empty output directory, separate from inputs. With an
+automatic tree for rescue alone, the default guide directory is a sibling
+named `RESCUE_ROOT.guide_tree` so a new run starts with an empty root.
 
 - `prepared/SPECIES/rrna_{input,corrected,anchors}.tsv` report matches among
   supplied CDS, translation repairs and withheld protein anchors, respectively.
