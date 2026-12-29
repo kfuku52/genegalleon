@@ -17,13 +17,14 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import uuid
 import zlib
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PosixPath, PurePosixPath
 
 if __package__:
     from .shared_namespace_lock import namespace_lock
@@ -49,22 +50,26 @@ def signature(path):
 
 def scope(path):
     path = Path(os.path.abspath(path))
-    for root in (path, *path.parents):
-        if ((root.name in ROOTS and (root.name != "performance" or root.parent.name == "versions"))
-                or (root.name in INDEX_ROOTS and root.parent.name == ".gg_store")):
-            if root.is_symlink():
-                raise ValueError(f"Metadata root must be a physical directory: {root}")
-            if not root.exists():
-                return None
-            if not root.is_dir():
-                raise ValueError(f"Metadata root must be a physical directory: {root}")
-            if path != root:
-                for parent in path.parents:
-                    if parent == root:
-                        break
-                    if parent.is_symlink():
-                        raise ValueError(f"Symlinked metadata ancestor: {parent}")
-            return root
+    # Scan names first and construct parent paths only as needed.
+    parents = path.parents
+    for depth, name in enumerate(reversed(path.parts)):
+        if name not in ROOTS and name not in INDEX_ROOTS:
+            continue
+        root = parents[depth - 1] if depth else path
+        if ((name == "performance" and root.parent.name != "versions")
+                or (name in INDEX_ROOTS and root.parent.name != ".gg_store")):
+            continue
+        if root.is_symlink():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        if not root.exists():
+            return None
+        if not root.is_dir():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        for index in range(depth - 1):
+            parent = parents[index]
+            if parent.is_symlink():
+                raise ValueError(f"Symlinked metadata ancestor: {parent}")
+        return root
     return None
 
 
@@ -79,6 +84,13 @@ def _validate_key(raw):
 
 
 def _key(root, path):
+    # Match whole POSIX components, including the anchor, without resolving '..'.
+    # Leave other path types and relative_to errors to pathlib.
+    if type(root) is PosixPath and type(path) is PosixPath:
+        prefix, parts = root.parts, path.parts
+        size = len(prefix)
+        if 0 < size < len(parts) and parts[:size] == prefix:
+            return _validate_key("/".join(parts[size:]))
     return _validate_key(Path(path).relative_to(root).as_posix())
 
 
@@ -858,7 +870,6 @@ def main():
         raw = _read_source(args.path)[0] if args.path.exists() else archived_bytes(args.path)
         if raw is None:
             raise FileNotFoundError(args.path)
-        import sys
         sys.stdout.buffer.write(raw)
         return
     print(json.dumps(result, sort_keys=True))

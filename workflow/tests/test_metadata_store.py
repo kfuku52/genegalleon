@@ -19,6 +19,10 @@ if str(SUPPORT) not in sys.path:
 import metadata_store as store  # noqa: E402
 import workflow_observation as observer  # noqa: E402
 
+# Older pathlib versions bind stat and lstat on a shared accessor at import time.
+_STAT_OWNER = getattr(Path(), "_accessor", os)
+_LSTAT_OWNER = _STAT_OWNER if hasattr(_STAT_OWNER, "lstat") else os
+
 
 def closed_attempt(root, number=1, state="exited"):
     aid = f"{number:032x}"
@@ -40,6 +44,146 @@ def closed_attempt(root, number=1, state="exited"):
 
 def pack(root, **kwargs):
     return store.pack(root, writers_stopped=True, delete_originals=True, **kwargs)
+
+
+def _metadata_outcome(function, *args):
+    try:
+        return function(*args)
+    except (OSError, ValueError, TypeError) as error:
+        return type(error), str(error)
+
+
+def test_metadata_scope_constructs_only_required_parents(tmp_path, monkeypatch):
+    root = tmp_path / "observations"
+    root.mkdir()
+    path = root / "attempt" / "run.json"
+    parents_type = type(path.parents)
+    get_parent = parents_type.__getitem__
+    constructed = []
+
+    def track(parents, index):
+        parent = get_parent(parents, index)
+        constructed.append(parent)
+        return parent
+
+    monkeypatch.setattr(parents_type, "__getitem__", track)
+    assert store.scope(path) == root
+    assert constructed == [root, path.parent]
+
+
+@pytest.mark.parametrize("replacement", ["missing", "file"])
+def test_metadata_scope_rechecks_between_probes(tmp_path, monkeypatch, replacement):
+    root = tmp_path / "versions"
+    root.mkdir()
+    is_symlink = Path.is_symlink
+
+    def replace_after_check(path):
+        result = is_symlink(path)
+        if path == root:
+            root.rmdir()
+            if replacement == "file":
+                root.touch()
+        return result
+
+    monkeypatch.setattr(Path, "is_symlink", replace_after_check)
+    outcome = _metadata_outcome(store.scope, root / "run.log")
+    if replacement == "missing":
+        assert outcome is None
+    else:
+        assert outcome == (ValueError, f"Metadata root must be a physical directory: {root}")
+
+
+def test_metadata_scope_rechecks_replaced_directories(tmp_path):
+    root = tmp_path / "observations"
+    parent = root / "attempt"
+    path = parent / "missing" / "run.json"
+    parent.mkdir(parents=True)
+    with store.read_snapshot():
+        for directory, message in ((parent, "Symlinked metadata ancestor"),
+                                   (root, "Metadata root must be a physical directory")):
+            assert store.scope(path) == root
+            target = directory.rename(tmp_path / ("old-" + directory.name))
+            directory.symlink_to(target, target_is_directory=True)
+            assert _metadata_outcome(store.scope, path) == (ValueError, f"{message}: {directory}")
+            target.rename(tmp_path / ("moved-" + directory.name))
+            assert _metadata_outcome(store.scope, path) == (ValueError, f"{message}: {directory}")
+            directory.unlink()
+        assert store.scope(path) is None
+        root.touch()
+        assert _metadata_outcome(store.scope, path) == (ValueError, f"Metadata root must be a physical directory: {root}")
+
+
+def test_metadata_scope_nearest_registered_root(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    outer = Path.cwd() / "observations"
+    for name in ("versions/performance", ".gg_store/index", ".gg_store/index-by-subdir", "runtime"):
+        inner = outer / name
+        inner.parent.mkdir(parents=True, exist_ok=True)
+        assert store.scope(inner / "file") is None  # Missing inner roots take precedence too.
+        inner.mkdir()
+        assert store.scope(inner) == inner
+        assert store.scope(f"observations/{name}/sub/file") == inner
+    for name in ("performance", "index", "index-by-subdir"):
+        (outer / name).mkdir()
+        assert store.scope(outer / name / "file") == outer
+    assert store.scope("observations/runtime/../file") == outer
+    alias = tmp_path / "alias"
+    alias.symlink_to(outer, target_is_directory=True)
+    assert store.scope(alias / "runtime" / "file") == alias / "runtime"
+
+
+def test_metadata_scope_lookup_errors_match_pathlib(tmp_path, monkeypatch):
+    def original(root):
+        if root.is_symlink():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        if not root.exists():
+            return None
+        if not root.is_dir():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        return root
+
+    (tmp_path / "file").touch()
+    (tmp_path / "loop").symlink_to("loop")
+    for name in ("missing", "file", "loop", "x" * 4096, "bad\0name"):
+        root = tmp_path / name / "versions"
+        assert _metadata_outcome(store.scope, root / "file") == _metadata_outcome(original, root)
+
+    def lookup(function, path, code, failures):
+        probes = 0
+
+        def probe(*args, **kwargs):
+            nonlocal probes
+            probes += 1
+            if failures is None or probes in failures:
+                raise OSError(code, "injected lookup failure", str(root))
+            return directory
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_STAT_OWNER, "stat", probe)
+            patch.setattr(_LSTAT_OWNER, "lstat", probe)
+            outcome = _metadata_outcome(function, path)
+            assert probes
+            return outcome, probes
+
+    root = tmp_path / "versions"
+    root.mkdir()
+    directory = root.lstat()
+    for code in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EBADF, errno.EACCES, errno.EIO):
+        for failures in (None, {1}, {2}, {3}, {1, 3}):
+            expected = lookup(original, root, code, failures)
+            assert lookup(store.scope, root / "file", code, failures) == expected, (code, failures)
+
+
+def test_metadata_key_matches_lexical_relative_to(tmp_path):
+    def original(root, path):
+        return store._validate_key(Path(path).relative_to(root).as_posix())
+
+    for root in (tmp_path / "observations", Path("observations"), Path("."), Path("parent/../observations")):
+        for path in (root, root / "run.json", root / "attempt" / "run.json", root / "a/./b//c",
+                     root / "../outside", root / "a/../b", root / "bad\0name", root / "a/bad\0name",
+                     Path(str(root) + "-other") / "run.json", Path("relative"), tmp_path / "absolute"):
+            for args in ((root, path), (root, str(path)), (str(root), path)):
+                assert _metadata_outcome(store._key, *args) == _metadata_outcome(original, *args), args
 
 
 @contextlib.contextmanager
