@@ -438,6 +438,72 @@ One whole-CDS RNA witness for any original fragment or two target RNA
 witnesses at a lost splice hold the join. The decision records target BAM
 support for new junctions in genomic order.
 
+#### Sequence support for held merges
+
+With [combined protein evidence](protein-evidence.md), a validated two-source
+OrionGeno path can enter the donor search without a projection or target RNA.
+A held Miniprot path can also qualify through replicated strong projections
+or a strong projection from a voting donor. Earlier successful routes take
+priority. Missing or contrary flanks are recorded for each protein vote.
+
+The `cross_junction_donor_proteins_swissprot_omamer` recount needs at least
+`max(3, min_support)` species across two or more independent sister groups.
+Each unique donor protein must span the junction with at least 50% identity,
+90% alignment coverage of both proteins, 90% paired coverage overall and
+90% paired coverage of each source window. Both inner window edges must
+be paired, along with at least 80% of the interval from two residues before
+the left edge through two residues after the right edge. Both original
+peptides must independently match ordered, disjoint parts of that
+protein with at least 90% of each peptide retained and paired. Stricter
+profiles apply. The joined protein needs a strong other-only Swiss-Prot
+match and an intact OMAmer HOG. TE evidence, separate homologues, conflicting
+or shared assignments, unsafe boundaries, competing edits and evidence for
+the original transcripts still hold the join. No copy assignment is inferred.
+
+For each donor, take all distinct IDs scoring at least 95% of its best
+raw DIAMOND bit score for each query separately (join, first peptide,
+second peptide). Include singleton winners. A joined tie means that at
+least two IDs qualify for the join itself. The selected bridge must
+attain the raw best joined score and pass the usual sequence checks.
+
+* When neither peptide ranks another ID above the selected bridge in
+  any donor, the existing agreement rule applies. Equal first counts as
+  agreement. In a tied donor, every near-best peptide ID must also be a
+  near-best joined ID. Only the selected copy needs full positive support.
+  Conflict checks still apply to all near-best copies.
+* If a different peptide winner would veto the join, the recount requires
+  **at least one joined tie for this candidate**. The tie and the different
+  winner can occur in different donors. For every donor, take the union
+  of the three raw ID sets before quality filtering. Every donor with
+  more than one ID in that union must abstain, and **every ID in every
+  such donor must independently support the same fusion**. This includes
+  donors where the top IDs agree and donors with a tie only for a peptide.
+  Without a joined tie anywhere on this candidate, this exception cannot apply.
+
+For example, a secondary protein scoring 93.1%, 90.8% and 96.4% of the
+respective best scores enters the union through the second peptide. It
+must still pass the joined identity, coverage, paired-window and junction
+checks above. Both peptides must match ordered, disjoint intervals on
+that same protein. For each peptide, identity must reach 50% and at least
+15 residues must be both retained and paired, accounting for at least
+90% of the original peptide and 90% of its paired residues. Stricter
+profiles apply. A missing or weak alignment on any required copy blocks
+the exception. Duplicate IDs, claims at another target, ambiguous or
+conflicting projections, separate homologues and other architecture
+conflicts still block the merge. Both rules reuse the same two passes
+over the original search results and require no synteny.
+
+An abstaining donor contributes neither a protein vote nor a projection
+to verify the join. At least three sister groups must still vote, and
+removing the largest group must leave at least `max(3, min_support)`
+voting species. The audit lists actual joined ties in `forward_copy_ties`,
+the remaining `reliable_projection_donors` and `votes_without_largest_group`.
+Only a resolved disagreement adds `concordant_fusion_copies`, which lists
+the full verified union for each abstaining donor, including those without
+a joined tie. All abstentions appear in `excluded_donors`.
+Inspect `sequence_merge` on a failed recount and `fallback` on success.
+Only `merge_applied` confirms adoption.
+
 #### Choosing between nearby positions of the same intron
 
 After an ordinary coding bridge passes, refinement can use a frozen
@@ -1142,13 +1208,13 @@ residues and bounds, reverse hits, `excluded_donors`, `inside_species`
 and `support_groups` with the final top-level reason. A protein-only
 vote can have a null `gap_bases`.
 
-Merge eligibility is unchanged. For guarded merge candidates reaching the
+These experimental boundary modes leave merge eligibility unchanged. For guarded merge candidates reaching the
 protein filter, `effective/split_model_merge_decisions.json` adds
 `merge_flanks` by projection and protein query before exclusions. Compare
 `absent`, `outside`, `ambiguous`, `unresolved_position` and `inside` with
 the existing nomination, bridge, retained-fragment, separate-gene,
 copy, internal-anchor and conflict checks. A reverse match to one fragment
-cannot establish a two-source join. No unanchored merge route is added.
+cannot establish a two-source join.
 
 Before production use, compare all three modes on identical inputs.
 Verify the default against the baseline and inspect every changed decision,
@@ -1197,10 +1263,12 @@ splice and ORF checks. For an intact source CDS, the path must preserve all
 existing coding bases and their reading frame while extending the CDS. For a
 partial source, it must preserve at least two-thirds of the coding bases in
 frame and keep an annotated start or stop at its original coordinate.
-When syntenic anchors are unavailable, rescue can use unambiguous reciprocal
-protein matches. In that case the adopted path must retain all the original
-coding bases and their reading frame while extending the CDS. Refinement keeps
-competing supported paths unresolved.
+Rescue can also use unambiguous reciprocal protein matches. These extensions
+normally retain the source CDS in frame. A partial model with one known end
+can gain a splice at the unfinished end when at least `max(2, min_support)`
+independent reciprocal projections reach 50% identity and 90% coverage.
+The repair must keep the known end, all previous junctions and at least
+90% of the source CDS in frame. Refinement keeps competing paths unresolved.
 
 Refinement also corrects conflicting numeric CDS phases when one source
 transcript has the same complete CDS in the supplied FASTA and the genome.

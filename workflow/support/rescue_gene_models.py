@@ -2746,10 +2746,10 @@ def verify_model_repair_targets(plan):
 
 
 def automatic_model_repair_targets(root, plan, species, proteins, params, counts=None):
-    """Use existing syntenic correspondences to revisit clearly shorter CDSs."""
+    """Use existing anchors and protein comparisons to revisit clearly shorter CDSs."""
     counts = defaultdict(int) if counts is None else counts
     architecture = defaultdict(dict)
-    candidates, terminals = defaultdict(list), defaultdict(list)
+    candidates, terminals, unplaced = defaultdict(list), defaultdict(list), defaultdict(list)
     donors = plan['donors'][species]
     if len(donors) < 2:
         return []
@@ -2776,13 +2776,22 @@ def automatic_model_repair_targets(root, plan, species, proteins, params, counts
         anchored = {(target, query) for target, query in interior
                     if len(targets_by_query[query]) == len(queries_by_target[target]) == 1}
         left, right = (target_lengths, donor_lengths) if a == species else (donor_lengths, target_lengths)
-        coverage = (.90, .75) if a == species else (.75, .90)
+        # Keep the ordinary 75% donor floor. Also rank terminal deficits down
+        # to the terminal screen's 65% floor in the same reciprocal pass.
+        coverage = (.90, .65) if a == species else (.65, .90)
         terminal = []
         matches = reciprocal_matches(root / 'synteny' / job['id'] / 'target.query.last', left, right,
                                      min_identity=params['minimum_identity'],
                                      coverage_a=coverage[0], coverage_b=coverage[1],
                                      terminal_hits=terminal, target_is_a=a == species, anchors=queries_by_target)
-        reciprocal = {(x, y) if a == species else (y, x) for x, y, _ in matches}
+        reciprocal, strong = set(), {}
+        for x, y, metrics in matches:
+            pair = (x, y) if a == species else (y, x)
+            covered = min(metrics['coverage_a'], metrics['coverage_b'])
+            if covered >= .75:
+                reciprocal.add(pair)
+            if metrics['identity'] >= .50:
+                strong[pair] = covered
         for owners, source, query, ambiguous in rescue_architecture.complementary_targets(
                 root / 'synteny' / job['id'] / 'target.query.last', a == species, target_lengths, donor_lengths,
                 root / 'prepared' / species / 'genes.bed', root / 'prepared' / donor / 'genes.bed',
@@ -2791,7 +2800,10 @@ def automatic_model_repair_targets(root, plan, species, proteins, params, counts
         for target, query, side in terminal:
             locus = locus_ids.get(target)
             if locus:
-                terminals[locus, side].append((donor, query, query in queries_by_target.get(target, ())))
+                terminals[locus, side].append((donor, query, query in queries_by_target.get(target, ()),
+                                               (target, query) in strong))
+                if side == 'internal':
+                    strong.pop((target, query), None)
         for target, query in sorted(anchored | reciprocal):
             locus = locus_ids.get(target)
             target_length = target_lengths.get(target, 0)
@@ -2803,18 +2815,34 @@ def automatic_model_repair_targets(root, plan, species, proteins, params, counts
             elif targets_by_query.get(query, {target}) == {target} and queries_by_target.get(target, {query}) == {query}:
                 basis = 'reciprocal_locus'
             else:
+                if strong.get((target, query), 0) >= .90:
+                    unplaced[locus].append((donor, query))
                 continue
             candidates[locus].append({'species': species, 'gene_id': locus, 'donor': donor,
                                       'query': query, basis: locus})
     for (locus, side), rows in terminals.items():
-        if len({donor for donor, _, _ in rows}) < 2 or not any(anchored for _, _, anchored in rows):
+        sequence_only = not any(anchored for _, _, anchored, _ in rows)
+        if sequence_only:
+            if side == 'internal':
+                continue
+            rows = [row for row in rows if row[3]]
+        if len({row[0] for row in rows}) < 2:
             continue
         nominated = {(r['donor'], r['query']) for r in candidates[locus]}
-        for donor, query, _ in rows:
+        for donor, query, _, _ in rows:
             if (donor, query) not in nominated:
                 candidates[locus].append({'species': species, 'gene_id': locus, 'donor': donor, 'query': query,
+                                          **({'sequence_extension': True} if sequence_only else {}),
                                           **({'internal_gap_locus': locus} if side == 'internal' else
                                              {'terminal_locus': locus, 'terminal_side': side})})
+    # A different block assignment alone cannot veto a full reciprocal match.
+    # Preserve existing terminal nominations and their side-specific checks.
+    for locus, pairs in unplaced.items():
+        nominated = {(r['donor'], r['query']) for r in candidates[locus]}
+        for donor, query in pairs:
+            if (donor, query) not in nominated:
+                candidates[locus].append({'species': species, 'gene_id': locus, 'donor': donor, 'query': query,
+                                          'reciprocal_locus': locus, 'sequence_extension': True})
     targets = [row for locus in sorted(candidates) if len({r['donor'] for r in candidates[locus]}) >= 2
                for row in candidates[locus]]
     return rescue_architecture.add_targets(targets, species, architecture, counts)
@@ -2908,11 +2936,15 @@ def validate_model_repair_predictions(predictions, queries, ownership, genome, c
             for reason in candidate['problems'] or ['outside_projection_window']:
                 counts[reason] += 1
             continue
+        if target.get('sequence_extension') and (candidate['identity'] < .50 or candidate['coverage'] < .90):
+            counts['weak_terminal_projection'] += 1
+            continue
         candidate['start'] = min(b[0] for b in candidate['cds'])
         candidate['end'] = max(b[1] for b in candidate['cds'])
         existing = ownership.overlapping(candidate)
         identifiers = sorted(row['gene_id'] for row in existing)
         if (target['gene_id'] not in identifiers or any(row['strand'] != candidate['strand'] for row in existing)
+                or (target.get('sequence_extension') and len(identifiers) != 1)
                 or (target.get('architecture_owners') and sorted(target['architecture_owners']) != identifiers)):
             counts['projection_ownership_mismatch'] += 1
             continue
@@ -2938,7 +2970,7 @@ def replay_model_repair_search(directory, targets, ownership, proteins, genome, 
     queries = {key: {**row, **current[identity(row)]} for key, row in old.items() if identity(row) in current}
     for key, row in queries.items():
         for flag in ('syntenic_locus', 'reciprocal_locus', 'internal_gap_locus', 'terminal_locus', 'terminal_side',
-                     'architecture_owners', 'ambiguous_projection'):
+                     'architecture_owners', 'ambiguous_projection', 'sequence_extension'):
             if flag not in current[identity(old[key])]:
                 row.pop(flag, None)
     if not queries:

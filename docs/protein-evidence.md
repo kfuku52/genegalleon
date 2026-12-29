@@ -75,6 +75,10 @@ Use the standard verified rescue comparisons. Omit RNA options for this trial.
   Omitting it on the next finalize restores ordinary decisions. Use separate
   roots for permanent comparisons. Changing rescue inputs or implementation
   requires a fresh plan and may require initial refinement prediction.
+  For a native donor panel, the combined effective receipt also records
+  `short_pair_policy`, `fixed_donor_split_policy` and `sequence_merge_policy`.
+  Changes invalidate this result. These policies stay outside rescue and the
+  sequence search cache keys.
 * Each invocation verifies the DB bytes once and checks file identities
   through publication. Searches batch unique amino-acid SHA256s per target.
   SQLite caches include negative results, validate payload checksums and
@@ -148,7 +152,30 @@ Subfamilies of the same root HOG count as one family.
   for the fused sequence, separate products, conflicts and evidence reason.
   Structurally invalid or protected alternatives can lack a comparison.
   The top-level reason records the final disposition. Existing panel calls
-  stand even when a HOG disagrees. Merge evidence is advisory.
+  stand even when a HOG disagrees. A [held two-source merge](gene-model-refinement.md#sequence-support-for-held-merges)
+  can pass a separate recount only with an intact OMAmer HOG and a strong
+  other-only Swiss-Prot hit for the join. TE support, separate homologues
+  and other architecture conflicts still veto this route.
+
+  The existing agreement rule still applies when no source peptide ranks
+  another ID above the selected top bridge. Resolving a different winner
+  requires at least one donor with two or more raw near-best IDs for this
+  join. A different donor can supply that tie. For each donor, collect
+  IDs scoring at least 95% of its best raw bit score separately for the
+  join and each peptide, including singleton winners. Take the union
+  before filtering. Every donor with multiple IDs must abstain, even
+  when the top IDs agree or only one peptide has a tie. Every ID must
+  pass the full junction-spanning alignment checks and both strong,
+  ordered, disjoint retained-peptide checks on that same protein.
+  Any weak or missing alignment blocks the exception.
+
+  Inspect `concordant_fusion_copies` for the complete verified unions
+  after a resolved disagreement. `forward_copy_ties` lists only actual
+  joined ties. All abstaining donors appear in `excluded_donors` and
+  supply neither a vote nor a projection to verify the join. At least
+  three sister groups must still vote and at least `max(3, min_support)`
+  voters must remain outside the largest group. The recount uses the
+  original two alignment passes without requiring synteny or RNA.
 * The combined route, `oriongeno_reciprocal_boundaries_swissprot_omamer`,
   requires an unresolved native pair with genuinely absent flanks, two or
   more independent sister groups, the configured species minimum and the
@@ -168,10 +195,83 @@ Subfamilies of the same root HOG count as one family.
   `excluded_donors` and `same_source_links` on the corresponding entry
   in `checked_pairs`. Repeated links, another partner, incompatible anchors
   or a conflicting copy or projection on either product still veto the
-  split. Each voting pair must have genuinely absent flanks.
+  split. Each voting pair on this route must have genuinely absent flanks.
   Existing start, intron, CDS, ownership and competing edit checks remain
   in force. The evidence sources never count as votes. Inspect `fallback`
   for donor-level exclusions and alignments. Only `split_applied` means adoption.
+
+### One short pair with independent reciprocal support
+
+The additional combined route
+`oriongeno_short_pair_reciprocal_boundaries_swissprot_omamer` considers
+only native OrionGeno pairs left at `missing_flanked_pair`. The ordinary,
+complementary and primary-pair decisions take precedence. Both products
+must have the same `concordant_split` evidence described above.
+
+* Exactly one original short pair must pass the recount. Its genes must be
+  consecutive, at most 10,000 bases apart and inside one clean conserved
+  interval. An absent or ambiguous interval cannot establish this anchor.
+  The other pair may be farther away, inside a compatible interval or
+  without local flanks. Each pair needs distinct, nonoverlapping loci on
+  one chromosome and strand in transcriptional order. Available comparison
+  blocks must replay against the raw anchors. The verified flank loader is
+  required. Ambiguous flanks never vote.
+* Count complete donor pairs from at least two independent sister groups
+  and meet `min_support`. Both proteins in **every** vote must reach 70%
+  identity and 90% coverage in both search directions, retaining stricter
+  configured thresholds. Forward paired residues must cover at least 90%
+  of the longer protein. BTOP must confirm six identical, gap-free residues
+  at both first-product C termini and both second-product N termini.
+* Both proteins from every voting donor must return uniquely to the original fused locus.
+  The two return intervals must be ordered and disjoint, each covering at
+  least 90% of its source window through the edge facing the split.
+  The same competing-copy, projection, off-locus, fusion and TE vetoes
+  apply. Ownership is checked across the full source span, including the
+  interval between products. The route needs neither RNA nor BUSCO and uses
+  no BUSCO exception.
+
+On success inspect `fallback.original_fallback`, `anchor_species`,
+`inside_species`, `support_groups` and the `anchor` and `corroboration`
+roles in `support`. For a failed recount inspect
+`fallback.protein_boundary.excluded_donors` and `checked_pairs`.
+Only a final `split_applied` replaces the source.
+
+### Fixed-donor splits with soft synteny
+
+With `--protein-evidence`, a final recount considers two complete native
+OrionGeno products still held for insufficient collinear donors or support
+on one sister branch. Earlier successes keep their basis. Each vote needs
+two distinct donor genes and both unique protein matches. Votes must meet
+`min_support` across at least two independent sister groups. Proximity and
+conserved flanks break ties in the displayed order only. Distant, reversed,
+antisense, off-locus and different-chromosome pairs can vote, including
+when anchors are absent or point elsewhere.
+
+Both matches need at least 50% identity and 90% paired coverage. BTOP must
+confirm six consecutive paired residues near the first C and second N
+termini on both proteins. Substitutions are allowed. Each offset is limited
+to 5% of that protein or 10 residues, whichever is smaller. One shared
+reverse search against the entire target catalog must return both genes
+uniquely to the original owner in ordered, disjoint intervals covering at
+least 80% of each corresponding source window. Reverse donor coverage must
+reach 80% and identity 50%. Stricter profile thresholds apply throughout.
+
+In this split recount, a forward near-tie between distinct donor paralogs
+can abstain. Neither half enters the reverse batch or the vote. Both before
+and after reciprocal verification, at least three sister groups must remain
+and removing the largest must leave at least `max(2, min_support)` votes.
+Inspect `forward_copy_ties` and `votes_without_largest_group`. An unpaired
+ambiguity, duplicate ID, shared gene, conflicting projection, rival target
+or ambiguous return still blocks the recount.
+
+The same conflict-free `concordant_split` Swiss-Prot and OMAmer evidence
+is required. Spanning fusion evidence anywhere, TE support, rival targets,
+reused projections and competing edits still block adoption. Full-span
+ownership, CDS, intron, start, stop, BUSCO and RNA checks remain in force.
+RNA is optional. Look for `oriongeno_fixed_donor_reciprocal_split_swissprot_omamer`
+in `basis`, the earlier decision in `fallback.original_fallback` and the
+alignment and placement evidence in `fallback.checked_pairs`. Failed recounts
+retain the original reason and record exclusions in `fallback.fixed_donor`.
 
 ## Offline review of withheld OrionGeno splits
 

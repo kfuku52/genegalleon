@@ -2741,6 +2741,32 @@ def automatic_coding_gain(original, checked, *, syntenic):
             and ((quality['has_start'] and same_start) or (quality['has_stop'] and same_stop)))
 
 
+def _reciprocal_partial_extension(original, checked, support, params):
+    """Allow a partial terminal exon to end at a new splice on the incomplete side."""
+    quality = original['quality']
+    if (not quality['partial'] or quality['has_start'] == quality['has_stop']
+            or any('internal_gap_locus' in h for h in support)
+            or len(checked['sequence']) - len(original['cds']) < max(45, .10 * len(original['cds']))):
+        return []
+    old, new = original['blocks'], checked['cds']
+    _, frame = coding_overlap({**original, 'cds': old}, checked)
+    if frame < .90 * len(original['cds']) or len(new) <= len(old):
+        return []
+    # Compare from the known terminus toward the unfinished one.
+    if quality['has_stop']:
+        old, new = old[::-1], new[::-1]
+    side = 0 if (original['strand'] == '+') == quality['has_start'] else 1
+    last = len(old) - 1
+    if old[:last] != new[:last] or old[last][side] != new[last][side]:
+        return []
+    strong = [h for h in support if h.get('reciprocal_locus') == original['source_gene_id']
+              and h.get('query') and not h.get('ambiguous_projection') and h['identity'] >= .50 and h['coverage'] >= .90]
+    donors = {h['donor'] for h in strong}
+    if len(donors) < max(2, params['min_support']) or len({(h['donor'], h['query']) for h in strong}) != len(donors):
+        return []
+    return strong
+
+
 def repair_coordinates(review):
     blocks = review['cds']
     return {'seqid': review['seqid'], 'strand': review['strand'], 'cds': blocks,
@@ -2786,6 +2812,8 @@ def automatic_model_choices(options, originals, ownership, genome, code, params,
                 continue
             if review['kind'] == 'coding_path':
                 gain = automatic_coding_gain(original, checked, syntenic=syntenic)
+                if not gain and (strong := _reciprocal_partial_extension(original, checked, support, params)):
+                    gain, support, basis = True, strong, 'reciprocal_partial_cds_extension'
                 ordinary = {h['donor'] for h in support if 'internal_gap_locus' not in h}
                 if not gain or len(ordinary) < max(2, params['min_support']):
                     gap_donors = {h['donor'] for h in support if 'internal_gap_locus' in h or 'syntenic_locus' in h}
@@ -3211,7 +3239,7 @@ def _verify_shifted_joins(joined, shifts, ownership, genome, slides=(), native_p
 
 
 def nominate_native_models(extensions, merges, originals, ownership, genome, code, params,
-                           request, name, rna_counts, automatic, records):
+                           request, name, rna_counts, automatic, records, *, sequence_merges=False):
     projections = request.get('automatic_split_merges', {}).get(name, ())
     if not (extensions or merges or projections):
         return {}
@@ -3302,8 +3330,41 @@ def nominate_native_models(extensions, merges, originals, ownership, genome, cod
                                  projection_claims=claims, decision=record)
             review.update(basis='miniprot_and_complementary_donor_proteins', projection_source='miniprot',
                           projection_support=row['support'])
+    verifiers = {s for s, c in joined.items() if c.get('verification_only')}
     if shifts or slides:
         _verify_shifted_joins(joined, shifts, ownership, genome, slides.items(), merges)
+    if sequence_merges:
+        # Keep verifier chains and previously resolved paths out of the new nomination.
+        rows = {coding_shape(row): row for row in projections}
+        held = {s for s in rows if records[s]['reason'] == 'insufficient_unambiguous_projections'
+                and queries.get(s) and not records[s]['ambiguous_donor_species']}
+        paths = chain(merges, (repair_coordinates(rows[s]) for s in rows if s in held))
+        extra = refinement_native_splits.nominate(
+            paths, originals, ownership, genome, code, params, name,
+            existing | joined.keys() | verifiers | (rows.keys() - held), comparative=True, sequence_only=True)
+        for shape, item in extra.items():
+            review = item['review']
+            if shape in rows:
+                row = rows[shape]
+                if review['cds_sha256'] != row['cds_sha256'] or review['owner_overlap'] != row['owner_overlap']:
+                    records[shape]['reason'] = 'changed_projection_cds_or_ownership'
+                    continue
+                review.update(projection_source='miniprot', projection_support=row['support'])
+            item['sequence_only'] = True
+            joined[shape] = item
+        claims = refinement_native_splits.merge_projection_claims(request, name, donors, params, retain_paths=True)
+        for shape, item in joined.items():
+            if item.get('source_fragments') and not item.get('verification_only'):
+                item['sequence_claims'] = claims
+                path = item['checked']
+                span = {**path, 'cds': [[path['start'], path['end']]]}
+                junctions = transcript_repairs_module.junctions(path['cds'])
+                item['unsafe_boundaries'] = (
+                    rescue.split_model_geometry(path, ownership) != item['review']['owner_overlap']
+                    or any(transcript_repairs_module.junctions(m['blocks']) - junctions for m in item['protect_rna_paths'])
+                    or any(o['gene_id'] not in item['windows'] or o.get('transcript_cds')
+                           or sorted(o['cds']) != sorted(b[:2] for b in originals[o['gene_id']]['blocks'])
+                           for o in ownership.overlapping(span)))
     return {shape: candidate for shape, candidate in (extensions | joined).items() if shape not in existing}
 
 
@@ -3581,6 +3642,12 @@ def publish_transcript_repairs(proposals, anchored, name, code, params, genome, 
         ordinary = {h['donor'] for h in support if owner in (h.get('reciprocal_locus'), h.get('syntenic_locus'))}
         conserved_gain = (len(ordinary) >= max(2, params['min_support'])
                           and automatic_coding_gain(source, checked, syntenic=syntenic_gain))
+        if (not conserved_gain and not accession and rna < 2
+                and (strong := _reciprocal_partial_extension(source, checked, support, params))):
+            conserved_gain = True
+            support = strong
+            independent = {h['donor'] for h in strong}
+            row = {**row, 'support': support}
         partial = not refinement_native_splits.complete_source_orf(source)
         independent_native = bool(item.get('windows') and partial)
         direct = rna >= 2 or bool(accession)
@@ -3663,9 +3730,10 @@ def publish_transcript_repairs(proposals, anchored, name, code, params, genome, 
             audit.append(record)
 
 
-def _merge_competitors(native, other_edits, splits, originals, transcripts, extra_paths=()):
+def _merge_competitors(native, other_edits, splits, originals, transcripts, extra_paths=(), *, include_extra=False):
     paths, owners = [], Counter()
-    for row in chain(other_edits, (c['review'] for c in native.values() if not c.get('verification_only'))):
+    for row in chain(other_edits, (c['review'] for c in native.values() if not c.get('verification_only')
+                                   and (include_extra or not c.get('sequence_only')))):
         owners.update(item['gene_id'] for item in row['owner_overlap'])
         paths.append({**repair_coordinates(row), 'gene_id': row['candidate_id']})
     for item in transcripts:
@@ -3699,12 +3767,20 @@ def _uncontested_bridges(bridges, native, other_edits, splits, originals, transc
     """Resolve conventional edits first. Even a pending split or transcript has priority."""
     if not bridges:
         return
-    owners, index = _merge_competitors(native, other_edits, splits, originals, transcripts)
+    other_edits = list(other_edits)
+    indexes = {}
     for row, checked in bridges:
+        sequence = row.get('basis') == refinement_native_splits.SEQUENCE_MERGE_POLICY['route']
+        if sequence not in indexes:
+            indexes[sequence] = _merge_competitors(native, other_edits, splits, originals, transcripts,
+                                                    include_extra=sequence)
+        owners, index = indexes[sequence]
         # The original, longer proposal reserves both footprints. An edit
         # touching only its insertion must still compete with the native join.
         proposal = row['fallback'].get('donor_shift', {}).get('proposal')
         span = repair_coordinates(proposal) if proposal else checked
+        if sequence:
+            span = {**span, 'cds': [[span['start'], span['end']]]}
         if (any(owners[item['gene_id']] > 1 for item in row['owner_overlap'])
                 or index.overlapping(span, owner=(proposal or row)['candidate_id'])):
             row['fallback']['reason'] = 'competing_model_edit'
@@ -3728,6 +3804,14 @@ def _unsupported_partition_variant(native, rival, record):
             and any(coding_shape(a) == coding_shape(b) for a, b in parts))
 
 
+def _split_span(proposal):
+    span = proposal['source_span']
+    regions = (span, *proposal['paths'])
+    start = min(path['start'] for path in regions)
+    end = max(path['end'] for path in regions)
+    return {**span, 'start': start, 'end': end, 'cds': [[start, end]]}
+
+
 def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
     """A weaker split cannot displace or put an existing choice into conflict."""
     fallback = [key for key, record in decisions.items()
@@ -3748,7 +3832,9 @@ def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
         proposal = proposals[key]
         owner = proposal['owner']
         rivals = by_owner[owner] - {key}
-        if len(rivals) == 1:
+        fixed = decisions[key].get('basis') == refinement_protein_boundaries.FIXED_DONOR
+        footprint = [_split_span(proposal)] if fixed else proposal['paths']
+        if len(rivals) == 1 and not fixed:
             rival, = rivals
             if _unsupported_partition_variant(proposal, proposals[rival], decisions.get(rival, {})):
                 decisions[key]['fallback']['unsupported_same_partition_projection'] = [
@@ -3756,9 +3842,9 @@ def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
                 rivals.clear()
         if rivals:
             decisions[key]['reason'] = 'competing_splits'
-        elif any(paths.overlapping(path, owner=owner) for path in proposal['paths']):
+        elif any(paths.overlapping(path, owner=owner) for path in footprint):
             decisions[key]['reason'] = 'overlapping_splits'
-        elif owner in edit_owners or any(edits.overlapping(path) for path in proposal['paths']):
+        elif owner in edit_owners or any(edits.overlapping(path) for path in footprint):
             decisions[key]['reason'] = 'competing_model_edit'
 
 
@@ -3792,6 +3878,8 @@ def assess_protein_alternatives(evidence, species, code, params, genome, origina
     results = protein_policy.assess_architectures(evidence, alternatives)
     for shape in merges.keys() & results.keys():
         records[shape]['protein_evidence'] = results[shape]
+        if native.get(shape, {}).get('sequence_only'):
+            native[shape]['decision'] = records[shape]
     return {key: results[key] for key in splits}
 
 
@@ -3964,13 +4052,17 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 published_native, split_originals, ownership, genome, code, parameters, name, existing))
         native = nominate_native_models(
             extensions or {}, native_paths or [], split_originals, ownership, genome, code, parameters,
-            request, name, rna_counts, automatic, merge_records) if donor_search is not None else {}
+            request, name, rna_counts, automatic, merge_records,
+            sequence_merges=protein_evidence is not None) if donor_search is not None else {}
         split_proposals = {}
         if donor_search is not None and (fission_groups or projected_paths):
             blocked = rescue.OwnershipIndex([{**repair_coordinates(row), 'gene_id': row['candidate_id']}
                                              for row in chain(merges, repairs, (row for row, _ in automatic))])
             split_proposals = refinement_native_splits.nominate_fissions(
                 fission_groups or {}, split_originals, genome, code, parameters, blocked)
+            if protein_evidence is not None:
+                for proposal in split_proposals.values():
+                    proposal['target_locus'] = owners[proposal['owner']]['gene_id']
             busco = getattr(donor_search, 'split_busco', None)
             if busco is not None:
                 for proposal in split_proposals.values():
@@ -4213,6 +4305,7 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             if review.get('projection_source'):
                 selected[gene_id]['reason'] = review['basis']
             footprints.append({**coordinates, 'gene_id': identifier})
+        approved_paths = rescue.OwnershipIndex(footprints)
         if split_proposals:
             # New native repairs are selected after the shared search. Their
             # footprints still take precedence over a competing split.
@@ -4285,11 +4378,18 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 # Evaluate every daughter before retiring a single source locus.
                 admitted = [short_cds.allows(parameters, name, 'fused_model_split', path, short_audit,
                                              support=record.get('support')) for path in proposal['paths']]
-                if record.get('basis') == refinement_split_busco.BASIS and record['reason'] == 'supported_split':
+                if (record.get('basis') in (refinement_split_busco.BASIS, refinement_protein_boundaries.SHORT_PAIR,
+                                            refinement_protein_boundaries.FIXED_DONOR)
+                        and record['reason'] == 'supported_split'):
                     # The two native paths already have one owner each. Also
                     # protect internal genes absent from the prepared BED.
-                    span = proposal['source_span']
-                    interval = {**span, 'cds': [[span['start'], span['end']]]}
+                    if record['basis'] == refinement_protein_boundaries.FIXED_DONOR:
+                        interval = _split_span(proposal)
+                        if approved_paths.overlapping(interval):
+                            record['reason'] = 'competing_model_edit'
+                    else:
+                        span = proposal['source_span']
+                        interval = {**span, 'cds': [[span['start'], span['end']]]}
                     if {g['gene_id'] for g in ownership.overlapping(interval)} != {owner}:
                         record['reason'] = 'conflicting_source_ownership'
                 if not all(admitted):
@@ -4334,7 +4434,9 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 loci, audit = adopt_fused_model_split(
                     name, proposal, decision['support'], owners[owner]['gene_id'], code, selected)
                 if decision.get('basis') in (refinement_protein_boundaries.ANCHORED, refinement_protein_boundaries.BOUNDARY,
-                                              protein_policy.SPLIT_BASIS, refinement_split_busco.BASIS):
+                                              protein_policy.SPLIT_BASIS, refinement_split_busco.BASIS,
+                                              refinement_protein_boundaries.SHORT_PAIR,
+                                              refinement_protein_boundaries.FIXED_DONOR):
                     for locus in loci:
                         selected[locus['gene_id']]['reason'] = decision['basis']
                 new_genes.extend(loci)
@@ -4396,7 +4498,6 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 repaired[gene_id] = candidate
                 selected[gene_id] = {**chosen, 'candidate_id': identifier, 'status': 'repaired_model',
                                      'reason': 'automatic_model_repair'}
-    approved_paths = rescue.OwnershipIndex(footprints)
     for path in footprints:
         if approved_paths.overlapping(path, owner=path['gene_id']):
             raise ValueError('Approved model coding paths overlap: ' + path['gene_id'])
@@ -4602,6 +4703,10 @@ def effective_policy_key(request, mode, evidence, split_busco=None):
         if contract.get('scope') == 'protein_evidence':
             rescue.require_same_key(contract['policy']['databases'], evidence.contract['databases'])
     key['protein_evidence'] = evidence.contract
+    if request.get('native_split_panel'):
+        key['short_pair_policy'] = refinement_protein_boundaries.SHORT_PAIR_POLICY
+        key['fixed_donor_split_policy'] = refinement_protein_boundaries.FIXED_DONOR_POLICY
+        key['sequence_merge_policy'] = refinement_native_splits.SEQUENCE_MERGE_POLICY
     if split_busco is not None:
         split_busco.check()
         targets = request['sources'].keys() & set(request.get('target_species', request['sources']))

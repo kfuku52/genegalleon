@@ -456,14 +456,20 @@ recorded alongside the donor alignment. Where the target lacks a resolved
 syntenic anchor, reciprocal protein matches from the existing comparison can
 nominate the same search. These matches must cover at least 90% of the shorter
 target and 75% of the donor, and both proteins must have a unique best partner.
-Refinement can adopt a reciprocal-match extension only when it preserves the
-source CDS in full and in frame.
+If the block points elsewhere, a reciprocal match reaching 90% coverage of
+both proteins and 50% identity can still nominate a single-owner extension.
+Refinement rechecks source retention, reading frame and ownership before
+adopting an extension, including [partial terminal exons](gene-model-refinement.md#automatic-single-locus-model-repairs).
 
 Rescue also checks the same alignments for a shared N-terminal or C-terminal
 deficit, or a gap inside an otherwise aligned protein. Each donor protein must
 be a unique best hit for the target, with the same type of deficit in at least
-two species and a matching synteny anchor in at least one. Miniprot projects
-these proteins in the target gene window. An internal gap repair that relies
+two species and a matching synteny anchor in at least one. For a terminal
+deficit without a matching anchor, two unique reciprocal matches on the
+same side can nominate the search at 50% identity, 90% target coverage
+and 65% donor coverage. Each newly nominated projection must cover at least
+90% of the donor at 50% identity or better and match one coding owner.
+Miniprot projects these proteins in the target gene window. An internal gap repair that relies
 on this evidence requires a partial source CDS, at least 90% in-frame retention,
 and target RNA supporting the revised path or each new splice. Replicated RNA
 for a conflicting original splice holds the repair. Admission replay revalidates
