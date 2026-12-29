@@ -128,6 +128,15 @@ This example uses a published mixed sequence view. A genomic
 `effective/inputs.tsv` also works if its absolute paths match the mounted
 host view. Paths rooted in a previous container's `/workspace` are rejected.
 
+For retries, add `--reuse-from /work/plant-quant-01` and choose a new
+`--output-root`. Only indexed, independently sampled Runs are eligible.
+The driver checks the metadata, bound transcript FASTA path and digest,
+gene map, native settings and output proofs before copying the validated
+quantification directory. It checks the copy again before indexing it.
+New Runs and changed metadata or reference inputs trigger acquisition.
+A broken completion proof stops reuse. Keep the source generation read-only
+and use the same tool environment. This option does not import cohort ZIPs.
+
 Each Run starts the native transcriptome entrypoint in the foreground with
 `GG_TRANSCRIPTOME_QUANTIFICATION_ONLY=1` and array task 1. The driver keeps
 native [scratch selection](temporary-storage.md#transcriptome-scratch-on-execution-nodes)
@@ -177,9 +186,9 @@ directories alone.
 
 On an error or interruption, keep the whole generation. Stop any surviving
 job processes before inspecting the last workspace, scratch and logs. Earlier
-indexed outputs remain available independently. The driver never adopts an
-existing root, resumes a partial generation or deletes failed work. To retry,
-prepare a reviewed TSV of the remaining Runs and choose another new root.
+indexed outputs remain available independently. The driver never writes to an
+existing root or deletes failed work. To retry, use a new root with the
+reuse option above or supply a reviewed TSV of the remaining Runs.
 Use the same reference when comparing results.
 
 For the offline storage comparison, put Bash 4+ on `PATH` and use Python

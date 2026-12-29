@@ -7,6 +7,7 @@ import hashlib
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -292,6 +293,44 @@ def fresh_task_scratch(external, workspace):
     return directory
 
 
+def completed_runs(root, destination):
+    if root is None:
+        return {}
+    root = physical(root)
+    if destination.is_relative_to(root):
+        raise ValueError("Keep the new generation outside the previous generation")
+    runs = {}
+    for item in table(regular(root / "completed.tsv")):
+        run = item["run"]
+        if (not re.fullmatch("[SED]RR[0-9]+", run) or run in runs
+                or item != dict(run=run, workspace=run, output=str(Path(run) / OUTPUT))):
+            raise ValueError("Invalid previous completion index")
+        runs[run] = root / run
+    return runs
+
+
+def copy_verified_run(source, workspace, staged, row, species, reference):
+    """Only copy a completed, independently sampled Run with the exact current contract."""
+    metadata = regular(physical(source) / "input/amalgkit_metadata" / staged.name)
+    if metadata.read_bytes() != staged.read_bytes():
+        return False
+    output = source / OUTPUT
+    manifest = regular(output / "artifact_provenance" / f"{species}.quant.json")
+    inputs = strict_json_loads(manifest.read_bytes())["inputs"]
+    alias, = table(regular(output / "amalgkit_quant" / species / "reference_aliases.tsv"))
+    if inputs[-1]["sha256"] != reference.sha256 or alias["reference_fasta"] != str(reference.fasta):
+        return False
+    mapping = regular(output / "amalgkit_quant" / species / "transcript_gene.tsv")
+    if {r["target_id"]: (r["gene_id"], r["source_transcript_id"]) for r in table(mapping)} != reference.genes:
+        return False
+    versions = check_outputs(source, metadata, row, species, reference, None)
+    # No links back to the prior generation and no copy of caches or downloads.
+    shutil.copytree(output, workspace / OUTPUT, symlinks=True)
+    if any(path_signature(p) != version for p, version in versions.items()):
+        raise ValueError(f"Previous Run changed while copying {source}")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--metadata", required=True, type=Path, help="Genus_species_metadata.tsv")
@@ -299,6 +338,7 @@ def main():
     parser.add_argument("--output-root", required=True, type=Path, help="New directory under an existing parent")
     parser.add_argument("--independent-run-budget", required=True, action="store_true",
                         help="Apply the native getfastq sampling budget independently to each Run. Reads may differ from cohort sampling.")
+    parser.add_argument("--reuse-from", type=Path, help="Previously verified independent Run generation")
     args = parser.parse_args()
     metadata = regular(args.metadata)
     inputs = regular(args.representative_inputs)
@@ -310,6 +350,7 @@ def main():
     reference = check_reference(inputs, species)
     env, external, directories = child_environment(inputs, metadata, reference.root, root)
     previous = {}
+    completed = completed_runs(args.reuse_from, root)
 
     def check_bindings():
         # Mounts and the generation can gain children. Their physical
@@ -353,9 +394,14 @@ def main():
                 tsv.writerows([row.keys(), row.values()])
             staged_version = path_signature(regular(staged))
             check_bindings()
-            print(f"Quantifying {workspace.name} in {workspace}", flush=True)
-            subprocess.run(["bash", ENTRYPOINT], cwd=ENTRYPOINT.parent, check=True,
-                           env=dict(env, gg_workspace_dir=str(workspace), TMPDIR=env.get("TMPDIR", str(workspace))))
+            source = completed.get(workspace.name)
+            if source and copy_verified_run(source, workspace, staged, row, species, reference):
+                scratch = None
+                print(f"Reused verified Run {workspace.name} from {source}", flush=True)
+            else:
+                print(f"Quantifying {workspace.name} in {workspace}", flush=True)
+                subprocess.run(["bash", ENTRYPOINT], cwd=ENTRYPOINT.parent, check=True,
+                               env=dict(env, gg_workspace_dir=str(workspace), TMPDIR=env.get("TMPDIR", str(workspace))))
             check_bindings()
             current = check_outputs(workspace, staged, row, species, reference, scratch)
             if current[staged] != staged_version:

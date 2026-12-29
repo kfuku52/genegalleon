@@ -43,6 +43,7 @@ try:
     import gene_model_transcriptome as transcriptome
     import protein_evidence as protein_policy
     import refinement_accession_rna
+    import refinement_final_audit
     import refinement_native_splits
     import refinement_protein_boundaries
     import refinement_rna
@@ -87,6 +88,7 @@ except ImportError:
     from . import (
         annevo_gene_models,
         refinement_accession_rna,
+        refinement_final_audit,
         refinement_native_splits,
         refinement_protein_boundaries,
         refinement_rna,
@@ -4718,10 +4720,11 @@ def native_fission_blocks(root, request, selection, selection_sha, proof, used_r
 
 def effective_policy_key(request, mode, evidence, split_busco=None):
     key = refinement_protein_boundaries.mode_key(mode)
+    audit = {'final_audit': digest(Path(refinement_final_audit.__file__))} if request.get('rrna') else {}
     if evidence is None:
         if split_busco is not None:
             raise ValueError('--split-busco requires --protein-evidence')
-        return key
+        return {**key, **audit}
     if key:
         raise ValueError('Choose one protein evidence policy')
     evidence.check()
@@ -4744,7 +4747,7 @@ def effective_policy_key(request, mode, evidence, split_busco=None):
         if split_busco.backgrounds.keys() - targets:
             raise ValueError('Split BUSCO species must be genomic refinement targets')
         key['split_busco'] = split_busco.contract
-    return key
+    return {**key, **audit}
 
 
 def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_evidence=None, split_busco=None):
@@ -5012,6 +5015,19 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
             rescue.write_tsv(tmp / 'inputs.tsv', fields, [[r[k] for k in fields] for r in rows])
         sequence_summary = (write_sequence_view(tmp, db, request, selected_by_species, retired_by_species, coding_audit)
                             if request.get('transcriptome_sources') else {})
+        if request.get('rrna'):
+            audit = {}
+            for name in sorted(targets):
+                genomic = name in request['sources']
+                base = tmp if genomic else tmp / 'sequence'
+                code = request['sources' if genomic else 'transcriptome_sources'][name]['genetic_code']
+                audit[name] = refinement_final_audit.audit(
+                    tmp / 'final_audit' / name, name, request['rrna'],
+                    final_path(base / ('analysis_cds' if genomic else 'species_cds') / (name + '.fa')),
+                    final_path(base / 'species_protein' / (name + '.fa')), code,
+                    final_path(base / 'analysis_gff' / (name + '.gff3')) if genomic else None,
+                    final_path(base / 'species_cds' / (name + '.fa')) if genomic else None)
+            atomic_json(tmp / 'final_audit' / 'summary.json', audit)
         atomic_json(tmp / 'changes.json', changes)
         atomic_json(tmp / 'summary.json', {'species': len(rows), 'loci': len(changes),
                                          'changed_representatives': sum(r['status'] in {'conserved', 'sequence_repaired', 'merged_split_model', 'split_fused_model', 'repaired_model'} for r in changes),

@@ -1560,6 +1560,10 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
     donor_mtimes = {p: p.stat().st_mtime_ns for p in donor_paths}
     assert truth[1] in effective_cds  # Original annotation remains in the target.
     if screen:
+        audit = genome_output / 'effective' / 'final_audit'
+        assert json.loads((audit / 'summary.json').read_text())[target]['rrna_like_cds'] >= 1
+        assert (audit / target / 'representatives.tsv').stat().st_size
+        assert (audit / target / 'issues.tsv').stat().st_size
         assert novel not in effective_cds
         worker = rescue_root / 'rescued' / target
         blocked = [row for row in json.loads((worker / 'models.json').read_text()) if row.get('sequence') == novel]
@@ -1592,6 +1596,7 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
         assert set(recorded) == set(donors) - {name}
         cli('run', '--output', output, '--cpus', 2)
         cli('qc', '--output', output)
+        assert (output / 'effective' / 'final_audit' / name / 'analysis.tsv').is_file() == screen
         initial = output / 'selection_initial'
         final = output / 'selection_final'
         for filename in ('selection.json', 'representative_map.tsv'):

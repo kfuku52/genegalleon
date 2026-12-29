@@ -60,9 +60,15 @@ named `RESCUE_ROOT.guide_tree` so a new run starts with an empty root.
   inherits the screen for both genome and transcriptome targets. The donor
   catalog checks reconstructed CDS separately in `rrna_isoforms.tsv` and
   records blocked candidates and loci in catalog metadata. Independent
-  target annotations and newly generated refinement sequences are outside
-  the rescue admission screen. Use the standalone command above to audit
-  the final CDS, including those sources.
+  target annotations remain eligible. After refinement, the effective receipt
+  includes `final_audit/summary.json` and per-species reports. `analysis.tsv`
+  lists rRNA hits in the paired CDS/protein view. For genomes,
+  `representatives.tsv` also covers untrimmed representative CDS.
+  `issues.tsv` records analysis hits, identical CDS, translation discrepancies,
+  and, for genomic targets, phase and adjacent CDS gap warnings in transcript
+  order. A gap below 15 bp warrants review. A zero gap may simply reflect
+  adjacent coding blocks. Identical sequences can occur at different loci.
+  Audit warnings alone do not remove models.
 
 The reference, BLASTN executable and screening code are bound to the plan.
 Use a fresh panel and target roots to enable screening or change the
