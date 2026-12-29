@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import io
+import random
 import sys
 from pathlib import Path
 
@@ -91,3 +92,78 @@ def test_offline_filter_including_gzip_integrity_failure_and_atomic_output(monke
     ref.write_text('>rna\nCCC\n')
     with pytest.raises(ValueError, match='Changed'):
         screen.verify(spec)
+
+
+def test_word_filter_keeps_boundary_hits_and_counts_repeated_positions(monkeypatch):
+    pytest.importorskip('numpy')
+    # 81/90 identities spanning exactly 90/100 bases, with one intact 9-mer.
+    edge = ('A' * 8 + 'C') * 9 + 'A' * 9 + 'C' * 10
+    reverse = edge[::-1].translate(str.maketrans('AC', 'ug'))
+    # A longer HSP requires multiple positions even when all share one word.
+    table = screen._word_table(b'A' * 300)
+    rows = [('x', '', dna) for dna in (edge, reverse, 'A' * 300, 'C' * 240, 'C' * 239 + 'N', 'C')]
+    monkeypatch.setattr(screen, '_WORD_BLOCK', 300)
+    assert screen._select(rows, table) == [rows[i] for i in (0, 1, 2, 4)]
+    assert screen._select([('big', '', 'C' * 301), rows[3]], table) == [('big', '', 'C' * 301)]
+    assert screen._word_table(b'A' * 200 + b'N') is None
+    monkeypatch.setitem(screen.POLICY, 'min_identity', 89)
+    assert screen._word_table(b'A' * 300) is None
+
+
+def test_word_filter_keeps_gapped_alignments_on_both_strands():
+    pytest.importorskip('numpy')
+    rng = random.Random(78)
+    for width in (90, 99, 100, 101, 220, 500, 1010):
+        for _ in range(12):
+            seq = rng.choices('ACGT', k=width)
+            ref = seq.copy()
+            for i in rng.sample(range(width), width // 10):
+                if i % 3 == 0:
+                    seq[i] = ''
+                elif i % 3 == 1:
+                    ref[i] = ''
+                else:
+                    seq[i] = 'C' if ref[i] == 'A' else 'A'
+            table = screen._word_table(''.join(ref).encode('ascii'))
+            forward = ''.join(seq)
+            forward += 'C' * (len(forward) // 9)
+            for dna in (forward, forward[::-1].translate(str.maketrans('ACGT', 'TGCA'))):
+                rows = [('cds', '', dna)]
+                assert screen._select(rows, table) == rows
+
+
+def test_word_filter_and_paired_passes_preserve_query_order(monkeypatch, tmp_path):
+    pytest.importorskip('numpy')
+    monkeypatch.setattr(screen, 'executable', lambda: Path(sys.executable))
+    monkeypatch.setattr(screen, 'BATCH_BP', 100_000)
+    ref = tmp_path / 'rna.fa'
+    ref.write_text('>r\n' + 'A' * 300 + '\n')
+    spec = screen.reference(ref)
+    calls = []
+
+    def search(command, query, refs, selected):
+        if selected:
+            calls.append([key for key, _, _ in selected])
+        return {key: (key, 'r', '+', 300, 1, 300, 1, 300, 300, 300, 100, 100, 0, 600, screen.HOLD)
+                for key, _, dna in selected if dna.startswith('A')}
+
+    monkeypatch.setattr(screen, '_blast', search)
+    pair = screen.ScreenPair()
+    clean = 'C' * 100_000
+    hit = 'A' * 300
+    first = [('x', hit), ('n', clean), ('y', hit), ('m', clean)]
+    assert list(screen.screen(spec, first, tmp_path / 'a.tsv', pair=pair)) == ['x', 'y']
+    assert calls == [['x', 'y']]
+    new = [('copy', hit), ('x', 'A' * 299 + 'C'), ('other', clean), ('last', hit)]
+    matches = screen.screen(spec, new, tmp_path / 'b.tsv', pair=pair)
+    assert calls == [['x', 'y'], ['x']]
+    assert list(matches) == ['copy', 'x', 'last']
+    assert [v[0] for v in matches.values()] == list(matches)
+    assert screen.screen(spec, new, tmp_path / 'c.tsv') == matches
+    for ext in ('tsv', 'json'):
+        assert (tmp_path / f'b.{ext}').read_bytes() == (tmp_path / f'c.{ext}').read_bytes()
+    ref.write_text('>other\nGGG\n')
+    with pytest.raises(ValueError, match='Changed'):
+        screen.screen(spec, first, tmp_path / 'old.tsv', pair=pair)
+    with pytest.raises(ValueError, match='Different'):
+        screen.screen(screen.reference(ref), first, tmp_path / 'new.tsv', pair=pair)

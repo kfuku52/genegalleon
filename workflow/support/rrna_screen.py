@@ -9,6 +9,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+from itertools import compress
 from pathlib import Path
 
 COLUMNS = ('query_id', 'reference_id', 'strand', 'query_length', 'qstart', 'qend',
@@ -16,6 +17,8 @@ COLUMNS = ('query_id', 'reference_id', 'strand', 'query_length', 'qstart', 'qend
            'evalue', 'bitscore', 'reason')
 HOLD = 'rrna_like_cds'
 BATCH_BP = 8_000_000
+BATCH_RECORDS = 16_384
+_DNA = b'ACGTURYSWKMBDHVNacgturyswkmbdhvn'
 POLICY = dict(program='megablast', word_size=17, dust='no', strand='both', evalue=1e-15,
               min_length=90, min_identity=90, min_coverage=90)
 
@@ -57,11 +60,11 @@ def batches(entries):
         if key in identifiers or not key.isprintable():
             raise ValueError('Duplicate or invalid FASTA ID: ' + repr(key))
         identifiers.add(key)
-        if not dna or not dna.isascii() or dna.upper().strip('ACGTURYSWKMBDHVN'):
+        if not dna or not dna.isascii() or dna.encode('ascii').translate(None, _DNA):
             raise ValueError('Invalid nucleotide FASTA for ' + key)
         chunk.append((key, title, dna))
         bases += len(dna)
-        if bases >= BATCH_BP or len(chunk) >= 16384:
+        if bases >= BATCH_BP or len(chunk) >= BATCH_RECORDS:
             yield chunk
             chunk, bases = [], 0
     if chunk:
@@ -129,9 +132,123 @@ def choose(lines, queries, references):
     return {key: pair[1] for key, pair in winners.items()}
 
 
-def screen(spec, entries, report, *, retained=None):
-    """Batch queries, retaining only positive evidence in memory."""
+# A necessary condition for a qualifying HSP, independent of BLAST's seed heuristics.
+# Count overlapping 9-mers separately on each strand. Surplus matches (including
+# crosses between adjacent records) can only send extra records to BLAST.
+_BASES = bytes.maketrans(b'ACGTUacgtu', bytes([0, 1, 2, 3, 3] * 2))
+_WORD_BLOCK = 512_000
+
+
+def _words(bases):
+    """Pack each run of nine consecutive bases into an 18-bit lookup key."""
+    pairs = (bases[:-1] << 2) | bases[1:]
+    quads = (pairs[:-2] << 4) | pairs[2:]
+    words = quads[:-5].astype('uint32')
+    words <<= 8
+    words |= quads[4:-1]
+    words <<= 2
+    words |= bases[8:]
+    return words
+
+
+def _word_table(subject):
+    if not subject or min(POLICY['min_length'], POLICY['min_identity'], POLICY['min_coverage']) < 90:
+        return None
+    # Keep small, stand-alone audits usable with BLAST+ and the standard library.
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    bases = np.frombuffer(subject.translate(_BASES), dtype='uint8')
+    if bases.max() > 3 or bases.size < 9:
+        return None
+    table = np.zeros(4**9, dtype='uint8')
+    table[_words(bases)] = 1
+    table[_words(bases[::-1] ^ 3)] |= 2
+    return table
+
+
+def _possible(rows, table):
+    """Every HSP of W columns has W-8 windows. Each error spoils at most 9.
+
+    At >=90% identity, >=90% coverage and W>=90, at least W/10-8
+    windows match exactly, hence at least max(1, ceil(0.09 * len(CDS))-8).
+    Count query positions, even when several carry the same word. A gap
+    counts as an error. Always defer ambiguous sequences to BLAST.
+    """
+    import numpy as np
+
+    lengths = np.fromiter((len(dna) for _, _, dna in rows), dtype=np.int64, count=len(rows))
+    starts = lengths.cumsum() - lengths
+    # Pad the end so even a short final record has a valid reduceat index.
+    raw = b''.join(dna.encode('ascii') for _, _, dna in rows) + bytes(8)
+    bases = np.frombuffer(raw.translate(_BASES), dtype='uint8')
+    possible = np.maximum.reduceat(bases, starts) > 3
+    strands = table[_words(bases & 3)]
+    minimum = np.maximum(1, (9 * lengths + 99) // 100 - 8)
+    for bit in (1, 2):
+        possible |= np.add.reduceat(strands & bit, starts, dtype=np.int64) >= bit * minimum
+    return list(compress(rows, possible.tolist()))
+
+
+def _select(block, table):
+    # Bound temporary vectors independently of the BLAST batch size.
+    selected = []
+    first = size = 0
+    for i, row in enumerate(block):
+        length = len(row[2])
+        if size + length > _WORD_BLOCK:
+            if i > first:
+                selected.extend(_possible(block[first:i], table))
+            first, size = i, 0
+        if length > _WORD_BLOCK:
+            selected.append(row)
+            first = i + 1
+        else:
+            size += length
+    if first < len(block):
+        selected.extend(_possible(block[first:], table))
+    return selected
+
+
+class ScreenPair:
+    """Share exact CDS results only between two in-memory passes of a worker."""
+
+    def __init__(self):
+        self.signature = None
+        self.results = None
+
+
+def _blast(command, query, refs, selected):
+    if not selected:
+        return {}
+    queries = {}
+    with query.open('w') as f:
+        write_batch(f, selected, 'q', queries)
+    with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as proc:
+        try:
+            hits = choose(proc.stdout, queries, refs)
+        except BaseException:
+            proc.kill()
+            raise
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, command)
+    return hits
+
+
+def screen(spec, entries, report, *, retained=None, pair=None):
+    """Batch queries, retaining only positive evidence unless pairing two passes."""
     program = verify(spec)
+    previous = {}
+    remember = None
+    if pair is not None:
+        signature = json.dumps(spec, sort_keys=True)
+        if pair.results is None:
+            remember = {}
+        elif pair.signature != signature:
+            raise ValueError('Different rRNA screen for paired passes')
+        else:
+            previous = pair.results
     positive = {}
     count = 0
     with tempfile.TemporaryDirectory() as scratch, Path(report).open('x', newline='', encoding='utf-8') as audit:
@@ -139,9 +256,17 @@ def screen(spec, entries, report, *, retained=None):
         writer.writerow(COLUMNS)
         subject, query = Path(scratch) / 'r.fa', Path(scratch) / 'q.fa'
         refs = {}
+        subject_bases = bytearray()
         with subject.open('w') as f:
             for block in batches(records(spec['file'])):
                 write_batch(f, block, 'r', refs)
+                if subject_bases is None:
+                    continue
+                for _, _, dna in block:
+                    if len(subject_bases) + len(dna) > 64_000:
+                        subject_bases = None
+                        break
+                    subject_bases.extend(dna.encode('ascii'))
         if not refs:
             raise ValueError('Empty rRNA reference')
         command = [str(program), '-task', POLICY['program'], '-subject', str(subject), '-query', str(query),
@@ -149,28 +274,60 @@ def screen(spec, entries, report, *, retained=None):
                    '-outfmt', '6 qseqid sseqid qstart qend sstart send length nident evalue bitscore']
         for key in ('word_size', 'dust', 'strand', 'evalue'):
             command.extend(['-' + key, str(POLICY[key])])
-        for block in batches(entries):
-            count += len(block)
-            queries = {}
-            with query.open('w') as f:
-                write_batch(f, block, 'q', queries)
-            with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as proc:
-                try:
-                    hits = choose(proc.stdout, queries, refs)
-                except BaseException:
-                    proc.kill()
-                    raise
-                if proc.wait():
-                    raise subprocess.CalledProcessError(proc.returncode, command)
-            for key, title, seq in block:
-                if key in hits:
-                    writer.writerow(hits[key])
-                    positive[key] = hits[key]
+
+        def flush(rows, selected):
+            if previous:
+                selected = [r for r in selected if r[2] not in previous]
+            hits = _blast(command, query, refs, selected)
+            for key, title, seq in rows:
+                hit = hits.get(key) or previous.get(seq)
+                if hit:
+                    if key != hit[0]:
+                        hit = (key, *hit[1:])
+                    writer.writerow(hit)
+                    positive[key] = hit
+                    if remember is not None:
+                        remember[seq] = hit
                 elif retained is not None:
                     retained.write(f'>{title}\n{seq}\n')
+
+        table = None
+        pending = []
+        size = 0
+        for block in batches(entries):
+            count += len(block)
+            if remember is not None:
+                # References to immutable strings already owned by the worker.
+                for _, _, seq in block:
+                    remember.setdefault(seq, None)
+            fresh = [row for row in block if row[2] not in previous] if previous else block
+            if subject_bases is not None and sum(len(row[2]) for row in fresh) >= 100_000:
+                table = _word_table(subject_bases)
+                subject_bases = None
+            selected = _select(fresh, table) if table is not None else fresh
+            if retained is not None:
+                flush(block, selected)
+                continue
+            if previous:
+                # Interleave cached positives and new candidates in input order.
+                keys = {row[0] for row in selected}
+                selected = [r for r in block if r[0] in keys or previous.get(r[2])]
+            # The candidate list can be tiny after screening. Pack it across
+            # input batches without retaining the rejected sequences.
+            for row in selected:
+                pending.append(row)
+                size += len(row[2])
+                if size >= BATCH_BP or len(pending) >= BATCH_RECORDS:
+                    flush(pending, pending)
+                    pending = []
+                    size = 0
+        if pending:
+            flush(pending, pending)
     verify(spec)
     with Path(report).with_suffix('.json').open('x') as f:
         json.dump(dict(reference=spec, checked=count, flagged=len(positive)), f, indent=2)
+    if remember is not None:
+        pair.signature, pair.results = signature, remember
     return positive
 
 

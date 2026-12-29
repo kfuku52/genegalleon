@@ -2071,9 +2071,13 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                     else:
                         retain_predictions(candidate_audits.read_local_checkpoint(handle, compact=False))
                 (tmp / LOCAL_VALIDATED).unlink()
+
+            rrna_pair = (rescue_rrna.rna.ScreenPair() if request.get("rrna") and
+                         checkpoint is None and phase != "predict" else None)
+
             def unresolved_regions():
                 preview = [{**m, "problems": list(m["problems"])} for m in validated]
-                rescue_rrna.classify(request.get("rrna"), preview, tmp / "rrna_preview.tsv")
+                rescue_rrna.classify(request.get("rrna"), preview, tmp / "rrna_preview.tsv", pair=rrna_pair)
                 reassess_unanchored_models(preview, params["unanchored_min_species"], ownership=placement_ownership)
                 preview = consolidate(preview, existing, name, plan.get("nearest_references", {}).get(name, ()),
                                       retained_paths=retained_paths, params=params)
@@ -2262,7 +2266,8 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             if validation_runs:
                 memo["parallel_validation"] = validation_runs
             atomic_json(tmp / "raw_validation_memo.json", memo)
-            rescue_rrna.classify(request.get("rrna"), validated, tmp / "rrna_candidates.tsv")
+            rescue_rrna.classify(request.get("rrna"), validated, tmp / "rrna_candidates.tsv", pair=rrna_pair)
+            rrna_pair = None
             placement = reassess_unanchored_models(validated, params["unanchored_min_species"], ownership=placement_ownership)
             models = consolidate(validated, existing, name, plan.get("nearest_references", {}).get(name, ()),
                                  retained_paths=retained_paths, params=params, short_audit=short_audit)

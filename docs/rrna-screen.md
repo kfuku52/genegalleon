@@ -21,6 +21,14 @@ bit score, E-value, query span, identity, reference ID and coordinates. A
 partial match alone is insufficient. A hit warrants review and does not
 establish noncoding status. Missing reference diversity can limit sensitivity.
 
+For large batches with a small, unambiguous reference and NumPy available,
+the screen first counts shared 9-mers on each strand. It skips a query only
+when too few matching positions remain possible for a qualifying alignment.
+Ambiguous sequences go to BLASTN. Hits always require a BLASTN alignment.
+Within a worker, identical CDS can reuse results between supplied and
+corrected anchors or between preview and final admission. This does not
+carry over to another worker or replace the publication check.
+
 ## Screen donors and new rescue paths
 
 This is opt-in. Add `--rrna-reference /project/rrna.fa.gz` to

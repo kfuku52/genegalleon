@@ -60,9 +60,10 @@ def check_panel(directory, spec):
 
 def anchors(spec, directory, supplied, normalised, proteins):
     """Only remove entries from the evidence view, never rewrite the input annotation."""
-    hits = rna.screen(spec, supplied.items(), directory / 'rrna_input.tsv')
+    pair = rna.ScreenPair()
+    hits = rna.screen(spec, supplied.items(), directory / 'rrna_input.tsv', pair=pair)
     repaired = ((key, record['sequence']) for key, record in normalised.items())
-    hits.update(rna.screen(spec, repaired, directory / 'rrna_corrected.tsv'))
+    hits.update(rna.screen(spec, repaired, directory / 'rrna_corrected.tsv', pair=pair))
     blocked = proteins.keys() & hits.keys()
     with (directory / 'rrna_anchors.tsv').open('x', newline='') as handle:
         writer = csv.writer(handle, delimiter='\t', lineterminator='\n')
@@ -73,7 +74,7 @@ def anchors(spec, directory, supplied, normalised, proteins):
     return dict.fromkeys(blocked, rna.HOLD)
 
 
-def classify(spec, models, report):
+def classify(spec, models, report, *, pair=None):
     """A CDS can have many alignments. Screen one copy and flag every matching path."""
     if spec is None:
         return
@@ -86,7 +87,7 @@ def classify(spec, models, report):
             continue
         groups.setdefault(model['sequence'], []).append(model)
     ids = {hashlib.sha256(seq.encode()).hexdigest(): seq for seq in groups}
-    hits = rna.screen(spec, ids.items(), report)
+    hits = rna.screen(spec, ids.items(), report, pair=pair)
     with Path(report).with_suffix('.paths.tsv').open('x', newline='') as handle:
         writer = csv.writer(handle, delimiter='\t', lineterminator='\n')
         writer.writerow(('query_id', 'donor', 'donor_query', 'query', 'native_transcript_id', 'seqid', 'strand', 'cds'))

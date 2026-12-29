@@ -293,6 +293,37 @@ def test_donor_free_native_uses_genomic_qc_and_one_model_per_gene(tmp_path, stra
         assert all(row[11] == "none" for row in rows)
 
 
+def test_rrna_paired_admission_equals_full_blast_after_model_changes(tmp_path, monkeypatch):
+    rrna = rescue.rescue_rrna
+    rng = random.Random(104)
+    truth = ''.join(rng.choices('ACGT', k=300))
+    reverse = str(Seq(truth).reverse_complement()).lower().replace('t', 'u')
+    reference = tmp_path / 'rrna.fa'
+    reference.write_text('>rrna\n' + truth + '\n')
+    spec = rrna.rna.reference(reference)
+    monkeypatch.setattr(rrna.rna, 'BATCH_BP', 105_000)
+
+    def model(key, dna):
+        return dict(query=key, sequence=dna, problems=[])
+
+    models = [model(str(i), ''.join(rng.choices('ACGT', k=300))) for i in range(760)]
+    models[0]['sequence'] = truth
+    models[400]['sequence'] = reverse
+    models[705]['sequence'] = truth[:150] + 'N' + truth[151:]
+    pair = rrna.rna.ScreenPair()
+    rrna.classify(spec, copy.deepcopy(models[:350]), tmp_path / 'preview.tsv', pair=pair)
+    models[1]['sequence'] = truth
+    models[2]['sequence'] = truth[:100] + 'ACG' + truth[100:]
+    baseline = copy.deepcopy(models)
+    rrna.classify(spec, models, tmp_path / 'fast.tsv', pair=pair)
+    monkeypatch.setattr(rrna.rna, '_word_table', lambda _: None)
+    rrna.classify(spec, baseline, tmp_path / 'full.tsv')
+    assert models == baseline
+    assert [m['query'] for m in models if m['problems']] == ['0', '1', '2', '400', '705']
+    for ext in ('tsv', 'paths.tsv', 'json'):
+        assert (tmp_path / f'fast.{ext}').read_bytes() == (tmp_path / f'full.{ext}').read_bytes()
+
+
 def test_rrna_applies_to_native_paths_before_ranking_and_final_publication(tmp_path):
     admission = importlib.import_module('rescue_oriongeno_admission')
     genome, frozen, _, _ = fixture(tmp_path, strand='-', aliases=True)
