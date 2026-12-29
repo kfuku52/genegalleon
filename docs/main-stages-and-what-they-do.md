@@ -279,6 +279,33 @@ switch between original FASTQ and SRA, set
 switch can change stored read qualities or extraction details. The options also
 apply when genome annotation invokes transcript quantification.
 
+On NIG, assembly and transcript quantification automatically prefer local
+full-quality SRA archives for public reads in `auto` and `sra` mode. Set
+`GG_TRANSCRIPTOME_AMALGKIT_NIG_LOCAL_SRA=0` (or `amalgkit_nig_local_sra=0`
+in the transcriptome entrypoint) to opt out. The NIG entrypoint chooses one
+readable host directory per job, checking `/usr/local/shared_data/dra` first
+and `/usr/local/resources/dra` second. It binds that directory read-only at
+`/gg_nig_dra`. If a run is missing there, AMALGKIT handles it normally.
+Other sites and hosts without a usable mount use normal acquisition.
+The frozen read-preparation runner clears `GG_TRANSCRIPTOME_*` overrides, so
+choose the entrypoint setting before freezing a package to opt out there.
+
+For each selected, fresh run, GeneGalleon looks up the exact metadata
+`experiment` and `run` under DRA's `sra/ByExp/sra/DRX` or
+`sralite/ByExp/litesra/{SRX,ERX}` tree. A description after the experiment
+accession (for example, `SRX654321, RNA-seq of leaves`) may repeat either ID.
+A different run or experiment in the description makes the pair ambiguous.
+Only `<run>.sra` qualifies, even under
+`sralite/`. Lite files (`.sralite` and `.lite.sra`), ambiguous pairs and
+missing archives leave acquisition to AMALGKIT. Explicit `fastq`, private
+reads, GSA and prefetched processing skip local staging.
+
+Allow task scratch for one independent copy of each hit before getfastq starts.
+Partial copies stay outside the published `getfastq` tree even if the task is killed.
+The job log reports hits, fallbacks and existing run directories left intact
+for resume. AMALGKIT handles decoding, sampling, cleanup and retries with the
+usual settings. The workflow never restages an archive during those retries.
+
 The multispecies summary preserves each species' BUSCO counts and lineage.
 When lineages differ, the plots use separate count axes, and `busco_table.tsv`
 qualifies marker IDs with their lineage. The accompanying

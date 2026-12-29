@@ -18,6 +18,7 @@
     "test_cloned_cds_search.py",
     "test_cloned_cds_sequences.py",
     "test_multispecies_transcriptome_summary_runtime.py",
+    "test_nig_local_sra_runtime.py",
     "test_transcriptome_catalog_rescue_runtime.py",
     "test_transcriptome_fastq_discovery_runtime.py",
     "test_query_gene_orthologs_runtime.py",

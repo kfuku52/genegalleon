@@ -145,6 +145,7 @@ amalgkit_aws_download_max_concurrency="${amalgkit_aws_download_max_concurrency:-
 amalgkit_gcp_download_max_concurrency="${amalgkit_gcp_download_max_concurrency:-20}" # Maximum concurrent GCP cloud-object downloads across array tasks. Forwarded to amalgkit getfastq --gcp_download_max_concurrency. Set 0 or auto to disable throttling.
 amalgkit_gsa_download_max_concurrency="${amalgkit_gsa_download_max_concurrency:-2}" # Concurrent GSA transfers sharing the workspace downloads lock directory. Set 0 or auto to disable throttling.
 amalgkit_use_prefetched_reads=0 # Set 1 to process an existing amalgkit raw-read cache in the workspace downloads directory.
+amalgkit_nig_local_sra=1 # {0,1} Prefer full-quality public SRA archives from the read-only DRA mount on NIG.
 amalgkit_read_source_format="${amalgkit_read_source_format:-auto}" # {auto,fastq,sra}; initial public read format.
 amalgkit_allow_read_format_fallback="${amalgkit_allow_read_format_fallback:-auto}" # {auto,yes,no}; auto uses verified ENA FASTQ when normal SRA is unavailable.
 amalgkit_sra_strategy_query="${amalgkit_sra_strategy_query:-\"RNA-seq\"[Strategy] OR \"EST\"[Strategy] OR \"CLONE\"[Strategy]}" # Entrez strategy clause appended in mode_transcriptome_assembly=sraid; include CLONE so capillary/Sanger cDNA libraries are eligible. Explicit-accession fallback automatically retries without this clause when transcriptomic runs are missed. Set empty to disable strategy filtering.
@@ -306,6 +307,30 @@ forward_config_vars_to_container_env "${gg_entrypoint_name}" "delete_tmp_dir" \
 if ! gg_entrypoint_prepare_container_runtime 0; then
   exit 1
 fi
+# Detect the site on the host, after runtime preparation resets bind mounts.
+# Always clear the internal path, including for a launch from another job.
+export gg_nig_dra_root=""
+case "${amalgkit_nig_local_sra:-1}" in
+  0|1) ;;
+  *) echo "amalgkit_nig_local_sra must be 0 or 1." >&2; exit 1 ;;
+esac
+if [[ "${amalgkit_nig_local_sra:-1}" == 1 && "${run_amalgkit_getfastq:-0}" == 1 && \
+      "${amalgkit_use_prefetched_reads:-0}" == 0 && "${amalgkit_read_source_format:-auto}" != fastq && \
+      "${mode_transcriptome_assembly:-auto}" != fastq && "$(gg_detect_site_profile)" == nig ]]; then
+  for nig_dra_host in /usr/local/shared_data/dra /usr/local/resources/dra; do
+    [[ -d "${nig_dra_host}" && ! -L "${nig_dra_host}" && -r "${nig_dra_host}" && -x "${nig_dra_host}" ]] || continue
+    nig_dra_bind="${nig_dra_host}:/gg_nig_dra:ro"
+    if ! gg_container_bind_destination_exists "${nig_dra_bind}"; then
+      gg_add_container_bind_mount "${nig_dra_bind}"
+      gg_nig_dra_root=/gg_nig_dra
+    fi
+    break
+  done
+  if [[ -z "${gg_nig_dra_root}" ]]; then
+    echo "NIG DRA unavailable. Using normal AMALGKIT acquisition."
+  fi
+fi
+gg_export_var_to_container_env_if_set gg_nig_dra_root
 if [[ "${quantification_only:-0}" == 1 ]]; then
   gg_add_container_bind_mount "${quantification_reference_root}:${quantification_reference_root}:ro"
 fi

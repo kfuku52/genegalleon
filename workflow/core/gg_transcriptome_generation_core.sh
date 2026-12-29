@@ -2450,6 +2450,15 @@ run_amalgkit_getfastq_attempt() {
 
   require_amalgkit_supported_options "getfastq" "${required_options[@]}" || return $?
 
+  # Seed only fresh runs after resume staging. Never put back an archive that
+  # AMALGKIT discarded during decoding or download recovery.
+  if [[ "${attempt_label}" == initial && -n "${gg_nig_dra_root:-}" && \
+        "${amalgkit_use_prefetched_reads:-0}" == 0 && "${selected_transcriptome_mode:-}" != fastq && \
+        "${amalgkit_read_source_format:-auto}" != fastq ]]; then
+    python "${gg_support_dir}/nig_local_sra.py" "${gg_nig_dra_root}" "${file_amalgkit_metadata}" \
+      "${dir_tmp}/getfastq" || return $?
+  fi
+
   if "${getfastq_cmd[@]}" > "${log_file}" 2>&1; then
     if amalgkit_getfastq_log_has_fatal_message "${log_file}"; then
       echo "Detected fatal message in amalgkit getfastq log despite a zero exit code: ${log_file}"
