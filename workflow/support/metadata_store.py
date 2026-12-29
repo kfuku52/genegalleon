@@ -316,11 +316,12 @@ def _read_source(path, *, root=None):
     limit = body_limit(scope(path) if root is None else root)
     if before[3] > limit:
         raise ValueError(f"Metadata source exceeds bound: {path}")
+    read_size = before[3] + 1  # Probe for growth without allocating the full body limit.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         if (os.fstat(handle.fileno()).st_dev, os.fstat(handle.fileno()).st_ino) != before[:2]:
             raise ValueError("Metadata source replaced while opening")
-        raw = handle.read(limit + 1)
+        raw = handle.read(read_size)
     after = signature(path)
     if after != before:
         immutable = runtime and not before[2] & 0o222
@@ -333,7 +334,7 @@ def _read_source(path, *, root=None):
         with os.fdopen(fd, "rb") as handle:
             if (os.fstat(handle.fileno()).st_dev, os.fstat(handle.fileno()).st_ino) != before[:2]:
                 raise ValueError("Metadata source replaced while rereading")
-            repeated = handle.read(limit + 1)
+            repeated = handle.read(read_size)
         after = signature(path)
         if repeated != raw or after[:5] + after[6:7] + after[8:] != protected:
             raise ValueError("Metadata source changed while rereading")

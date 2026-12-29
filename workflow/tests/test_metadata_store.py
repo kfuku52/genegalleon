@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -272,6 +273,82 @@ def test_public_status_identical_with_live_and_archived_attempts(tmp_path):
     after = json.loads(subprocess.run(argv, capture_output=True, text=True, check=True).stdout)
     for key in ("records", "fingerprints", "inventory_count", "inventory_sha256", "root_identity"):
         assert after[key] == before[key]
+
+
+@pytest.mark.parametrize("directory", ["observations", ".gg_store/index", "runtime"])
+@pytest.mark.parametrize("size", [0, 512])
+def test_metadata_source_read_sizes(tmp_path, monkeypatch, directory, size):
+    root = tmp_path / directory
+    root.mkdir(parents=True)
+    path = root / "source.json"
+    raw = b"x" * size
+    path.write_bytes(raw)
+    immutable = directory == "runtime"
+    if immutable:
+        path.chmod(0o444)
+    requests = []
+    fdopen = os.fdopen
+
+    @contextlib.contextmanager
+    def track(fd, mode):
+        with fdopen(fd, mode) as handle, mock.patch.object(handle, "read", wraps=handle.read) as read:
+            yield handle
+            requests.extend(read.call_args_list)
+        if immutable and len(requests) == 1:
+            os.link(path, tmp_path / "link")
+
+    monkeypatch.setattr(store.os, "fdopen", track)
+    result = store._read_source(path, root=root)
+    assert result == (raw, store.signature(path))
+    assert requests == [mock.call(size + 1)] * (2 if immutable else 1)
+
+
+@pytest.mark.parametrize("raw,changed", [(b"", b"!"), (b"old", b"old!"), (b"old", b"ol")])
+def test_metadata_source_length_checks(tmp_path, monkeypatch, raw, changed):
+    monkeypatch.setattr(store, "MAX_BODY", len(raw))
+    path = tmp_path / "source"
+    path.write_bytes(raw)
+    before = store.signature(path)
+    assert store._read_source(path) == (raw, before)
+    path.write_bytes(changed)
+    if len(changed) > len(raw):
+        with pytest.raises(ValueError, match="Metadata source exceeds bound"):
+            store._read_source(path)
+    # Keep both path signatures identical so only the byte count reveals the change.
+    monkeypatch.setattr(store, "signature", lambda _: before)
+    with pytest.raises(ValueError, match="^Metadata source changed while reading$"):
+        store._read_source(path)
+
+
+@pytest.mark.parametrize("body", [b"new", b"ol", b"old!", None], ids=["rewrite", "shrink", "grow", "replace"])
+def test_metadata_source_rejects_changed_immutable_reread(tmp_path, monkeypatch, body):
+    root = tmp_path / "runtime"
+    root.mkdir()
+    path = root / "VERSION"
+    path.write_bytes(b"old")
+    path.chmod(0o444)
+    signature = store.signature
+
+    def snapshots():
+        yield signature(path)
+        os.link(path, tmp_path / "link")
+        linked = signature(path)
+        if body is None:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"old")
+            replacement.replace(path)
+        else:
+            path.chmod(0o600)
+            path.write_bytes(body)
+            path.chmod(0o444)
+        # Only link churn is visible to the path checks.
+        yield linked
+        yield linked
+
+    monkeypatch.setattr(store, "signature", mock.Mock(side_effect=snapshots()))
+    reason = "replaced" if body is None else "changed"
+    with pytest.raises(ValueError, match=f"^Metadata source {reason} while rereading$"):
+        store._read_source(path, root=root)
 
 
 def test_source_change_before_publication_keeps_originals(tmp_path, monkeypatch):
