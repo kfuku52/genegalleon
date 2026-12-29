@@ -26,7 +26,7 @@ except ImportError:
     from .rescue_model_store_patch import patch_model_store
     from .stage_output_hashes import hash_paths
 
-POST = frozenset({'short_complete_cds', 'overlap_existing_annotation', 'competing_new_models',
+POST = frozenset({'rrna_like_cds', 'short_complete_cds', 'overlap_existing_annotation', 'competing_new_models',
                   'ambiguous_coding_path_representative', 'ambiguous_annevo_coding_path_representative',
                   'ambiguous_oriongeno_coding_path_representative', 'outside_expected_synteny_interval',
                   'unanchored_genome_search'})
@@ -230,6 +230,8 @@ def build_plan(previous_output, producer_source, output, *, native_extension=Fal
     if root == previous or previous in root.parents or root in previous.parents or root.exists():
         raise ValueError('Admission replay requires a new, disjoint output directory')
     prior = r.load(previous, inspect_only=True)
+    if prior['request'].get('rrna') and (completed_output or native_extension):
+        raise ValueError('Plan genomewide rRNA rescue directly with the frozen panel and --oriongeno-genomewide')
     if prior['request'].get('admission_cache', {}).get('contract', {}).get('scope') == 'protein_evidence':
         raise ValueError('Start a new comparison from the unfiltered rescue producer')
     if protein_evidence is None and prior['request'].get('oriongeno_without_donor'):
@@ -586,6 +588,7 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
                     search=search, score_checkpoint=score_checkpoint, score_checkpoint_key=key)
                 extra.extend(additions)
                 models.extend(additions)
+            r.rescue_rrna.classify(plan['request'].get('rrna'), models, tmp / 'rrna_candidates.tsv')
             placement = r.reassess_unanchored_models(models, params['unanchored_min_species'],
                                                      ownership=ownership)
             short_audit = []
@@ -604,6 +607,7 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
             targeted = replay_repair_targets(r, old_worker, old_receipt['files'], tmp, targets, existing,
                                              ownership, proteins, genome, source['genetic_code'], params, cpus,
                                              counts=architecture_counts)
+            r.rescue_rrna.classify(plan['request'].get('rrna'), targeted, tmp / 'rrna_targeted.tsv')
             r.publish_projections(tmp, models, targeted, ownership, name, genome, source, params,
                                   proteins, architecture_counts)
             r.verify_model_repair_targets(plan)
@@ -634,6 +638,8 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
                    'retained_path_revalidation.json', 'retained_annotation_sources.json', 'admission_replay.json'}
         if native_audit is not None:
             mutable.add('oriongeno_genomewide.json')
+        if plan['request'].get('rrna'):
+            mutable.update(p.name for p in tmp.glob('rrna_*'))
         sidecars = (store._member(old_worker, member) for member in old_receipt['files']
                     if not member.startswith('model_store/') and member not in mutable)
 

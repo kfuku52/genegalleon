@@ -101,6 +101,11 @@ def completed(tmp_path, request):
             'request': {'schema': rescue.SCHEMA, 'sources': sources, 'files': files, 'parameters': params,
                         'tools': tools, 'species_profiles': {}, 'gemoma_jar': None,
                         'output_storage': {'format': 'compact', 'retain_search_inputs': False}}}
+    if history_case == 'screened':
+        reference = tmp_path / 'rrna.fa'
+        reference.write_text('>test\n' + 'AGCT' * 45 + '\n')
+        plan['request']['rrna'] = rescue.rescue_rrna.configure(tmp_path / 'unused', SimpleNamespace(rrna_reference=reference))
+        files[str(reference)] = rescue.digest(reference)
     if history_case in {'separate-history', 'separate-code', 'duplicate-history'}:
         ancestor = tmp_path / 'separate-annotation-history'
         ancestor.mkdir()
@@ -169,6 +174,20 @@ def completed(tmp_path, request):
             (tmp / 'unknown.txt').write_text('complete original publication\n')
         rescue.stage(root, Path('rescued') / name, rescue.rescue_key(root, plan, name), build)
     return root, source, plan, rows
+
+
+@pytest.mark.parametrize('completed', ['screened'], indirect=True)
+def test_screened_replay_retains_reference_and_rechecks_admission(completed, tmp_path):
+    previous, producer, old, _ = completed
+    output = tmp_path / 'screened-replay'
+    plan = replay.build_plan(previous, producer, output)
+    assert plan['request']['rrna'] == old['request']['rrna']
+    replay.prepare(output, plan, 2)
+    directory = rescue.rescue(output, plan, 'Target_species', 2)
+    assert len(list(store.iter_accepted_models(directory))) == 1
+    assert json.loads((directory / 'rrna_candidates.json').read_text())['flagged'] == 0
+    with pytest.raises(ValueError, match='genomewide'):
+        replay.build_plan(previous, producer, tmp_path / 'forbidden', native_extension=True)
 
 
 @pytest.mark.parametrize('completed', ['legacy', 'full', 'summary'], indirect=True)

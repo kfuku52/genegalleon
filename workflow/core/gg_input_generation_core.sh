@@ -52,6 +52,7 @@ gene_model_rescue_guide_minimum_shared="${gene_model_rescue_guide_minimum_shared
 gene_model_rescue_guide_dir="${gene_model_rescue_guide_dir:-}"
 gene_model_rescue_guide_cache="${gene_model_rescue_guide_cache:-}"
 gene_model_rescue_dir="${gene_model_rescue_dir:-}"
+gene_model_rescue_rrna_reference="${gene_model_rescue_rrna_reference:-}"
 gene_model_rescue_prediction_cache="${gene_model_rescue_prediction_cache:-}"
 gene_model_rescue_model_storage="${gene_model_rescue_model_storage:-compact}"
 gene_model_rescue_diagnostics="${gene_model_rescue_diagnostics:-}"
@@ -315,6 +316,7 @@ gene_model_rescue_guide_cache="${gene_model_rescue_guide_cache:-$(dirname "${gen
 case "${gene_model_rescue_guide_dir}" in /*) ;; *) gene_model_rescue_guide_dir="${PWD}/${gene_model_rescue_guide_dir}" ;; esac
 case "${gene_model_rescue_guide_cache}" in /*) ;; *) gene_model_rescue_guide_cache="${PWD}/${gene_model_rescue_guide_cache}" ;; esac
 case "${gene_model_rescue_donor_plan:-}" in ""|/*) ;; *) gene_model_rescue_donor_plan="${PWD}/${gene_model_rescue_donor_plan}" ;; esac
+case "${gene_model_rescue_rrna_reference}" in ""|/*) ;; *) gene_model_rescue_rrna_reference="${PWD}/${gene_model_rescue_rrna_reference}" ;; esac
 case "${gene_model_rescue_tree}" in auto|/*) ;; *) gene_model_rescue_tree="${PWD}/${gene_model_rescue_tree}" ;; esac
 case "${gene_model_rescue_gemoma_jar}" in ""|/*) ;; *) gene_model_rescue_gemoma_jar="${PWD}/${gene_model_rescue_gemoma_jar}" ;; esac
 input_generation_tmp_root="${input_generation_root}/tmp"
@@ -2754,6 +2756,7 @@ prepare_gene_model_rescue() {
   [[ -z "${gene_model_short_cds_exceptions}" ]] || rescue_args+=(--short-cds-exceptions "${gene_model_short_cds_exceptions}")
   [[ -z "${assembly_dir}" ]] || rescue_args+=(--transcriptome-assembly-dir "${assembly_dir}")
   [[ -z "${gene_model_rescue_model_repair_targets}" ]] || rescue_args+=(--model-repair-targets "${gene_model_rescue_model_repair_targets}")
+  [[ -z "${gene_model_rescue_rrna_reference}" ]] || rescue_args+=(--rrna-reference "${gene_model_rescue_rrna_reference}")
   [[ -z "${gene_model_rescue_prediction_cache}" ]] || rescue_args+=(--prediction-cache "${gene_model_rescue_prediction_cache}")
   local oriongeno_inputs
   oriongeno_inputs=$(resolve_oriongeno_candidate_inputs) || return $?

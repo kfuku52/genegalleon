@@ -125,6 +125,7 @@ gene_model_refinement_padding=2000 # Local prediction padding in genomic bases.
 run_gene_model_rescue=0 # Opt-in sparse synteny/model rescue after initial formatting and BUSCO.
 run_gene_model_rescue_swissprot=1 # Candidate-only advisory Swiss-Prot search after rescue; no additional TE database.
 gene_model_rescue_swissprot_dir="" # Blank uses the rescue directory's sibling .swissprot evidence publication.
+gene_model_rescue_rrna_reference="" # Optional local rRNA FASTA for donor and new rescue CDS screening.
 gene_model_rescue_donor_plan="" # Prepared donor-only rescue plan shared by rescue and refinement.
 gene_model_refinement_target="" # One assembly species to discover in fixed-panel mode.
 gene_model_rescue_tree="auto" # External initial species tree, or auto for pre-rescue BUSCO protein k-mer + NWKIT BioNJ.

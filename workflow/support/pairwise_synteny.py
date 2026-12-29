@@ -497,7 +497,7 @@ def select_declared_isoforms(mapping, representative_map, source, *, coding_trai
 
 
 def prepare_genome(source, directory, side, minimum_mapping_fraction, *, protein_transform=None, annotation_mapper=None,
-                   representative_map=None):
+                   representative_map=None, evidence_filter=None):
     sequences = {}
     aliases = {}
     species = source["species"]
@@ -576,6 +576,8 @@ def prepare_genome(source, directory, side, minimum_mapping_fraction, *, protein
         if not sequence or "*" in sequence:
             raise ValueError(f"Empty translation or internal stop: {gene.gene_id}")
         proteins[gene.gene_id] = sequence
+    if evidence_filter is not None:
+        evidence_filter(sequences, proteins)
     selected = set(proteins)
     excluded = {gene.gene_id for gene in mapping.genes} - selected
     mapping = replace(mapping, genes=tuple(g for g in mapping.genes if g.gene_id in selected))

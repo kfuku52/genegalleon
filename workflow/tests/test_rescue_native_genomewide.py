@@ -293,6 +293,28 @@ def test_donor_free_native_uses_genomic_qc_and_one_model_per_gene(tmp_path, stra
         assert all(row[11] == "none" for row in rows)
 
 
+def test_rrna_applies_to_native_paths_before_ranking_and_final_publication(tmp_path):
+    admission = importlib.import_module('rescue_oriongeno_admission')
+    genome, frozen, _, _ = fixture(tmp_path, strand='-', aliases=True)
+    original, guarded = [], []
+    with catalog.indexed_genome(genome) as sequence:
+        args = frozen, 'Target_species', sequence, 1, refinement.DEFAULTS, rescue.OwnershipIndex([])
+        admission.admit(*args, original)
+        reference = tmp_path / 'reference.fa'
+        reference.write_text('>reverse\n' + str(Seq(original[0]['sequence']).reverse_complement()) + '\n')
+        policy = rescue.rescue_rrna.rna.reference(reference)
+        result = admission.admit(*args, guarded, rrna=policy, workdir=tmp_path)
+    assert guarded == []
+    assert result['genes']['native']['status'] == 'withheld_rrna'
+    assert set(result['genes']['native']['withheld_rrna_transcripts']) == {'native.t', 'native.alt'}
+    assert json.loads((tmp_path / 'rrna_native.json').read_text())['checked'] == 1
+    assert len((tmp_path / 'rrna_native.paths.tsv').read_text().splitlines()) == 3
+    original[0]['model_id'] = 'blocked'
+    with pytest.raises(ValueError, match='rRNA-like path blocked'):
+        rescue.rescue_rrna.final_check(policy, [{'model_id': 'clean', 'sequence': 'ATGAAATAA',
+                                                 'alternative_coding_paths': original}], tmp_path)
+
+
 def test_completed_extension_reuses_old_searches_and_publishes_new_native_rescue(hidden_models, monkeypatch):
     directory, names, coding = hidden_models
     target = names[0]

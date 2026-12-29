@@ -369,6 +369,7 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             transcriptome_sources = transcriptome.read_sources(transcriptome_inputs)
         receipts = {}
         pool = None
+        rrna, rrna_reports = None, {}
         genomic_targets = []
         if rescue_output:
             if inputs:
@@ -382,6 +383,8 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             files = [str(anchor_root / 'plan.json')]
             augmented = anchor_root / 'augmented'
             pool = anchors['request'].get('fixed_donor_pool')
+            if anchors['request'].get('rrna') and not pool:
+                raise ValueError('Use fixed-panel rescue before refinement with an rRNA screen')
             if donor_plan and (not pool or Path(donor_plan).resolve() != Path(pool['root'])):
                 raise ValueError('Refinement donor plan must match the rescue donor plan')
             if pool:
@@ -505,6 +508,22 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             transcriptome_proof.read(expected_donors, expected=expected_donors)
             transcriptome_proof.read([donor_plan_path], expected={donor_plan_path: pool['plan_sha256']})
             files.append(donor_plan_path)
+            rrna = donor_record['request'].get('rrna')
+            if anchor_root and anchors['request'].get('rrna') != rrna:
+                raise ValueError('Rescue and refinement must share the donor rRNA policy')
+            if rrna:
+                files.append(rrna['file'])
+                for name in fixed_donors:
+                    directory = donor_root / 'prepared' / name
+                    key = {'plan': pool['plan_sha256'], 'species': name}
+                    if not rescue.verified_dependency(rescue_proof, directory, key):
+                        raise ValueError('Missing or corrupt rRNA donor preparation: ' + name)
+                    receipt = directory / 'receipt.json'
+                    if 'prepared_receipts' in pool:
+                        rescue_proof.check({receipt: pool['prepared_receipts'][name]})
+                    rescue.rescue_rrna.check_panel(directory, rrna)
+                    rrna_reports[name] = [str(directory / f'rrna_{part}.tsv') for part in ('input', 'corrected')]
+                    files.extend([str(receipt), *rrna_reports[name]])
         elif target:
             raise ValueError('--target requires a fixed donor plan')
         if sources.keys() & transcriptome_sources.keys():
@@ -708,6 +727,9 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             request['target_species'] = targets
             request['fixed_donors'] = fixed_donors
             request['donor_plan_path'] = donor_plan_path
+            if rrna:
+                request.update(rrna=rrna, rrna_reports=rrna_reports)
+                rescue.rescue_rrna.validate(request)
         if not edges and transcriptome_sources and len(sources) + len(transcriptome_sources) > 1:
             diamond = shutil.which('diamond')
             if not diamond:
@@ -740,7 +762,10 @@ def donor_cache(request):
 
 def donor_catalog_key(request, name):
     source = request['sources'][name]
-    return {'schema': 1, 'species': name, 'genetic_code': source['genetic_code'],
+    policy = {}
+    if 'rrna' in request:
+        policy = {'rrna': request['rrna'], 'reports': [request['files'][p] for p in request['rrna_reports'][name]]}
+    return {**policy, 'schema': 1, 'species': name, 'genetic_code': source['genetic_code'],
             'files': {role: request['files'][source[role]] for role in ('fasta', 'gff', 'genome')},
             'implementation': request['implementation'], 'dependencies': request['dependencies']}
 
@@ -772,6 +797,7 @@ def load(root, names=None):
     if _INPUT_SNAPSHOT is not None:
         _INPUT_SNAPSHOT.verify_plan(root, value)
     request = value['request']
+    rescue.rescue_rrna.validate(request)
     if request['schema'] != SCHEMA or request['implementation'] != implementation() or request['dependencies'] != dependency_identities():
         raise ValueError('Refinement implementation changed; use a new output directory')
     source_paths = {name: [source[k] for k in ('fasta', 'gff', 'genome')]
@@ -902,6 +928,8 @@ def catalog_species(root, value, name):
 
         def build_donor(tmp):
             catalog = build_catalog(name, source['fasta'], source['gff'], source['genome'], source['genetic_code'])
+            if request.get('rrna'):
+                rescue.rescue_rrna.donor_catalog(request, name, catalog, tmp)
             for locus in catalog['loci']:
                 locus['fixed_representative'] = True
             write_catalog(catalog, tmp)
@@ -1213,6 +1241,9 @@ def _correspondence(root, value, db, cpus, comparison_cache, anchor_plan=None, p
             for species in set(target_species(value)) & request['sources'].keys():
                 metadata = json.loads((catalog_directory(root, value, species) / 'catalog_metadata.json').read_text())
                 excluded.update((species, gene) for gene in metadata.get('withheld_short_loci', ()))
+            for species in request.get('rrna_reports', ()):
+                metadata = json.loads((catalog_directory(root, value, species) / 'catalog_metadata.json').read_text())
+                excluded.update((species, gene) for gene in metadata.get('withheld_rrna_loci', ()))
             for species, gene in iter_locus_keys(db):
                 valid[species].add(gene)
             for row in read_table(request['edges']):

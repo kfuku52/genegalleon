@@ -18,7 +18,7 @@ def contract():
     return {"schema": 1, "implementation_sha256": digest(Path(__file__))}
 
 
-def admit(frozen, species, genome, code, params, original, models, *, short_audit=None):
+def admit(frozen, species, genome, code, params, original, models, *, short_audit=None, rrna=None, workdir=None):
     """Fill uncovered loci after ordinary rescue and audit every native gene."""
     from rescue_gene_models import OwnershipIndex, consolidate, require_same_key, validate_model
 
@@ -44,7 +44,7 @@ def admit(frozen, species, genome, code, params, original, models, *, short_audi
                                if row.get("oriongeno"))
     rescued = OwnershipIndex(occupied)
     qc_params = {**params, "minimum_coverage": 0, "minimum_identity": 0, "minimum_broad_coverage": 0}
-    attempted, genes = [], {}
+    attempted, genes, candidates = [], {}, {}
     for gene, paths in paths_by_gene.items():
         audit = genes[gene] = {}
         if any(original.overlapping(path) for path in paths):
@@ -72,9 +72,23 @@ def admit(frozen, species, genome, code, params, original, models, *, short_audi
             elif any(rescued.overlapping(path) for path in valid):
                 audit["status"] = "already_rescued"
             else:
-                path = min(valid, key=lambda p: (-len(p["sequence"]), p["native_transcript_id"]))
-                attempted.append(path)
-                audit["native_transcript_id"] = path["native_transcript_id"]
+                candidates[gene] = valid
+
+    if rrna:
+        import rescue_rrna
+
+        rescue_rrna.classify(rrna, (v for paths in candidates.values() for v in paths),
+                             workdir / "rrna_native.tsv")
+    for gene, paths in candidates.items():
+        eligible = [p for p in paths if not p["problems"]]
+        if len(eligible) < len(paths):
+            genes[gene]["withheld_rrna_transcripts"] = [p["native_transcript_id"] for p in paths if p["problems"]]
+        if not eligible:
+            genes[gene]["status"] = "withheld_rrna"
+            continue
+        path = min(eligible, key=lambda p: (-len(p["sequence"]), p["native_transcript_id"]))
+        attempted.append(path)
+        genes[gene]["native_transcript_id"] = path["native_transcript_id"]
 
     # A conflicting same-strand CDS from another native locus is ambiguous.
     contenders = OwnershipIndex([
@@ -187,7 +201,7 @@ def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=N
                 original = rescue.OwnershipIndex(rescue.original_ownership(stream, rescue.attributes))
             with indexed_genome(source["genome"]) as genome:
                 audit = admit(plan["request"]["oriongeno"], species, genome, source["genetic_code"],
-                              params, original, accepted, short_audit=short_audit)
+                              params, original, accepted, short_audit=short_audit, rrna=plan["request"].get("rrna"), workdir=tmp)
             rescue.atomic_json(tmp / AUDIT, audit)
         else:
             final = {path["model_id"] for primary in accepted
@@ -215,6 +229,11 @@ def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=N
 
         mutable = {short_cds.AUDIT, "search_inputs.json", diagnostics.SUMMARY, "audit.tsv", "audit.tsv.gz",
                    "quality_flags.tsv", "quality_flags.tsv.gz"}
+
+        if plan["request"].get("rrna"):
+            rescue.rescue_rrna.final_check(plan["request"]["rrna"], accepted, tmp)
+            mutable.update(p.name for p in tmp.glob("rrna_native.*"))
+            mutable.update(("published.tsv", "published.json"))
 
         def copy_member(src):
             relative = src.relative_to(producer).as_posix()

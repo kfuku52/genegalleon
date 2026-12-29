@@ -673,6 +673,11 @@ Input generation exposes this as
 in the target workspace. Use the resulting augmented publication directly in
 [fixed-panel refinement](gene-model-refinement.md#use-the-same-fixed-donors-for-rescue-and-refinement).
 
+To screen rRNA-like evidence, pass the same `--rrna-reference` FASTA to
+the donor and target plans. For input generation, set
+`GG_INPUT_GENE_MODEL_RESCUE_RRNA_REFERENCE`. See the
+[scope, audit files and restart rules](rrna-screen.md).
+
 ## Commands and outputs
 
 ```bash

@@ -40,6 +40,7 @@ from Bio.Seq import Seq
 
 try:
     import busco_reference_quality as busco_reference_implementation
+    import rescue_rrna
     import short_cds_policy as short_cds
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from cds_model_normalisation import CdsModelNormaliser, phase_conventions
@@ -104,6 +105,7 @@ try:
     from stage_output_hashes import hash_outputs, hash_paths
 except ImportError:
     from . import busco_reference_quality as busco_reference_implementation
+    from . import rescue_rrna
     from . import short_cds_policy as short_cds
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from .cds_model_normalisation import CdsModelNormaliser, phase_conventions
@@ -334,6 +336,7 @@ def guide_evidence(path, tree_path, expected_inputs=None, nearest_references=Non
 
 def build_plan(args):
     root = args.output.resolve()
+    screen = rescue_rrna.configure(root, args)
     root.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(root / ".plan.lock"):
         if (args.max_genome_queries < 0 or args.unanchored_min_species < 1
@@ -355,6 +358,8 @@ def build_plan(args):
             if root == donor_root or root.is_relative_to(donor_root) or donor_root.is_relative_to(root):
                 raise ValueError("Use separate output roots for the frozen donor pool and its targets")
             donor_plan = load(donor_root, inspect_only=True)
+            if donor_plan["request"].get("rrna") != screen:
+                raise ValueError("Use the same rRNA reference and software for the donor and target plans")
             donor_tools = donor_plan["request"]["tools"]
             current_tools = identities()
             if donor_tools != current_tools:
@@ -472,6 +477,8 @@ def build_plan(args):
                     path = directory / "receipt.json"
                     if not verified_dependency(proof, directory, key):
                         raise ValueError("Frozen donor preparation is missing or corrupt: " + name)
+                    if screen:
+                        rescue_rrna.check_panel(directory, screen)
                     donor_receipts[name] = digest(path)
                     proof.check({path: donor_receipts[name]})
             request["fixed_donor_pool"]["prepared_receipts"] = donor_receipts
@@ -538,6 +545,11 @@ def build_plan(args):
             request["files"][request["gemoma_java"]] = digest(request["gemoma_java"])
             request["gemoma_java_version"] = subprocess.check_output(
                 [request["gemoma_java"], "-version"], stderr=subprocess.STDOUT, text=True).strip()
+        if screen:
+            request["rrna"] = screen
+            request["files"][screen["file"]] = screen["digest"]
+            rescue_rrna.separate(root, request["files"])
+            rescue_rrna.validate(request)
         path = root / "plan.json"
         if path.exists():
             old = json.loads(path.read_text())
@@ -602,6 +614,7 @@ def build_plan(args):
 
 def load(root, *, inspect_only=False):
     plan = json.loads((root / "plan.json").read_text())
+    rescue_rrna.validate(plan["request"])
     if (plan["request"]["schema"] != SCHEMA
             or (not inspect_only and plan["request"]["tools"] != identities())):
         raise ValueError("Rescue schema/tools changed; use a new output directory")
@@ -633,6 +646,7 @@ def plan_digest(root, plan, *, verification=None):
 
 
 def verify_sources(plan, names, keys, *, verification=None):
+    rescue_rrna.validate(plan["request"])
     paths = [plan["request"]["sources"][n][k] for n in names for k in keys]
     current = (verification if verification is not None else RescueSourceBatch(plan)).read(paths)
     if any(plan["request"]["files"][p] != value for p, value in current.items()):
@@ -795,11 +809,15 @@ def prepared(root, plan, name, source_snapshot=None):
             copy_verified_comparison(prior, tmp, {"plan": pool["plan_sha256"], "species": name},
                                      receipt_sha256=pool.get("prepared_receipts", {}).get(name))
             return
-        genes, meta = prepare_rescue_genome(source, tmp, "genes", 1.0)
+        options = {"rrna": plan["request"]["rrna"]} if "rrna" in plan["request"] else {}
+        genes, meta = prepare_rescue_genome(source, tmp, "genes", 1.0, **options)
         atomic_json(tmp / "mapping.json", meta)
         atomic_json(tmp / "positions.json", [vars(g) for g in genes])
     publication = {'publication_guard': lambda: source_snapshot.check([name])} if source_snapshot else {}
-    return stage(root, Path("prepared") / name, key, build, guard, **publication)
+    result = stage(root, Path("prepared") / name, key, build, guard, **publication)
+    if "rrna" in plan["request"]:
+        rescue_rrna.check_panel(result, plan["request"]["rrna"])
+    return result
 
 
 def parse_anchors(path):
@@ -2048,6 +2066,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 (tmp / LOCAL_VALIDATED).unlink()
             def unresolved_regions():
                 preview = [{**m, "problems": list(m["problems"])} for m in validated]
+                rescue_rrna.classify(request.get("rrna"), preview, tmp / "rrna_preview.tsv")
                 reassess_unanchored_models(preview, params["unanchored_min_species"], ownership=placement_ownership)
                 preview = consolidate(preview, existing, name, plan.get("nearest_references", {}).get(name, ()),
                                       retained_paths=retained_paths, params=params)
@@ -2236,6 +2255,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             if validation_runs:
                 memo["parallel_validation"] = validation_runs
             atomic_json(tmp / "raw_validation_memo.json", memo)
+            rescue_rrna.classify(request.get("rrna"), validated, tmp / "rrna_candidates.tsv")
             placement = reassess_unanchored_models(validated, params["unanchored_min_species"], ownership=placement_ownership)
             models = consolidate(validated, existing, name, plan.get("nearest_references", {}).get(name, ()),
                                  retained_paths=retained_paths, params=params, short_audit=short_audit)
@@ -2244,7 +2264,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                 require_same_key(rescue_oriongeno_admission.contract(), request['oriongeno_without_donor'])
                 standalone = rescue_oriongeno_admission.admit(
                     request['oriongeno'], name, genome, source['genetic_code'], params, placement_ownership, models,
-                    short_audit=short_audit)
+                    short_audit=short_audit, rrna=request.get("rrna"), workdir=tmp)
                 atomic_json(tmp / rescue_oriongeno_admission.AUDIT, standalone)
             if checkpoint is None:
                 targeted = search_model_repair_targets(tmp, repair_targets, existing, placement_ownership, proteins,
@@ -2253,6 +2273,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             else:
                 targeted = json.loads((tmp / TARGETED_VALIDATED).read_text())
                 (tmp / TARGETED_VALIDATED).unlink()
+            rescue_rrna.classify(request.get("rrna"), targeted, tmp / "rrna_targeted.tsv")
             publish_projections(tmp, models, targeted, placement_ownership, name, genome, source,
                                 params, proteins, architecture_counts)
             verify_model_repair_targets(plan)
@@ -3356,6 +3377,14 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
             models = list(admitted_rescue_models(iter_accepted_models(worker, verification=source_proof),
                           name, params, plan.get("nearest_references", {}).get(name, ()),
                           None if (worker / short_cds.AUDIT).is_file() else short_audit))
+            if screen := plan["request"].get("rrna"):
+                folder = tmp / "rrna" / name
+                folder.mkdir(parents=True)
+                rescue_rrna.final_check(screen, models, folder)
+                for kind in ("input", "corrected", "anchors"):
+                    for suffix in ("json", "tsv"):
+                        filename = f"rrna_{kind}.{suffix}"
+                        shutil.copyfile(root / "prepared" / name / filename, folder / filename)
             alternative_counts[name] = sum(len(m.get("alternative_coding_paths", [])) for m in models)
             cds = final_path(tmp / "species_cds" / (name + ".rescue.cds.fa"))
             gff = final_path(tmp / "species_gff" / (name + ".rescue.gff3"))
@@ -3693,6 +3722,7 @@ def parser():
     plan = sub.add_parser("plan", help="Freeze sources, five common references, nearest donors and self jobs")
     for name in ("cds-dir", "gff-dir", "genome-dir", "busco-dir", "tree", "output"):
         plan.add_argument("--" + name, type=Path, required=True)
+    plan.add_argument("--rrna-reference", type=Path, help="Local rRNA FASTA to screen donor CDS and new rescue paths")
     plan.add_argument("--common-references", type=int, default=5)
     plan.add_argument("--donor-plan", type=Path,
                       help="Frozen ordinary rescue plan defining donor-only sources and common references")

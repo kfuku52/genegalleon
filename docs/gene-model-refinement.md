@@ -295,6 +295,12 @@ a genomic target with RNA evidence, the existing `--rna-bam-dir` or `--rna`
 interface accepts whole coding paths aligned to that genome. The sequence-only
 FASTA route does not turn assembly contigs into genomic coordinates.
 
+With a [screened donor panel](rrna-screen.md), genomic and assembly targets
+inherit the panel's rRNA reference. The donor catalog checks the supplied
+CDS and genomic reconstruction of each isoform. Withheld paths cannot
+nominate corrections. Inspect the screening reports separately from
+target annotation QC. Use a new target directory after changing the panel.
+
 The donor representative stays fixed to the source baseline. Other annotated
 donor isoforms remain available to nominate local genomic predictions. The
 usual independent support and adoption checks still run on the target.

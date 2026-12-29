@@ -20,3 +20,43 @@ bases between the inclusive endpoints without rounding. Hits are ranked by
 bit score, E-value, query span, identity, reference ID and coordinates. A
 partial match alone is insufficient. A hit warrants review and does not
 establish noncoding status. Missing reference diversity can limit sensitivity.
+
+## Screen donors and new rescue paths
+
+This is opt-in. Add `--rrna-reference /project/rrna.fa.gz` to
+`rescue_gene_models.py plan` when building the
+[fixed donor panel](gene-model-rescue.md#fixed-donor-panel) and when planning
+each genomic target. Run `prepare` for the panel before planning targets.
+In `gg_input_generation`, the corresponding override for target rescue is
+`GG_INPUT_GENE_MODEL_RESCUE_RRNA_REFERENCE`. Keep this path visible at the
+same location in each container. No reference is bundled.
+
+- `prepared/SPECIES/rrna_{input,corrected,anchors}.tsv` report matches among
+  supplied CDS, translation repairs and withheld protein anchors, respectively.
+  The filtered BED, protein FASTA and selected ID mapping supply the comparison
+  and search stages. A match in an existing annotation is recorded and the
+  original locus remains subject to the usual target QC rules.
+- Under `rescued/SPECIES/`, `rrna_candidates.tsv` covers eligible rescue
+  sequences, including genomewide proposals. Separate reports cover preview,
+  targeted projections and donor-free OrionGeno admission when applicable.
+  A sequence digest joins each hit to its `.paths.tsv` rows. A hit carries
+  `rrna_like_cds` and cannot contribute evidence for placement. Donor-free
+  admission assesses valid transcripts before selecting one per gene.
+- `augmented/rrna/SPECIES/` contains the input and anchor audits plus a
+  final check of every new primary and alternative CDS. A remaining hit
+  stops publication. JSON companions give counts and reference provenance.
+- [Fixed-panel refinement](gene-model-refinement.md#use-the-same-fixed-donors-for-rescue-and-refinement)
+  inherits the screen for both genome and transcriptome targets. The donor
+  catalog checks reconstructed CDS separately in `rrna_isoforms.tsv` and
+  records blocked candidates and loci in catalog metadata. Independent
+  target annotations and newly generated refinement sequences are outside
+  the rescue admission screen. Use the standalone command above to audit
+  the final CDS, including those sources.
+
+The reference, BLASTN executable and screening code are bound to the plan.
+Use a fresh panel and target roots to enable screening or change the
+reference. Resume within those plans. Do not import a prediction cache,
+extend a completed native genomewide run or use GeMoMa with the screen.
+Plan `--oriongeno-genomewide` directly if needed. Downstream refinement
+of screened rescue requires a fixed panel. Ordinary unscreened runs
+do not require BLASTN or a reference.
