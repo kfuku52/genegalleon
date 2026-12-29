@@ -124,9 +124,13 @@ def read_subset(path, identifiers, loader, cache_dir=None, *, source_proof=None)
             # Avoid SQLite's parameter limit; retain each duplicate source row.
             connection.execute('CREATE TEMP TABLE wanted (gene_id TEXT PRIMARY KEY)')
             connection.executemany('INSERT OR IGNORE INTO wanted VALUES (?)', ((str(g),) for g in identifiers))
-            # Drive the join from requested IDs. Ordering by ordinal must not
-            # persuade SQLite to scan every payload in the species table.
-            rows = connection.execute('SELECT rows.index_value, rows.payload FROM wanted CROSS JOIN rows INDEXED BY gene_ids ON rows.gene_id = wanted.gene_id ORDER BY rows.ordinal')
+            # Match requested IDs in the covering index first. Order only the
+            # integer keys, so SQLite need not sort or spill whole row payloads.
+            rows = connection.execute(
+                'SELECT rows.index_value, rows.payload FROM rows WHERE rows.ordinal IN ('
+                'SELECT hits.ordinal FROM wanted CROSS JOIN rows AS hits INDEXED BY gene_ids '
+                'ON hits.gene_id = wanted.gene_id) ORDER BY rows.ordinal'
+            )
             index_values = []
 
             def decoded_rows():

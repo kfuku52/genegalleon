@@ -206,6 +206,38 @@ def test_shared_index_build_once_and_rebuild_corrupt_index(tmp_path):
     assert len(calls) == 2
 
 
+def test_cached_trait_lookup_uses_id_index_without_sorting_payloads(tmp_path, monkeypatch):
+    import sqlite3
+
+    import pandas as pd
+
+    from workflow.support import trait_table_index as indexer
+
+    source = tmp_path / 'traits.tsv'
+    source.write_text('id\ttrait\nz\t4\na\t3\ny\t2\nz\t1\n')
+    cache = tmp_path / 'cache'
+
+    def loader(path):
+        return pd.read_csv(path, sep='\t')
+
+    indexer.read_subset(source, set(), loader, cache)
+    details = []
+
+    class ObservePlan(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.lstrip().upper().startswith('SELECT') and 'wanted' in sql:
+                details.extend(row[3] for row in super().execute('EXPLAIN QUERY PLAN ' + sql, *args))
+            return super().execute(sql, *args)
+
+    connect = sqlite3.connect
+    monkeypatch.setattr(indexer.sqlite3, 'connect', lambda *a, **kw: connect(*a, **kw, factory=ObservePlan))
+    identifiers = ['a', 'missing', 'z', 'a']
+    result = indexer.read_subset(source, identifiers, loader, cache)
+    pd.testing.assert_frame_equal(result, loader(source).iloc[[0, 1, 3]])
+    assert any('gene_ids' in detail for detail in details), details
+    assert not any('TEMP B-TREE FOR ORDER BY' in detail for detail in details), details
+
+
 @pytest.mark.parametrize('width', [2, 64])
 def test_dense_trait_float_rows_are_released_during_decode(tmp_path, monkeypatch, width):
     from weakref import WeakValueDictionary
