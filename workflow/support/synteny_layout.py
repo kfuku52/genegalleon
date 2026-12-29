@@ -7,12 +7,13 @@ deliberately separate: its objective, exactness claims and defaults are public.
 import itertools
 import math
 import random
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 
 import numpy as np
 
 EXACT_STATES = 20_000
+_EDGE_CACHE_SIZE = 1024
 MODES = {"none", "order", "order_orientation"}
 TRACK_FIELDS = {"species", "bed", "seqids", "groups", "fixed_order", "orientation", "fixed_orientation", "colors", "labels"}
 OPTIONS = {"mode", "seed", "restarts", "max_rounds"}
@@ -143,32 +144,45 @@ def read_blocks(edges, ranks, selected):
 
 
 def crossing_weight(x, y, weights):
-    """Weighted midpoint inversions, excluding ties, in O(B log B) space/time.
+    """Weighted midpoint inversions, excluding ties, in O(B log B) time.
 
     Fenwick storage is linear in block count; no all-block-pairs matrix is
     allocated for fragmented genomes. These are not Bézier area intersections.
     """
     order = np.lexsort((y, x))
-    yy = np.searchsorted(np.unique(y), y) + 1
-    tree = np.zeros(int(max(yy, default=0)) + 1)
+    if len(order) == 0:
+        return 0.
+    levels = np.unique(y)
+    # Move the sorted float64 data into Python lists once. Scalar indexing
+    # and updating a NumPy array in the Fenwick loops is much more expensive.
+    xs = np.asarray(x)[order].tolist()
+    ranks = (np.searchsorted(levels, np.asarray(y)[order]) + 1).tolist()
+    weights = np.asarray(weights)[order]
+    limit = len(levels) + 1
+    del order, levels
+    if weights.dtype == float:
+        weights = weights.tolist()
+        tree = [0.] * limit
+    else:
+        # Preserve NumPy's scalar promotion for callers with other dtypes.
+        tree = np.zeros(limit)
     total, crossings, start = 0., 0., 0
-    while start < len(order):
-        stop = start + 1
-        while stop < len(order) and x[order[stop]] == x[order[start]]:
-            stop += 1
-        for index in order[start:stop]:
-            rank, prefix = int(yy[index]), 0.
-            while rank:
-                prefix += tree[rank]
-                rank -= rank & -rank
-            crossings += weights[index] * max(0., total - prefix)
-        for index in order[start:stop]:
-            rank = int(yy[index])
-            while rank < len(tree):
-                tree[rank] += weights[index]
+    for i, rank in enumerate(ranks):
+        prefix = 0.
+        while rank:
+            prefix += tree[rank]
+            rank -= rank & -rank
+        crossings += weights[i] * max(0., total - prefix)
+        # Query the whole equal-x group before inserting any of its weights.
+        if i + 1 < len(xs) and xs[i + 1] == xs[i]:
+            continue
+        while start <= i:
+            rank, weight = ranks[start], weights[start]
+            while rank < limit:
+                tree[rank] += weight
                 rank += rank & -rank
-            total += weights[index]
-        start = stop
+            total += weight
+            start += 1
     return float(crossings)
 
 
@@ -215,22 +229,56 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
             offsets.append(row)
         return offsets
 
+    def edge_score(edge, offsets, orientation):
+        a, b, sa, pa, qa, sb, pb, qb, w = edge
+        points = []
+        for side, seqs, first, last in ((a, sa, pa, qa), (b, sb, pb, qb)):
+            reverse = np.array([orientation[side][s] for s in seqs], dtype=bool)
+            maximum = np.array([counts[side][s] - 1 for s in seqs])
+            start = np.array([offsets[side][s] for s in seqs])
+            points.append((start + ratios[side] * np.where(reverse, maximum - first, first),
+                           start + ratios[side] * np.where(reverse, maximum - last, last)))
+        (p, q), (r, s) = points
+        x, y = (p + q) / 2, (r + s) / 2
+        length = float(np.sum(w * np.hypot((x - y) * figsize[0], (ys[a] - ys[b]) * figsize[1])))
+        twist = float(w[(q - p) * (s - r) < 0].sum())
+        return length, crossing_weight(x, y, w), twist
+
+    # One LRU for this layout. The edge index fixes the signed blocks and
+    # geometry. Skip caching when one pass would overflow, or for a single pair.
+    ordinal = [{s: i for i, s in enumerate(row)} for row in initial]
+    edge_scores = None
+    if mode != "none" and len(tracks) > 2 and len(cached) <= _EDGE_CACHE_SIZE:
+        edge_scores = OrderedDict()
+
     def measure(orders, orientation):
-        offsets = track_offsets(orders)
+        offsets = None
+        if edge_scores is not None:
+            # One byte per seqid (seven bits of ordinal and one flip bit).
+            # Bypass edges with larger tracks instead of retaining large keys.
+            signed = [bytes(2 * ordinal[i][s] + orientation[i][s] for s in row) if len(row) <= 128 else None
+                      for i, row in enumerate(orders)]
         length, crossing, twist = 0., 0., 0.
-        for a, b, sa, pa, qa, sb, pb, qb, w in cached:
-            points = []
-            for side, seqs, first, last in ((a, sa, pa, qa), (b, sb, pb, qb)):
-                reverse = np.array([orientation[side][s] for s in seqs], dtype=bool)
-                maximum = np.array([counts[side][s] - 1 for s in seqs])
-                start = np.array([offsets[side][s] for s in seqs])
-                points.append((start + ratios[side] * np.where(reverse, maximum - first, first),
-                               start + ratios[side] * np.where(reverse, maximum - last, last)))
-            (p, q), (r, s) = points
-            x, y = (p + q) / 2, (r + s) / 2
-            length += float(np.sum(w * np.hypot((x - y) * figsize[0], (ys[a] - ys[b]) * figsize[1])))
-            twist += float(w[(q - p) * (s - r) < 0].sum())
-            crossing += crossing_weight(x, y, w)
+        for index, edge in enumerate(cached):
+            cache_key = None
+            if edge_scores is not None:
+                left, right = signed[edge[0]], signed[edge[1]]
+                if left is not None and right is not None:
+                    cache_key = index, left, right
+            components = edge_scores.get(cache_key) if cache_key is not None else None
+            if components is not None:
+                edge_scores.move_to_end(cache_key)
+            else:
+                if offsets is None:
+                    offsets = track_offsets(orders)
+                components = edge_score(edge, offsets, orientation)
+                if cache_key is not None:
+                    if len(edge_scores) == _EDGE_CACHE_SIZE:
+                        edge_scores.popitem(last=False)
+                    edge_scores[cache_key] = components
+            length += components[0]
+            crossing += components[1]
+            twist += components[2]
         parts = {"length": length / (total_weight * math.hypot(*figsize)) if total_weight else 0.,
                  "crossing": crossing / pair_weight if pair_weight else 0.,
                  "twist": twist / total_weight if total_weight else 0.}
@@ -275,8 +323,6 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
             weight = sum(sums[s][1] for s in group)
             return sum(sums[s][0] for s in group) / weight if weight else starts[side][group[0]]
         return [s for group in sorted(groups, key=group_center) for s in group]
-
-    ordinal = [{s: i for i, s in enumerate(row)} for row in initial]
 
     def key(state):
         orders, orientation = state

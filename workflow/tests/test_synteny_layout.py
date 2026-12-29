@@ -2,6 +2,7 @@ import itertools
 import json
 import math
 import random
+from collections import Counter
 from types import SimpleNamespace
 
 import numpy as np
@@ -63,6 +64,107 @@ def test_crossing_weight_matches_independent_quadratic_count_with_ties(seed):
     expected = sum(w[i] * w[j] for i in range(len(x)) for j in range(i)
                    if (x[i] - x[j]) * (y[i] - y[j]) < 0)
     assert layout.crossing_weight(x, y, w) == pytest.approx(expected)
+
+
+def test_crossing_weight_batches_array_reads_and_preserves_float64_rounding():
+    class BulkArray(np.ndarray):
+        def __getitem__(self, index):
+            assert not isinstance(index, (int, np.integer)), "per-block NumPy scalar read"
+            return super().__getitem__(index)
+
+    x = np.array([1., 0., -0., 2., 0., 2., 3., 4., 2., 1., 3., 6.]).view(BulkArray)
+    y = np.array([2., 5., 3., 0., 4., 2., 2., 6., 5., 1., 3., 1.])
+    w = np.array([.12, .015, .01, 0., .38, .05, .00035, .68, .29, .72, .11, .031]).view(BulkArray)
+    # The original Fenwick result changes by one ULP if the zero-width
+    # block is dropped before compressing the y ranks.
+    assert layout.crossing_weight(x, y, w).hex() == "0x1.f30e438fa1c95p-2"
+    assert layout.crossing_weight([], [], []) == 0.
+
+
+def test_cached_full_spans_keep_signed_endpoints_and_orientation_tie_break(tmp_path):
+    tracks = [{"species": s, "orientation": {"x": "-" if s != "D" else "+"}} for s in "ABCD"]
+    genomes = [genes(s, ["x"]) for s in "ABCD"]
+    edges = []
+    for i, (a, b) in enumerate(zip("ABCD", "BCDA", strict=True)):
+        source = block_file(tmp_path, a + b, f"{a}x_0 {a}x_7 {b}x_0 {b}x_7 8 -\n")
+        edges.append({"tracks": [i, (i + 1) % 4], "blocks": source})
+    # Reversals leave all midpoints unchanged. Both alternating solutions
+    # have zero twist, but the second one visited changes fewer input signs.
+    _, directions, report = layout.optimize_layout(tracks, genomes, edges)
+    assert directions == [{"x": True}, {"x": False}, {"x": True}, {"x": False}]
+    assert report["evaluations"] == 17
+    assert report["objective_before"]["twist"] == .5
+    assert report["objective_after"]["twist"] == 0.
+
+
+def count_edge_scores(monkeypatch):
+    calls = Counter()
+    crossing = layout.crossing_weight
+
+    def counted(x, y, weights):
+        calls[len(weights)] += 1
+        return crossing(x, y, weights)
+
+    monkeypatch.setattr(layout, "crossing_weight", counted)
+    return calls
+
+
+@pytest.mark.parametrize("scale", ["shared", "independent"])
+@pytest.mark.parametrize("exact", [True, False])
+def test_edge_score_reuse_and_eviction_preserve_full_result(tmp_path, monkeypatch, scale, exact):
+    if not exact:
+        monkeypatch.setattr(layout, "EXACT_STATES", 0)
+    tracks = [{"species": s, "seqids": ["b", "a"]} for s in "ABCD"]
+    tracks[0]["orientation"] = {"b": "-"}
+    tracks[3].update(fixed_order=True, fixed_orientation={"a": "+", "b": "-"})
+    genomes = [genes(s, ["a", "b", "off"], 6 + i) for i, s in enumerate("ABCD")]
+    edges = []
+    for a, b in [(0, 1), (1, 2), (2, 0), (2, 3), (3, 0)]:
+        p, q = "ABCD"[a], "ABCD"[b]
+        text = f"{p}off_0 {p}off_1 {q}a_0 {q}a_1 2 +\n"
+        if a != 3:  # One edge has only excluded blocks.
+            text += (f"{p}a_0 {p}a_{5 + a} {q}b_0 {q}b_{5 + b} 6 -\n"
+                     f"{p}b_1 {p}b_3 {q}a_2 {q}a_5 3 +\n"
+                     f"{p}b_3 {p}b_3 {q}b_1 {q}b_1 1 -\n")
+        edges.append({"tracks": [a, b], "blocks": block_file(tmp_path, p + q, text)})
+
+    calls = count_edge_scores(monkeypatch)
+
+    def solve(limit):
+        calls.clear()
+        monkeypatch.setattr(layout, "_EDGE_CACHE_SIZE", limit)
+        result = layout.optimize_layout(tracks, genomes, edges, scale_mode=scale, gaps=[0., .01, .02, .03])
+        return result, calls.total()
+
+    result, cached = solve(layout._EDGE_CACHE_SIZE)
+    limited, evicted = solve(len(edges))
+    direct, uncached = solve(0)
+    assert result == limited == direct
+    assert result[2]["globally_optimal"] is exact
+    assert result[2]["displayed_block_counts"] == [3, 3, 3, 3, 0]
+    assert cached < evicted < uncached == len(edges) * result[2]["evaluations"]
+    if exact:
+        assert result[2]["evaluations"] == 1 + 8**3
+        assert cached == 3 * 8**2 + 2 * 8  # Only the signed orders of each edge's two tracks matter.
+    else:
+        assert cached < uncached / 2
+
+
+@pytest.mark.parametrize("size", [128, 129])
+def test_oversized_track_bypasses_only_its_own_edges(tmp_path, monkeypatch, size):
+    seqids = [str(i) for i in range(size)]
+    tracks = [{"species": "A", "fixed_order": True, "fixed_orientation": dict.fromkeys(seqids, "-")},
+              {"species": "B"}, {"species": "C"}]
+    genomes = [genes("a", seqids, 2), genes("b", ["x"], 2), genes("c", ["x"], 2)]
+    last = seqids[-1]
+    ab = block_file(tmp_path, "ab", f"a{last}_0 a{last}_1 bx_0 bx_1 2 -\n")
+    bc = block_file(tmp_path, "bc", "bx_0 bx_1 cx_0 cx_1 2 +\nbx_0 bx_0 cx_0 cx_0 1 +\n")
+    edges = [{"tracks": [0, 1], "blocks": ab}, {"tracks": [1, 2], "blocks": bc}]
+    calls = count_edge_scores(monkeypatch)
+    _, _, report = layout.optimize_layout(tracks, genomes, edges)
+    assert report["evaluations"] == 5
+    assert calls[1] == (2 if size == 128 else 5)
+    assert calls[2] == 4
 
 
 def test_joint_exact_solution_matches_independent_permutation_flip_enumeration(tmp_path):
