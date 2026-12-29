@@ -15,18 +15,12 @@ import time
 from bisect import bisect_right
 from pathlib import Path
 
-from metadata_store import archived_children, archived_exists
-from metadata_store import scope as metadata_scope
-
 # Disable bytecode and the optional persistent digest cache before importing
 # workflow libraries: even a query against a read-only workspace must work.
 sys.dont_write_bytecode = True
 os.environ.pop("GG_CONTENT_DIGEST_CACHE", None)
-import artifact_provenance as provenance
-import producer_graph
-from artifact_audit_runtime import validate_observation
-from gene_family_output_store import GeneFamilyOutputStore, archive_queue_status, read_only_observation
-from terminal_artifact_validation import verify_terminal_profile
+from metadata_store import archived_children, archived_exists
+from metadata_store import scope as metadata_scope
 from workflow_observation import contract_arguments, read_regular_json, strict_json_loads
 
 ARCHIVED_OBSERVATION_DIRECTORIES_V1 = True
@@ -62,7 +56,7 @@ def _physical_entries(directory):
         root = metadata_scope(directory)
         if (Path(directory).is_symlink() or root is None or root.name != "observations"
                 or Path(directory).parent != root or re.fullmatch('[a-f0-9]{32}', Path(directory).name) is None
-                or not archived_exists(Path(directory) / "run.json", observe=provenance.observe_path)):
+                or not archived_exists(Path(directory) / "run.json", observe=_metadata_observer.observe_path)):
             raise
         return contextlib.nullcontext(())
 
@@ -96,7 +90,7 @@ def _inventory_names(directory, *, pattern=None, directories=False, limit):
         return False  # Keep the basename without asking archived_children to construct a Path.
 
     # Finish validating every archive key before reporting an inventory overflow.
-    for _ in archived_children(directory, directories=directories, observe=provenance.observe_path,
+    for _ in archived_children(directory, directories=directories, observe=_metadata_observer.observe_path,
                                include_name=collect_name):
         pass
     if overflow:
@@ -155,7 +149,7 @@ def _attempt_inventory(directory):
         group.add(name)
         return True
 
-    collect(archived_children(directory, observe=provenance.observe_path, include_name=include_name), live=False)
+    collect(archived_children(directory, observe=_metadata_observer.observe_path, include_name=include_name), live=False)
 
     def paths(prefix):
         if names[prefix] is None:
@@ -760,7 +754,7 @@ def runtime(args):
                     coverage="recorded-attempt-only")
 
 
-def main(argv=None):
+def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("capabilities").set_defaults(handler=capabilities)
@@ -829,7 +823,10 @@ def main(argv=None):
     runtime_parser = commands.add_parser("runtime")
     runtime_parser.add_argument("--attempt", type=Path, required=True)
     runtime_parser.set_defaults(handler=runtime)
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def _run(args):
     try:
         with read_only_observation():
             result = args.handler(args)
@@ -843,5 +840,30 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def main(argv=None):
+    return _run(_parse_args(argv))
+
+
+# Only a parsed, standalone status query can omit the family archive guards.
+# observe_files still fences every observed path and the SQLite read snapshot.
+_cli_args = _parse_args(None) if __name__ == "__main__" else None
+if _cli_args is not None and _cli_args.command == "status":
+    import workflow_observation as _metadata_observer
+    from workflow_observation import observe_files as read_only_observation
+
+    def validate_observation(*args, **kwargs):
+        # Only attempts with audit progress or result evidence need the validator.
+        from artifact_audit_runtime import validate_observation as validate
+        return validate(*args, **kwargs)
+else:
+    # Library callers expect these bindings to be available and patchable on import.
+    import artifact_provenance as provenance
+    import producer_graph
+    from artifact_audit_runtime import validate_observation
+    from gene_family_output_store import GeneFamilyOutputStore, archive_queue_status, read_only_observation
+    from terminal_artifact_validation import verify_terminal_profile
+
+    _metadata_observer = provenance
+
+if _cli_args is not None:
+    sys.exit(_run(_cli_args))

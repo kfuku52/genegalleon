@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import runpy
 import shlex
 import shutil
 import signal
@@ -1230,6 +1231,84 @@ def paged_observations(tmp_path, count=3):
             "runtime": {"schema": "genegalleon-runtime-v1", "workflow": "gg_gene_evolution", "scheduler": {
                 "GG_JOB_ID": "123", "GG_ARRAY_JOB_ID": "123", "GG_ARRAY_TASK_ID": str(index + 1)}}}))
     return directory
+
+
+@pytest.mark.parametrize("count,options", [(0, []), (1, ["--page-size", "1"])], ids=["empty", "tiny-page"])
+def test_status_startup_skips_unused_artifact_imports(tmp_path, count, options):
+    root = paged_observations(tmp_path, count)
+    before = snapshot(root)
+    # Measure work, not elapsed time. A fresh interpreter must actually serve the query.
+    result = subprocess.run([sys.executable, "-B", "-X", "importtime", str(API),
+                             "status", "--directory", str(root), *options], text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    response = json.loads(result.stdout)
+    assert response["complete"] and response["read_only"]
+    assert response["inventory_count"] == len(response["records"]) == count
+    assert snapshot(root) == before
+    modules = {line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines()
+               if line.startswith("import time:")}
+    assert {"metadata_store", "workflow_observation"} <= modules
+    unused = {"artifact_provenance", "gene_family_output_store", "orthofinder_output_store",
+              "producer_graph", "terminal_artifact_validation", "artifact_audit_runtime"}
+    assert not (modules & unused)
+
+
+def test_status_startup_library_import_ignores_callers_argv():
+    code = """import sys
+import workflow_api as api
+assert api.provenance is sys.modules["artifact_provenance"]
+assert api.read_only_observation is sys.modules["gene_family_output_store"].read_only_observation
+assert api.validate_observation is sys.modules["artifact_audit_runtime"].validate_observation
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", code, "status"], cwd=SUPPORT,
+                            text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_status_cli_fences_sources_after_read(tmp_path, monkeypatch, capsys, packed):
+    monkeypatch.syspath_prepend(str(SUPPORT))
+    import metadata_store
+    import workflow_observation
+
+    root = paged_observations(tmp_path, 1)
+    run = next(root.glob("*/run.json"))
+    if packed:
+        metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    read = workflow_observation.read_regular_json
+
+    def read_then_change(path, limit):
+        value = read(path, limit)
+        if path == run:
+            if packed:
+                (root / (metadata_store.DATABASE + "-journal")).touch()
+            else:
+                path.write_text("{}")
+        return value
+
+    monkeypatch.setattr(workflow_observation, "read_regular_json", read_then_change)
+    monkeypatch.setattr(sys, "argv", [str(API), "status", "--directory", str(root)])
+    monkeypatch.setenv("GG_CONTENT_DIGEST_CACHE", str(tmp_path / "forbidden.sqlite3"))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    with pytest.raises(SystemExit) as exit_status:
+        runpy.run_path(str(API), run_name="__main__")
+    assert exit_status.value.code == 2
+    assert sys.dont_write_bytecode and "GG_CONTENT_DIGEST_CACHE" not in os.environ
+    error = json.loads(capsys.readouterr().out)
+    assert error["error_code"] == "query_unavailable"
+    assert error["detail"] == ("Published metadata must be a closed, standalone SQLite database" if packed else
+                               f"Path changed during observation; retry: {run}")
+
+
+def test_status_cli_optimization_keeps_verify_archive_guard(project):
+    workspace, root, *_ = project
+    # A normal producer read against an existing archive would create namespace locks.
+    (root / ".gg_store").mkdir()
+    before = snapshot(workspace)
+    response = verify(project, "--require-step", "status")
+    assert [row["step"] for row in response["contracts"]] == ["summary_statistics", "status"]
+    assert response["completion_state"] == "unverified"
+    assert snapshot(workspace) == before
 
 
 @pytest.fixture
