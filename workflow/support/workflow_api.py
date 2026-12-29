@@ -54,19 +54,22 @@ def legacy_baseline(payload):
         "provenance_state", "optional_output_provenance_state"))
 
 
-def inventory(directory, *, pattern=None, directories=False, limit=10000):
-    """Bound allocation and propagate I/O errors that pathlib glob suppresses."""
-    selected = []
+def _physical_entries(directory):
     try:
-        physical = os.scandir(directory)
+        return os.scandir(directory)
     except FileNotFoundError:
         root = metadata_scope(directory)
         if (Path(directory).is_symlink() or root is None or root.name != "observations"
                 or Path(directory).parent != root or re.fullmatch('[a-f0-9]{32}', Path(directory).name) is None
                 or not archived_exists(Path(directory) / "run.json", observe=provenance.observe_path)):
             raise
-        physical = contextlib.nullcontext(())
-    with physical as entries:
+        return contextlib.nullcontext(())
+
+
+def inventory(directory, *, pattern=None, directories=False, limit=10000):
+    """Bound allocation and propagate I/O errors that pathlib glob suppresses."""
+    selected = []
+    with _physical_entries(directory) as entries:
         for entry in entries:
             if entry.name.startswith("."):
                 continue
@@ -87,6 +90,60 @@ def inventory(directory, *, pattern=None, directories=False, limit=10000):
         if len(selected) > limit:
             raise ValueError("observation inventory exceeds configured bound")
     return sorted(selected)
+
+
+def _attempt_inventory(directory):
+    """Collect evidence once, reporting each bound at its original validation step."""
+    limits = {"error-": 10000, "contract-": 10000, "progress-": 64, "result-": 64}
+    names = {prefix: set() for prefix in limits}
+
+    def prefix_for(name):
+        if name.endswith(".json"):
+            for prefix in limits:
+                if name.startswith(prefix):
+                    return prefix
+        return None
+
+    def collect(entries, *, live):
+        counts = dict.fromkeys(limits, 0)
+        for entry in entries:
+            prefix = prefix_for(entry.name)
+            if prefix is None or names[prefix] is None:
+                continue
+            names[prefix].add(entry.name)
+            # inventory() counts live entries before deduplication, then the merged set.
+            counts[prefix] = counts[prefix] + 1 if live else len(names[prefix])
+            if counts[prefix] > limits[prefix]:
+                if prefix == "error-":
+                    raise ValueError("observation inventory exceeds configured bound")
+                # An invalid earlier receipt must take precedence over a later overflow.
+                names[prefix] = None
+
+    with _physical_entries(directory) as entries:
+        collect(entries, live=True)
+
+    # archived_children validates every key but builds its list before returning.
+    # Admit only new names up to the combined limit plus one to signal overflow.
+    admitted = {prefix: group.copy() for prefix, group in names.items() if group is not None}
+
+    def include_name(name):
+        prefix = prefix_for(name)
+        if prefix not in admitted:
+            return False
+        group = admitted[prefix]
+        if len(group) > limits[prefix] or name in group:
+            return False
+        group.add(name)
+        return True
+
+    collect(archived_children(directory, observe=provenance.observe_path, include_name=include_name), live=False)
+
+    def paths(prefix):
+        if names[prefix] is None:
+            raise ValueError("observation inventory exceeds configured bound")
+        return (directory / name for name in sorted(names[prefix]))
+
+    return paths
 
 
 def read_run(path):
@@ -214,15 +271,21 @@ def status(args):
 
 def attempt_observation(directory):
     """One bounded attempt, with the same receipts and errors as legacy status."""
+    record, _ = _attempt_observation_with_size(directory)
+    return record
+
+
+def _attempt_observation_with_size(directory):
     record = read_run(directory / "run.json")
+    paths = _attempt_inventory(directory)
     errors, contracts = [], []
-    for path in inventory(directory, pattern="error-"):
+    for path in paths("error-"):
         error = read_json(path)
         if (not isinstance(error, dict) or error.get("schema") != "genegalleon-observation-v1"
                 or not isinstance(error.get("error_code"), str)):
             raise ValueError("invalid error observation")
         errors.append(error)
-    for path in inventory(directory, pattern="contract-"):
+    for path in paths("contract-"):
         receipt = read_contract(path, record["attempt_id"])
         contracts.append({**{name: receipt[name] for name in (
             "family_id", "step", "operation", "exit_code", "observed_at_ns", "manifest_sha256")},
@@ -231,16 +294,18 @@ def attempt_observation(directory):
     for prefix, field, result in (("progress-", "progress_evidence", False),
                                   ("result-", "audit_result_evidence", True)):
         evidence = []
-        for path in inventory(directory, pattern=prefix, limit=64):
+        for path in paths(prefix):
             if path.name != prefix + "artifact_audit.json":
                 raise ValueError("unsupported step observation filename")
             evidence.append(validate_observation(read_regular_json(path, 65536), record["attempt_id"],
                             result=result, started_at_ns=record["started_at_ns"]))
         if evidence:
             record[field] = evidence
-    if len(json.dumps(record, sort_keys=True, allow_nan=False).encode()) > MAX_JSON_BYTES:
+    # Page accounting uses the validated JSON size. Fingerprints use compact JSON.
+    size = len(json.dumps(record, sort_keys=True, allow_nan=False).encode())
+    if size > MAX_JSON_BYTES:
         raise ValueError("one attempt observation exceeds size bound")
-    return record
+    return record, size
 
 
 def status_page(args):
@@ -288,13 +353,13 @@ def status_page(args):
     records, fingerprints = [], []
     size = 0
     for path in selected:
-        row = attempt_observation(path)
+        row, row_size = _attempt_observation_with_size(path)
         sha = digest(row)
         changed = known.get(path.name) != sha
-        row_size = len(json.dumps(row, sort_keys=True, allow_nan=False).encode()) if changed else 0
-        if fingerprints and size + row_size + 256 > STATUS_PAGE_BYTES:
+        charge = 256 + (row_size if changed else 0)
+        if fingerprints and size + charge > STATUS_PAGE_BYTES:
             break
-        size += row_size + 256
+        size += charge
         fingerprints.append([path.name, sha])
         if changed:
             records.append(row)

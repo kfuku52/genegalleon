@@ -1,5 +1,6 @@
 """Compatibility and read-only contracts for the scheduler-neutral public API."""
 import concurrent.futures
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1193,6 +1195,114 @@ def paged_observations(tmp_path, count=3):
     return directory
 
 
+@pytest.fixture
+def status_api(monkeypatch):
+    monkeypatch.syspath_prepend(str(SUPPORT))
+    import workflow_api
+    return workflow_api
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_attempt_inventory_scans_once_and_merges_live_and_packed(tmp_path, status_api, monkeypatch, capsys, paged):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 2)
+    mixed, packed = sorted(root.iterdir())
+    error = {"schema": "genegalleon-observation-v1", "error_code": "archived"}
+    (mixed / "error-z.json").write_text(json.dumps(error))
+    (mixed / "error-a.json").write_text(json.dumps(error))
+    (mixed / "unrelated.json").write_text("{}")
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    packed.rmdir()
+    (mixed / "error-a.json").write_text(json.dumps(dict(error, error_code="live")))
+    (mixed / "error-m.json").write_text(json.dumps(dict(error, error_code="middle")))
+    for name in (".error-hidden.json", "contract.json", "progress-x.json.tmp", "result-x.JSON", "error-no-extension"):
+        (mixed / name).write_text("invalid")
+
+    scans, lookups = [], []
+    scandir, archived_children = os.scandir, status_api.archived_children
+
+    def scan(directory):
+        if directory in (root, mixed, packed):
+            scans.append(directory)
+        return scandir(directory)
+
+    def children(directory, **kwargs):
+        lookups.append(directory)
+        assert kwargs["observe"] is status_api.provenance.observe_path
+        return archived_children(directory, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", scan)
+    monkeypatch.setattr(status_api, "archived_children", children)
+    options = ["--page-size", "2"] if paged else []
+    assert status_api.main(["status", "--directory", str(root), *options]) == 0
+    response = json.loads(capsys.readouterr().out)
+    assert scans == lookups == [root, mixed, packed] + ([root] if paged else [])
+    assert response["complete"] and response["inventory_count"] == 2
+    first, second = response["records"]
+    assert [item["error_code"] for item in first["error_evidence"]] == ["live", "middle", "archived"]
+    assert second["error_evidence"] == []
+
+
+@pytest.mark.parametrize("prefix,limit,invalid", [
+    ("error-", 10000, "invalid error observation"),
+    ("contract-", 10000, "invalid contract observation"),
+    ("progress-", 64, "unsupported step observation filename"),
+    ("result-", 64, "unsupported step observation filename"),
+])
+@pytest.mark.parametrize("source", ["live", "packed", "mixed"])
+def test_attempt_inventory_limits_and_duplicates(tmp_path, status_api, monkeypatch, prefix, limit, invalid, source):
+    attempt = next(paged_observations(tmp_path, 1).iterdir())
+    (attempt / f"{prefix}00000.json").write_text("{}")
+
+    def entries():
+        for index in range(live_count):
+            name = f"{prefix}{index:05d}.json"
+            yield SimpleNamespace(name=name, path=attempt / name)
+
+    def children(directory, *, include_name=None, **kwargs):
+        # Repeat the last live path in the archive, then supply the rest.
+        for index in range(live_count - 1, count):
+            name = f"{prefix}{index:05d}.json"
+            if include_name is None or include_name(name):
+                yield directory / name
+                yield directory / name  # Repeated archive paths also count only once.
+
+    monkeypatch.setattr(os, "scandir", lambda directory: contextlib.nullcontext(entries()))
+    monkeypatch.setattr(status_api, "archived_children", children)
+    # Exactly at the limit, validation must reach the malformed first file.
+    for count, reason in [(limit, invalid), (limit + 1, "observation inventory exceeds configured bound")]:
+        live_count = {"live": count, "packed": 1, "mixed": count // 2}[source]
+        with pytest.raises(ValueError, match=reason):
+            status_api.attempt_observation(attempt)
+
+
+def test_attempt_inventory_validates_earlier_evidence_before_later_overflow(tmp_path, status_api, monkeypatch):
+    attempt = next(paged_observations(tmp_path, 1).iterdir())
+    (attempt / "error-bad.json").write_text("{}")
+    (attempt / "contract-bad.json").write_text("{}")
+    (attempt / "progress-live.json").write_text("{}")
+
+    def children(directory, *, include_name=None, **kwargs):
+        included = 0
+        for index in range(1000):
+            for name in (f"other-{index}.json", f"error-{index}.json.bak", f"progress-{index}.json"):
+                if include_name is None or include_name(name):
+                    included += 1
+                    assert included <= 64  # 63 remaining slots and one extra to detect overflow.
+                    yield directory / name
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="invalid error observation"):
+        status_api.attempt_observation(attempt)
+    (attempt / "error-bad.json").unlink()
+    with pytest.raises(ValueError, match="invalid contract observation"):
+        status_api.attempt_observation(attempt)
+    (attempt / "contract-bad.json").unlink()
+    with pytest.raises(ValueError, match="observation inventory exceeds configured bound"):
+        status_api.attempt_observation(attempt)
+
+
 def test_paged_status_preserves_inventory_and_bounds_cursors(tmp_path):
     directory = paged_observations(tmp_path)
     before = snapshot(directory)
@@ -1247,6 +1357,84 @@ def test_paged_status_does_not_treat_evidence_errors_as_cursor_errors(tmp_path):
     value = json.loads(result.stdout)
     assert result.returncode == 2 and value["complete"] is False
     assert value["error_code"] == "query_unavailable"
+
+
+@pytest.mark.parametrize("mutation,code", [("membership", "cursor_invalid"), ("evidence", "query_unavailable")])
+def test_paged_status_detects_mutations_during_read(tmp_path, status_api, monkeypatch, capsys, mutation, code):
+    root = paged_observations(tmp_path, 1)
+    target = next(root.iterdir()) / "error-live.json"
+    target.write_text(json.dumps({"schema": "genegalleon-observation-v1", "error_code": "original"}))
+    read_json = status_api.read_json
+
+    def read_then_change(path):
+        value = read_json(path)
+        if path == target:
+            if mutation == "membership":
+                (root / ("f" * 32)).mkdir()
+            else:
+                target.write_text("{}")
+        return value
+
+    monkeypatch.setattr(status_api, "read_json", read_then_change)
+    assert status_api.main(["status", "--directory", str(root), "--page-size", "1"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == code
+
+
+def test_paged_status_measures_each_row_once_and_keeps_compact_fingerprints(tmp_path, status_api, monkeypatch, capsys):
+    root = paged_observations(tmp_path, 2)
+    dumps = json.dumps
+    measurements = []
+
+    def counted(value, **kwargs):
+        if isinstance(value, dict) and "error_evidence" in value and "separators" not in kwargs:
+            measurements.append(value["attempt_id"])
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", counted)
+    assert status_api.main(["status", "--directory", str(root), "--page-size", "2"]) == 0
+    page = json.loads(capsys.readouterr().out)
+    assert measurements == [path.name for path in sorted(root.iterdir())]
+    expected = []
+    for row in page["records"]:
+        compact = dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        expected.append([row["attempt_id"], hashlib.sha256(compact).hexdigest()])
+    assert page["fingerprints"] == expected
+
+
+def test_paged_status_charges_exact_row_bytes_and_each_fingerprint(tmp_path, status_api, monkeypatch, capsys):
+    root = paged_observations(tmp_path, 2)
+    for attempt in root.iterdir():
+        (attempt / "error-unicode.json").write_text('{"schema":"genegalleon-observation-v1","error_code":"é"}')
+    command = ["status", "--directory", str(root)]
+    argv = [*command, "--page-size", "2"]
+    assert status_api.main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    known = tmp_path / "known.json"
+    known.write_text(json.dumps({"schema": "genegalleon-status-known-v1", "root_identity": first["root_identity"],
+                                 "records": dict(first["fingerprints"][:1])}))
+    argv += ["--known-records-file", str(known)]
+    row = first["records"][1]
+    size = len(json.dumps(row, sort_keys=True, allow_nan=False).encode())
+    assert (status_api.MAX_JSON_BYTES, status_api.STATUS_PAGE_BYTES) == (8 * 1024**2, 12 * 1024**2)
+    monkeypatch.setattr(status_api, "MAX_JSON_BYTES", size)
+    monkeypatch.setattr(status_api, "STATUS_PAGE_BYTES", size + 2 * 256)
+    assert status_api.main(argv) == 0
+    exact = json.loads(capsys.readouterr().out)
+    assert exact["records"] == [row] and exact["fingerprints"] == first["fingerprints"]
+    assert exact["snapshot_complete"] and exact["next_cursor"] is None
+
+    monkeypatch.setattr(status_api, "STATUS_PAGE_BYTES", size + 2 * 256 - 1)
+    assert status_api.main(argv) == 0
+    split = json.loads(capsys.readouterr().out)
+    assert split["records"] == [] and split["fingerprints"] == first["fingerprints"][:1]
+    assert status_api.main([*argv, "--page-cursor", split["next_cursor"]]) == 0
+    assert json.loads(capsys.readouterr().out)["records"] == [row]
+
+    # The unchanged first row must still pass validation even though only its fingerprint is charged.
+    monkeypatch.setattr(status_api, "MAX_JSON_BYTES", size - 1)
+    assert status_api.main([*command, "--page-size", "1", "--known-records-file", str(known)]) == 2
+    error = json.loads(capsys.readouterr().out)
+    assert error["error_code"] == "query_unavailable" and error["detail"] == "one attempt observation exceeds size bound"
 
 
 def test_paged_status_has_a_payload_bound_independent_of_page_count(tmp_path):
