@@ -14,6 +14,7 @@ import numpy as np
 
 EXACT_STATES = 20_000
 _EDGE_CACHE_SIZE = 1024
+_CROSSING_LIST_LIMIT = 2048
 MODES = {"none", "order", "order_orientation"}
 TRACK_FIELDS = {"species", "bed", "seqids", "groups", "fixed_order", "orientation", "fixed_orientation", "colors", "labels"}
 OPTIONS = {"mode", "seed", "restarts", "max_rounds"}
@@ -150,19 +151,29 @@ def crossing_weight(x, y, weights):
     allocated for fragmented genomes. These are not Bézier area intersections.
     """
     order = np.lexsort((y, x))
-    if len(order) == 0:
+    size = len(order)
+    if size == 0:
         return 0.
     levels = np.unique(y)
-    # Move the sorted float64 data into Python lists once. Scalar indexing
-    # and updating a NumPy array in the Fenwick loops is much more expensive.
-    xs = np.asarray(x)[order].tolist()
-    ranks = (np.searchsorted(levels, np.asarray(y)[order]) + 1).tolist()
-    weights = np.asarray(weights)[order]
     limit = len(levels) + 1
-    del order, levels
+    ranks = np.searchsorted(levels, np.asarray(y)[order]) + 1
+    del levels
+    xs = np.asarray(x)[order]
+    weights = np.asarray(weights)[order]
+    del order
+
+    # Lists are fast on small edges. On large edges, view the contiguous
+    # sorted buffers to get Python scalars without retaining one per block.
+    # On some platforms longdouble compares equal to float but exposes
+    # buffer format 'g', which memoryview cannot index.
+    compact = size > _CROSSING_LIST_LIMIT
+    xs = memoryview(xs) if compact and xs.dtype.type is np.float64 and xs.dtype.isnative else xs.tolist()
+    ranks = memoryview(ranks) if compact else ranks.tolist()
     if weights.dtype == float:
-        weights = weights.tolist()
-        tree = [0.] * limit
+        use_views = compact and weights.dtype.type is np.float64
+        weights = memoryview(weights) if use_views else weights.tolist()
+        # Even a large edge can have few distinct y ranks.
+        tree = memoryview(np.zeros(limit)) if use_views and limit > _CROSSING_LIST_LIMIT else [0.] * limit
     else:
         # Preserve NumPy's scalar promotion for callers with other dtypes.
         tree = np.zeros(limit)
@@ -174,7 +185,7 @@ def crossing_weight(x, y, weights):
             rank -= rank & -rank
         crossings += weights[i] * max(0., total - prefix)
         # Query the whole equal-x group before inserting any of its weights.
-        if i + 1 < len(xs) and xs[i + 1] == xs[i]:
+        if i + 1 < size and xs[i + 1] == xs[i]:
             continue
         while start <= i:
             rank, weight = ranks[start], weights[start]

@@ -2,6 +2,7 @@ import itertools
 import json
 import math
 import random
+import tracemalloc
 from collections import Counter
 from types import SimpleNamespace
 
@@ -9,7 +10,6 @@ import numpy as np
 import pytest
 
 from workflow.support import synteny_layout as layout
-from workflow.support.synteny_multitrack import load_panels
 
 
 def genes(prefix, seqids, count=8):
@@ -77,8 +77,61 @@ def test_crossing_weight_batches_array_reads_and_preserves_float64_rounding():
     w = np.array([.12, .015, .01, 0., .38, .05, .00035, .68, .29, .72, .11, .031]).view(BulkArray)
     # The original Fenwick result changes by one ULP if the zero-width
     # block is dropped before compressing the y ranks.
-    assert layout.crossing_weight(x, y, w).hex() == "0x1.f30e438fa1c95p-2"
+    expected = "0x1.f30e438fa1c95p-2"
+    assert layout.crossing_weight(x, y, w).hex() == expected
     assert layout.crossing_weight([], [], []) == 0.
+
+    # Pad with zero-width ties on strided columns. Cross the list limit
+    # first in block count, then in tree size (one extra slot for rank 0).
+    for size in range(layout._CROSSING_LIST_LIMIT - 1, layout._CROSSING_LIST_LIMIT + 2):
+        rows = np.zeros((len(x) + size - 1, 3))
+        rows[:len(x)] = np.column_stack((x, y, w))
+        assert layout.crossing_weight(*rows[:size].T).hex() == expected
+        rows[len(x):, 1] = np.arange(size - 1)
+        assert layout.crossing_weight(*rows.T).hex() == expected
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.longdouble, np.dtype("f8").newbyteorder("S"), np.int64])
+def test_crossing_weight_large_edge_preserves_coordinate_ties_and_scalar_promotion(dtype):
+    size = layout._CROSSING_LIST_LIMIT + 1
+    x = np.full(size, 2**53, dtype=np.int64)
+    x[-1] += 1  # Casting to float64 would tie this with the first group.
+    y = np.ones(size)
+    y[-1] = 0
+    w = np.zeros(size, dtype=dtype)
+    w[0], w[1], w[-1] = 2**24, 1, 1
+    # The last block crosses both nonzero members of the first group.
+    # Match the installed NumPy's promotion of a scalar added to a float.
+    expected = 0.
+    expected += w[0]
+    expected += w[1]
+    assert layout.crossing_weight(x, y, w) == float(expected)
+    assert layout.crossing_weight((x - x[0]).astype(dtype), y, w) == float(expected)
+
+
+def test_crossing_weight_large_edge_uses_compact_binary64_storage():
+    size = 8192
+    i = np.arange(size)
+    x = (i // 3).astype(float)
+    y = (i * 401 % size).astype(float)  # Permute all 8192 ranks.
+    w = np.ldexp((i % 17).astype(float), -(i % 50))
+    layout.crossing_weight(x[:1], y[:1], w[:1])  # Warm up lazy NumPy imports.
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        initial = tracemalloc.get_traced_memory()[0]
+        result = layout.crossing_weight(x, y, w)
+        peak = tracemalloc.get_traced_memory()[1] - initial
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    # Original Fenwick result. Omitting the zero weights changes four ULPs.
+    assert result.hex() == "0x1.b0c66e5fc0b5dp+20"
+    # Four native buffers need about 32 bytes/block. Leave room for sorting
+    # and allocation overhead, but not another list of boxed floats.
+    assert peak < 48 * size
 
 
 def test_cached_full_spans_keep_signed_endpoints_and_orientation_tie_break(tmp_path):
@@ -256,6 +309,8 @@ def test_invalid_layout_constraints_and_sources_fail(tmp_path, change):
 
 
 def test_panel_schema_rejects_unknown_comparisons_species_and_duplicate_json(tmp_path):
+    from workflow.support.synteny_multitrack import load_panels
+
     pair = {"analysis_id": "ad", "target": {"species": "A"}, "query": {"species": "D"}}
     valid = {"panels": [{"panel_id": "adt", "tracks": [{"species": "A"}, {"species": "D"}], "comparisons": ["ad"]}]}
     path = tmp_path / "panels.json"
