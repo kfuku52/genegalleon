@@ -127,6 +127,9 @@ LEGACY_OUTPUT_PATH_RULES: Tuple[Tuple[str, str, str, str], ...] = (
 LEGACY_SUBDIR_ALIASES = {
     legacy_subdir: current_subdir for legacy_subdir, _, current_subdir, _ in LEGACY_OUTPUT_PATH_RULES
 }
+_ALIASED_OUTPUT_SUBDIRS = frozenset(
+    subdir for legacy, _, current, _ in LEGACY_OUTPUT_PATH_RULES for subdir in (legacy, current)
+)
 SHARED_OUTPUT_SUBDIRS = frozenset({"parameters"})
 
 
@@ -2154,6 +2157,12 @@ class GeneFamilyOutputStore:
         )
 
     def _latest_tombstone(self, subdir: str, name: str) -> Optional[Tuple[int, str]]:
+        if not self._tombstones:
+            _safe_logical_path(subdir, name)
+            return None
+        # Only hash plain strings before validation. Even str subclasses can be unhashable.
+        if type(subdir) is str and subdir not in _ALIASED_OUTPUT_SUBDIRS:
+            return self._tombstones.get(_safe_logical_path(subdir, name))
         records = [self._tombstones[path] for path in _equivalent_output_logical_paths(subdir, name)
                    if path in self._tombstones]
         return max(records, key=lambda record: (record[0], record[1] == "delete"), default=None)

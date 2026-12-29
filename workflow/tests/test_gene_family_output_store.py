@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from workflow.support.gene_family_output_store import (
+    LEGACY_OUTPUT_PATH_RULES,
     MANIFEST_MEMBER,
     MAX_REFERENCED_SHARDS_PER_SUBDIR,
     ArchiveStoreError,
@@ -445,6 +446,79 @@ def listing_cache_root(tmp_path):
         path.write_text("archived\n")
     convert_storage_to_zip(root, "orthogroup", ["OG1", "OG2", "OG3"], orthogroup_id_from_name)
     return root
+
+
+def test_tombstone_lookup_skips_alias_expansion_until_first_delete(listing_cache_root, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    store = GeneFamilyOutputStore(listing_cache_root)
+    expansions = []
+    equivalent = module._equivalent_output_logical_paths
+
+    def counted(subdir, name):
+        expansions.append((subdir, name))
+        return equivalent(subdir, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_equivalent_output_logical_paths", counted)
+        assert store.file_names_once("stat_branch") == [f"OG{i}_stat.branch.tsv" for i in (1, 2, 3)]
+        with store.open_binary("mafft", "OG1_cds.aln.fasta") as handle:
+            assert handle.read() == b"archived\n"
+        assert expansions == []
+
+    writer = GeneFamilyOutputStore(listing_cache_root)
+    writer.delete("mafft/OG1_cds.aln.fasta")
+    assert store.file_names("mafft") == []
+    assert not store.logical_exists("mafft/OG1_cds.aln.fasta")
+    writer.undelete("mafft/OG1.cds.aln.fasta")
+    assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+
+
+def test_tombstone_lookup_unmapped_directory_uses_only_the_exact_path(tmp_path, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    store = GeneFamilyOutputStore(tmp_path)
+    store._tombstones["results/OG1_stat.branch.tsv"] = (3, "delete")
+
+    def unexpected_expansion(subdir, name):
+        pytest.fail(f"Unexpected alias expansion for {subdir}/{name}")
+
+    monkeypatch.setattr(module, "_equivalent_output_logical_paths", unexpected_expansion)
+    assert store._latest_tombstone("results", "OG1_stat.branch.tsv") == (3, "delete")
+    assert store._latest_tombstone("results", "OG1.stat.branch.tsv") is None
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_tombstone_lookup_validates_paths(tmp_path, populated):
+    class UnhashablePath(str):
+        __hash__ = None
+
+    store = GeneFamilyOutputStore(tmp_path)
+    if populated:
+        store._tombstones["results/OG1.tsv"] = (1, "delete")
+        assert store._latest_tombstone(UnhashablePath("results"), "OG1.tsv") == (1, "delete")
+    for unsafe in ("", ".hidden", "a/b", r"a\b", [], UnhashablePath(".hidden")):
+        with pytest.raises(ArchiveStoreError, match="Unsafe logical subdirectory"):
+            store._latest_tombstone(unsafe, "file")
+        with pytest.raises(ArchiveStoreError, match="Unsafe logical filename"):
+            store._latest_tombstone("results", unsafe)
+
+
+@pytest.mark.parametrize(("old_dir", "old_suffix", "new_dir", "new_suffix"), LEGACY_OUTPUT_PATH_RULES)
+def test_tombstone_lookup_tracks_alias_generations(tmp_path, old_dir, old_suffix, new_dir, new_suffix):
+    store = GeneFamilyOutputStore(tmp_path)
+    old = (old_dir, "A.β_1" + old_suffix)
+    new = (new_dir, "A.β_1" + new_suffix)
+    store._tombstones["/".join(old)] = (5, "delete")
+    store._tombstones["/".join(new)] = (5, "undelete")
+    assert store._latest_tombstone(*new) == (5, "delete")
+    assert store._latest_tombstone(new_dir, new[1] + ".bak") is None
+    assert store._latest_tombstone(new_dir, new_suffix) is None
+
+    store._tombstones["/".join(new)] = (6, "undelete")
+    assert store._latest_tombstone(*old) == (6, "undelete")
+    store._tombstones.clear()
+    assert store._latest_tombstone(*old) is None
 
 
 def test_summary_listing_reuses_warm_indexes_and_preserves_ordinary_caching(listing_cache_root, monkeypatch):
