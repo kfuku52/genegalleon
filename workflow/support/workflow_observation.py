@@ -109,12 +109,16 @@ def read_regular_bytes(path, limit=8 * 1024 * 1024):
         if raw is None:
             raise
         return raw
-    with os.fdopen(descriptor, "rb") as handle:
-        before = os.fstat(handle.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError(f"Input must be a regular file: {path}")
-        raw = handle.read(limit + 1)
-        after = os.fstat(handle.fileno())
+    try:
+        # Keep ownership even when fdopen rejects the descriptor (e.g. a directory).
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"Input must be a regular file: {path}")
+            raw = handle.read(limit + 1)
+            after = os.fstat(handle.fileno())
+    finally:
+        os.close(descriptor)
     def signature(value):
         return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
     if signature(before) != signature(after) or signature(after) != signature(path.lstat()):

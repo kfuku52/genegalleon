@@ -1,6 +1,7 @@
 """Compatibility and read-only contracts for the scheduler-neutral public API."""
 import concurrent.futures
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -31,6 +32,41 @@ def observer_module(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("kind, expected", [
+    ("directory", pytest.raises(IsADirectoryError)),
+    ("fdopen_error", pytest.raises(OSError, match="fdopen failed")),
+    ("fifo", pytest.raises(ValueError, match="must be a regular file")),
+    ("file", contextlib.nullcontext()),
+])
+def test_read_regular_bytes_closes_descriptor(tmp_path, observer_module, monkeypatch, kind, expected):
+    path = tmp_path / "error-test.json"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_bytes(b"{}")
+
+    fdopen = os.fdopen
+    descriptor = stream = None
+
+    def track_fdopen(fd, *args, **kwargs):
+        nonlocal descriptor, stream
+        descriptor = fd
+        if kind == "fdopen_error":
+            raise OSError("fdopen failed")
+        stream = fdopen(fd, *args, **kwargs)  # Keep it alive so GC cannot mask a leak.
+        return stream
+
+    monkeypatch.setattr(os, "fdopen", track_fdopen)
+    with expected:
+        assert observer_module.read_regular_bytes(path, limit=2) == b"{}"
+    assert stream is None or stream.closed
+    with pytest.raises(OSError) as closed:
+        os.fstat(descriptor)
+    assert closed.value.errno == errno.EBADF
 
 
 @pytest.mark.parametrize(('budget', 'count', 'limit'), [(None, 96, 1), ('1', 96, 1), ('4', 32, 1),
