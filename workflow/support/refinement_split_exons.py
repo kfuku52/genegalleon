@@ -13,6 +13,9 @@ from Bio.Data import CodonTable
 __all__ = ['score_split_exons']
 
 _ENDS = (('first', 'C'), ('second', 'N'))
+_MAX_MATCH_ALIGNMENTS = 8
+_MAX_DIAGNOSTIC_ALIGNMENTS = 2048
+_MAX_TRACEBACK_RESIDUES = 4_000_000
 
 
 class _Invalid(ValueError):
@@ -131,7 +134,7 @@ def _unique(protein, start, stop):
     return protein.find(motif) == protein.rfind(motif) and motif not in (motif + motif)[1:-1]
 
 
-def _align(q, s, start, stop, row):
+def _align(q, s, start, stop, row, diagnose_ambiguous):
     """Measure the novel interval independently of splice and identity tests.
 
     Report minima over the optimal alignments. Only residue pairs common to
@@ -140,24 +143,40 @@ def _align(q, s, start, stop, row):
     _require(len(q) * len(s) <= 25_000_000, 'alignment_too_large')
     aligner = PairwiseAligner(mode='global', match_score=2, mismatch_score=-1,
                               open_gap_score=-5, extend_gap_score=-.5)
+    alignments = aligner.align(q, s)
+    limit = _MAX_MATCH_ALIGNMENTS
+    if diagnose_ambiguous:
+        # Counting paths can itself overflow. Ordinary calls only look for a ninth trace.
+        try:
+            limit = len(alignments)
+        except (OverflowError, TypeError, ValueError, NotImplementedError) as error:
+            raise _Invalid('ambiguous_alignment') from error
+        if limit > _MAX_MATCH_ALIGNMENTS:
+            _require(limit <= _MAX_DIAGNOSTIC_ALIGNMENTS, 'ambiguous_alignment')
+            _require(limit * (len(q) + len(s)) <= _MAX_TRACEBACK_RESIDUES, 'ambiguous_alignment')
+
     common = None
-    measures = []
-    for alignment in aligner.align(q, s):
-        _require(len(measures) < 8, 'ambiguous_alignment')
+    count = 0
+    aligned = identical = stop - start
+    coverage = identity = 1.0
+    for count, alignment in enumerate(alignments, 1):
+        _require(count <= limit, 'ambiguous_alignment')
         pairs = {i: int(c) + i - int(a) for (a, b), (c, _) in zip(*alignment.aligned, strict=True)
                  for i in range(int(a), int(b))}
         novel = [i for i in range(start, stop) if i in pairs]
-        measures.append(dict(aligned_residues=len(novel),
-                             identical_residues=sum(q[i] == s[pairs[i]] for i in novel),
-                             coverage=len(pairs) / max(len(q), len(s)),
-                             identity=sum(q[i] == s[j] for i, j in pairs.items()) / max(1, len(pairs))))
+        aligned = min(aligned, len(novel))
+        identical = min(identical, sum(q[i] == s[pairs[i]] for i in novel))
+        coverage = min(coverage, len(pairs) / max(len(q), len(s)))
+        identity = min(identity, sum(q[i] == s[j] for i, j in pairs.items()) / max(1, len(pairs)))
         common = pairs if common is None else {i: j for i, j in common.items() if pairs.get(i) == j}
-    _require(measures, 'missing_alignment')
-    row.update(alignments=len(measures), **{k: min(m[k] for m in measures) for k in measures[0]})
+    _require(not diagnose_ambiguous or count == limit, 'ambiguous_alignment')
+    _require(count, 'missing_alignment')
+    row.update(alignments=count, aligned_residues=aligned, identical_residues=identical,
+               coverage=coverage, identity=identity)
     return common
 
 
-def _compare(product, donor, bridge, end, row):
+def _compare(product, donor, bridge, end, row, diagnose_ambiguous):
     terminal = product['cds'][-1 if end == 'C' else 0]
     row['exon'] = list(terminal)
     _require(bridge[0] < terminal[0] < terminal[1] < bridge[1], 'not_new_terminal_exon')
@@ -165,7 +184,11 @@ def _compare(product, donor, bridge, end, row):
     row.update(junction_nt=offset, phase=phase, novel_interval=[start, stop], novel_residues=stop-start)
     _require(donor is not None, 'missing_homolog')
     q, s = product['protein'], donor['protein']
-    pairs = _align(q, s, start, stop, row)
+    pairs = _align(q, s, start, stop, row, diagnose_ambiguous)
+    ambiguous = row['alignments'] > _MAX_MATCH_ALIGNMENTS
+    # A single-exon donor has no cut to measure. Keep the original ambiguity reason.
+    if ambiguous and len(donor['cds']) == 1:
+        raise _Invalid('ambiguous_alignment')
     other, other_phase, ds, de = _junction(donor, end)
     row.update(donor_junction_nt=other, donor_phase=other_phase, donor_interval=[ds, de],
                donor_exon=list(donor['cds'][-1 if end == 'C' else 0]))
@@ -190,6 +213,7 @@ def _compare(product, donor, bridge, end, row):
 
     # The strict match still requires the full exon through the aligned end,
     # the existing terminal minimum and the conserved_split_bridge floors.
+    _require(not ambiguous, 'ambiguous_alignment')
     _require(stop - start >= 6, 'short_novel_exon')
     _require(phase == other_phase, 'junction_phase_mismatch')
     _require(stop - start == de - ds, 'junction_position_mismatch')
@@ -209,7 +233,7 @@ def _empty(end, reason=None):
                 aligned_residues=0, identical_residues=0)
 
 
-def score_split_exons(source, products, bridge, homologs):
+def score_split_exons(source, products, bridge, homologs, *, diagnose_ambiguous=False):
     """Pure, per-end comparison in transcription order, independent of voting.
 
     Pass three target models and two corresponding donor models (None for a
@@ -234,7 +258,10 @@ def score_split_exons(source, products, bridge, homologs):
     lengths, unique sequence and continuous mapping through the terminus,
     90% coverage, 80% global identity and 75% identity in each of the exon
     and junction context. A standard-code native product must start with M
-    for a strict match. Over eight optima or 25 million cells fail closed.
+    for a strict match. More than eight optima always give matched=False
+    and reason='ambiguous_alignment'. With diagnose_ambiguous=True, measure
+    all 9 to 2048 optima if their count times the summed protein lengths is
+    at most 4 million. The 25 million cell limit applies in both modes.
     """
     try:
         code = _validate_target(source, products, bridge)
@@ -251,7 +278,7 @@ def score_split_exons(source, products, bridge, homologs):
                 _validate_chain(donor)
                 blocks = donor['cds']
                 row['donor_span'] = [min(b[0] for b in blocks), max(b[1] for b in blocks)]
-            _compare(product, donor, bridge, end, row)
+            _compare(product, donor, bridge, end, row, diagnose_ambiguous)
             _require(code != 1 or product['protein'].startswith('M'), 'noncanonical_start_codon')
             row.update(matched=True, reason='conserved_terminal_exon')
         except _Invalid as error:

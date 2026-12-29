@@ -234,6 +234,22 @@ even with unequal terminal lengths. Inspect `ungapped_context`, `matched` and
 mapping through the end, six or more novel residues, 90% global coverage,
 80% global identity and 75% identity in both the novel exon and junction context.
 
+By default, more than eight optimal global alignments leave that end
+unmeasured. To check whether tied gap placements affect the terminal cut,
+pass `diagnose_ambiguous=True` as a keyword to `score_split_exons`. For 9
+through 2,048 optima, the helper uses the same scoring and examines every
+optimum. It reports the minimum aligned and identical residue counts, coverage
+and identity. Only residue pairs shared by all optima can establish the cut
+and its context. A gap far from the cut can therefore leave
+`junction_conserved=True`. The end still has `matched=False` and
+`reason="ambiguous_alignment"`, even when every optimum agrees.
+
+These extra measurements require a known count and at most 4,000,000 residues
+of traceback work per end (`alignments * (product_length + donor_length)` in
+amino acids). An overflow, an exceeded limit or an incomplete enumeration
+leaves the end unmeasured. Both modes retain the 25,000,000-cell alignment
+limit and the usual checks for up to eight optima. Each end is independent.
+
 ## Optional paired BUSCO check for native splits
 
 Use `--split-busco` alongside `--protein-evidence` only in refinement. It can

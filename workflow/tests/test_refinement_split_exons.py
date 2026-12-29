@@ -5,6 +5,7 @@ import random
 from copy import deepcopy
 
 import pytest
+from Bio.Align import PairwiseAlignments
 from Bio.Data import CodonTable
 
 from workflow.support import refinement_split_exons as pilot
@@ -56,6 +57,124 @@ def test_equally_good_gap_placements_disagree_on_the_cut():
     row = pilot.score_split_exons(source, products, bridge, [first, second])['first']
     assert row['alignments'] == 2 and row['aligned_residues'] == row['identical_residues'] == 12
     assert not row['junction_conserved'] and not row['matched']
+
+
+def remote_ties(placements):
+    """Each extra donor L can go anywhere in its run, far from the N-terminal cut."""
+    source, products, bridge = models(remainder=1)
+    donors = deepcopy(products)
+    for model, extra in ((source, 0), (products[1], 0), (donors[1], 1)):
+        tail = ''.join('GC' + 'L' * (n - 1 + extra) + 'QV' for n in placements)
+        model['protein'] += tail
+        model['cds'][-1][1] += 3 * len(tail)
+    return source, products, bridge, donors
+
+
+@pytest.mark.parametrize('placements,count', [
+    ((9,), 9), ((24,), 24), ((9, 12), 108), ((10, 10, 6), 600),
+    ((10, 12, 9), 1080), ((16, 16, 8), 2048),
+])
+def test_remote_ties_measure_the_shared_cut_only_on_request(placements, count):
+    args = remote_ties(placements)
+    default = pilot.score_split_exons(*args)
+    assert default == pilot.score_split_exons(*args, diagnose_ambiguous=False)
+    unmeasured = default['second']
+    assert not unmeasured['matched'] and unmeasured['reason'] == 'ambiguous_alignment'
+    assert 'alignments' not in unmeasured and not unmeasured['junction_conserved']
+    assert unmeasured['aligned_residues'] == unmeasured['identical_residues'] == 0
+
+    rows = pilot.score_split_exons(*args, diagnose_ambiguous=True)
+    assert rows['first'] == default['first'] and rows['first']['matched']
+    row = rows['second']
+    assert not row['matched'] and row['reason'] == 'ambiguous_alignment'
+    assert row['alignments'] == count and row['identity'] == 1 and row['coverage'] > .90
+    assert row['junction_nt'] == row['donor_junction_nt'] == 37
+    assert row['phase'] == row['donor_phase'] == 2 and row['junction_conserved']
+    assert row['ungapped_context'] and row['identical_context'] == 7
+    assert row['aligned_residues'] == row['identical_residues'] == 12
+
+
+def test_diagnostics_are_keyword_only_and_preserve_eight_way_matches():
+    args = remote_ties((8,))
+    default = pilot.score_split_exons(*args)
+    assert default['second']['alignments'] == 8 and default['second']['matched']
+    assert pilot.score_split_exons(*args, diagnose_ambiguous=True) == default
+    with pytest.raises(TypeError):
+        pilot.score_split_exons(*args, True)
+
+
+@pytest.mark.parametrize('single_exon', [False, True])
+def test_ambiguous_reason_survives_missing_or_different_donor_junction(single_exon):
+    args = remote_ties((9,))
+    donor = args[-1][1]
+    if single_exon:
+        donor['cds'] = [[0, 3 * (len(donor['protein']) + 1), 0]]
+    else:
+        donor['cds'][0][1] -= 1
+        donor['cds'][1][0] -= 1
+        donor['cds'][1][2] = 0
+    row = pilot.score_split_exons(*args, diagnose_ambiguous=True)['second']
+    assert row['alignments'] == 9 and row['identical_residues'] == 12
+    assert not row['matched'] and row['reason'] == 'ambiguous_alignment'
+    assert not row['junction_conserved'] and not row['ungapped_context']
+    assert row.get('donor_phase') == (None if single_exon else 0)
+
+
+@pytest.mark.parametrize('start,conserved,minimum', [(89, True, 12), (96, False, 11)])
+def test_diagnostics_require_consensus_at_cut_and_context(start, conserved, minimum):
+    source, products, bridge = models()
+    # A deletion can fall at any of nine positions. The last placement
+    # reaches the context in one case and the novel exon in the other.
+    p = products[0]['protein']
+    q = products[0]['protein'] = p[:start] + 'L' * 9 + p[start+9:]
+    source['protein'] = q[:100] + source['protein'][100:]
+    donors = deepcopy(products)
+    # The terminal substitution distinguishes mapped from identical counts.
+    donors[0]['protein'] = q[:start] + q[start+1:-1] + 'A'
+    donors[0]['cds'][0][1] -= 3
+    rows = pilot.score_split_exons(source, products, bridge, donors, diagnose_ambiguous=True)
+    row = rows['first']
+    assert rows['second']['matched']
+    assert not row['matched'] and row['reason'] == 'ambiguous_alignment'
+    assert row['alignments'] == 9 and row['junction_conserved'] is conserved
+    assert not row['ungapped_context']
+    assert row.get('identical_context') == (5 if conserved else None)
+    assert row['aligned_residues'] == minimum and row['identical_residues'] == minimum - 1
+
+
+@pytest.mark.parametrize('placements,reason', [
+    pytest.param((3, 683), 'ambiguous_alignment', id='2049-optima'),
+    pytest.param((10,) * 20, 'ambiguous_alignment', id='count-overflow'),
+    pytest.param((1024, 2), 'ambiguous_alignment', id='2048-over-traceback-budget'),
+    pytest.param((4900,), 'alignment_too_large', id='over-cell-limit'),
+])
+def test_excessive_diagnostics_leave_no_partial_measurements(placements, reason):
+    args = remote_ties(placements)
+    rows = pilot.score_split_exons(*args, diagnose_ambiguous=True)
+    assert rows == pilot.score_split_exons(*args)
+    assert rows['first']['matched']
+    row = rows['second']
+    assert not row['matched'] and row['reason'] == reason
+    assert 'alignments' not in row and 'identity' not in row and 'coverage' not in row
+    assert not row['junction_conserved'] and not row['ungapped_context']
+    assert row['aligned_residues'] == row['identical_residues'] == 0
+
+
+@pytest.mark.parametrize('reported', [None, 8, 10])
+def test_only_diagnostics_count_paths_and_require_a_complete_count(monkeypatch, reported):
+    args = remote_ties((9,))
+    args[-1][0] = None
+    calls = []
+
+    def miscount(alignments):
+        calls.append(reported)
+        return reported
+
+    monkeypatch.setattr(PairwiseAlignments, '__len__', miscount)
+    default = pilot.score_split_exons(*args)
+    assert not calls
+    assert pilot.score_split_exons(*args, diagnose_ambiguous=True) == default
+    assert calls == [reported]
 
 
 def test_low_coverage_retains_n_terminal_measurements():
