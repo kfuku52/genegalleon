@@ -3,6 +3,7 @@ import json
 import math
 import random
 import tracemalloc
+import weakref
 from collections import Counter
 from types import SimpleNamespace
 
@@ -36,6 +37,60 @@ def test_signed_two_track_optimum_and_original_identifiers_are_preserved(tmp_pat
     assert report["objective_before"]["twist"] == 1
     assert original == json.dumps([[vars(g) for g in row] for row in genomes])
     assert (tmp_path / "ab.simple").read_text().endswith("8 -\n")
+
+
+def test_layout_block_membership_does_not_scan_the_selected_order(tmp_path):
+    comparisons = 0
+
+    class SeqID(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return str.__eq__(self, other)
+
+    ids = [SeqID(f"s{i}") for i in range(96)]
+    tracks = [{"species": s, "seqids": ids} for s in "AB"]
+    genomes = [genes(s, ids + ["hidden"], 2) for s in "ab"]
+    simple = block_file(tmp_path, "many.simple", "as95_0 as95_1 bs95_0 bs95_1 1 -\n" * 128
+                        + "ahidden_0 ahidden_1 bs95_0 bs95_1 1 +\n")
+    _, _, report = layout.optimize_layout(tracks, genomes, [{"tracks": [0, 1], "blocks": simple}], mode="none")
+    assert report["displayed_block_counts"] == [128]
+    assert report["excluded_block_counts"] == [1]
+    assert report["objective_before"]["twist"] == 1
+    assert comparisons < 8 * (len(ids) + 128)
+
+
+def test_layout_releases_parsed_rows_before_scoring_and_preserves_line_boundaries(tmp_path, monkeypatch):
+    tracks = [{"species": s, "seqids": ["x"]} for s in "AB"]
+    genomes = [genes(s, ["x", "hidden"]) for s in "ab"]
+    text = ("# heading\r\nStartGeneA StartGeneB\rred*ax_0 ax_1 bx_2 bx_3 3 +\u2028"
+            "ahidden_1 ahidden_2 bx_4 bx_7 2 +\x85ax_3 ax_5 bx_0 bx_7 4 -")
+    simple = block_file(tmp_path, "ab", text)
+    read_blocks = layout.read_blocks
+    crossing_weight = layout.crossing_weight
+    seen = []
+
+    class Rows(list):
+        pass
+
+    def track_rows(*args):
+        blocks, excluded = read_blocks(*args)
+        tracked = [(a, b, Rows(rows)) for a, b, rows in blocks]
+        seen.extend(weakref.ref(rows) for _, _, rows in tracked)
+        return tracked, excluded
+
+    def score(x, y, weights):
+        assert seen and all(ref() is None for ref in seen)
+        return crossing_weight(x, y, weights)
+
+    monkeypatch.setattr(layout, "read_blocks", track_rows)
+    monkeypatch.setattr(layout, "crossing_weight", score)
+    _, _, report = layout.optimize_layout(tracks, genomes, [{"tracks": [0, 1], "blocks": simple}], mode="none")
+    assert report["displayed_block_counts"] == [2]
+    assert report["excluded_block_counts"] == [1]
+    assert 0 < report["objective_before"]["twist"] < 1
 
 
 def test_middle_track_is_one_joint_decision_using_both_edges(tmp_path):

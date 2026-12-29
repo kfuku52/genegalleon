@@ -8,6 +8,7 @@ import itertools
 import math
 import random
 from collections import OrderedDict, defaultdict
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
@@ -113,27 +114,30 @@ def read_blocks(edges, ranks, selected):
         seen.add(tuple(sorted(pair)))
         a, b = pair
         rows, omitted = [], 0
-        for line in Path(edge["blocks"]).read_text(encoding="utf-8").splitlines():
-            if not line.strip() or (line.startswith("#") and "*" not in line.split()[0]) or line.startswith("StartGeneA"):
-                continue
-            fields = line.split()
-            fields[0] = fields[0].split("*", 1)[-1]
-            if len(fields) != 6 or fields[5] not in ("+", "-"):
-                raise ValueError("Invalid JCVI simple block")
-            try:
-                if int(fields[4]) <= 0:
-                    raise ValueError("Nonpositive block score")
-                p, q = [ranks[a][g] for g in fields[:2]], [ranks[b][g] for g in fields[2:4]]
-            except (KeyError, ValueError) as error:
-                raise ValueError("Invalid layout block score or gene identifier") from error
-            if p[0][0] != p[1][0] or q[0][0] != q[1][0]:
-                raise ValueError("A layout ribbon cannot span multiple chromosomes")
-            if p[0][0] not in selected[a] or q[0][0] not in selected[b]:
-                omitted += 1
-                continue
-            if fields[5] == "-":
-                q.reverse()  # The same interpretation as native JCVI SimpleFile.
-            rows.append((p[0][0], p[0][1], p[1][1], q[0][0], q[0][1], q[1][1]))
+        with Path(edge["blocks"]).open(encoding="utf-8") as source:
+            # Preserve splitlines() handling of non-ASCII line boundaries.
+            for line in itertools.chain.from_iterable(map(str.splitlines, source)):
+                if not line.strip() or (line.startswith("#") and "*" not in line.split()[0]) or line.startswith("StartGeneA"):
+                    continue
+                fields = line.split()
+                fields[0] = fields[0].split("*", 1)[-1]
+                if len(fields) != 6 or fields[5] not in ("+", "-"):
+                    raise ValueError("Invalid JCVI simple block")
+                try:
+                    if int(fields[4]) <= 0:
+                        raise ValueError("Nonpositive block score")
+                    left, left_end = ranks[a][fields[0]], ranks[a][fields[1]]
+                    right, right_end = ranks[b][fields[2]], ranks[b][fields[3]]
+                except (KeyError, ValueError) as error:
+                    raise ValueError("Invalid layout block score or gene identifier") from error
+                if left[0] != left_end[0] or right[0] != right_end[0]:
+                    raise ValueError("A layout ribbon cannot span multiple chromosomes")
+                if left[0] not in selected[a] or right[0] not in selected[b]:
+                    omitted += 1
+                    continue
+                if fields[5] == "-":
+                    right, right_end = right_end, right  # Same interpretation as native JCVI SimpleFile.
+                rows.append((left[0], left[1], left_end[1], right[0], right[1], right_end[1]))
         result.append((a, b, rows))
         excluded.append(omitted)
     if not result or not any(rows for _, _, rows in result):
@@ -204,7 +208,9 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
     if scale_mode not in {"shared", "independent"} or not 0 <= xstart < xend <= 1:
         raise ValueError("Invalid layout scale or horizontal extent")
     species, initial, ranks, counts, units, directions, locks = prepare_tracks(tracks, genomes)
-    blocks, excluded = read_blocks(edges, ranks, initial)
+    # These count maps have exactly the selected identifiers as keys.
+    blocks, excluded = read_blocks(edges, ranks, counts)
+    del ranks
     ys = list(np.linspace(.8, .2, len(tracks))) if ys is None else list(ys)
     if (len(ys) != len(tracks) or any(not math.isfinite(y) or not 0 < y < 1 for y in ys)
             or any(a <= b for a, b in zip(ys, ys[1:], strict=False))
@@ -221,12 +227,17 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
     if scale_mode == "shared":
         ratios = [min(ratios)] * len(tracks)
     widths = [{s: n * ratio for s, n in c.items()} for c, ratio in zip(counts, ratios, strict=True)]
-    cached = []
-    for a, b, rows in blocks:
-        sa, pa, qa, sb, pb, qb = zip(*rows, strict=True) if rows else ([], [], [], [], [], [])
-        pa, qa, pb, qb = [np.asarray(x, dtype=float) for x in (pa, qa, pb, qb)]
+
+    def prepare_edge(a, b, rows):
+        # Build columns directly, without an iterator and argument per block.
+        sa, sb = [r[0] for r in rows], [r[3] for r in rows]
+        pa, qa, pb, qb = (np.fromiter(map(itemgetter(i), rows), dtype=float, count=len(rows))
+                          for i in (1, 2, 4, 5))
         weights = (abs(pa - qa) * ratios[a] + abs(pb - qb) * ratios[b]) / 2
-        cached.append((a, b, list(sa), pa, qa, list(sb), pb, qb, weights))
+        return a, b, sa, pa, qa, sb, pb, qb, weights
+
+    cached = [prepare_edge(a, b, rows) for a, b, rows in blocks]
+    del blocks
     total_weight = sum(float(w.sum()) for *_, w in cached)
     pair_weight = sum(float((w.sum()**2 - (w * w).sum()) / 2) for *_, w in cached)
 
@@ -455,6 +466,6 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
               "orientation_changed": best[1] != directions, "coordinate_system": "gene_rank",
               "scale_mode": scale_mode, "track_ratios": ratios, "gaps": gaps, "xstart": xstart, "xend": xend,
               "figsize_inches": list(figsize), "ys": ys,
-              "displayed_block_counts": [len(rows) for _, _, rows in blocks], "excluded_block_counts": excluded,
+              "displayed_block_counts": [len(weights) for *_, weights in cached], "excluded_block_counts": excluded,
               "constraints": [{k: t[k] for k in ("groups", "fixed_order", "fixed_orientation") if k in t} for t in tracks]}
     return best[0], best[1], report
