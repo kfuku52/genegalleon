@@ -5,6 +5,8 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import lru_cache
+from itertools import batched, chain
 
 import numpy
 import pandas
@@ -28,6 +30,15 @@ def _visible_entries(path):
     return [entry for entry in os.listdir(path) if not entry.startswith(".")]
 
 
+def _visible_files(path):
+    with os.scandir(path) as entries:
+        for entry in entries:
+            # Directory metadata alone can accept an overlong or inaccessible
+            # path that would block a later usable file for the same family.
+            if not entry.name.startswith(".") and os.path.isfile(entry.path):
+                yield entry.name
+
+
 def _read_alignment_stats_file(file_path, og_id, alignment_stats_cols):
     tmp = pandas.read_csv(file_path, sep="\t", header=0, usecols=alignment_stats_cols, nrows=1, low_memory=False)
     # usecols filters columns but retains their order in the input header.
@@ -44,41 +55,61 @@ def _read_alignment_stats_store_file(store, subdir, file_name, og_id, alignment_
 # Only group simple numeric records whose values keep their meaning when
 # pandas infers types across rows. In particular, larger integers could lose
 # precision in a column containing a missing value or a decimal.
-_NUMERIC_CELL = re.compile(rb"(?:[0-9]{1,15}(?:\.[0-9]{1,24})?|NA|NaN|nan|)")
+_NUMERIC_CELL = rb"(?:[0-9]{1,15}(?:\.[0-9]{1,24})?|NA|NaN|nan|)"
+_NUMERIC_ROW = re.compile(_NUMERIC_CELL + rb"(?:\t" + _NUMERIC_CELL + rb")*")
 
 
-def _numeric_row(data, columns):
+def _column_layout(header, columns):
+    names = header.decode("ascii").split("\t")
+    positions = {name: i for i, name in enumerate(names)}
+    if len(positions) != len(names):
+        return None
+    try:
+        return len(names), tuple(positions[col] for col in columns)
+    except KeyError:
+        return None
+
+
+def _numeric_row(data, columns, layout=_column_layout):
     if not data.isascii() or b'"' in data or b"\0" in data:
         return None
     lines = data.splitlines()
     if len(lines) != 2:
         return None
-    header = lines[0].decode("ascii").split("\t")
+    plan = layout(lines[0], tuple(columns))
+    if plan is None:
+        return None
+    width, indices = plan
     cells = lines[1].split(b"\t")
-    if len(header) != len(cells) or len(set(header)) != len(header):
+    if len(cells) != width:
         return None
-    fields = dict(zip(header, cells, strict=True))
-    if not all(col in fields and _NUMERIC_CELL.fullmatch(fields[col]) for col in columns):
-        return None
-    return b"\t".join(fields[col] for col in columns)
+    row = b"\t".join([cells[i] for i in indices])
+    return row if _NUMERIC_ROW.fullmatch(row) else None
 
 
-def _read_summary_row(directory, store, subdir, name, og_id, columns):
-    path = os.path.join(directory, name)
-    if store is None and not name.endswith(".tsv"):
-        return _read_alignment_stats_file(path, og_id, columns)
-    source = open(path, "rb") if store is None else store.open_binary(subdir, name)
+def _read_summary_row(directory, store, subdir, name, og_id, columns, layout=_column_layout):
+    if store is None:
+        path = os.path.join(directory, name)
+        if not name.endswith(".tsv"):
+            return _read_alignment_stats_file(path, og_id, columns)
+        source = open(path, "rb")
+    else:
+        source = store.open_binary(subdir, name)
     with source as handle:
         if handle.seekable():
             data = handle.read(8193)
             if len(data) <= 8192:
-                row = _numeric_row(data, columns)
+                row = _numeric_row(data, columns, layout)
                 if row is not None:
                     return og_id, row
             handle.seek(0)
         # Preserve pandas' handling of quoted fields, extra rows, unusual
         # numeric formats, missing columns and invalid input.
         return _read_alignment_stats_file(handle, og_id, columns)
+
+
+def _read_summary_batch(*batch):
+    return [_read_summary_row(*args) for args in batch]
 
 
 def _parse_summary_rows(rows):
@@ -136,14 +167,11 @@ def append_alignment_stats(df, dir_alignment_stats, extension, ncpu, extract_id,
 
 
 def _summary_rows(df, dir_alignment_stats, ncpu, extract_id, store, logical_subdir, alignment_stats_cols):
-    files = sorted(_visible_entries(dir_alignment_stats)) if store is None else store.file_names(logical_subdir)
+    files = sorted(_visible_files(dir_alignment_stats)) if store is None else store.file_names(logical_subdir)
     queued = []
     seen_ogs = set()
     valid_ogs = set(df.index.astype(str))
     for file in files:
-        file_path = os.path.join(dir_alignment_stats, file)
-        if store is None and not os.path.isfile(file_path):
-            continue
         og_id = extract_id(file)
         if og_id is None:
             continue
@@ -154,11 +182,19 @@ def _summary_rows(df, dir_alignment_stats, ncpu, extract_id, store, logical_subd
         seen_ogs.add(og_id)
         queued.append((file, og_id))
 
-    arguments = ((dir_alignment_stats, store, logical_subdir, file, og_id, alignment_stats_cols)
+    # Only retain a few exact header layouts for this summary, never the data rows.
+    layout = lru_cache(maxsize=8)(_column_layout)
+    arguments = ((dir_alignment_stats, store, logical_subdir, file, og_id, alignment_stats_cols, layout)
                  for file, og_id in queued)
     if ncpu > 1 and len(queued) > 1:
         max_workers = min(ncpu, len(queued))
+        # Amortize future overhead without increasing the eight-file window
+        # per worker. Keep small jobs spread across all available workers.
+        pending_files = max_workers * 8
+        batch_size = 4 if len(queued) >= pending_files else 1
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            rows = bounded_results(executor, _read_summary_row, arguments, max_workers * 8)
-            return list(_parse_summary_rows(rows))
+            batches = bounded_results(
+                executor, _read_summary_batch, batched(arguments, batch_size), pending_files // batch_size
+            )
+            return list(_parse_summary_rows(chain.from_iterable(batches)))
     return list(_parse_summary_rows(_read_summary_row(*args) for args in arguments))
