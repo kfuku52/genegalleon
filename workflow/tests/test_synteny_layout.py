@@ -310,6 +310,50 @@ def test_joint_exact_solution_matches_independent_permutation_flip_enumeration(t
     assert report["globally_optimal"] is True
 
 
+def test_local_search_tries_adjacent_groups_then_members_in_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(layout, "EXACT_STATES", 0)
+    ids = list("pqrstu")
+    tracks = [{"species": "A", "groups": [ids[1:4], ids[4:]]}, {"species": "B", "fixed_order": True}]
+    genomes = [genes(s, ids, 2) for s in "ab"]
+    text = "".join(f"a{x}_0 a{x}_1 b{x}_0 b{x}_1 1 +\n" for x in ids)
+    edges = [{"tracks": [0, 1], "blocks": block_file(tmp_path, "ab", text)}]
+    observed = []
+    crossing_weight = layout.crossing_weight
+
+    def score(x, y, weights):
+        observed.append("".join(ids[i] for i in np.argsort(x)))
+        return crossing_weight(x, y, weights)
+
+    monkeypatch.setattr(layout, "crossing_weight", score)
+    orders, _, report = layout.optimize_layout(tracks, genomes, edges, mode="order", restarts=1, max_rounds=1)
+    assert orders == [ids, ids]
+    assert report["evaluations"] == 8
+    # Baseline, restart, barycentric proposal, two group moves and three within groups.
+    assert observed == ["pqrstu"] * 3 + ["qrsptu", "ptuqrs", "prqstu", "pqsrtu", "pqrsut"]
+
+
+def test_local_search_does_not_retain_all_full_length_orders(tmp_path):
+    ids = [f"s{i}" for i in range(512)]
+    tracks = [{"species": "A", "groups": [ids[3:9], ids[21:150]]}, {"species": "B", "fixed_order": True}]
+    genomes = [genes("a", ids, 1), genes("b", ["x"], 1)]
+    edges = [{"tracks": [0, 1], "blocks": block_file(tmp_path, "ab", "as0_0 as0_0 bx_0 bx_0 1 +\n")}]
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        initial = tracemalloc.get_traced_memory()[0]
+        orders, _, report = layout.optimize_layout(tracks, genomes, edges, mode="order", restarts=1, max_rounds=1)
+        peak = tracemalloc.get_traced_memory()[1] - initial
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert orders == [ids, ["x"]]
+    assert report["evaluations"] == len(ids) + 2
+    # Retaining all 512 proposals alone needs 2 MiB of pointers on 64-bit hosts.
+    assert peak < 1024 * 1024
+
+
 def test_bounded_search_preserves_groups_locks_and_seed(tmp_path, monkeypatch):
     monkeypatch.setattr(layout, "EXACT_STATES", 0)
     tracks = [{"species": "A", "seqids": ["a", "b", "c", "d"], "groups": [["a", "b"], ["c", "d"]],

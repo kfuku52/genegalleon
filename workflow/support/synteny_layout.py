@@ -346,6 +346,28 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
             return sum(sums[s][0] for s in group) / weight if weight else starts[side][group[0]]
         return [s for group in sorted(groups, key=group_center) for s in group]
 
+    def order_candidates(state, side):
+        # Keep only the current trial and winner for long tracks.
+        if tracks[side].get("fixed_order", False):
+            return
+        yield barycentric_order(state, side)
+        current = state[0][side]
+        arranged = arranged_units(current, side)
+        start = 0
+        for j in range(len(arranged) - 1):
+            left, right = arranged[j], arranged[j + 1]
+            order = current.copy()
+            order[start:start + len(left) + len(right)] = right + left
+            yield order
+            start += len(left)
+        start = 0
+        for group in arranged:
+            for k in range(start, start + len(group) - 1):
+                order = current.copy()
+                order[k], order[k + 1] = order[k + 1], order[k]
+                yield order
+            start += len(group)
+
     def key(state):
         orders, orientation = state
         return (sum(orientation[i][s] != directions[i][s] for i, row in enumerate(initial) for s in row),
@@ -414,22 +436,10 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
             for _ in range(max_rounds):
                 changed = False
                 for i, track in enumerate(tracks):
-                    candidates = []
-                    if not track.get("fixed_order", False):
-                        candidates.append(barycentric_order(state, i))
-                        arranged = arranged_units(state[0][i], i)
-                        for j in range(len(arranged) - 1):
-                            order = arranged[:j] + [arranged[j + 1], arranged[j]] + arranged[j + 2:]
-                            candidates.append([s for group in order for s in group])
-                        for j, group in enumerate(arranged):
-                            for k in range(len(group) - 1):
-                                swapped = group[:k] + [group[k + 1], group[k]] + group[k + 2:]
-                                order = arranged[:j] + [swapped] + arranged[j + 1:]
-                                candidates.append([s for part in order for s in part])
                     # Best local move against the complete graph, not separate
                     # pairwise decisions for a middle track.
                     winner, score = None, current
-                    for order in candidates:
+                    for order in order_candidates(state, i):
                         trial = copy_state(state)
                         trial[0][i] = order
                         value = consider(trial)
