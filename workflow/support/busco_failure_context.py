@@ -1,15 +1,27 @@
 """Record a failed BUSCO attempt without inferring biological completeness."""
 import argparse
 import json
+import shutil
+import tempfile
 from pathlib import Path
 
 
 def capture(root, mode, lineage, exit_code):
     root = Path(root)
-    paths = [root / 'input.fasta']
-    for suffix in ('fas', 'codon.fas', 'modified.fas'):
-        paths.extend((root / 'busco_tmp' / ('run_' + lineage) / 'metaeuk_output' / stage /
-                      ('input.fasta.' + suffix)) for stage in ('initial_results', 'rerun_results'))
+    # The runtime bind mount may disappear after a failed array task. Preserve
+    # the compressed input in the retained diagnostics without following the
+    # link on write or making a second copy on successful runs.
+    compressed = root / 'input.fasta.gz'
+    if compressed.is_symlink() and compressed.is_file():
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            snapshot = Path(temp) / compressed.name
+            shutil.copyfile(compressed, snapshot)
+            snapshot.replace(compressed)
+    paths = [root / 'input.fasta', compressed]
+    for base in ('input.fasta', 'input.fasta.gz'):
+        for suffix in ('fas', 'codon.fas', 'modified.fas'):
+            paths.extend((root / 'busco_tmp' / ('run_' + lineage) / 'metaeuk_output' / stage /
+                          (base + '.' + suffix)) for stage in ('initial_results', 'rerun_results'))
     files = []
     for path in paths:
         if path.exists():

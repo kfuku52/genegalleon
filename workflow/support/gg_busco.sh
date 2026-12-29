@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# BUSCO and its predictors use the input basename for intermediate files.
+# Keep that name local and stable. Only the work-directory link is disposable.
+gg_stage_busco_fasta() {
+  local source=$1 staged=$2 threads=$3
+  if [[ "${source}" == *.gz ]]; then
+    gzip -t -- "${source}" || return 1
+    [[ "${source}" == /* ]] || source="${PWD}/${source}"
+    staged+=".gz"
+    # Annotation and transcriptome retries can reuse a failed work directory.
+    if [[ -L "${staged}" ]]; then
+      rm -f -- "${staged}" || return 1
+    elif [[ -e "${staged}" ]]; then
+      echo "Refusing to replace BUSCO input: ${staged}" >&2
+      return 1
+    fi
+    ln -s -- "${source}" "${staged}" || return 1
+  else
+    seqkit seq --threads "${threads}" "${source}" --out-file "${staged}" || return 1
+  fi
+  printf '%s\n' "${staged}"
+}
+
 copy_busco_tables() {
   local busco_root_dir="$1"
   local lineage="$2"

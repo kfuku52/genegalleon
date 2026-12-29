@@ -1,3 +1,4 @@
+import gzip
 import os
 import shlex
 import shutil
@@ -280,3 +281,43 @@ def test_busco_timeout_child_inherits_thread_limit_and_exit_status(tmp_path: Pat
 
     assert completed.returncode == 23, completed.stderr
     assert observed.read_text(encoding="utf-8").splitlines() == ["4"]
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_busco_staging_preserves_source_and_checks_all_members(tmp_path, damaged):
+    source = tmp_path / "sample with space.fa.gz"
+    data = gzip.compress(b">one\nATGC\n") + gzip.compress(b">two\nCTAG\n")
+    source.write_bytes(data[:-4] if damaged else data)
+    work = tmp_path / "work"
+    work.mkdir()
+    script = r'''source "$1"
+stage=$(gg_stage_busco_fasta "$2" work/input.fasta 1) || exit 42
+cd work
+test "${stage##*/}" = input.fasta.gz
+test -L input.fasta.gz
+test input.fasta.gz -ef "../$2"
+rm input.fasta.gz
+'''
+    result = subprocess.run(["bash", "-c", script, "test", GG_BUSCO_PATH, source.name], cwd=tmp_path)
+    assert result.returncode == (42 if damaged else 0)
+    assert not list(work.iterdir())
+    assert source.read_bytes() == (data[:-4] if damaged else data)
+
+
+def test_busco_retry_replaces_only_scratch_links(tmp_path):
+    source = tmp_path / "current.fa.gz"
+    source.write_bytes(gzip.compress(b">new\nATG\n"))
+    previous = tmp_path / "previous.fa.gz"
+    previous.write_bytes(gzip.compress(b">old\nAAT\n"))
+    old_data = previous.read_bytes()
+    staged = tmp_path / "input.fasta.gz"
+    staged.symlink_to(previous)
+    command = ["bash", "-c", 'source "$1"; gg_stage_busco_fasta "$2" input.fasta 1',
+               "test", GG_BUSCO_PATH, source]
+    subprocess.run(command, cwd=tmp_path, check=True)
+    assert staged.is_symlink() and staged.samefile(source)
+    assert previous.read_bytes() == old_data
+    staged.unlink()
+    staged.write_bytes(old_data)
+    assert subprocess.run(command, cwd=tmp_path).returncode != 0
+    assert staged.read_bytes() == old_data

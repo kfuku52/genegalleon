@@ -160,3 +160,58 @@ def test_neighborhood_coordinates_report_utr_conflicts_and_reject_overlapping_cd
     Path(path + ".provenance.json").write_text(json.dumps(old))
     assert not helper.species_gene_cache_is_current(path, path + ".provenance.json",
                                                     helper.species_gene_cache_contract("Species_a", str(fasta), str(gff)))
+
+
+@pytest.mark.parametrize("evalue,damage", [("auto", ""), ("1e-4", "query"), ("auto", "database")])
+def test_diamond_stage_uses_validated_gzip_proteins_without_plain_copies(tmp_path, evalue, damage):
+    core = (Path(__file__).resolve().parents[1] / "core/gg_gene_evolution_core.sh").read_text()
+    helpers = core[core.index("resolve_query_blast_evalue() {"):core.index("prepare_synteny_evalue_fasta() {")]
+    start = core.index('            diamond_tmp=""')
+    build = core[start:core.index('          fi\n        ) &', start)]
+    start = core.index('  if [[ "${query_blast_method}" == diamond ]]', core.index('  echo "db_files:'))
+    search = core[start:core.index('  python "${gg_support_dir}/annotate_blast_coverage.py"', start)]
+    script = r'''set -euo pipefail
+query_reference_kind=protein
+query_blast_method=diamond
+query_blast_auto_evalue_maxlen_cutoffs=inf:0.001
+query_diamond_sensitivity_args=()
+db_threads_per_job=1
+GG_TASK_CPUS=1
+og_id=OG
+sp_cds="db protein.fa.gz"
+sp_cds_blastdb=reference
+db_files=(reference)
+db_signature_file=signature
+db_source_signature=test
+file_og_query_aa_fasta="search protein.fa.gz"
+wait_until_jobn_le() { :; }
+gg_background_register() { pid=$1; }
+wait_for_background_jobs() { wait "$pid"; }
+diamond() {
+  printf '%s\n' "$@" >> calls
+  command diamond "$@"
+}
+''' + helpers + build + search
+    rng = random.Random(1212)
+    records = [f">id{i}\n{''.join(rng.choices('ACDEFGHIKLMNPQRSTVWY', k=150))}\n".encode() for i in range(2)]
+    data = b"".join(gzip.compress(record) for record in records)
+    inputs = {"db protein.fa.gz": data[:-5] if damage == "database" else data,
+              "search protein.fa.gz": data[:-5] if damage == "query" else data}
+    for name, content in inputs.items():
+        (tmp_path / name).write_bytes(content)
+    result = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=dict(os.environ, query_blast_evalue=evalue),
+                            capture_output=True, text=True, timeout=30)
+    assert all((tmp_path / name).read_bytes() == content for name, content in inputs.items())
+    calls = tmp_path / "calls"
+    if damage:
+        assert result.returncode != 0 and "gzip" in result.stderr
+        assert not (tmp_path / "blast_out.tsv").exists()
+        if damage == "database":
+            assert not calls.exists()
+        else:
+            assert "blastp" not in calls.read_text()
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert inputs.keys() <= set(calls.read_text().splitlines())
+        hits = (tmp_path / "blast_out.tsv").read_text().splitlines()
+        assert {line.split("\t")[0] for line in hits} == {"id0", "id1"}

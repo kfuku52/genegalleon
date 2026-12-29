@@ -1717,7 +1717,7 @@ run_species_busco_for_one_file() {
     seqkit translate --transl-table "${GG_COMMON_GENETIC_CODE:-1}" --threads "${busco_threads}" \
       "${seq_full}" --out-file "${busco_input_fasta}" || return $?
   else
-    seqkit seq --threads "${busco_threads}" "${seq_full}" --out-file "${busco_input_fasta}" || return $?
+    busco_input_fasta=$(gg_stage_busco_fasta "${seq_full}" "${busco_input_fasta}" "${busco_threads}") || return $?
   fi
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
@@ -1730,7 +1730,7 @@ run_species_busco_for_one_file() {
   if (
     cd "${busco_work_root}"
     GG_BUSCO_TIMEOUT_SECONDS="${busco_timeout_seconds}" gg_run_busco_with_metaeuk_modified_fas_compat \
-      --in "input.fasta" \
+      --in "${busco_input_fasta##*/}" \
       --mode "${species_busco_mode}" \
       --out "busco_tmp" \
       --cpu "${busco_threads}" \

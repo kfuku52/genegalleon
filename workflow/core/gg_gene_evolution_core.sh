@@ -2311,9 +2311,7 @@ PY
         gg_background_register "$!"
       fi
     elif [[ ${query_blast_method} == "diamond" ]]; then
-      sp_cds_diamond_fasta="${sp_cds_blastdb}.diamond.fasta"
-      echo "diamond input CDS file: ${sp_cds}"
-      echo "diamond translated protein file: ${sp_cds_diamond_fasta}"
+      echo "diamond input sequence file: ${sp_cds}"
       echo "diamond database file: ${sp_cds_blastdb}.dmnd"
       if [[ ! -e "${sp_cds_blastdb}".dmnd || ! -s "${db_signature_file}" || "$(< "${db_signature_file}")" != "${db_source_signature}" ]]; then
         db_lock_file="${sp_cds_blastdb}.diamond.build.lock"
@@ -2338,27 +2336,36 @@ PY
             fi
             echo "Generating DIAMOND database: ${sp_cds}"
             echo "Generating DIAMOND database: ${sp_cds}" >&2
-            if [[ "${query_reference_kind}" == "protein" ]]; then
-              seqkit seq --threads "${db_threads_per_job}" "${sp_cds}" > "${sp_cds_diamond_fasta}"
+            # Keep any generated FASTA separate from the read-only source.
+            diamond_tmp=""
+            if [[ "${query_reference_kind}" == protein && "${sp_cds}" == *.gz ]]; then
+              gzip -t -- "${sp_cds}" || exit 1
+              sp_cds_diamond_fasta="${sp_cds}"
             else
-              seqkit seq --remove-gaps --threads 1 "${sp_cds}" |
-                seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${db_threads_per_job}" |
-                filter_translated_fasta_for_diamond \
-                  > "${sp_cds_diamond_fasta}"
-            fi
-            if [[ "$(head -c 1 "${sp_cds_diamond_fasta}")" != '>' ]]; then
-              sed -e "1d" "${sp_cds_diamond_fasta}" > "${sp_cds_diamond_fasta}.tmp"
-              mv_out "${sp_cds_diamond_fasta}.tmp" "${sp_cds_diamond_fasta}"
-            fi
-            if [[ ! -s "${sp_cds_diamond_fasta}" ]]; then
-              echo "Translated FASTA for DIAMOND is empty: ${sp_cds_diamond_fasta}. Exiting."
-              exit 1
+              diamond_tmp="${sp_cds_blastdb}.diamond.fasta"
+              sp_cds_diamond_fasta="${diamond_tmp}"
+              if [[ "${query_reference_kind}" == "protein" ]]; then
+                seqkit seq --threads "${db_threads_per_job}" "${sp_cds}" > "${sp_cds_diamond_fasta}"
+              else
+                seqkit seq --remove-gaps --threads 1 "${sp_cds}" |
+                  seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${db_threads_per_job}" |
+                  filter_translated_fasta_for_diamond \
+                    > "${sp_cds_diamond_fasta}"
+              fi
+              if [[ "$(head -c 1 "${sp_cds_diamond_fasta}")" != '>' ]]; then
+                sed -e "1d" "${sp_cds_diamond_fasta}" > "${sp_cds_diamond_fasta}.tmp"
+                mv_out "${sp_cds_diamond_fasta}.tmp" "${sp_cds_diamond_fasta}"
+              fi
+              if [[ ! -s "${sp_cds_diamond_fasta}" ]]; then
+                echo "Translated FASTA for DIAMOND is empty: ${sp_cds_diamond_fasta}. Exiting."
+                exit 1
+              fi
             fi
             if ! diamond makedb --in "${sp_cds_diamond_fasta}" --db "${sp_cds_blastdb}" --threads "${db_threads_per_job}"; then
               echo "diamond makedb failed for ${sp_cds}. Exiting."
               exit 1
             fi
-            rm -f -- "${sp_cds_diamond_fasta}"
+            if [[ -n "${diamond_tmp}" ]]; then rm -f -- "${diamond_tmp}"; fi
             printf '%s\n' "${db_source_signature}" > "${db_signature_file}"
           fi
         ) &
@@ -2369,8 +2376,14 @@ PY
   wait_for_background_jobs
   rm -f -- "${species_cds_digest_table}"
   echo "db_files: ${db_files[*]}"
-  query_aa_local="${og_id}.query.aa.tmp.for_blast.fasta"
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_query_aa_fasta}" --out-file "${query_aa_local}"
+  if [[ "${query_blast_method}" == diamond ]]; then
+    # DIAMOND may return partial hits on a truncated gzip stream.
+    gzip -t -- "${file_og_query_aa_fasta}" || exit 1
+    query_aa_local="${file_og_query_aa_fasta}"
+  else
+    query_aa_local="${og_id}.query.aa.tmp.for_blast.fasta"
+    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_query_aa_fasta}" --out-file "${query_aa_local}"
+  fi
   resolve_query_blast_evalue "${query_blast_evalue}" "${query_aa_local}" "${query_blast_auto_evalue_maxlen_cutoffs}"
   if [[ "$(printf '%s' "${query_blast_evalue}" | tr '[:upper:]' '[:lower:]')" == "auto" ]]; then
     echo "query BLAST auto E-value: query_count=${query_blast_query_num_seqs} min_aa_len=${query_blast_query_min_aa_len} avg_aa_len=${query_blast_query_avg_aa_len} max_aa_len=${query_blast_query_max_aa_len}"
@@ -2468,7 +2481,7 @@ PY
       rm -f -- "${tmp_diamond_out}"
     done
   fi
-  rm -f -- "${query_aa_local}"
+  if [[ "${query_blast_method}" == tblastn ]]; then rm -f -- "${query_aa_local}"; fi
 
   python "${gg_support_dir}/annotate_blast_coverage.py" \
     --in blast_out.tsv \

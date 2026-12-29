@@ -816,11 +816,15 @@ run_one_genome_species_busco() {
   local busco_lineage_name=${10}
   local busco_work_root=""
   busco_work_root=$(mktemp -d "${busco_tmp_root}/busco.${sp_ub}.XXXXXX")
-  seqkit seq --threads "${busco_threads}" "${seq_full}" --out-file "${busco_work_root}/input.fasta"
+  local busco_input_fasta
+  if ! busco_input_fasta=$(gg_stage_busco_fasta "${seq_full}" "${busco_work_root}/input.fasta" "${busco_threads}"); then
+    rm -rf -- "${busco_work_root}"
+    return 1
+  fi
   if ! (
     cd "${busco_work_root}"
     gg_run_busco_with_metaeuk_modified_fas_compat \
-      --in "input.fasta" \
+      --in "${busco_input_fasta##*/}" \
       --mode "${busco_mode}" \
       --out "busco_tmp" \
       --cpu "${busco_threads}" \

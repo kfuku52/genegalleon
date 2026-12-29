@@ -674,11 +674,9 @@ if [[ ${busco_cds_needs_update} -eq 1 && ${run_busco_cds} -eq 1 ]]; then
     rm -rf -- "./busco_tmp"
   fi
 
-  if [[ "${file_sp_cds}" == *gz ]]; then
-    busco_infile=$(basename "${file_sp_cds}" .gz)
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_sp_cds}" --out-file "${busco_infile}"
-  else
-    busco_infile=${file_sp_cds}
+  busco_infile=${file_sp_cds}
+  if [[ "${file_sp_cds}" == *.gz ]]; then
+    busco_infile=$(gg_stage_busco_fasta "${file_sp_cds}" "busco_cds_input.fa" "${GG_TASK_CPUS}") || exit $?
   fi
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
@@ -700,6 +698,7 @@ if [[ ${busco_cds_needs_update} -eq 1 && ${run_busco_cds} -eq 1 ]]; then
     --offline; then
     if copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_sp_cds_busco_full}" "${file_sp_cds_busco_short}"; then
       rm -rf -- "./busco_tmp"
+      if [[ "${busco_infile}" != "${file_sp_cds}" ]]; then rm -f -- "${busco_infile}"; fi
     else
       echo "Failed to locate normalized BUSCO outputs for CDS BUSCO. Exiting."
       exit 1
@@ -739,7 +738,7 @@ if [[ ${busco_genome_needs_update} -eq 1 && ${run_busco_genome} -eq 1 ]]; then
   if [[ -e "./busco_tmp" ]]; then
     rm -rf -- "./busco_tmp"
   fi
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_sp_genome}" > "busco_genome_input.fa"
+  busco_infile=$(gg_stage_busco_fasta "${file_sp_genome}" "busco_genome_input.fa" "${GG_TASK_CPUS}") || exit $?
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
     echo "Failed to prepare BUSCO dataset: ${busco_lineage_resolved}"
     exit 1
@@ -747,7 +746,7 @@ if [[ ${busco_genome_needs_update} -eq 1 && ${run_busco_genome} -eq 1 ]]; then
   dir_busco_lineage="${dir_busco_db}/lineages/${busco_lineage_resolved}"
 
   if gg_run_busco_with_metaeuk_modified_fas_compat \
-    --in "busco_genome_input.fa" \
+    --in "${busco_infile}" \
     --mode "genome" \
     --out "busco_tmp" \
     --cpu "${GG_TASK_CPUS}" \
@@ -759,7 +758,7 @@ if [[ ${busco_genome_needs_update} -eq 1 && ${run_busco_genome} -eq 1 ]]; then
     --offline; then
     if copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_sp_genome_busco_full}" "${file_sp_genome_busco_short}"; then
       rm -rf -- "./busco_tmp"
-      rm -f -- "busco_genome_input.fa"
+      rm -f -- "${busco_infile}"
     else
       echo "Failed to locate normalized BUSCO outputs for genome BUSCO. Exiting."
       exit 1
