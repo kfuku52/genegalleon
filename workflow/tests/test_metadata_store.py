@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -125,6 +126,137 @@ def test_filtered_archive_listing_still_validates_unselected_paths(tmp_path):
         db.execute("UPDATE files SET path='../outside' WHERE path='OG10.json'")
     with pytest.raises(ValueError, match="Unsafe metadata key"):
         store.archived_children(root, include_name=lambda name: name == "OG1.json")
+
+
+def archive_listing_root(tmp_path, keys):
+    root = tmp_path / "resource_metrics"
+    for key in keys:
+        path = root / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+    pack(root)
+    return root
+
+
+def test_archived_children_missing_empty_and_unsafe_database(tmp_path):
+    root = tmp_path / "resource_metrics"
+    root.mkdir()
+    database = root / store.DATABASE
+    observed = []
+    with store.read_snapshot():
+        assert store.archived_children(root, observe=observed.append) == []
+        assert store.archived_children(root, directories=True, observe=observed.append) == []
+    assert observed == [database] and not database.exists()
+    pack(root)
+    assert store.archived_children(root) == []
+    database.chmod(0o620)
+    with pytest.raises(ValueError, match="owned regular file"):
+        store.archived_children(root)
+
+
+@pytest.mark.parametrize("directories", [False, True])
+def test_archived_children_bounds_read_ahead_in_one_pass(tmp_path, monkeypatch, directories):
+    prefix = "group/" if directories else ""
+    root = archive_listing_root(tmp_path, (f"{prefix}{i}.json" for i in range(128)))
+    db, _, _ = store._connection(root)
+    validate = store._validate_key
+    fetched = checked = 0
+    cursors = set()
+
+    def track(cursor, row):
+        nonlocal fetched
+        cursors.add(cursor)
+        fetched += 1
+        assert fetched - checked <= 32
+        return row
+
+    def check(key):
+        nonlocal checked
+        checked += 1
+        return validate(key)
+
+    monkeypatch.setattr(db, "row_factory", track)
+    monkeypatch.setattr(store, "_validate_key", check)
+    if directories:
+        assert store.archived_children(root, directories=True) == [root / "group"]
+    else:
+        assert store.archived_children(root, include_name=lambda name: name == "42.json") == [root / "42.json"]
+    assert fetched == checked == 128
+    cursor, = cursors
+    with pytest.raises(sqlite3.ProgrammingError):
+        cursor.fetchone()
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_archive_listing_closes_cursor_on_error(tmp_path, monkeypatch, unsafe):
+    root = archive_listing_root(tmp_path, ("a.json", "b.json", "c.json", "d.json"))
+    database = root / store.DATABASE
+    if unsafe:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE files SET path='b/../skip.json' WHERE path='b.json'")
+    reader, _, _ = store._connection(root)
+    cursors = []
+    monkeypatch.setattr(reader, "row_factory", lambda cursor, row: cursors.append(cursor) or row)
+    seen = []
+
+    def include(name):
+        seen.append(name)
+        if not unsafe:
+            raise RuntimeError("predicate failed")
+        return True
+
+    error, message = (ValueError, "Unsafe metadata key") if unsafe else (RuntimeError, "predicate failed")
+    with pytest.raises(error, match=message):
+        store.archived_children(root, include_name=include)
+    assert seen == ["a.json"]
+    with pytest.raises(sqlite3.ProgrammingError):
+        cursors[0].fetchone()
+    with contextlib.closing(sqlite3.connect(database, timeout=0)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+
+
+def test_archived_children_nested_reads_preserve_predicate_order_and_prefix(tmp_path):
+    keys = ("é/β/1.json", "é/a/2.json", "é/a/1.json", "é/a-/1.json", "é/ω.json", "éx/other/1.json")
+    root = archive_listing_root(tmp_path, keys)
+    group = root / "é"
+    reader, _, _ = store._connection(root)
+    seen = []
+
+    def include(name):
+        seen.append(name)
+        if len(seen) == 1:
+            assert store.archived_children(group) == [group / "ω.json"]
+            # Nested lookups can evict the outer reader from the connection cache.
+            for i in range(9):
+                other = tmp_path / str(i) / root.name
+                other.mkdir(parents=True)
+                shutil.copy(root / store.DATABASE, other)
+                assert store.archived_exists(other / "é/ω.json")
+        return len(seen) != 2
+
+    assert store.archived_children(group, directories=True, include_name=include) == [
+        group / "a", group / "a-", group / "β"]
+    assert seen == ["a-", "a", "a", "β"]
+    with pytest.raises(sqlite3.ProgrammingError):
+        reader.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_archive_listing_fences_database_replacement(tmp_path, snapshot):
+    root = archive_listing_root(tmp_path, ["a.json"])
+    database = root / store.DATABASE
+    replacement = tmp_path / "replacement"
+    shutil.copy(database, replacement)
+    observed = []
+
+    def replace(name):
+        replacement.replace(database)
+        return True
+
+    with pytest.raises(ValueError, match="changed during observation" if snapshot else "changed during read"):
+        with store.read_snapshot() if snapshot else contextlib.nullcontext():
+            assert store.archived_children(root, observe=observed.append, include_name=replace) == [root / "a.json"]
+    assert observed == [database]
 
 
 def test_public_status_identical_with_live_and_archived_attempts(tmp_path):

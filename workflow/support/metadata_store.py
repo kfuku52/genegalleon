@@ -209,20 +209,35 @@ def _connection(root, observe=None):
             raise
         cache[key] = db
         while len(cache) > 8:
-            cache.popitem(last=False)[1].close()
+            _, evicted = cache.popitem(last=False)
+            if evicted not in getattr(_LOCAL, "streaming", ()):
+                evicted.close()
     cache.move_to_end(key)
     opened = cache[key], path, identity
     return opened
 
 
-def _query(root, sql, values=(), observe=None, *, require_database=False):
+def _query(root, sql, values=(), observe=None, *, require_database=False, collect=None):
     opened = _connection(root, observe)
     if opened is None:
         if require_database:
             raise FileNotFoundError(f"Missing metadata database at {root / DATABASE}")
         return []
     db, path, before = opened
-    rows = db.execute(sql, values).fetchall()
+    # Nested reads in a predicate can evict this connection. Defer its close
+    # until the last streaming cursor on it has closed.
+    if collect is not None:
+        active = getattr(_LOCAL, "streaming", ())
+        _LOCAL.streaming = (*active, db)
+    try:
+        with contextlib.closing(db.cursor()) as cursor:
+            cursor.execute(sql, values)
+            rows = cursor.fetchall() if collect is None else collect(cursor)
+    finally:
+        if collect is not None:
+            _LOCAL.streaming = active
+            if db not in active and db not in _LOCAL.connections.values():
+                db.close()
     # Restore must finish its identity check under lock even inside a read snapshot.
     if (_snapshot() is None or require_database) and _db_signature(path) != before:
         raise ValueError("Metadata database changed during read")
@@ -266,14 +281,19 @@ def archived_children(directory, *, directories=False, observe=None, include_nam
     if root is None:
         return []
     prefix = "" if directory == root else _key(root, directory) + "/"
-    rows = _query(root, "SELECT path FROM files WHERE path>=? AND path<? ORDER BY path",
-                  (prefix, prefix + chr(0x10ffff)), observe)
-    names = set()
-    for (key,) in rows:
-        _validate_key(key)
-        name, separator, _ = key[len(prefix):].partition("/")
-        if bool(separator) == directories and (include_name is None or include_name(name)):
-            names.add(name)
+
+    def selected_names(rows):
+        names = set()
+        start = len(prefix)
+        for (key,) in rows:
+            _validate_key(key)
+            name, separator, _ = (key[start:] if start else key).partition("/")
+            if bool(separator) == directories and (include_name is None or include_name(name)):
+                names.add(name)
+        return names
+
+    names = _query(root, "SELECT path FROM files WHERE path>=? AND path<? ORDER BY path",
+                   (prefix, prefix + chr(0x10ffff)), observe, collect=selected_names)
     return [directory / name for name in sorted(names)]
 
 
