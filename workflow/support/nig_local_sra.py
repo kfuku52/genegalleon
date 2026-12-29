@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import errno
 import os
 import re
 import shutil
@@ -13,6 +14,19 @@ import uuid
 from collections import Counter
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+
+# DDBJ stores full .sra files alongside Lite files under sralite/.
+FAMILIES = {
+    "DRX": Path("sra/ByExp/sra/DRX"),
+    "ERX": Path("sralite/ByExp/litesra/ERX"),
+    "SRX": Path("sralite/ByExp/litesra/SRX"),
+}
+COPY_BUFFER = 1024 * 1024
+SENDFILE_CHUNK = 16 * COPY_BUFFER
+USE_SENDFILE = sys.platform == "linux" and hasattr(os, "sendfile")
+SENDFILE_UNSUPPORTED = (
+    errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTSOCK,
+)
 
 
 def public_pairs(metadata):
@@ -79,6 +93,26 @@ def directory(path, parent=None):
         yield parent
 
 
+@contextmanager
+def archive_prefixes(root):
+    """Keep only the three read-only family directories and the last six-character prefix."""
+    families = {}
+    last = {}
+    with ExitStack() as held, ExitStack() as current:
+        def resolve(prefix):
+            if prefix not in last:
+                last.clear()
+                current.close()
+                family = FAMILIES[prefix[:3]]
+                if family not in families:
+                    with directory(family.parent, root) as parent:
+                        families[family] = held.enter_context(directory(Path(family.name), parent))
+                last[prefix] = current.enter_context(directory(Path(prefix), families[family]))
+            return last[prefix]
+
+        yield resolve
+
+
 def fresh(output, run):
     try:
         with directory(Path(run), output) as existing, os.scandir(existing) as entries:
@@ -100,6 +134,26 @@ def archive_stat(folder, name):
     return info
 
 
+def copy_archive(source, dest, size):
+    """Copy between freshly opened files, leaving verification to scratch_copy."""
+    remaining = size
+    if USE_SENDFILE and size >= COPY_BUFFER:
+        # On Linux a None offset advances both descriptors. A buffered fallback
+        # can continue at the next byte even after a short kernel transfer.
+        while remaining:
+            try:
+                sent = os.sendfile(dest.fileno(), source.fileno(), None, min(remaining, SENDFILE_CHUNK))
+            except OSError as exc:
+                if exc.errno not in SENDFILE_UNSUPPORTED:
+                    raise
+                break
+            if not sent:
+                break
+            remaining -= sent
+    if remaining:
+        shutil.copyfileobj(source, dest, length=COPY_BUFFER)
+
+
 @contextmanager
 def scratch_copy(scratch, source, expected_size):
     """Keep the private copy open and clean up only the inode we created."""
@@ -107,7 +161,7 @@ def scratch_copy(scratch, source, expected_size):
     fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=scratch)
     with os.fdopen(fd, "wb") as dest:
         try:
-            shutil.copyfileobj(source, dest, length=1024 * 1024)
+            copy_archive(source, dest, expected_size)
             dest.flush()
             os.fsync(fd)
             copied = os.fstat(fd)
@@ -127,12 +181,14 @@ def scratch_copy(scratch, source, expected_size):
                     os.unlink(partial, dir_fd=scratch)
 
 
-def stage_run(root, scratch, output, run, experiment):
+def stage_run(root, scratch, output, run, experiment, *, prefix_for=None):
     if not fresh(output, run):
         return "resume"
-    # DDBJ stores full .sra files alongside Lite files under sralite/.
-    base = Path("sra/ByExp/sra") if run.startswith("D") else Path("sralite/ByExp/litesra")
-    relative = base / experiment[:3] / experiment[:6] / experiment / run
+    relative = Path(experiment) / run
+    if prefix_for is None:
+        relative = FAMILIES[experiment[:3]] / experiment[:6] / relative
+    else:
+        root = prefix_for(experiment[:6])
     name = run + ".sra"
     with directory(relative, root) as folder:
         before = archive_stat(folder, name)
@@ -177,12 +233,13 @@ def stage_archives(root, metadata, output):
             directory(root) as dra,
             directory(output.parent) as scratch,
             directory(Path(output.name), scratch) as getfastq,
+            archive_prefixes(dra) as prefix_for,
         ):
             if os.fstat(scratch).st_dev != os.fstat(getfastq).st_dev:
                 raise ValueError("cannot link across filesystems")
             for run, experiment in public_pairs(metadata):
                 try:
-                    result = stage_run(dra, scratch, getfastq, run, experiment)
+                    result = stage_run(dra, scratch, getfastq, run, experiment, prefix_for=prefix_for)
                 except (OSError, ValueError):
                     result = "fallback"
                 counts[result] += 1

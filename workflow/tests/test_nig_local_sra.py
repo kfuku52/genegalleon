@@ -1,11 +1,13 @@
 """Offline DRA selection, publication and host bind checks."""
 
 import csv
+import errno
 import os
 import signal
 import stat
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,6 +76,83 @@ def test_mixed_exact_matches_in_both_trees_and_independent_disposable_copies(tre
         staged.unlink()
         assert archive.read_bytes() == archive.name.encode()
     assert table.read_bytes() == original
+
+
+def test_prefix_reuse_bounds_directory_opens_and_closes_on_interrupt(tree, monkeypatch, capsys):
+    root, table, output = tree
+    rows = []
+    for i, family in enumerate("DES" * 6):
+        for j in range(3):
+            run, experiment = f"{family}RR{i:03}{j}", f"{family}RX{i:03}{j}"
+            rows.append({"run": run, "experiment": experiment})
+            source(root, run, experiment)
+    metadata(table, *rows)
+    real_open, real_close = os.open, os.close
+    active = {}
+    opens = Counter()
+
+    def track_open(name, flags, *args, dir_fd=None, **kwargs):
+        fd = real_open(name, flags, *args, dir_fd=dir_fd, **kwargs)
+        if name == root.name or (dir_fd in active and flags & os.O_DIRECTORY):
+            assert flags & os.O_NOFOLLOW and flags & os.O_DIRECTORY
+            assert flags & os.O_ACCMODE == os.O_RDONLY
+            depth = active.get(dir_fd, -1) + 1
+            active[fd] = depth
+            opens[depth] += 1
+            assert len(active) <= 8
+        return fd
+
+    def track_close(fd):
+        active.pop(fd, None)
+        real_close(fd)
+
+    monkeypatch.setattr(dra.os, "open", track_open)
+    monkeypatch.setattr(dra.os, "close", track_close)
+    dra.stage_archives(*tree)
+    assert not active
+    assert "hits=54 fallback=0 resume=0" in capsys.readouterr().out
+    # Three family walks, 18 six-character prefixes, fresh experiment/run pairs.
+    assert [opens[i] for i in range(1, 8)] == [3, 3, 3, 3, 18, 54, 54]
+    for row in rows:
+        run = row["run"]
+        assert (output / run / (run + ".sra")).read_bytes() == (run + ".sra").encode()
+
+    def interrupt(folder, name):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(dra, "archive_stat", interrupt)
+    source(root)
+    metadata(table, {"run": DRR, "experiment": DRX})
+    with pytest.raises(KeyboardInterrupt):
+        dra.stage_archives(*tree)
+    assert opens[4] == 4
+    assert not active
+
+
+@pytest.mark.parametrize("component,error", [("DRX", PermissionError), (DRX[:6], FileNotFoundError)])
+def test_unavailable_prefix_is_retried_for_the_next_run(tree, monkeypatch, capsys, component, error):
+    root, table, output = tree
+    second = "DRR1234568"
+    source(root)
+    archive = source(root, second)
+    metadata(table, {"run": DRR, "experiment": DRX}, {"run": second, "experiment": DRX})
+    real_open = os.open
+    attempts = 0
+
+    def transient_failure(name, *args, **kwargs):
+        nonlocal attempts
+        if name == component:
+            attempts += 1
+            if attempts == 1:
+                raise error
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(dra.os, "open", transient_failure)
+    dra.stage_archives(*tree)
+    assert attempts == 2
+    assert "hits=1 fallback=1 resume=0" in capsys.readouterr().out
+    assert not (output / DRR).exists()
+    assert (output / second / archive.name).read_bytes() == archive.read_bytes()
 
 
 @pytest.mark.parametrize("experiment", [
@@ -229,6 +308,99 @@ def test_copy_failure_never_publishes_a_partial_archive(tree, monkeypatch, probl
             raise KeyboardInterrupt
 
     monkeypatch.setattr(dra.shutil, "copyfileobj", copy)
+    if problem == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            dra.stage_archives(*tree)
+    else:
+        dra.stage_archives(*tree)
+    assert not list(output.iterdir())
+    assert not list(output.parent.glob(".nig-sra-*.part"))
+
+
+def test_large_archive_native_copy(tree, monkeypatch, capsys):
+    root, _, output = tree
+    archive = source(root)
+    payload = bytes(range(256)) * 65536 + b"end"
+    archive.write_bytes(payload)
+    requests = []
+    sendfile = getattr(os, "sendfile", None)
+
+    def record(out_fd, in_fd, offset, count):
+        requests.append(count)
+        return sendfile(out_fd, in_fd, offset, count)
+
+    if sendfile is not None:
+        monkeypatch.setattr(dra.os, "sendfile", record)
+    dra.stage_archives(*tree)
+    if sys.platform == "linux" and sendfile is not None:
+        assert requests and max(requests) <= dra.SENDFILE_CHUNK < len(payload)
+    else:
+        assert not requests
+    assert "hits=1 fallback=0 resume=0" in capsys.readouterr().out
+    staged = output / DRR / archive.name
+    assert not staged.samefile(archive)
+    assert staged.read_bytes() == archive.read_bytes() == payload
+
+
+@pytest.mark.parametrize("mode", ["short", "unsupported", "partial-unsupported", "partial-zero"])
+def test_sendfile_progress_and_buffered_fallback(tree, monkeypatch, capsys, mode):
+    root, _, output = tree
+    archive = source(root)
+    payload = bytes(range(251)) * 9000 + b"end"
+    archive.write_bytes(payload)
+    requests, buffered = [], []
+    copyfileobj = dra.shutil.copyfileobj
+
+    def sendfile(out_fd, in_fd, offset, count):
+        assert offset is None
+        requests.append(count)
+        if mode == "unsupported":
+            raise OSError(errno.EOPNOTSUPP, "unsupported")
+        if len(requests) == 1:
+            count = 12345
+        elif mode == "partial-unsupported":
+            raise OSError(errno.EINVAL, "unsupported")
+        elif mode == "partial-zero":
+            return 0
+        return os.write(out_fd, os.read(in_fd, count))
+
+    def copy(src, dest, length):
+        buffered.append((src.tell(), dest.tell()))
+        copyfileobj(src, dest, length)
+
+    monkeypatch.setattr(dra, "USE_SENDFILE", True)
+    monkeypatch.setattr(dra.os, "sendfile", sendfile, raising=False)
+    monkeypatch.setattr(dra.shutil, "copyfileobj", copy)
+    dra.stage_archives(*tree)
+    assert requests == ([len(payload)] if mode == "unsupported" else [len(payload), len(payload) - 12345])
+    if mode == "short":
+        assert not buffered
+    else:
+        start = 0 if mode == "unsupported" else 12345
+        assert buffered == [(start, start)]
+    assert "hits=1 fallback=0 resume=0" in capsys.readouterr().out
+    assert (output / DRR / archive.name).read_bytes() == payload
+    assert not list(output.parent.glob(".nig-sra-*.part"))
+
+
+@pytest.mark.parametrize("problem", ["io-error", "interrupt", "truncated"])
+def test_failed_kernel_copy_is_never_published(tree, monkeypatch, problem):
+    root, _, output = tree
+    archive = source(root)
+    archive.write_bytes(b"x" * 1024 * 1024)
+
+    def sendfile(out_fd, in_fd, offset, count):
+        if not os.fstat(out_fd).st_size:
+            return os.write(out_fd, os.read(in_fd, 10))
+        if problem == "interrupt":
+            raise KeyboardInterrupt
+        if problem == "io-error":
+            raise OSError(errno.EIO, "read failed")
+        archive.write_bytes(b"short")
+        return 0
+
+    monkeypatch.setattr(dra, "USE_SENDFILE", True)
+    monkeypatch.setattr(dra.os, "sendfile", sendfile, raising=False)
     if problem == "interrupt":
         with pytest.raises(KeyboardInterrupt):
             dra.stage_archives(*tree)
