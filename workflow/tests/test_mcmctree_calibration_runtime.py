@@ -1,6 +1,7 @@
 """Compatibility and real-engine checks for opt-in calibration auditing."""
 
 import csv
+import gzip
 import importlib
 import json
 import os
@@ -79,6 +80,26 @@ def test_inventory_binds_rows_and_snapshot_to_one_tree_read(tmp_path, monkeypatc
     ]
     for status_file in (snapshot / "status.json", outdir / "current_status.json"):
         assert json.loads(status_file.read_text())["tree_sha256"] == snapshot.name
+
+
+def test_gzip_calibration_tree_round_trip_matches_plain_newick(tmp_path):
+    tree, manifest, _ = fixture_manifest(tmp_path)
+    source = tmp_path / "tree.nwk.gz"
+    source.write_bytes(gzip.compress(tree.read_bytes()))
+    plain = audit.load_tree(tree)
+    compressed = audit.load_tree(source)
+    assert [(n.name, n.dist) for n in compressed.traverse()] == [(n.name, n.dist) for n in plain.traverse()]
+
+    expected = tmp_path / "reviewed.nwk"
+    output = tmp_path / "reviewed.nwk.gz"
+    report = tmp_path / "reviewed_calibrations.json"
+    audit.apply_manifest(tree, manifest, expected, tmp_path / "plain.json")
+    audit.apply_manifest(source, manifest, output, report)
+    assert gzip.decompress(output.read_bytes()) == expected.read_bytes()
+    assert json.loads(report.read_text())["tree_sha256"] == audit.digest(output.read_bytes())
+    snapshot = audit.inventory(output, tmp_path / "audit", manifest)
+    assert (snapshot / "observed.nwk.gz").read_bytes() == output.read_bytes()
+    assert json.loads((tmp_path / "audit/current_status.json").read_text())["status"] == "reviewed_inputs"
 
 
 def test_reviewed_selection_uses_exact_clades_preserves_inputs_and_soft_tails(tmp_path):

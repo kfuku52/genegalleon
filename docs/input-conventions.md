@@ -37,6 +37,11 @@ Internal species-tree node names are optional. Statistics retain an empty
 mapping label for an unnamed node and preserve the original tree topology,
 branch lengths, and Newick file.
 
+The constraint checker (`species_tree_constraint.py --constraint` and `--tree`)
+and HGT species-tree readers accept plain Newick or gzip files ending in `.gz`,
+such as `species.nwk.gz`. HGT preserves numeric branch IDs such as `0042`.
+The constraint checker writes selected alignment rows as FASTA.
+
 ### Species naming
 
 Species IDs are inferred from filename prefixes such as `GENUS_SPECIES`.

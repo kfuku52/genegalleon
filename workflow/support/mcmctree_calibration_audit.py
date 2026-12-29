@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -34,7 +35,13 @@ def node_id(node) -> str:
     return digest(json_text(sorted(node.leaf_names())).encode())
 
 
+def tree_snapshot_name(source, name):
+    """Keep the compression suffix on byte-for-byte copies read by NWKIT."""
+    return name + ".gz" if Path(source).suffix == ".gz" else name
+
+
 def load_tree(path, *, require_binary=True):
+    """Let NWKIT read the original path, including any .gz suffix."""
     from nwkit.util import read_tree
 
     tree = read_tree(str(path), "auto", True, quiet=True)
@@ -79,16 +86,20 @@ def table_text(rows) -> str:
 
 
 def atomic_text(path, text):
+    _atomic_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_bytes(path, data):
     path = Path(path)
     # Reusing an unchanged audit must preserve frozen output identity and mtime.
-    if path.is_file() and not path.is_symlink() and path.read_bytes() == text.encode("utf-8"):
+    if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                     delete=False) as handle:
-        temporary = Path(handle.name)
-        handle.write(text)
+    handle = tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False)
+    temporary = Path(handle.name)
     try:
+        with handle:
+            handle.write(data)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -103,10 +114,10 @@ def inventory(path, outdir, manifest=None):
     tree_sha = digest(tree_bytes)
     snapshot = outdir / tree_sha
     new_snapshot = not snapshot.exists()
-    # Give NWKIT a file so it handles the same tree formats and encodings as
-    # usual. Parse exactly the bytes used for the snapshot and its digest.
+    # Parse exactly the bytes used for the snapshot and its digest.
+    observed_name = tree_snapshot_name(path, "observed.nwk")
     with tempfile.TemporaryDirectory() as work:
-        observed = Path(work) / "observed.nwk"
+        observed = Path(work) / observed_name
         observed.write_bytes(tree_bytes)
         tree = load_tree(observed, require_binary=False)
     topology_ids, rows, labels = [], [], {}
@@ -135,7 +146,7 @@ def inventory(path, outdir, manifest=None):
             staging = Path(work) / "snapshot"
             staging.mkdir()
             (staging / "candidates.tsv").write_text(table_text(rows), encoding="utf-8")
-            (staging / "observed.nwk").write_bytes(tree_bytes)
+            (staging / observed_name).write_bytes(tree_bytes)
             (staging / "status.json").write_text(json_text({
                 "schema_version": 1, "status": "unreviewed",
                 "tree_sha256": tree_sha, "topology_sha256": topology,
@@ -232,7 +243,9 @@ def apply_manifest(tree_path, manifest, outfile, audit_out):
     for node in tree.traverse():
         if not node.is_leaf:
             node.name = labels.get(node_id(node), "")
-    result = tree_text(tree)
+    result = tree_text(tree).encode("utf-8")
+    if Path(outfile).suffix == ".gz":
+        result = gzip.compress(result, mtime=0)
     status = {
         "schema_version": 1, "status": "reviewed_inputs",
         "scientific_validation": "not_established_by_manifest",
@@ -240,11 +253,11 @@ def apply_manifest(tree_path, manifest, outfile, audit_out):
         "topology_sha256": topology_digest(tree),
         "calibration_sha256": calibration_digest(tree),
         "manifest_sha256": digest(Path(manifest).read_bytes()),
-        "tree_sha256": digest(result.encode()), "accepted_count": len(accepted),
+        "tree_sha256": digest(result), "accepted_count": len(accepted),
         "reviewed_utc": datetime.now(timezone.utc).isoformat(), "candidates": rows,
     }
     atomic_text(audit_out, json_text(status) + "\n")
-    atomic_text(outfile, result)
+    _atomic_bytes(outfile, result)
 
 
 def archive_existing(species_dir, provenance_dir=None):

@@ -48,6 +48,12 @@ ones are reused. `calibration_audit/current_status.json` identifies the current
 observed tree and its matching review record, if one exists. A review record for
 a different topology or set of calibration distributions is not applied to it.
 
+`mcmctree_calibration_audit.py` accepts plain or gzip-compressed Newick for
+`inventory --tree` and `apply --tree`. Use a `.gz` suffix for compressed input
+or to compress the reviewed tree from `apply --outfile`. The inventory keeps
+the original bytes as `observed.nwk` or `observed.nwk.gz`. Each tree checksum
+covers the stored bytes. The TSV and JSON formats are unchanged.
+
 Every inventory TSV is an **unreviewed template**, including when the observed
 tree was originally generated from a reviewed manifest. Labels alone cannot
 recover the TimeTree query date, API response, study count, underlying studies,
@@ -164,7 +170,10 @@ hashes. Failed/incomplete runs are preserved and not overwritten; inspect them
 and use a new output directory or an explicitly changed seed/control for a new
 run. Main-analysis samples are not retroactively recovered by this feature.
 
-The standalone runner also accepts separately justified alternative inputs:
+The standalone runner also accepts separately justified alternative inputs.
+Its `--tree` option accepts plain Newick or a gzip file ending in `.gz`.
+It keeps the original bytes in the input snapshot and writes plain tree files
+for MCMCtree.
 
 ```bash
 python workflow/support/mcmctree_calibration_experiments.py \

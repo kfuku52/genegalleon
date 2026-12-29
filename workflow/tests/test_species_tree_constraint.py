@@ -200,6 +200,25 @@ def test_partial_constraint_checks_restricted_unrooted_splits(tmp_path):
     assert result.returncode == 2 and 'violates' in result.stderr
 
 
+def test_gzip_constraint_and_result_verify_splits_before_output(tmp_path):
+    aln, tree = fixture(tmp_path)
+    constraint = tmp_path / 'constraint.nwk.gz'
+    constraint.write_bytes(gzip.compress(tree.read_bytes()))
+    result_tree = tmp_path / 'result.treefile.gz'
+    result_tree.write_bytes(gzip.compress(b'((A,B),C,D,E,F);'))
+    output = tmp_path / 'selected.fa'
+    result = run(aln, constraint, '--tree', result_tree, '--output', output)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['result_constraint_verified'] is True
+    assert output.read_bytes() == aln.read_bytes()
+
+    result_tree.write_bytes(result_tree.read_bytes()[:-8])
+    output.write_text('previous')
+    result = run(aln, constraint, '--tree', result_tree, '--output', output)
+    assert result.returncode == 2 and 'Species-tree constraint error' in result.stderr
+    assert output.read_text() == 'previous'
+
+
 @pytest.mark.parametrize('labels', ['A\nA\nC\nD\n', 'A\nB\nC\nX\n'])
 def test_taxon_selection_rejects_duplicate_or_unknown_ids(tmp_path, labels):
     aln, tree = fixture(tmp_path)
