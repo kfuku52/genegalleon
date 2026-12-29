@@ -747,6 +747,169 @@ if __name__ == "__main__":
     return bin_dir
 
 
+@pytest.mark.parametrize("family", ["single_copy", "busco"])
+@pytest.mark.parametrize("kind,mode", [("dna", "cds"), ("pep", "protein"), ("pep", "cds")])
+def test_iqtree_worker_uses_verified_alignment_or_required_translation(tmp_path, family, kind, mode):
+    core = CORE_PATH.read_text()
+    single = family == "single_copy"
+    worker = ("run" if single else "busco") + "_iqtree_" + kind
+    start = core.index(f"  {worker}() {{")
+    body = core[core.index("remove_iqtree_scratch() {"):core.index("optimize_astral_tree_branch_lengths() {")]
+    body += core[start:core.index("\n  }", start) + 4]
+    inputs, attempt, out = (tmp_path / name for name in ("input alignments", "attempt", "out"))
+    for directory in (inputs, attempt, out):
+        directory.mkdir()
+    name = "gene" if single else "gene.busco"
+    source = inputs / (name + (".pep" if mode == "protein" else "") + ".trimal.fa.gz")
+    translated = kind == "pep" and mode == "cds"
+    sequence = "MQ" if mode == "protein" else "ATGTAA"
+    payload = "".join(f">{name}\n{sequence}\n" for name in "ABC").encode()
+    data = gzip.compress(payload)
+    bin_dir = _prepare_stub_binaries(tmp_path)
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", input_sequence_mode=mode,
+               tree_attempt=str(attempt), dir_single_copy_trimal=inputs.name, dir_busco_trimal=inputs.name)
+    script = r'''set -euo pipefail
+source "$1/gg_util/07_execution_runtime.sh"
+genetic_code=6
+protein_model=LG
+nucleotide_model=GTR
+iqtree_parallel_mem_args=(-mem 1G)
+iqtree() {
+  printf '%s\n' "$@" > args
+  cp "$2" observed
+  while [[ $1 != --prefix ]]; do shift; done
+  echo '(A,B,C);' > "$2.treefile"
+  echo log > "$2.log"
+  return "$IQ_STATUS"
+}
+mv_out() { mv "$1" "$2"; }
+species_tree_checkpoint_result() { cp "$1" "out/$2.nwk"; }
+''' + body + f"\n{worker} " + ('"$2" "$3" "$4"' if single else '"$2" "$dir_busco_trimal" out')
+
+    def run(content, key, checksum=None, status=0):
+        source.write_bytes(content)
+        result = subprocess.run([BASH_FOR_TESTS, "-c", script, "worker", str(WORKFLOW_DIR / "support"),
+                                 source.name, checksum or hashlib.sha256(content).hexdigest(), key],
+                                env=dict(env, IQ_STATUS=str(status)), cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        assert source.read_bytes() == content and list(inputs.iterdir()) == [source]
+        return result
+
+    snapshot = attempt / "key.fa.gz"
+    stale = tmp_path / ("tmp.gene.pep.fasta" if single and kind == "pep" else "tmp.gene.input.fasta")
+    stale.write_text("unrelated")
+    if single:
+        changed = run(data, "changed", checksum="wrong")
+        assert changed.returncode != 0 and "Changed alignment" in changed.stderr
+        assert not (tmp_path / "args").exists()
+    empty = run(b"", "empty")
+    assert empty.returncode != 0 and "Empty alignment" in empty.stderr
+    assert not (attempt / "empty.skipped").exists()
+    assert run(data[:-4], "truncated").returncode != 0
+    assert not (tmp_path / "args").exists() and not list(out.iterdir())
+    skipped = run(gzip.compress(payload.split(b">C")[0]), "short")
+    assert skipped.returncode == 0 and "Skipped" in skipped.stdout
+    assert not (attempt / "short.fa.gz").exists() and not (tmp_path / "args").exists()
+    if single:
+        assert (attempt / "short.skipped").is_file()
+    assert run(data, "failed", status=17).returncode == 17
+    assert not list(out.iterdir())
+    if translated and not single:
+        assert list(tmp_path.glob("tmp.gene.input.*")) == [stale]
+    result = run(data, "key")
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = (tmp_path / "args").read_text().splitlines()
+    alignment = tmp_path / args[args.index("-s") + 1]
+    assert args[args.index("--prefix") + 1] == "tmp.gene"
+    assert args[args.index("--seed") + 1] == "12345"
+    assert args[args.index("-m") + 1] == ("LG" if kind == "pep" else "GTR")
+    observed = (tmp_path / "observed").read_bytes()
+    if translated:
+        assert observed == payload.replace(b"ATGTAA", b"MQ")
+        assert not alignment.exists()
+    else:
+        assert alignment == (snapshot if single else source)
+        assert observed == data
+    assert stale.read_text() == "unrelated"
+    assert not snapshot.exists() and not (tmp_path / "tmp.gene.log").exists()
+    assert (out / ("key.nwk" if single else "gene.busco.nwk")).read_text() == "(A,B,C);\n"
+
+
+@pytest.mark.parametrize("kind,label", [("dna", "DNA"), ("pep", "protein")])
+def test_busco_iqtree_retry_cannot_adopt_partial_trees(tmp_path, kind, label):
+    core = CORE_PATH.read_text()
+    start = core.index(f'task="IQ-TREE for duplicate-containing BUSCO {label} trees"')
+    stage = core[start:core.index('task="', start + 1)]
+    inputs = tmp_path / "trimmed"
+    inputs.mkdir()
+    suffix = ".busco.pep.trimal.fa.gz" if kind == "pep" else ".busco.trimal.fa.gz"
+    good, broken = (inputs / (name + suffix) for name in ("a", "b"))
+    data = gzip.compress(b">A\nACT\n>B\nAGT\n>C\nATT\n")
+    good.write_bytes(data)
+    broken.write_bytes(b"")
+    output = tmp_path / f"busco_iqtree_{kind}"
+    manifest = tmp_path / f"busco.iqtree_{kind}.json"
+    calls = tmp_path / "calls"
+    bin_dir = _prepare_stub_binaries(tmp_path)
+    script = r'''set -euo pipefail
+gg_support_dir=$1
+source "$gg_support_dir/gg_util.sh"
+dir_tmp=$PWD
+gg_workspace_dir=$PWD
+gg_workspace_output_dir=$PWD
+genome_evolution_provenance_dir=$PWD
+artifact_legacy_policy=adopt
+dir_busco_trimal=$PWD/trimmed
+dir_busco_iqtree_dna=$PWD/busco_iqtree_dna
+dir_busco_iqtree_pep=$PWD/busco_iqtree_pep
+run_busco_dupaware_iqtree_dna=1 run_busco_dupaware_iqtree_pep=1
+genome_busco_trimal_glob='*.busco.pep.trimal.fa.gz'
+GG_GENOME_PARALLEL_JOBS=2
+protein_model=LG nucleotide_model=GTR genetic_code=1
+iqtree_parallel_mem_args=(-mem 1G)
+gg_step_start() { :; }
+gg_step_skip() { echo skipped; }
+genome_evolution_storage_require_native_paths() { :; }
+if ! type mapfile >/dev/null 2>&1; then
+  # macOS Bash 3 has no mapfile and cannot expand the wait helper's empty array under -u.
+  mapfile() { local line; while IFS= read -r line; do input_alignment_files+=("$line"); done; }
+  wait_for_background_jobs() {
+    local pid status=0
+    for pid in "${GG_BACKGROUND_PIDS[@]}"; do wait "$pid" || status=1; done
+    return "$status"
+  }
+fi
+iqtree() {
+  echo "$2" >> calls
+  while [[ $1 != --prefix ]]; do shift; done
+  echo '(A,B,C);' > "$2.treefile"
+}
+'''
+    script += core[core.index("remove_iqtree_scratch() {"):core.index("optimize_astral_tree_branch_lengths() {")]
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", input_sequence_mode="protein" if kind == "pep" else "cds")
+
+    def run():
+        return subprocess.run([BASH_FOR_TESTS, "-c", script + stage, "busco", str(WORKFLOW_DIR / "support")],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+
+    for attempt in (1, 2):
+        result = run()
+        assert result.returncode != 0 and f"Empty alignment: {broken.name}" in result.stderr, result.stdout + result.stderr
+        assert calls.read_text().splitlines() == [str(good)] * attempt
+        assert not output.exists() and not manifest.exists()
+        assert good.read_bytes() == data and broken.read_bytes() == b""
+    broken.write_bytes(data)
+    result = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(path.name for path in output.iterdir()) == ["a.busco.nwk", "b.busco.nwk"]
+    assert all(path.read_text() == "(A,B,C);\n" for path in output.iterdir())
+    assert json.loads(manifest.read_text())["step"] == f"genome_evolution_busco_iqtree_{kind}"
+    cached = run()
+    assert cached.returncode == 0 and "skipped" in cached.stdout, cached.stdout + cached.stderr
+    assert sorted(calls.read_text().splitlines()) == [str(good)] * 3 + [str(broken)]
+    assert good.read_bytes() == broken.read_bytes() == data
+    assert sorted(inputs.iterdir()) == [good, broken]
+
+
 def _load_entrypoint_defaults() -> dict[str, str]:
     text = ENTRYPOINT_PATH.read_text(encoding="utf-8")
     in_block = False

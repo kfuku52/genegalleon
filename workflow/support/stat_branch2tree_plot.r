@@ -1,5 +1,6 @@
 # %%
-cli_args = if (exists(".gg_tree_plot_args", inherits=FALSE)) .gg_tree_plot_args else commandArgs(trailingOnly = TRUE)
+batch_mode = exists(".gg_tree_plot_args", inherits=FALSE)
+cli_args = if (batch_mode) .gg_tree_plot_args else commandArgs(trailingOnly = TRUE)
 args = cli_args
 
 # The workflow used to start another R process for this optional dependency.
@@ -35,7 +36,10 @@ plot_input_cache = new.env(parent=emptyenv())
 plot_input_signature = function(path) file.info(path)[, c('size', 'mtime', 'ctime'), drop=FALSE]
 read_plot_input = function(path, kind) {
   if (is.na(path) || !file.exists(path)) return(NULL)
-  path = normalizePath(path, mustWork=TRUE)
+  resolved = normalizePath(path, mustWork=TRUE)
+  # ape uses the .gz suffix. A symlink can point to a file without that suffix.
+  gzip_alignment = kind %in% c('alignment', 'protein_alignment') && endsWith(path, '.gz')
+  if (!gzip_alignment || endsWith(resolved, '.gz')) path = resolved
   key = paste(kind, path, sep=':')
   before = plot_input_signature(path)
   if (exists(key, envir=plot_input_cache, inherits=FALSE)) {
@@ -97,6 +101,14 @@ if (length(script_file_arg) > 0) {
 
 cat('arguments:\n')
 args = rkftools::get_parsed_args(args, print = TRUE)
+
+# The batch worker protects literal input paths. Only direct CSUBST calls
+# can decode escaped commas without changing the files checked by the worker.
+panel_specs = unlist(args[grep("^panel[0-9]+$", names(args))])
+is_encoded_path_panel = function(spec) grepl('^(domain|alignment)_urlencoded,', spec)
+if (batch_mode && any(is_encoded_path_panel(panel_specs))) {
+  stop('URL-encoded panel paths require direct Rscript invocation')
+}
 
 # Global/relative widths cannot guarantee readable physical column widths.
 for (old_option in c('width', 'rel_widths')) {
@@ -321,15 +333,22 @@ cat('node_colors:', names(args[['node_colors']]), '=', args[['node_colors']], '\
 tree_flag = 0
 g = list()
 df_rpsblast = NULL
-panel_specs = unlist(args[grep("^panel[0-9]+$", names(args))])
+# CSUBST escapes paths containing commas. Split fields before decoding.
+path_panel_params = function(spec) {
+  params = strsplit(spec, ',', fixed=TRUE)[[1]]
+  if (is_encoded_path_panel(spec)) {
+    params[-1] = vapply(params[-1], utils::URLdecode, character(1), USE.NAMES=FALSE)
+  }
+  params
+}
 domain_specs = panel_specs[grepl('^domain', panel_specs)]
 if (length(domain_specs) > 0) {
-  path_rpsblast = strsplit(domain_specs[[1]], ',')[[1]][2]
+  path_rpsblast = path_panel_params(domain_specs[[1]])[2]
   if (file.exists(path_rpsblast)) {
     df_rpsblast = read_plot_input(path_rpsblast, 'domain')
   }
 }
-for (col in unlist(args[grep("^panel[0-9]+$", names(args))])) {
+for (col in panel_specs) {
   if (grepl('^tree', col)) {
     dist_col = strsplit(col, ',')[[1]][2]
     nodelabel_col = strsplit(col, ',')[[1]][3]
@@ -432,7 +451,7 @@ for (col in unlist(args[grep("^panel[0-9]+$", names(args))])) {
     max_bp_membership = as.numeric(strsplit(col, ',')[[1]][2])
     g = add_cluster_membership_column(g = g, args = args, gname = 'cluster_membership', max_bp_membership = max_bp_membership)
   } else if (grepl('^domain', col)) {
-    domain_params = strsplit(col, ',')[[1]]
+    domain_params = path_panel_params(col)
     path_rpsblast = domain_params[2]
     show_domain_introns = length(domain_params) >= 3 && domain_params[3] == 'yes'
     if (file.exists(path_rpsblast)) {
@@ -442,7 +461,7 @@ for (col in unlist(args[grep("^panel[0-9]+$", names(args))])) {
     }
     g = add_protein_domain_column(g, args, df_rpsblast, show_introns=show_domain_introns)
   } else if (grepl('^alignment', col)) {
-    alignment_params = strsplit(col, ',')[[1]]
+    alignment_params = path_panel_params(col)
     path_seqs = alignment_params[2]
     path_seqs_untrim = ifelse(length(alignment_params) >= 3, alignment_params[3], NA)
     sequence_mode = if (length(alignment_params) >= 4L) alignment_params[4] else 'cds'

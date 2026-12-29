@@ -231,6 +231,13 @@ summaries use the exact tree recorded by the LCA reconciliation step.
 The gene structure panel maps introns on the full MAFFT alignment because
 MaxAlign may already have removed columns from the analysis alignment.
 
+CSUBST site plots read the existing trimmed and untrimmed FASTA files,
+including gzip inputs. The wrapper checks compressed text through the gzip
+trailer without saving plain copies. Direct CSUBST plots escape commas in
+alignment and domain paths. Batch plots require literal paths so the worker
+can check input and output conflicts before rendering. Recoded site panels
+still use generated alignments.
+
 CodeML receives plain FASTA and an explicit PAML tree count, including
 when the alignment is compressed and no names need shortening. Long names
 use one mapping for both files. Foreground marks stay on the corresponding
@@ -245,6 +252,19 @@ The localization command resolves the model in the prediction process.
 For `latest`, GeneGalleon keeps its existing `genegalleon-latest` cache.
 
 ## Species-tree processing
+
+IQ-TREE reads compressed alignments directly for unconstrained concatenated
+searches, ASTRAL branch lengths, IQ2MC step 2 and duplicate-aware BUSCO trees.
+ASTRAL branch-length optimization and IQ2MC step 2 check gzip integrity with
+`gzip -t` because they do not count sequences with SeqKit first. A damaged
+gzip stops the stage, even when ASTRAL could fall back to an unoptimized
+tree. Single-copy searches use checksum-verified gzip snapshots. Locus
+workers reject zero-byte inputs before checking the sequence count.
+ASTRAL and duplicate-aware BUSCO publish their tree directories only after
+the stage succeeds, so a retry cannot reuse partial results.
+Taxon selection, topology constraints and CDS-to-protein translation still
+produce the required FASTA inputs. Explicit output prefixes keep IQ-TREE
+files separate from inputs.
 
 NWKIT exports all requested ASTRAL support trees in one call per source
 tree. Forced internal labels replace old names directly. Outgroup rooting

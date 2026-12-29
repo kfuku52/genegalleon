@@ -21,6 +21,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from itertools import repeat
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy
 import pandas
@@ -1296,13 +1297,15 @@ def materialize_csubst_site_inputs(dir_og, og, destination_root):
     return materialized
 
 
-def materialize_tree_plot_alignment(alignment_path, plain_path):
-    if alignment_path.endswith(".gz"):
-        if (not os.path.exists(plain_path)) or (os.path.getmtime(plain_path) < os.path.getmtime(alignment_path)):
-            with gzip.open(alignment_path, "rt") as fin, open(plain_path, "w") as fout:
-                shutil.copyfileobj(fin, fout)
-        return plain_path
-    return alignment_path
+def _checked_tree_plot_alignment(path):
+    if path.endswith(".gz"):
+        # Keep the text and gzip trailer checks even when R can read a partial alignment.
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            if not handle.read(1):
+                raise ValueError(f"Empty alignment for tree plotting: {path}")
+            while handle.read(1024 * 1024):
+                pass
+    return path
 
 
 def open_text_maybe_gzip(path, mode="rt"):
@@ -1453,10 +1456,7 @@ def get_alignment_for_tree_plot(dir_og, og, dir_out_og):
     alignment_path = resolve_existing_path(alignment_candidates)
     if alignment_path is None:
         raise FileNotFoundError(f"Alignment file was not found for tree plotting. Checked: {alignment_candidates}")
-    return materialize_tree_plot_alignment(
-        alignment_path,
-        os.path.join(dir_out_og, og + "_cds.clipkit.plot.fasta"),
-    )
+    return _checked_tree_plot_alignment(alignment_path)
 
 
 def get_untrimmed_alignment_for_tree_plot(dir_og, og, dir_out_og):
@@ -1479,16 +1479,20 @@ def get_untrimmed_alignment_for_tree_plot(dir_og, og, dir_out_og):
             flush=True,
         )
         return None
-    return materialize_tree_plot_alignment(
-        alignment_path,
-        os.path.join(dir_out_og, og + "_cds.untrimmed.plot.fasta"),
-    )
+    return _checked_tree_plot_alignment(alignment_path)
+
+
+def _path_panel_spec(kind, *paths):
+    # Mark escaped fields explicitly so literal percent escapes in ordinary paths stay literal.
+    if any("," in path for path in paths):
+        return kind + "_urlencoded," + ",".join(quote(path) for path in paths)
+    return kind + "," + ",".join(paths)
 
 
 def build_alignment_panel_spec(trimmed_alignment, untrimmed_alignment=None):
     if untrimmed_alignment is not None:
-        return "alignment," + trimmed_alignment + "," + untrimmed_alignment
-    return "alignment," + trimmed_alignment
+        return _path_panel_spec("alignment", trimmed_alignment, untrimmed_alignment)
+    return _path_panel_spec("alignment", trimmed_alignment)
 
 
 def build_alignment_panel_arg(trimmed_alignment, untrimmed_alignment=None):
@@ -1526,7 +1530,7 @@ def build_tree_plot_panel_args(
         "--panel6=signal_peptide",
         "--panel7=transmembrane_domain",
         "--panel8=intron_number",
-        "--panel9=domain," + file_og_rpsblast,
+        "--panel9=" + _path_panel_spec("domain", file_og_rpsblast),
         f"--panel10=amino_acid_site,{genetic_code},{convergent_site_str},{file_csubst_input_fasta}",
     ]
     panel_index = 11

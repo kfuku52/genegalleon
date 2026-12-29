@@ -224,13 +224,24 @@ resolve_query_blast_evalue() {
     echo "query_blast_evalue=auto requires a non-empty query FASTA: ${query_fasta}"
     return 1
   fi
-  if ! query_blast_stats=$(seqkit stats --tabular "${query_fasta}" | awk 'NR==2 {gsub(/,/, "", $4); gsub(/,/, "", $6); gsub(/,/, "", $7); gsub(/,/, "", $8); print $4, $6, $7, $8}'); then
+  # Read the numeric columns from the right so whitespace in the path is harmless.
+  # SeqKit can exit successfully with just a header for a damaged gzip stream.
+  if ! query_blast_stats=$(seqkit stats --tabular "${query_fasta}" | awk -F '\t' '
+    NR == 2 && NF >= 8 {
+      stats = $(NF - 4) " " $(NF - 2) " " $(NF - 1) " " $NF
+      gsub(/,/, "", stats)
+      print stats
+    }'); then
     echo "Failed to calculate query FASTA length statistics for query_blast_evalue=auto: ${query_fasta}"
     return 1
   fi
   read -r query_blast_query_num_seqs query_blast_query_min_aa_len query_blast_query_avg_aa_len query_blast_query_max_aa_len <<< "${query_blast_stats}"
   if [[ ! "${query_blast_query_max_aa_len}" =~ ^[0-9]+$ ]]; then
     echo "Failed to parse max query amino-acid length for query_blast_evalue=auto: ${query_fasta}"
+    return 1
+  fi
+  if [[ ! "${query_blast_query_num_seqs}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "query_blast_evalue=auto requires a positive sequence count: ${query_fasta}"
     return 1
   fi
   if ! effective_query_blast_evalue=$(awk -v max_len="${query_blast_query_max_aa_len}" -v cutoffs="${cutoffs}" '
@@ -279,22 +290,21 @@ resolve_query_blast_evalue() {
 }
 
 prepare_synteny_evalue_fasta() {
-  local outfile="$1"
-
+  synteny_evalue_tmp_fasta=""
   if [[ -s "${file_og_query_aa_fasta}" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_query_aa_fasta}" --out-file "${outfile}"
-    return
+    synteny_evalue_query_fasta="${file_og_query_aa_fasta}"
+  elif [[ "${input_sequence_mode}" == "protein" ]]; then
+    synteny_evalue_query_fasta="${file_og_primary_fasta}"
+  else
+    synteny_evalue_query_fasta=$(mktemp "${dir_tmp}/synteny.evalue.aa.XXXXXXXX") || return 1
+    synteny_evalue_tmp_fasta="${synteny_evalue_query_fasta}"
+    seqkit translate \
+      --allow-unknown-codon \
+      --transl-table "${genetic_code}" \
+      --threads "${GG_TASK_CPUS}" \
+      "${file_og_primary_fasta}" \
+      --out-file "${synteny_evalue_tmp_fasta}"
   fi
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_primary_fasta}" --out-file "${outfile}"
-    return
-  fi
-  seqkit translate \
-    --allow-unknown-codon \
-    --transl-table "${genetic_code}" \
-    --threads "${GG_TASK_CPUS}" \
-    "${file_og_primary_fasta}" \
-    --out-file "${outfile}"
 }
 
 binarize_species_trait() {
@@ -6247,20 +6257,20 @@ if [[ ${gene_evolution_plot_only} -ne 1 ]] && [[ ${treevis_synteny} -eq 1 || ${t
     else
       synteny_evalue="${query_blast_evalue}"
       if [[ "$(printf '%s' "${query_blast_evalue}" | tr '[:upper:]' '[:lower:]')" == "auto" ]]; then
-        synteny_evalue_query_fasta="${og_id}.synteny.evalue.aa.tmp.fasta"
-        if ! prepare_synteny_evalue_fasta "${synteny_evalue_query_fasta}"; then
-          rm -f -- "${synteny_evalue_query_fasta}"
+        synteny_evalue_status=0
+        if ! prepare_synteny_evalue_fasta; then
           echo "Failed to prepare amino-acid FASTA for synteny query_blast_evalue=auto: ${file_og_primary_fasta}"
-          exit 1
+          synteny_evalue_status=1
+        elif ! resolve_query_blast_evalue "${query_blast_evalue}" "${synteny_evalue_query_fasta}" "${query_blast_auto_evalue_maxlen_cutoffs}"; then
+          synteny_evalue_status=1
         fi
-        if ! resolve_query_blast_evalue "${query_blast_evalue}" "${synteny_evalue_query_fasta}" "${query_blast_auto_evalue_maxlen_cutoffs}"; then
-          rm -f -- "${synteny_evalue_query_fasta}"
-          exit 1
+        if [[ -n "${synteny_evalue_tmp_fasta}" ]]; then
+          rm -f -- "${synteny_evalue_tmp_fasta}"
         fi
+        [[ ${synteny_evalue_status} -eq 0 ]] || exit 1
         synteny_evalue="${effective_query_blast_evalue}"
         echo "synteny auto E-value: query_count=${query_blast_query_num_seqs} min_aa_len=${query_blast_query_min_aa_len} avg_aa_len=${query_blast_query_avg_aa_len} max_aa_len=${query_blast_query_max_aa_len}"
         echo "synteny auto E-value: cutoffs=${query_blast_auto_evalue_maxlen_cutoffs} effective_synteny_evalue=${synteny_evalue}"
-        rm -f -- "${synteny_evalue_query_fasta}"
       fi
       python "${gg_support_dir}/synteny_neighbors.py" "${representative_map_args[@]}" "${synteny_genetic_code_args[@]}" \
         --focal_cds_fasta "${file_og_primary_fasta}" \
