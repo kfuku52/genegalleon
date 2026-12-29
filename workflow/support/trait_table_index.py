@@ -10,6 +10,7 @@ import zlib
 from contextlib import closing
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 try:
@@ -40,6 +41,30 @@ def _build(database, frame):
             'columns': list(frame.columns), 'dtypes': [str(t) for t in frame.dtypes],
             'index_name': frame.index.name, 'index_dtype': str(frame.index.dtype),
         }),))
+
+
+def _frame_from_rows(rows, columns, dtypes):
+    # Leave mixed traits and repeated labels to pandas' full-table inference.
+    if (len(columns) < 2 or len(dtypes) != len(columns)
+            or dtypes[0] not in ('object', 'str', 'string')
+            or any(dtype != 'float64' for dtype in dtypes[1:])
+            or not all(isinstance(column, str) for column in columns)
+            or len(set(columns)) != len(columns)):
+        return pd.DataFrame(rows, columns=columns)
+
+    # DataFrame materializes a row iterator. Stream one fixed-width subarray
+    # per hit instead, without assuming how many rows match each requested ID.
+    ids = []
+
+    def numeric_rows():
+        for row in rows:
+            ids.append(row[0])
+            yield row[1:]
+
+    values = np.fromiter(numeric_rows(), dtype=(np.float64, (len(columns) - 1,)))
+    frame = pd.DataFrame(values, columns=columns[1:], copy=False)
+    frame.insert(0, columns[0], ids)
+    return frame
 
 
 def read_subset(path, identifiers, loader, cache_dir=None, *, source_proof=None):
@@ -106,15 +131,12 @@ def read_subset(path, identifiers, loader, cache_dir=None, *, source_proof=None)
 
             def decoded_rows():
                 for index_value, payload in rows:
-                    index_values.append(index_value)
+                    index_values.append(json.loads(index_value))
                     yield json.loads(zlib.decompress(payload) if isinstance(payload, bytes) else payload)
 
-            # Consume the cursor while its connection is open, without retaining
-            # all encoded payloads alongside the decoded rows and DataFrame.
-            frame = pd.DataFrame(decoded_rows(), columns=metadata['columns'])
-            frame.index = pd.Index([json.loads(value) for value in index_values],
-                                   dtype=metadata['index_dtype'], name=metadata['index_name'])
-        dtypes = metadata['dtypes']
+            dtypes = metadata['dtypes']
+            frame = _frame_from_rows(decoded_rows(), metadata['columns'], dtypes)
+            frame.index = pd.Index(index_values, dtype=metadata['index_dtype'], name=metadata['index_name'])
         unique = frame.columns.is_unique
         if unique and not index_values and all(isinstance(dtype, str) for dtype in dtypes):
             # Empty columns start as object. Convert just once per dtype name.
@@ -131,7 +153,10 @@ def read_subset(path, identifiers, loader, cache_dir=None, *, source_proof=None)
             for column, inferred, dtype in zip(frame.columns, frame.dtypes, dtypes, strict=True):
                 if not unique or str(inferred) != dtype:
                     frame[column] = frame[column].astype(dtype)
-        frame = frame.loc[frame.iloc[:, 0].astype(str).isin(identifiers)].copy()
+        # The reconstructed frame is already private to this read.
+        matched = frame.iloc[:, 0].astype(str).isin(identifiers)
+        if not matched.all():
+            frame = frame.loc[matched].copy()
         source.check()
         index_proof.check()
     return frame

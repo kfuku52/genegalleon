@@ -206,6 +206,80 @@ def test_shared_index_build_once_and_rebuild_corrupt_index(tmp_path):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize('width', [2, 64])
+def test_dense_trait_float_rows_are_released_during_decode(tmp_path, monkeypatch, width):
+    from weakref import WeakValueDictionary
+
+    import numpy as np
+    import pandas as pd
+
+    from workflow.support import trait_table_index as indexer
+
+    source = tmp_path / 'traits.tsv'
+    source.touch()
+    cache = tmp_path / 'cache'
+    # Exercise both text and compressed payloads, many hits from very few IDs.
+    values = np.full((1024, width), np.nextafter(1.0, 2.0))
+    values[:, 0] = np.arange(len(values)) / 7
+    values[:4, 1] = [np.nan, -0.0, np.inf, np.nextafter(0.0, 1.0)]
+    table = pd.DataFrame(values, columns=[f'v{i}' for i in range(width)],
+                         index=pd.Index(np.arange(len(values)) % 11, name='original_row'))
+    table.insert(0, 'gene_id', ['001', 'NA', '001', '1e3'] * 256)
+
+    def loader(path):
+        return table
+
+    wanted = {'1e3', '001', 'NA'}
+    indexer.read_subset(source, set(), loader, cache)
+    loads = indexer.json.loads
+    live = WeakValueDictionary()
+    decoded = peak = 0
+
+    class Row(list):
+        pass
+
+    def track_rows(payload, *args, **kwargs):
+        nonlocal decoded, peak
+        value = loads(payload, *args, **kwargs)
+        if isinstance(value, list):
+            value = Row(value)
+            live[decoded] = value
+            decoded += 1
+            peak = max(peak, len(live))
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(indexer.json, 'loads', track_rows)
+        actual = indexer.read_subset(source, wanted, loader, cache)
+    pd.testing.assert_frame_equal(actual, table, check_exact=True)
+    assert actual.iloc[:, 1:].to_numpy().tobytes() == values.tobytes()
+    assert decoded == len(table)
+    assert peak <= 128
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_dense_trait_sparse_empty_and_mixed_controls(tmp_path, mixed):
+    import pandas as pd
+
+    from workflow.support.trait_table_index import read_subset
+
+    source = tmp_path / 'traits.tsv'
+    source.touch()
+    table = pd.DataFrame({'gene_id': ['001', '1', 'NA', '001', '1e3'],
+                          'value': [1.25, 0.0, float('nan'), -0.0, 2.5]})
+    if mixed:
+        table['count'] = [2**63 + i for i in range(len(table))]
+
+    def loader(path):
+        return table
+
+    # SQLite sees str(1), but the final membership test must reject the text '1'.
+    for wanted in ({'001', 1}, {'NA'}, {'absent'}, set()):
+        expected = read_subset(source, wanted, loader)
+        actual = read_subset(source, wanted, loader, tmp_path / 'cache')
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+
+
 @pytest.mark.parametrize('identifiers', [{'g2', 'other'}, {'g0', 'g2'}, {'absent'}])
 def test_shared_index_wide_subset_avoids_recasting_ordinary_floats(tmp_path, monkeypatch, identifiers):
     import pandas as pd
