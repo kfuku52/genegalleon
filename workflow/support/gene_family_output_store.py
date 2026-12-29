@@ -2395,6 +2395,7 @@ class GeneFamilyOutputStore:
         *,
         family_ids: Optional[Set[str]] = None,
         family_from_name: Optional[Callable[[str], Optional[str]]] = None,
+        single_pass: bool = False,
     ) -> List[str]:
         self._refresh_if_index_changed()
         physical_subdirs = {subdir}
@@ -2403,9 +2404,15 @@ class GeneFamilyOutputStore:
         )
         names: Set[str] = set()
         for physical_subdir in physical_subdirs:
-            for physical_name in self._physical_file_names_unlocked(
-                physical_subdir, family_ids=family_ids, family_from_name=family_from_name
-            ):
+            discard = single_pass and physical_subdir not in self._subdir_archived
+            try:
+                physical_names = self._physical_file_names_unlocked(
+                    physical_subdir, family_ids=family_ids, family_from_name=family_from_name
+                )
+            finally:
+                if discard:
+                    self._subdir_archived.pop(physical_subdir, None)
+            for physical_name in physical_names:
                 canonical_subdir, canonical_name = canonical_output_path(
                     physical_subdir,
                     physical_name,
@@ -2417,6 +2424,12 @@ class GeneFamilyOutputStore:
     def file_names(self, subdir: str) -> List[str]:
         with self._read_lock():
             return self._file_names_unlocked(subdir)
+
+    def file_names_once(self, subdir: str) -> List[str]:
+        """List logical names without retaining indexes loaded only for this listing."""
+        # Keep the cache check, load and removal atomic with respect to other readers.
+        with self._read_lock(), self._cache_lock:
+            return self._file_names_unlocked(subdir, single_pass=True)
 
     def orthogroup_file_names(self, subdir: str, families: frozenset[str]) -> List[str]:
         with self._read_lock():

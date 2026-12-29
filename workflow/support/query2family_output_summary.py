@@ -184,11 +184,15 @@ def run(args):
 
         df.insert(0, "GG_ARRAY_TASK_ID", numpy.arange(df.shape[0]) + 1)
 
+        # Let the presence pass reuse provenance and any referenced query FASTA indexes.
+        if settings_path := getattr(args, "out_search_settings", None):
+            settings = search_settings(store, query_ids)
+
         subdirs = [subdir for subdir in store.logical_subdirs() if subdir not in SHARED_OUTPUT_SUBDIRS]
         df = pandas.concat([df, pandas.DataFrame(data=0, index=df.index, columns=subdirs, dtype=int)], axis=1)
         valid_query_ids = set(df.index.astype(str))
         for subdir in subdirs:
-            files = store.file_names(subdir)
+            files = store.file_names_once(subdir)
             query_ids_in_files = sorted(
                 {
                     query_id
@@ -201,8 +205,6 @@ def run(args):
             num_missing = (df.loc[:, subdir] == 0).sum()
             txt = "Subdirectory {}: {:,} / {:,} files are missing."
             print(txt.format(subdir, num_missing, df.shape[0]))
-        if settings_path := getattr(args, "out_search_settings", None):
-            settings = search_settings(store, query_ids)
 
     print("Writing output file:", args.out, flush=True)
     if settings_path:

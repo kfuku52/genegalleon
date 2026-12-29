@@ -111,7 +111,7 @@ def run(args):
         df = pandas.concat([df, pandas.DataFrame(data=0, index=df.index, columns=subdirs, dtype=int)], axis=1)
         valid_og_ids = set(df.index.astype(str))
         for subdir in subdirs:
-            files = store.file_names(subdir)
+            files = store.file_names_once(subdir)
             og_ids = sorted(
                 {
                     og_id

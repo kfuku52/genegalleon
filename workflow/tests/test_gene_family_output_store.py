@@ -435,6 +435,103 @@ def test_zip_only_file_listing_does_not_stat_each_archived_member(
     assert store.file_names("mafft") == [f"{family_id}_cds.aln.fasta"]
 
 
+@pytest.fixture
+def listing_cache_root(tmp_path):
+    root = tmp_path / "orthogroup"
+    for relative in ("stat.branch/OG1.stat.branch.tsv", "stat.branch/OG2.stat.branch.tsv",
+                     "stat_branch/OG3_stat.branch.tsv", "mafft/OG1.cds.aln.fasta"):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("archived\n")
+    convert_storage_to_zip(root, "orthogroup", ["OG1", "OG2", "OG3"], orthogroup_id_from_name)
+    return root
+
+
+def test_summary_listing_reuses_warm_indexes_and_preserves_ordinary_caching(listing_cache_root, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    store = GeneFamilyOutputStore(listing_cache_root)
+    store.delete("stat_branch/OG2_stat.branch.tsv")
+    live = store.root / "stat_branch"
+    live.mkdir(exist_ok=True)
+    for name in ("OG3_stat.branch.tsv", "OG4_stat.branch.tsv", ".hidden"):
+        (live / name).write_text("live\n")
+    (live / "link").symlink_to(live / "OG3_stat.branch.tsv")
+    expected = ["OG1_stat.branch.tsv", "OG3_stat.branch.tsv", "OG4_stat.branch.tsv"]
+    reads = []
+    read_index = module._index_json
+
+    def counted(path):
+        payload = read_index(path)
+        reads.append(payload["subdir"])
+        return payload
+
+    monkeypatch.setattr(module, "_index_json", counted)
+    with store.read_snapshot():
+        assert store.file_names_once("stat_branch") == expected
+        assert not store._subdir_archived
+        assert sorted(reads) == ["stat.branch", "stat_branch"]
+
+        assert store.artifact("stat.branch", "OG1.stat.branch.tsv") is not None
+        assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+        warm = store._subdir_archived.copy()
+        reads.clear()
+        assert store.file_names_once("stat_branch") == expected
+        assert store.file_names_once("mafft") == ["OG1_cds.aln.fasta"]
+        assert reads == ["stat_branch"]
+        assert store._subdir_archived.keys() == warm.keys()
+        assert all(store._subdir_archived[key] is index for key, index in warm.items())
+        for _ in range(2):
+            assert store.file_names("stat_branch") == expected
+        assert reads == ["stat_branch", "stat_branch"]
+
+
+def test_summary_listing_validates_legacy_index_records(listing_cache_root):
+    store = GeneFamilyOutputStore(listing_cache_root)
+    index_name = store._load_index_catalog()["subdir_indexes"]["stat.branch"]
+    path = store.archive_root / "index-by-subdir" / index_name
+    payload = json.loads(path.read_text())
+    payload["artifacts"]["stat.branch/OG1.stat.branch.tsv"]["member_name"] = "stat.branch/OG2.stat.branch.tsv"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ArchiveStoreError, match="member path mismatch"):
+        store.file_names_once("stat_branch")
+    assert not store._subdir_archived
+
+
+def test_summary_listing_releases_only_its_own_map_on_error(listing_cache_root, monkeypatch):
+    store = GeneFamilyOutputStore(listing_cache_root)
+    original = store._archived_artifact_is_deleted
+
+    def fail_during_listing(artifact):
+        if artifact.subdir == "mafft":
+            # An unrelated read while the temporary index is in use must survive.
+            assert store.file_names("stat_branch")
+            raise ValueError("listing failed")
+        return original(artifact)
+
+    monkeypatch.setattr(store, "_archived_artifact_is_deleted", fail_during_listing)
+    with store.read_snapshot():
+        with pytest.raises(ValueError, match="listing failed"):
+            store.file_names_once("mafft")
+        assert set(store._subdir_archived) == {"stat.branch", "stat_branch"}
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_summary_listing_keeps_family_indexes_without_subdirectory_lookup(listing_cache_root, scoped):
+    store = GeneFamilyOutputStore(listing_cache_root, family_filter="OG1" if scoped else None)
+    if not scoped:
+        (store.archive_root / "index-catalog.json").unlink()
+    with store.read_snapshot():
+        assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+        archived = store._archived.copy()
+        expected = ["OG1_stat.branch.tsv"] if scoped else [f"OG{i}_stat.branch.tsv" for i in (1, 2, 3)]
+        assert store.file_names_once("stat_branch") == expected
+        assert set(store._subdir_archived) == (set() if scoped else {"mafft"})
+        assert archived and all(store._archived[key] is value for key, value in archived.items())
+        assert store.file_names("stat_branch") == expected
+
+
 def test_query_addition_uses_visible_parts_until_refinalized(tmp_path: Path):
     root = tmp_path / "query2family"
     query_dir = tmp_path / "query_gene"

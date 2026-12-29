@@ -158,7 +158,7 @@ def test_run_reads_completion_and_alignment_stats_members_from_zip_shards(tmp_pa
 
 
 @pytest.mark.parametrize("archive", [False, True])
-def test_query_search_settings_report_uses_recorded_and_verified_legacy_values(tmp_path, archive):
+def test_query_search_settings_report_uses_recorded_and_verified_legacy_values(tmp_path, archive, monkeypatch):
     mod = load_module()
     query_gene = tmp_path / "input" / "query_gene"
     root = tmp_path / "output" / "query2family"
@@ -204,9 +204,25 @@ def test_query_search_settings_report_uses_recorded_and_verified_legacy_values(t
             manifest.update(schema_version=1, step=step, family_id=query)
             (root / "artifact_provenance" / f"{query}.{step}.json").write_text(json.dumps(manifest))
     if archive:
+        import gene_family_output_store as store_module
+
         ids, from_name = family_context("query2family", query_dir=query_gene)
         archive_completed_outputs(root, "query2family", ids, from_name)
         assert not (root / "query_aa_fasta" / "AUTO_query.aa.fa.gz").exists()
+        store = mod.GeneFamilyOutputStore(root)
+        reads = []
+        read_index = store_module._index_json
+
+        def open_store(directory):
+            assert Path(directory) == root
+            return store
+
+        def counted(path):
+            reads.append(path.name)
+            return read_index(path)
+
+        monkeypatch.setattr(mod, "GeneFamilyOutputStore", open_store)
+        monkeypatch.setattr(store_module, "_index_json", counted)
 
     path = tmp_path / "query2family_search_settings.tsv"
     mod.run(SimpleNamespace(dir_query2family=str(root), dir_query_gene=str(query_gene), ncpu=1,
@@ -223,3 +239,6 @@ def test_query_search_settings_report_uses_recorded_and_verified_legacy_values(t
         "tblastn", "NA", "1e-5", "configured"]
     assert out.loc["STALE", ["effective_evalue", "min_query_coverage"]].tolist() == ["NA", "NA"]
     assert out.loc["MISSING", "search_method"] == "NA"
+    if archive:
+        assert sorted(reads) == sorted(store._index_catalog["subdir_indexes"].values())
+        assert set(store._subdir_archived) == {"artifact_provenance", "query_aa_fasta"}

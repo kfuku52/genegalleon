@@ -251,7 +251,7 @@ def test_get_alignment_stats_ignores_non_file_entries_in_alignment_stats_dir(tmp
     assert out.loc["HOG0000010", "No_of_taxa_original"] == 7
 
 
-def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path):
+def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path, monkeypatch):
     mod = load_module()
     dir_og = tmp_path / "orthogroup"
     family_id = "HOG0000010"
@@ -273,6 +273,13 @@ def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path):
     _write_alignment_stats(alignment_stats_path, 13, reverse_columns=True)
     family_ids, family_from_name = family_context("orthogroup", genecount=genecount)
     archive_completed_outputs(dir_og, "orthogroup", family_ids, family_from_name)
+    store = mod.GeneFamilyOutputStore(dir_og)
+
+    def open_store(root):
+        assert Path(root) == dir_og
+        return store
+
+    monkeypatch.setattr(mod, "GeneFamilyOutputStore", open_store)
 
     out_tsv = tmp_path / "orthogroup_summary.tsv"
     mod.run(
@@ -289,6 +296,7 @@ def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path):
     assert out.loc[family_id, "tree_plot"] == 1
     assert out.loc[family_id, "No_of_taxa_original"] == 13
     assert out.loc[family_id, "GC_content_original"] == 0.4
+    assert set(store._subdir_archived) == {"alignment_stats_original"}
 
 
 def test_run_reads_current_statistics_with_legacy_other_members_from_zip(tmp_path):
