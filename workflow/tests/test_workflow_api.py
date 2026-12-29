@@ -18,6 +18,7 @@ import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -39,6 +40,8 @@ def observer_module(monkeypatch):
 @pytest.mark.parametrize("kind, expected", [
     ("directory", pytest.raises(IsADirectoryError)),
     ("fdopen_error", pytest.raises(OSError, match="fdopen failed")),
+    ("read_error", pytest.raises(OSError, match="read failed")),
+    ("would_block", pytest.raises(BlockingIOError)),
     ("fifo", pytest.raises(ValueError, match="must be a regular file")),
     ("file", contextlib.nullcontext()),
 ])
@@ -60,6 +63,9 @@ def test_read_regular_bytes_closes_descriptor(tmp_path, observer_module, monkeyp
         if kind == "fdopen_error":
             raise OSError("fdopen failed")
         stream = fdopen(fd, *args, **kwargs)  # Keep it alive so GC cannot mask a leak.
+        if kind in ("read_error", "would_block"):
+            # A short read before a failure must never become a successful result.
+            stream.read = Mock(side_effect=[b"{", OSError("read failed") if kind == "read_error" else None])
         return stream
 
     monkeypatch.setattr(os, "fdopen", track_fdopen)
@@ -69,6 +75,67 @@ def test_read_regular_bytes_closes_descriptor(tmp_path, observer_module, monkeyp
     with pytest.raises(OSError) as closed:
         os.fstat(descriptor)
     assert closed.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("reported, actual, limit", [
+    (0, 0, 8 * 1024 * 1024), (512, 512, 8 * 1024 * 1024),
+    (128 * 1024, 128 * 1024, 8 * 1024 * 1024), (0, 512, 8 * 1024 * 1024),
+    (3, 128 * 1024, 8 * 1024 * 1024), (0, 0, 0), (0, 1, 0),
+    (512, 7, 7), (3, 7, 7), (3, 9, 7), (7, 7, 7), (9, 9, 7),
+])
+def test_read_regular_bytes_bounded_reads(tmp_path, observer_module, monkeypatch, reported, actual, limit):
+    import io
+
+    path = tmp_path / "receipt"
+    path.write_bytes(b"x" * reported)  # Keep both real signatures stable while varying the readable bytes.
+    source = io.BytesIO(bytes(i % 251 for i in range(actual)))
+    requests = []
+    fdopen = os.fdopen
+
+    def read(size):
+        assert 0 < size <= limit + 1 - source.tell()
+        requests.append(size)
+        return source.read(size)
+
+    def tracked(fd, *args, **kwargs):
+        stream = fdopen(fd, *args, **kwargs)
+        stream.read = read
+        return stream
+
+    monkeypatch.setattr(os, "fdopen", tracked)
+    if actual > limit:
+        with pytest.raises(ValueError, match=f"Input exceeds {limit} bytes"):
+            observer_module.read_regular_bytes(path, limit)
+    else:
+        assert observer_module.read_regular_bytes(path, limit) == source.getvalue()
+    assert source.tell() == min(actual, limit + 1)
+    assert requests[0] <= reported + 1
+    assert max(requests[1:], default=0) <= 64 * 1024
+    assert len(requests) <= (2 if reported == actual else 8)
+
+
+@pytest.mark.parametrize("change", ["grow", "replace"])
+def test_read_regular_bytes_change_precedes_limit(tmp_path, observer_module, monkeypatch, change):
+    path = tmp_path / "receipt"
+    path.write_bytes(b"ab" if change == "grow" else b"abc")
+    fstat = os.fstat
+    calls = 0
+
+    def change_after_stat(fd):
+        nonlocal calls
+        result = fstat(fd)
+        calls += 1
+        if change == "grow" and calls == 1:
+            path.write_bytes(b"abc")
+        if change == "replace" and calls == 2:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"xyz")
+            replacement.replace(path)
+        return result
+
+    monkeypatch.setattr(os, "fstat", change_after_stat)
+    with pytest.raises(ValueError, match="Input changed during observation"):
+        observer_module.read_regular_bytes(path, limit=2)
 
 
 @pytest.mark.parametrize(('budget', 'count', 'limit'), [(None, 96, 1), ('1', 96, 1), ('4', 32, 1),
