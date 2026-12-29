@@ -1,6 +1,7 @@
 """Offline combined-policy tests with synthetic searches and real parsers/caches."""
 import json
 import sqlite3
+import sys
 from collections import Counter
 from contextlib import closing
 from importlib import import_module
@@ -213,6 +214,137 @@ def databases(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pe.subprocess, 'run', run)
     return config, calls
+
+
+def scoped_session(config, scope):
+    path = config.with_name(f'{scope}.json')
+    path.write_text(json.dumps(dict(json.loads(config.read_text()), search_scope=scope)))
+    return pe.ProteinEvidence(path, 2)
+
+
+def test_decision_scope_static_pins_and_contract(databases, monkeypatch, capsys):
+    config, calls = databases
+    data = json.loads(config.read_text())
+    argv = ['protein_evidence.py', 'pin']
+    for key in ('swissprot_prefix', 'swissprot_metadata', 'omamer_db', 'cache', 'memory_gb'):
+        argv.extend(['--' + key.replace('_', '-'), str(data[key])])
+    for extra, scope in [([], 'decision'), (['--search-scope', 'full'], 'full')]:
+        monkeypatch.setattr(sys, 'argv', argv + extra)
+        pe.main()
+        assert json.loads(capsys.readouterr().out) == dict(data, search_scope=scope)
+    monkeypatch.setattr(sys, 'argv', argv + ['--search-scope', 'both'])
+    with pytest.raises(SystemExit) as exc:
+        pe.main()
+    assert exc.value.code == 2 and '--search-scope' in capsys.readouterr().err
+    legacy = pe.ProteinEvidence(config, 2)
+    assert legacy.contract == scoped_session(config, 'full').contract
+    assert legacy.contract['search_scope'] == 'full'
+    assert scoped_session(config, 'decision').contract == dict(legacy.contract, search_scope='decision')
+    for invalid in (None, '', 'both', 'Decision', False, [], {}):
+        config.write_text(json.dumps(dict(data, search_scope=invalid)))
+        with pytest.raises(ValueError, match='search_scope'):
+            pe.ProteinEvidence(config)
+    config.write_text(json.dumps(dict(data, scope='decision')))
+    with pytest.raises(ValueError, match='configuration'):
+        pe.ProteinEvidence(config)
+    assert not calls
+
+
+def test_decision_scope_static_rescue_paths(databases, monkeypatch):
+    config, calls = databases
+    batches = []
+
+    def swiss_search(queries, *args, bind_queries):
+        assert bind_queries
+        batches.append(set(queries.values()))
+        return {q: [hit('te_related', 'T')] if p == PROTEINS[0] else [] for q, p in queries.items()}, {}, len(queries)
+
+    monkeypatch.setattr(pe.swiss, 'search', swiss_search)
+    paths = [dict(model_id='main', sequence=CDS[3], alternative_coding_paths=[
+        dict(model_id='alt', sequence=CDS[0]), dict(model_id='short', sequence='ATGAAATAA')]),
+        dict(model_id='duplicate', sequence=CDS[0])]
+    decision = scoped_session(config, 'decision')
+    rows = decision.rescue_decisions(paths, 1)
+    assert [r['withhold'] for r in rows] == [False, True, False, True]
+    assert rows[1]['reason'] == pe.TE_REASON
+    assert rows[2]['reason'] == rows[2]['evidence']['omamer']['reason'] == 'too_short'
+    assert rows[0]['evidence']['swissprot']['group'] == 'no_informative_hit'
+    assert rows[0]['evidence']['omamer']['reason'] == rows[1]['evidence']['omamer']['reason'] == 'not_searched'
+    context, = decision.rescue_decisions([dict(model_id='dual', sequence='ATGAAATGA')], 27)
+    assert context['reason'] == 'context_dependent_code' and context['evidence'] is None
+    assert not calls and not (decision.cache / 'omamer').exists()
+    assert decision.counts == dict(batch_unique=3, swissprot_searched=2, omamer_searched=0)
+    full = scoped_session(config, 'full')
+    audited = full.rescue_decisions(paths, 1)
+    assert batches == [{PROTEINS[0], PROTEINS[3]}] * 2
+    assert calls['oma_queries'] == full.counts['omamer_searched'] == 2
+    assert audited[0]['evidence']['omamer']['reason'] == 'no_hog'
+    assert audited[1]['evidence']['omamer']['intact']
+    for i, row in enumerate(rows):
+        assert row == {**audited[i], 'evidence': dict(audited[i]['evidence'], omamer=row['evidence']['omamer'])}
+
+
+def test_rescue_scope_transitions_share_verified_hits(databases):
+    config, calls = databases
+    paths = [dict(model_id='primary', sequence=CDS[3], alternative_coding_paths=[dict(model_id='te', sequence=CDS[0])])]
+    decision = scoped_session(config, 'decision')
+    original = decision.rescue_decisions(paths, 1)
+    assert [row['withhold'] for row in original] == [False, True]
+    assert calls['swiss_queries'] == 2 and not calls['omamer']
+    full = scoped_session(config, 'full')
+    audited = full.rescue_decisions(paths, 1)
+    assert full.counts == dict(batch_unique=2, swissprot_searched=0, omamer_searched=2)
+    assert decision.rescue_decisions(paths, 1) == original
+    assert pe.ProteinEvidence(config, 2).rescue_decisions(paths, 1) == audited
+    assert calls['swiss_queries'] == calls['oma_queries'] == 2
+
+
+def test_decision_scope_static_architecture_batch_and_cache(databases):
+    config, calls = databases
+    # No positive Swiss-Prot rows are needed to exercise both real SQLite caches.
+    fusion = PROTEINS[3]
+    a, b, c, d, e = ('M' + aa * 99 for aa in 'ANQRS')
+    alternatives = {'native': (fusion, [a, b]), 'same': (fusion, [a + '*', b]),
+                    'projected': (fusion, [a + '*', c]), 'audit_merge': (d, [c, e]),
+                    'short': (None, ['MK', e])}
+    audit_only = alternatives.keys() - {'native'}
+    decision = scoped_session(config, 'decision')
+    rows = pe.assess_architectures(decision, alternatives, audit_only=audit_only)
+    assert decision.counts == dict(batch_unique=3, swissprot_searched=3, omamer_searched=3)
+    assert calls['swiss_queries'] == calls['oma_queries'] == 3
+    assert rows['same'] == rows['native']
+    assert rows['projected']['fusion'] == rows['native']['fusion']
+    assert rows['projected']['products'][0] == rows['native']['products'][0]
+    assert rows['projected']['reason'] == rows['audit_merge']['reason'] == 'not_searched'
+    missing = rows['projected']['products'][1]
+    assert missing['protein_sha256'] == pe.sequence_key(c)
+    assert missing['swissprot']['group'] == 'not_assessed'
+    assert missing['swissprot']['no_support_reason'] == missing['omamer']['reason'] == 'not_searched'
+    assert rows['short']['fusion'] is None and rows['short']['products'][0]['omamer']['reason'] == 'too_short'
+    assert pe.architecture(missing, [evidence('A', 'X'), evidence('B', 'Y')])['reason'] == 'not_searched'
+
+    full = scoped_session(config, 'full')
+    audited = pe.assess_architectures(full, alternatives, audit_only=audit_only)
+    assert full.counts == dict(batch_unique=7, swissprot_searched=3, omamer_searched=3)
+    assert audited['native'] == rows['native'] and audited['projected']['products'][1]['omamer']['intact']
+    assert pe.assess_architectures(decision, alternatives, audit_only=audit_only) == rows
+    assert pe.assess_architectures(full, alternatives) == audited
+    assert calls == dict(createdb=2, mmseqs=2, omamer=2, swiss_queries=6, oma_queries=6)
+    cold_config = config.with_name('cold.json')
+    cold_config.write_text(json.dumps(dict(json.loads(config.read_text()), cache=str(config.parent / 'cold'))))
+    cold = pe.ProteinEvidence(cold_config, 2)
+    assert pe.assess_architectures(cold, alternatives) == audited
+    assert cold.counts == dict(batch_unique=7, swissprot_searched=6, omamer_searched=6)
+    skipped = pe.assess_architectures(decision, {'merge': alternatives['audit_merge']}, audit_only=['merge'])
+    assert skipped['merge'] == rows['audit_merge']
+    assert decision.counts == dict(batch_unique=6, swissprot_searched=3, omamer_searched=3)
+    with pytest.raises(ValueError, match='Invalid evidence protein'):
+        pe.assess_architectures(decision, {'bad': ('M*K', [a, b])}, audit_only=['bad'])
+    decision.db.write_text('changed')
+    with pytest.raises(OSError):
+        pe.assess_architectures(decision, alternatives, audit_only=alternatives)
+    with pytest.raises(OSError):
+        decision.rescue_decisions([dict(model_id='main', sequence=CDS[3])], 1)
 
 
 def test_short_translations_are_unassessed_and_the_cds_gate_is_independent(databases):

@@ -40,6 +40,11 @@ The cache binds one pair in immutable `databases.json`. Changing release
 requires a new cache and new rescue output. Keep cache and stage directories
 disjoint. Use immutable local databases and a private cache.
 
+`pin` writes `"search_scope": "decision"` by default. Add
+`--search-scope full` to the pin command for a complete audit. Older configs
+without `search_scope` retain full searches. Only `decision` and `full` are
+valid explicit values. Both scopes require both verified databases and tools.
+
 ```bash
 for s in Genus_one Genus_two Genus_three; do
   b="$TRIAL/$s"
@@ -58,6 +63,39 @@ and the guide tree can be inherited from rescue. Supply the original
 `--oriongeno-inputs` and rooted `--species-tree` at planning if needed.
 The additional split route needs two native predictions and sister groups.
 Use the standard verified rescue comparisons. Omit RNA options for this trial.
+
+## Search scope
+
+* In `decision`, rescue checks Swiss-Prot for every eligible primary and
+  alternative coding path. Only the strong TE-only hold can change admission,
+  so rescue omits OMAmer.
+* Refinement requests both databases for every native split pair and every
+  merge that could enter the sequence recount. This includes projected joins
+  that could fall back to that recount and proposals that may later lose to
+  another edit. Native boundary, fixed-donor and BUSCO checks keep their
+  evidence. Projected splits and merges outside the recount contribute no
+  queries of their own. All proposals still participate in the usual donor
+  and competition checks.
+* `full` also requests rescue HOGs and the audit-only comparisons. Use it to
+  inspect disagreements with panel or reviewed calls. In `decision`, those
+  conflicts can be unavailable. An audit-only alternative reuses any sequences
+  already requested in the same target batch, including a complete comparison
+  when all sequences are available.
+
+For omitted searches, look for `not_searched` in OMAmer `reason` and, when
+Swiss-Prot was omitted, in `no_support_reason` with group `not_assessed`.
+Incomplete comparisons have reason `not_searched` and null support flags.
+These markers are distinct from a searched `no_hog` or `no_informative_hit`,
+`too_short` products and unavailable translations. They never enter the
+sequence caches. Switching to `full` can reuse verified hits and negatives
+and will request the missing evidence.
+
+The resolved scope enters the rescue plan and refinement effective receipt.
+Use a new rescue output when changing scope. Repeat the same refinement
+configuration for `run`, `finalize`, `status` and `qc`. The cache can be shared
+across scopes. `batch_unique` sums unique normalized translations requested per
+batch, including short products. `swissprot_searched` and `omamer_searched`
+count actual uncached queries. A warm cache can make either count zero.
 
 ## Reuse and A/B comparison
 
@@ -131,7 +169,7 @@ with Swiss-Prot group `not_assessed`. This gives no support to either
 architecture. The genomic CDS floor and reviewed exceptions still apply
 independently. Inspect `short_cds.tsv` for length decisions.
 
-OMAmer must return exactly one row per eligible query, including explicit
+OMAmer must return exactly one row per submitted query, including explicit
 `N/A` assignments for no HOG. The 2.1 reader ignores `!` metadata and
 rejects duplicate columns or competing aliases. Intact means
 `qseq_overlap` ≥ 0.8 and actual FASTA length divided by
@@ -141,7 +179,7 @@ Subfamilies of the same root HOG count as one family.
 
 * `rescued/<species>/protein_evidence.json` reports every previously accepted
   primary and alternative, its code, CDS and protein hashes, Swiss-Prot class,
-  supporting accessions, HOG measurements, filter reason and final admission.
+  supporting accessions, HOG measurements or search status, filter reason and final admission.
   Only `strong_swissprot_te_only` triggers the protein filter. The independent
   length gate and normal sibling ranking still apply. Mixed, other-only, weak
   and absent hits do not trigger removal. Context-dependent codes are unassessed.
@@ -496,6 +534,9 @@ CDS, GFF and protein bytes across cold and warm runs. Exclude absolute paths,
 wall times and receipt timestamps. Report all differences. Compare policy-off
 and policy-on separately by locus, including TE-only holds and every new
 split. No-hit rescue paths outside affected groups must be unchanged.
+To compare search scopes, start both with separate cold caches and identical
+inputs. Compare admissions, selected loci and output sequences directly.
+Check audit differences against the omitted searches and shared sequences.
 For an offline cache and decision check run
 `python -m pytest -q workflow/tests/test_protein_evidence.py`.
 

@@ -761,6 +761,27 @@ def _track_copy_ties(ties, protein, hit, rank):
 _HELD_SPLITS = ('insufficient_collinear_donor_species', 'split_support_on_one_sister_branch')
 
 
+def assess_proposals(evidence, splits, *, merges=None, native=None):
+    """Scope only the DB comparisons. Every proposal still competes in the donor panel."""
+    alternatives = {key: (c['source_protein'], c['proteins']) for key, c in splits.items()}
+    alternatives.update(merges or {})
+
+    def audit_only():
+        for key, candidate in splits.items():
+            # The boundary, fixed-donor and BUSCO routes all require a native pair.
+            if not boundaries.native_pair(candidate):
+                yield key
+        for shape in merges or ():
+            candidate = (native or {}).get(shape, {})
+            # DonorSearch.support can recount projected joins too. A contested
+            # slide may lose slide_shape before that pass, so keep it eligible.
+            recount = 'sequence_claims' in candidate and 'decision' in candidate and 'donor_shift' not in candidate
+            if not candidate.get('sequence_only') and not recount:
+                yield shape
+
+    return protein_policy.assess_architectures(evidence, alternatives, audit_only=audit_only())
+
+
 def _fixed_donor_candidate(candidate, record):
     """Reconsider only native splits still short of positional support."""
     evidence = record['protein_evidence']
@@ -3290,8 +3311,7 @@ class DonorSearch:
         spanning_loci = defaultdict(lambda: defaultdict(set))
         spanning_rna_donors = defaultdict(lambda: defaultdict(set))
         if self.protein_evidence is not None and architectures is None:
-            architectures = protein_policy.assess_architectures(self.protein_evidence, {
-                key: (c['source_protein'], c['proteins']) for key, c in candidates.items()})
+            architectures = assess_proposals(self.protein_evidence, candidates)
         pilot = (self.protein_boundary_mode != 'default' or self.protein_evidence is not None) and any(
             key not in accession_keys and boundaries.native_pair(c)
             and (self.protein_evidence is None or architectures[key]['reason'] == 'concordant_split')

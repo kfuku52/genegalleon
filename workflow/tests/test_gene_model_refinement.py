@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from workflow.tests.test_projected_refinement import complementary_projection as complementary_projection
+
 SUPPORT = Path(__file__).resolve().parents[1] / "support"
 sys.path.insert(0, str(SUPPORT))
 
@@ -3842,15 +3844,17 @@ def test_short_pair_combined_recount(flanked_native_pair, monkeypatch, case):
                     'third_conflict': 'conflicting_unpaired_hit'}[case] in excluded.values()
 
 
+@pytest.mark.parametrize('scope', ['full', 'decision'])
 @pytest.mark.parametrize('case', ['clean', 'fusion_hog', 'same_root', 'hog_only', 'off_locus', 'rival',
                                   'projection', 'strong_panel', 'spanning_donor', 'reverse_rival',
                                   'third_weak', 'third_terminus', 'third_flanks', 'third_unpaired',
                                   'third_flanks_rival', 'third_flanks_projection', 'third_weak_rival',
                                   'third_terminus_projection', 'third_assigned', 'third_internal',
                                   'third_off_locus', 'third_unpaired_rival', 'third_missing_reverse'])
-def test_combined_policy_uses_terminal_reciprocal_pairs_and_preserves_panel(flanked_native_pair, monkeypatch, case):
+def test_combined_policy_uses_terminal_reciprocal_pairs_and_preserves_panel(flanked_native_pair, monkeypatch, case, scope):
     f = flanked_native_pair
     calls = _combined_panel(f, monkeypatch, case)
+    f.search.protein_evidence.search_scope = scope
     a, b = f.candidate['proteins']
     fusion = f.candidate['source_protein']
     claims = {}
@@ -4408,16 +4412,18 @@ def test_fixed_donor_reverse_veto_keeps_original_reason(fixed_split, case, reaso
     assert 'pair_role' not in audit['checked_pairs']['far']
 
 
+@pytest.mark.parametrize('scope', ['full', 'decision'])
 @pytest.mark.parametrize('case,reason', [
     ('valid', 'split_applied'), ('internal_gene', 'conflicting_source_ownership'),
     ('rna', 'possible_target_fusion_one_rna_witness'), ('junction', 'possible_target_fusion_replicated_junction'),
     ('short_cds', 'short_complete_cds'), ('competing', 'competing_splits'),
 ])
-def test_fixed_donor_publication_and_vetoes(tmp_path, fixed_split, monkeypatch, case, reason):
+def test_fixed_donor_publication_and_vetoes(tmp_path, fixed_split, monkeypatch, case, reason, scope):
     from contextlib import nullcontext
 
     fixture = import_module('test_projected_refinement')
     f = fixed_split
+    f.search.protein_evidence.search_scope = scope
     paths = f.candidate['paths']
     first, second = paths
     original = fixture.source_model('g', [[1000, first['end']-6, 0], second['cds'][0]],
@@ -4470,6 +4476,7 @@ def test_fixed_donor_publication_and_vetoes(tmp_path, fixed_split, monkeypatch, 
         assert not genes and not audit and list(selected) == ['target_g']
 
 
+@pytest.mark.parametrize('scope', ['full', 'decision'])
 @pytest.mark.parametrize('case', [
     'native', 'outside', 'missing_bed', 'ordinary', 'independent', 'strict', 'prior', 'weak_extra', 'held',
     'disabled', 'one_group', 'minimum', 'weak', 'tie', 'duplicate', 'junction', 'missing_part',
@@ -4477,7 +4484,7 @@ def test_fixed_donor_publication_and_vetoes(tmp_path, fixed_split, monkeypatch, 
     'rna', 'intervening', 'protected', 'competing', 'unsafe_start', 'short',
     'tied_recount', 'tied_discordant', 'tied_prior', 'tied_discordant_prior', 'tied_te', 'tied_rna', 'tied_ambiguous',
 ])
-def test_sequence_merge_from_nomination_to_adoption(tmp_path, monkeypatch, case):
+def test_sequence_merge_from_nomination_to_adoption(tmp_path, monkeypatch, case, scope):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -4564,7 +4571,7 @@ def test_sequence_merge_from_nomination_to_adoption(tmp_path, monkeypatch, case)
         return values
 
     if case != 'disabled':
-        search.protein_evidence = SimpleNamespace(search=compare)
+        search.protein_evidence = SimpleNamespace(search=compare, search_scope=scope)
 
     def search_once(proteins):
         batches.append(tuple(proteins))
@@ -5098,6 +5105,73 @@ def test_sequence_merge_copy_proof_stays_local_to_join(tmp_path, mixed):
         assert record['sequence_merge']['excluded_donors']['fragment'] == 'rival_fragment_assignment'
 
 
+@pytest.mark.parametrize('dispersed', [True, False])
+def test_decision_scope_preserves_projected_split_adoption(complementary_projection, dispersed):
+    from types import SimpleNamespace
+
+    from workflow.tests.test_protein_evidence import evidence
+
+    f = complementary_projection
+    if dispersed:
+        f.search.positions['d1']['x'] = ('x', 'other', '+', 10, 370)
+    batches = []
+
+    def compare(proteins):
+        batches.append(set(proteins))
+        return {p: evidence('F', 'X') if p == f.original['protein'] else evidence() for p in batches[-1]}
+
+    f.search.protein_evidence = SimpleNamespace(search=compare, search_scope='full')
+    full, = f.evaluate()
+    genes = f.genes
+    assert bool(genes) != dispersed
+    assert full.pop('protein_evidence')['reason'] == 'intact_fusion_support'
+    f.search.protein_evidence.search_scope = 'decision'
+    decision, = f.evaluate()
+    skipped = decision.pop('protein_evidence')
+    assert skipped['reason'] == 'not_searched' and skipped['intact_fusion_hog'] is None
+    assert decision == full and f.genes == genes
+    assert batches == [{f.original['protein'], *f.proteins}]
+
+
+def test_decision_scope_merge_routes_and_audits():
+    from types import SimpleNamespace
+
+    from workflow.tests.test_protein_evidence import CDS, PROTEINS, evidence
+
+    batches = []
+
+    def compare(proteins):
+        batches.append(set(proteins))
+        return {p: evidence() for p in batches[-1]}
+
+    def assess(scope, flags):
+        review = dict(candidate_id='merge', seqid='c', strand='+', cds=[[0, len(CDS[0]), 0]],
+                      owner_overlap=[dict(gene_id=g) for g in 'ab'], cds_sha256=hashlib.sha256(CDS[0].encode()).hexdigest())
+        checked = dict(review, problems=[], sequence=CDS[0])
+        shape = refinement.coding_shape(review)
+        originals = {'a': {'protein': PROTEINS[1]}, 'b': {'protein': PROTEINS[2]}}
+        native = {shape: dict(review=review, checked=checked, **flags)} if flags else {}
+        automatic = [] if native else [(review, checked)]
+        records, decisions = {}, []
+        refinement.assess_protein_alternatives(
+            SimpleNamespace(search=compare, search_scope=scope), 'target', 1, {}, None, originals,
+            {}, native, automatic, [], records, decisions)
+        assert decisions == [records[shape]] and decisions[0]['reason'] == 'merge_not_applied'
+        if flags.get('sequence_only'):
+            assert native[shape]['decision'] is records[shape]
+        return decisions[0]['protein_evidence']
+
+    full = assess('full', {})
+    for flags in ({}, {'verification_only': True}, {'sequence_claims': {}},
+                  {'decision': {}, 'sequence_claims': {}, 'donor_shift': {}}):
+        assert assess('decision', flags)['reason'] == 'not_searched'
+    assert batches == [set(PROTEINS[:3])]
+    for flags in ({'sequence_only': True}, {'decision': {}, 'sequence_claims': {}},
+                  {'decision': {}, 'sequence_claims': {}, 'slide_shape': 'verifier'}):
+        assert assess('decision', flags) == full
+    assert batches == [set(PROTEINS[:3])] * 4
+
+
 def test_protein_evidence_only_invalidates_effective_stage(tmp_path):
     from types import SimpleNamespace
 
@@ -5131,8 +5205,14 @@ def test_protein_evidence_only_invalidates_effective_stage(tmp_path):
     for option in (session, None):
         stages = refinement.inspect_stages(root, value, protein_evidence=option)
         assert [name for name, valid in stages.items() if not valid] == ['effective']
+    session.contract = {'schema': 1, 'search_scope': 'decision'}
+    refinement.finalize(root, value, protein_evidence=session)
+    session.contract = {'schema': 1, 'search_scope': 'full'}
+    stages = refinement.inspect_stages(root, value, protein_evidence=session)
+    assert [name for name, valid in stages.items() if not valid] == ['effective']
 
 
+@pytest.mark.parametrize('scope', ['full', 'decision'])
 @pytest.mark.parametrize('case', [
     'flank_orientation', 'cross_block', 'reuse', 'no_busco', 'already_accepted', 'synonymous', 'noncanonical',
     'empty_window', 'cross_chr_touch', 'cross_chr_no_busco', 'cross_chr_wrong_strand', 'cross_chr_off_locus',
@@ -5142,7 +5222,7 @@ def test_protein_evidence_only_invalidates_effective_stage(tmp_path):
     'off_locus', 'wrong_order', 'wrong_strand', 'projection', 'copy', 'fusion', 'one_branch', 'minimum',
     'missing_reverse', 'fusion_hog', 'hog_only', 'te', 'competing', 'length', 'lower_score',
 ])
-def test_busco_only_resolves_exclusive_peripheral_ambiguity(tmp_path, flanked_native_pair, monkeypatch, case):
+def test_busco_only_resolves_exclusive_peripheral_ambiguity(tmp_path, flanked_native_pair, monkeypatch, case, scope):
     from workflow.tests.test_refinement_split_busco import paired_files, pin
 
     f = flanked_native_pair
@@ -5168,6 +5248,7 @@ def test_busco_only_resolves_exclusive_peripheral_ambiguity(tmp_path, flanked_na
                        source_protein=original['protein'])
     f.hits.clear()
     _combined_panel(f, monkeypatch, case)
+    f.search.protein_evidence.search_scope = scope
     if case == 'te':
         scores = f.search.protein_evidence.search(f.candidate['proteins'])
         scores[original['protein']]['swissprot']['group'] = 'both'

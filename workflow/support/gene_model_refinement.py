@@ -3851,7 +3851,7 @@ def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
 def assess_protein_alternatives(evidence, species, code, params, genome, originals, splits, native, automatic,
                                 options, records, decisions):
     """Batch both architectures, including validated candidates held by the panel."""
-    alternatives = {key: (c['source_protein'], c['proteins']) for key, c in splits.items()}
+    alternatives = {}
     merges = {coding_shape(row): (row, None) for row in options}
     merges.update({shape: (c['review'], c['checked']) for shape, c in native.items()
                    if len(c['review']['owner_overlap']) >= 2})
@@ -3875,7 +3875,7 @@ def assess_protein_alternatives(evidence, species, code, params, genome, origina
             continue
         fusion = protein_policy.swiss.protein(checked['sequence'], code)
         alternatives[shape] = fusion, [originals[g].get('protein') for g in record['source_gene_ids']]
-    results = protein_policy.assess_architectures(evidence, alternatives)
+    results = refinement_native_splits.assess_proposals(evidence, splits, merges=alternatives, native=native)
     for shape in merges.keys() & results.keys():
         records[shape]['protein_evidence'] = results[shape]
         if native.get(shape, {}).get('sequence_only'):

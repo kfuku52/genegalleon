@@ -24,6 +24,8 @@ else:
 STRONG = dict(swiss.DEFAULTS, evalue=1e-10, query_coverage=.8, target_coverage=.8)
 MIN_IDENTITY_PCT = 35
 OMA = dict(min_length=6, min_overlap=.8, min_ratio=.8, max_ratio=1.25)
+SEARCH_SCOPES = ('decision', 'full')
+NOT_SEARCHED = 'not_searched'
 TE_REASON = 'strong_swissprot_te_only'
 SPLIT_BASIS = 'oriongeno_reciprocal_boundaries_swissprot_omamer'
 ABSTENTIONS = frozenset({'missing_paired_protein_hit', 'insufficient_full_length_homology',
@@ -32,6 +34,21 @@ ABSTENTIONS = frozenset({'missing_paired_protein_hit', 'insufficient_full_length
 
 def sequence_key(protein):
     return hashlib.sha256(protein.encode('ascii')).hexdigest()
+
+
+def _decision_only(evidence):
+    return getattr(evidence, 'search_scope', 'full') == 'decision'
+
+
+def _unassessed_hog(reason=NOT_SEARCHED):
+    return dict(qseqlen=None, hog=None, root=None, intact=False if reason == 'too_short' else None, reason=reason)
+
+
+def _normalize(protein):
+    sequence = protein.removesuffix('*')
+    if not re.fullmatch('[A-Z]+', sequence):
+        raise ValueError('Invalid evidence protein')
+    return sequence
 
 
 def swiss_support(hits):
@@ -47,6 +64,13 @@ def swiss_support(hits):
                 strong=strong if group == strong and supported else None,
                 strong_accessions=qualified,
                 hits=[{k: h[k] for k in fields} for h in hits if h['accession'] in reported])
+
+
+def _unassessed(sequence):
+    reason = 'too_short' if len(sequence) < OMA['min_length'] else NOT_SEARCHED
+    return dict(protein_sha256=sequence_key(sequence), length=len(sequence),
+                swissprot=dict(swiss_support([]), group='not_assessed', no_support_reason=reason),
+                omamer=_unassessed_hog(reason))
 
 
 def read_omamer(path, queries):
@@ -117,9 +141,13 @@ class ProteinEvidence:
         config = Path(config).resolve(strict=True)
         self.proof.read([config])
         data = json.loads(config.read_text())
-        if set(data) != {'swissprot_prefix', 'swissprot_metadata', 'omamer_db', 'cache',
-                         'swissprot_sha256', 'omamer_sha256', 'memory_gb'}:
+        required = {'swissprot_prefix', 'swissprot_metadata', 'omamer_db', 'cache',
+                    'swissprot_sha256', 'omamer_sha256', 'memory_gb'}
+        if not isinstance(data, dict) or set(data) - {'search_scope'} != required:
             raise ValueError('Expected the pinned protein evidence configuration')
+        self.search_scope = data.get('search_scope', 'full')
+        if self.search_scope not in SEARCH_SCOPES:
+            raise ValueError('Expected search_scope to be decision or full')
         self.cpus, self.memory = cpus, data['memory_gb']
         if any(type(x) is not int or x < 1 for x in (self.cpus, self.memory)):
             raise ValueError('Positive CPUs and memory required')
@@ -135,7 +163,8 @@ class ProteinEvidence:
             raise ValueError('Protein database SHA256 mismatch')
         tools = {name: tool_identity(name, self.proof) for name in ('mmseqs', 'omamer')}
         files = self.proof.read([Path(__file__), Path(swiss.__file__)])
-        self.contract = dict(schema=1, databases=pins, tools=tools, swissprot=STRONG, ordinary=swiss.DEFAULTS,
+        self.contract = dict(schema=1, search_scope=self.search_scope, databases=pins, tools=tools,
+                             swissprot=STRONG, ordinary=swiss.DEFAULTS,
                              min_identity_pct=MIN_IDENTITY_PCT, omamer=OMA,
                              implementation={Path(k).name: v for k, v in files.items()})
         # Refuse mixed releases even across separate species commands.
@@ -186,24 +215,19 @@ class ProteinEvidence:
             self.counts['omamer_searched'] += len(missing)
         return result
 
-    def search(self, proteins):
+    def search(self, proteins, *, swiss_only=False):
         """Deduplicate by amino acids, including identical translations from different codes."""
-        normalized = {p: p.removesuffix('*') for p in proteins if p}
+        normalized = {p: _normalize(p) for p in dict.fromkeys(proteins) if p}
         if not normalized:
             return {}
         queries, results = {}, {}
         for p in set(normalized.values()):
-            if not re.fullmatch('[A-Z]+', p):
-                raise ValueError('Invalid evidence protein')
-            q = sequence_key(p)
             # OMAmer 2.1 omits these queries. Never infer a negative result
             # from a missing row, or relax the separate genomic CDS gate.
             if len(p) < OMA['min_length']:
-                results[p] = dict(protein_sha256=q, length=len(p),
-                                  swissprot=dict(swiss_support([]), group='not_assessed', no_support_reason='too_short'),
-                                  omamer=dict(qseqlen=None, hog=None, root=None, intact=False, reason='too_short'))
+                results[p] = _unassessed(p)
             else:
-                queries[q] = p
+                queries[sequence_key(p)] = p
         self.check()
         self.counts.update(batch_unique=len(queries) + len(results))
         if queries:
@@ -211,10 +235,11 @@ class ProteinEvidence:
                                           swiss.DEFAULTS, self.contract['tools']['mmseqs']['version'],
                                           self.proof, self.cpus, self.memory, None, bind_queries=True)
             self.counts.update(swissprot_searched=fresh)
-            hogs = self._omamer(queries)
+            hogs = None if swiss_only else self._omamer(queries)
             self.check()
             for q, p in queries.items():
-                results[p] = dict(protein_sha256=q, length=len(p), swissprot=swiss_support(hits[q]), omamer=hogs[q])
+                results[p] = dict(protein_sha256=q, length=len(p), swissprot=swiss_support(hits[q]),
+                                  omamer=_unassessed_hog() if swiss_only else hogs[q])
         return {original: results[p] for original, p in normalized.items()}
 
     def rescue_decisions(self, accepted, code):
@@ -222,7 +247,8 @@ class ProteinEvidence:
         proteins = {p['model_id']: swiss.protein(p['sequence'], code) for p in paths}
         if len(proteins) != len(paths) or any(p.get('problems') for p in paths):
             raise ValueError('Expected unique previously admitted coding paths')
-        evidence = self.search(proteins.values())
+        options = {'swiss_only': True} if _decision_only(self) else {}
+        evidence = self.search(proteins.values(), **options)
         rows = []
         for path in paths:
             identifier = path['model_id']
@@ -237,6 +263,9 @@ class ProteinEvidence:
 
 def architecture(fusion, parts):
     """Compare actual competing sequences. A family assignment never supplies a donor."""
+    if any(p and p['omamer'].get('reason') == NOT_SEARCHED for p in [fusion, *parts]):
+        return dict(fusion=fusion, products=parts, distinct_intact_hogs=None, separate_swissprot=None,
+                    intact_fusion_hog=None, strong_fusion_hit=None, conflicts=[], reason=NOT_SEARCHED)
     split = all(parts) and len(parts) >= 2
     families = [p['omamer']['root'] for p in parts if p and p['omamer']['intact']]
     distinct = split and len(set(families)) == len(parts)
@@ -266,9 +295,24 @@ def architecture(fusion, parts):
                 intact_fusion_hog=intact_hog, strong_fusion_hit=intact_hit, conflicts=conflicts, reason=reason)
 
 
-def assess_architectures(evidence, alternatives):
-    """Run both searches once for the union of split and merge alternatives in a target."""
-    results = evidence.search(p for fusion, parts in alternatives.values() for p in (fusion, *parts))
+def assess_architectures(evidence, alternatives, *, audit_only=()):
+    """Batch deciding sequences once and reuse them even on audit-only alternatives."""
+    omitted = set(audit_only) if _decision_only(evidence) else set()
+    wanted, extra = set(), set()
+    for key, (fusion, parts) in alternatives.items():
+        batch = extra if key in omitted else wanted
+        batch.update(p for p in (fusion, *parts) if p)
+    # Validate even the sequences that won't be submitted, before running either tool.
+    unrequested = {p: _normalize(p) for p in extra - wanted}
+    if unrequested and not wanted and hasattr(evidence, 'check'):
+        evidence.check()
+    results = evidence.search(wanted) if wanted else {}
+    if unrequested:
+        # A skipped comparison can share some or all of its sequences with a
+        # deciding proposal. Only mark sequences outside this batch's union.
+        available = {p.removesuffix('*'): results[p] for p in wanted}
+        for protein, sequence in unrequested.items():
+            results[protein] = available[sequence] if sequence in available else _unassessed(sequence)
 
     def lookup(protein):
         return results[protein] if protein else None
@@ -333,6 +377,8 @@ def main():
     for field in ('swissprot-prefix', 'swissprot-metadata', 'omamer-db', 'cache'):
         pin.add_argument('--' + field, type=Path, required=True)
     pin.add_argument('--memory-gb', type=int, default=8)
+    pin.add_argument('--search-scope', choices=SEARCH_SCOPES, default='decision',
+                     help='Search for adoption decisions only (default) or include full audit comparisons')
     replay = commands.add_parser('rescue', help='Apply the policy to a completed compact rescue')
     replay.add_argument('--previous-output', type=Path, required=True)
     replay.add_argument('--output', type=Path, required=True)
