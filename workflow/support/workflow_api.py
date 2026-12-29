@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import time
+from bisect import bisect_right
 from pathlib import Path
 
 from metadata_store import archived_children, archived_exists
@@ -66,9 +67,11 @@ def _physical_entries(directory):
         return contextlib.nullcontext(())
 
 
-def inventory(directory, *, pattern=None, directories=False, limit=10000):
-    """Bound allocation and propagate I/O errors that pathlib glob suppresses."""
-    selected = []
+def _inventory_names(directory, *, pattern=None, directories=False, limit):
+    """List sorted basenames, counting live entries before deduplicating the union."""
+    # Preserve the archive's ordered runs so sorted() can merge them cheaply.
+    names = {}
+    live_count = 0
     with _physical_entries(directory) as entries:
         for entry in entries:
             if entry.name.startswith("."):
@@ -77,19 +80,35 @@ def inventory(directory, *, pattern=None, directories=False, limit=10000):
                 continue
             if pattern is not None and not (entry.name.startswith(pattern) and entry.name.endswith(".json")):
                 continue
-            selected.append(Path(entry.path))
-            if len(selected) > limit:
+            live_count += 1
+            if live_count > limit:
                 raise ValueError("observation inventory exceeds configured bound")
-    selected = set(selected)
-    for path in archived_children(directory, directories=directories, observe=provenance.observe_path):
-        if path.name.startswith("."):
-            continue
-        if pattern is not None and not (path.name.startswith(pattern) and path.name.endswith(".json")):
-            continue
-        selected.add(path)
-        if len(selected) > limit:
-            raise ValueError("observation inventory exceeds configured bound")
-    return sorted(selected)
+            names[entry.name] = None
+
+    overflow = False
+
+    def collect_name(name):
+        nonlocal overflow
+        if not overflow and not name.startswith("."):
+            if pattern is None or (name.startswith(pattern) and name.endswith(".json")):
+                names[name] = None
+                overflow = len(names) > limit
+        return False  # Keep the basename without asking archived_children to construct a Path.
+
+    # Finish validating every archive key before reporting an inventory overflow.
+    for _ in archived_children(directory, directories=directories, observe=provenance.observe_path,
+                               include_name=collect_name):
+        pass
+    if overflow:
+        raise ValueError("observation inventory exceeds configured bound")
+    return sorted(names)
+
+
+def inventory(directory, *, pattern=None, directories=False, limit=10000):
+    """Bound allocation and propagate I/O errors that pathlib glob suppresses."""
+    names = _inventory_names(directory, pattern=pattern, directories=directories, limit=limit)
+    parent = Path(directory)
+    return [parent / name for name in names]
 
 
 def _attempt_inventory(directory):
@@ -317,12 +336,13 @@ def status_page(args):
     physical = root.resolve(strict=True)
     st = physical.stat()
     identity = digest([str(physical), st.st_dev, st.st_ino])
-    directories = inventory(root, directories=True, limit=args.max_records)
-    names = [path.name for path in directories]
-    if any(re.fullmatch(r"[0-9a-f]{32}", name) is None for name in names):
+    names = _inventory_names(root, directories=True, limit=args.max_records)
+    attempt_pattern = re.compile(r"[0-9a-f]{32}")
+    if not all(map(attempt_pattern.fullmatch, names)):
         raise ValueError("invalid attempt directory identity")
     membership = digest(names)
     after = ""
+    start = 0
     if args.page_cursor:
         try:
             if len(args.page_cursor) > 4096:
@@ -331,9 +351,12 @@ def status_page(args):
             if (not isinstance(token, dict) or token.get("schema") != "genegalleon-status-page-v1"
                     or token.get("root_identity") != identity or token.get("inventory_sha256") != membership
                     or token.get("page_size") != args.page_size
-                    or not isinstance(token.get("after"), str) or token["after"] not in names):
+                    or not isinstance(token.get("after"), str)):
                 raise ValueError("cursor identity or inventory changed")
             after = token["after"]
+            start = bisect_right(names, after)
+            if not start or names[start - 1] != after:
+                raise ValueError("cursor identity or inventory changed")
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise InvalidCursor("status cursor is invalid or its inventory changed") from exc
     known = {}
@@ -343,24 +366,23 @@ def status_page(args):
             if (not isinstance(value, dict) or value.get("schema") != "genegalleon-status-known-v1"
                     or value.get("root_identity") != identity or not isinstance(value.get("records"), dict)
                     or len(value["records"]) > STATUS_PAGE_SIZE
-                    or any(re.fullmatch(r"[0-9a-f]{32}", key) is None or not isinstance(sha, str)
+                    or any(attempt_pattern.fullmatch(key) is None or not isinstance(sha, str)
                            or re.fullmatch(r"[0-9a-f]{64}", sha) is None for key, sha in value["records"].items())):
                 raise ValueError("invalid known-record cursor")
             known = value["records"]
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise InvalidCursor("known-record cursor is invalid or belongs to another directory") from exc
-    selected = [path for path in directories if path.name > after][:args.page_size]
     records, fingerprints = [], []
     size = 0
-    for path in selected:
-        row, row_size = _attempt_observation_with_size(path)
+    for name in names[start:start + args.page_size]:
+        row, row_size = _attempt_observation_with_size(root / name)
         sha = digest(row)
-        changed = known.get(path.name) != sha
+        changed = known.get(name) != sha
         charge = 256 + (row_size if changed else 0)
         if fingerprints and size + charge > STATUS_PAGE_BYTES:
             break
         size += charge
-        fingerprints.append([path.name, sha])
+        fingerprints.append([name, sha])
         if changed:
             records.append(row)
     last = fingerprints[-1][0] if fingerprints else after
@@ -369,7 +391,7 @@ def status_page(args):
              "inventory_sha256": membership, "page_size": args.page_size, "after": last}
     cursor = base64.b64encode(json.dumps(token, separators=(",", ":")).encode()).decode() if more else None
     # Membership must remain unchanged while this page's records were read.
-    if [path.name for path in inventory(root, directories=True, limit=args.max_records)] != names:
+    if _inventory_names(root, directories=True, limit=args.max_records) != names:
         raise InvalidCursor("status inventory changed during the page read")
     return envelope("status", status_protocol="attempt-pages-v1", complete=True, errors=[],
                     root_identity=identity, inventory_sha256=membership, inventory_count=len(names),

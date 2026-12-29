@@ -1,4 +1,5 @@
 """Compatibility and read-only contracts for the scheduler-neutral public API."""
+import base64
 import concurrent.futures
 import contextlib
 import errno
@@ -1337,6 +1338,91 @@ def test_attempt_inventory_validates_earlier_evidence_before_later_overflow(tmp_
     (attempt / "contract-bad.json").unlink()
     with pytest.raises(ValueError, match="observation inventory exceeds configured bound"):
         status_api.attempt_observation(attempt)
+
+
+def test_inventory_names_counts_live_entries_before_merging_paths(tmp_path, status_api, monkeypatch):
+    entries = [SimpleNamespace(name=name, path=tmp_path / name) for name in (
+        "contract-b.json", "contract-b.json", ".contract-x.json", "contract-a.json.tmp", "other.json")]
+    monkeypatch.setattr(os, "scandir", lambda directory: contextlib.nullcontext(entries))
+    seen = []
+
+    def children(directory, *, include_name=None, **kwargs):
+        for name in ("other.json", "contract-a.json", "contract-a.json", "contract-b.json", "contract-c.txt"):
+            seen.append(name)
+            if include_name is None or include_name(name):
+                yield directory / name
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="observation inventory exceeds configured bound"):
+        status_api.inventory(tmp_path, pattern="contract-", limit=1)
+    assert not seen
+    assert status_api.inventory(tmp_path, pattern="contract-", limit=2) == [
+        tmp_path / "contract-a.json", tmp_path / "contract-b.json"]
+
+
+def test_inventory_names_limits_archive_paths_but_validates_late_keys(tmp_path, status_api, monkeypatch):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 12)
+    attempts = sorted(root.iterdir())
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    for path in attempts:
+        path.rmdir()
+
+    def children(directory, **kwargs):
+        paths = metadata_store.archived_children(directory, **kwargs)
+        assert len(paths) <= 6  # Allow at most one extra name to signal overflow.
+        return paths
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="observation inventory exceeds configured bound"):
+        status_api.inventory(root, directories=True, limit=5)
+
+    validate = metadata_store._validate_key
+
+    def unsafe_last(key):
+        return validate("../unsafe" if key == attempts[-1].name + "/run.json" else key)
+
+    monkeypatch.setattr(metadata_store, "_validate_key", unsafe_last)
+    with pytest.raises(ValueError, match="Unsafe metadata key"):
+        status_api.inventory(root, directories=True, limit=5)
+
+
+def test_paged_status_builds_only_selected_attempt_paths(tmp_path, status_api, monkeypatch, capsys):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 24)
+    attempts = sorted(root.iterdir())
+    names = [path.name for path in attempts]
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    for path in attempts[::2]:
+        path.rmdir()
+    (root / ".hidden").mkdir()
+    (root / "unrelated").touch()
+    argv = ["status", "--directory", str(root), "--page-size", "2", "--max-records", "24"]
+    assert status_api.main(argv) == 0
+    cursor = json.loads(capsys.readouterr().out)["next_cursor"]
+    built = set()
+    join = type(root).__truediv__
+
+    def track(path):
+        if path.parent == root and path.name in names:
+            built.add(path.name)
+        return path
+
+    monkeypatch.setattr(status_api, "Path", lambda value: track(Path(value)))
+    monkeypatch.setattr(type(root), "__truediv__", lambda parent, name: track(join(parent, name)))
+    assert status_api.main([*argv, "--page-cursor", cursor]) == 0
+    page = json.loads(capsys.readouterr().out)
+    assert built == set(names[2:4])
+    assert [row["attempt_id"] for row in page["records"]] == names[2:4]
+    assert page["inventory_sha256"] == hashlib.sha256(json.dumps(names, separators=(",", ":")).encode()).hexdigest()
+
+    cursor_payload = json.loads(base64.b64decode(cursor))
+    cursor_payload["after"] = "f" * 32
+    absent = base64.b64encode(json.dumps(cursor_payload).encode()).decode()
+    assert status_api.main([*argv, "--page-cursor", absent]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "cursor_invalid"
 
 
 def test_paged_status_preserves_inventory_and_bounds_cursors(tmp_path):
