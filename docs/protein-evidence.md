@@ -173,6 +173,67 @@ Subfamilies of the same root HOG count as one family.
   in force. The evidence sources never count as votes. Inspect `fallback`
   for donor-level exclusions and alignments. Only `split_applied` means adoption.
 
+## Offline review of withheld OrionGeno splits
+
+Use [score_split_exons](../workflow/support/refinement_split_exons.py) to
+compare one source and two native products with one frozen donor pair.
+This pure comparison uses no RNA, assigns no votes or priority, and leaves
+adoption and BUSCO unchanged.
+
+The caller verifies the held native `concordant_split` decision, provenance,
+exact protein hashes, complete CDS translations, donor IDs, positions and
+sister groups. Keep all vetoes and voting rules with the original screen,
+including fusion, TE, alternate copies, same-source links, terminal and
+reciprocal proof. An excluded pair can be measured even without hit summaries.
+Use `None` for a missing or ambiguous homolog. Never pick a convenient copy.
+
+Each `cds` lists genomic `[start, end, phase]` blocks in transcription order.
+Coordinates are zero-based, half-open, including the final stop. Phase counts
+bases to the next codon. The bridge is the original intron, low to high on
+either strand. Use stop-free, context-free translations. Set `genetic_code`
+on source and homologs when different from 1. Products inherit the source
+code. Verify actual start codons upstream since a residue alone cannot
+distinguish TTG from TTA.
+
+Run this small example from the repository root.
+
+```python
+from workflow.support.refinement_split_exons import score_split_exons
+
+def model(seqid, strand, cds, protein):
+    return dict(seqid=seqid, strand=strand, cds=cds, protein=protein)
+
+source = model("t", "+", [[100,136,0], [500,539,0]], "MAGDFPLRKSYWGQYPSNLDKTVR")
+products = [
+    model("t", "+", [[100,136,0], [200,227,0]], "MAGDFPLRKSYWAEIVNDCL"),
+    model("t", "+", [[400,424,0], [500,539,0]], "MFLGHSTEGQYPSNLDKTVR"),
+]
+homologs = [
+    model("d", "-", [[900,936,0], [700,727,0]], "MAGDFPLRKSYWAEIVNDVL"),
+    model("d", "-", [[300,324,0], [200,239,0]], "MFLGHSTEGQYPSNLDKTVR"),
+]
+rows = score_split_exons(source, products, [136,500], homologs)
+assert rows["first"]["identical_residues"] == 7
+assert all(r["matched"] for r in rows.values())
+```
+
+To replay a verified row from `effective/fused_model_split_decisions.json`,
+use `row["replaced_splice"]` and order both pairs by `row["oriongeno_transcripts"]`.
+For a catalog source or donor `m`, pass
+`dict(m, cds=m["blocks"], genetic_code=m["quality"]["genetic_code"])`.
+Build `products` from the original fission proposal with
+`[dict(p, protein=q) for p, q in zip(proposal["paths"], proposal["proteins"], strict=True)]`.
+
+Inspect `first` (C) and `second` (N) independently. `novel_interval` covers
+complete residues of a terminal CDS block strictly inside the bridge.
+`aligned_residues` and `identical_residues` count paired and identical residues
+even below the identity floor. Without `alignments`, zero counts mean unmeasured.
+`junction_conserved` requires the same phase and aligned cut across all optima,
+even with unequal terminal lengths. Inspect `ungapped_context`, `matched` and
+`reason` separately. Strict matches require equal terminal lengths, continuous
+mapping through the end, six or more novel residues, 90% global coverage,
+80% global identity and 75% identity in both the novel exon and junction context.
+
 ## Optional paired BUSCO check for native splits
 
 Use `--split-busco` alongside `--protein-evidence` only in refinement. It can
@@ -329,6 +390,8 @@ unfiltered pytest wrapper so the fast and runtime files both run.
 bash workflow/tests/run_in_runtime.sh python -m pytest -q -ra \
   workflow/tests/test_protein_evidence.py \
   workflow/tests/test_refinement_protein_boundaries.py \
+  workflow/tests/test_refinement_split_exon_gff.py \
+  workflow/tests/test_refinement_split_exons.py \
   workflow/tests/test_refinement_split_busco.py \
   workflow/tests/test_rescue_model_store_patch.py \
   workflow/tests/test_rescue_swissprot_evidence.py \
