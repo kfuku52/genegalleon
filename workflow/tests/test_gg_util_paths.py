@@ -822,6 +822,26 @@ def test_local_entrypoint_runtime_snapshot_dirs_are_process_unique(tmp_path):
     assert second.endswith("_1")
 
 
+@pytest.mark.parametrize("root", ["/", "//", "/./", "/usr/..", "alias", "env"])
+def test_scratch_rejects_filesystem_root_before_creating_runtime_dirs(tmp_path, root):
+    alias = tmp_path / "root"
+    alias.symlink_to("/", target_is_directory=True)
+    result = subprocess.run(
+        ["bash", "-c", '''
+source "$1/gg_tmp_storage.sh"
+GG_COMMON_TMP_ROOT=$2
+TMPDIR=$3
+unset PYTHONPYCACHEPREFIX
+gg_private_runtime_tmp() { echo "unexpected creation" >&2; return 1; }
+gg_set_python_pycacheprefix
+''', "scratch", str(GG_UTIL_PATH.parent), str(alias) if root == "alias" else root, str(alias)],
+        text=True, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "filesystem root" in result.stderr
+    assert "unexpected creation" not in result.stderr
+
+
 def test_entrypoint_pycache_rejects_a_precreated_symlink(tmp_path):
     tmp_root = tmp_path / "tmp"
     attacker_dir = tmp_path / "attacker"

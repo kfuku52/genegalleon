@@ -1,5 +1,201 @@
 # Workflow helper efficiency
 
+## Limit concurrent getfastq commands
+
+Use [getfastq_io.py](../workflow/support/getfastq_io.py) to run one foreground
+acquisition at a time per slot. Only commands explicitly passed to the wrapper
+participate. It leaves scheduler, CPU, sampling and storage settings alone.
+Wrap each acquisition attempt separately so that quantification and assembly
+do not occupy slots.
+
+Choose one existing, trusted, writable directory on the shared volume. All
+participating jobs must see the same files under the same numeric user ID.
+For example, run this setup from the repository root in each job shell.
+Replace `/shared/coordination` with the site's absolute path.
+
+```bash
+gate="$PWD/workflow/support/getfastq_io.py"
+pool=$(python3 "$gate" --slots 2 --prepare-pool /shared/coordination) || exit 1
+limit=(python3 "$gate" --pool "$pool" --slots 2 --psi 20 --wait-seconds 7200)
+"${limit[@]}" --check-pool || exit 1
+```
+
+Preparation prints the absolute path of a private
+`.genegalleon-getfastq-<uid>` directory. Reserve that name for the pool.
+Preparation checks ownership and restricts permissions on that directory
+only. Pass the printed path to `--pool`. Other directory names are rejected
+except for the Linux bind path below. The optional check opens or creates
+`slots.v1` and checks for a conflicting policy. It neither reserves a slot
+nor waits for low pressure or free capacity. The directory must have mode
+`0700` and the policy file `0600`. Only the process that creates the file
+can correct inherited permissions. Other workers refuse an unsafe file
+without changing it. On storage with inherited permissions, run the setup
+and check once before launching concurrent jobs.
+
+Run one of these commands in each of two independent workspaces with the same
+setup. Substitute the intended metadata and output paths and retain the normal
+getfastq options for each input.
+
+```bash
+"${limit[@]}" -- amalgkit getfastq --metadata /work/a/metadata.tsv --out_dir /work/a/reads
+"${limit[@]}" -- amalgkit getfastq --metadata /work/b/metadata.tsv --out_dir /work/b/reads
+```
+
+| Option | Exported environment fallback | Default | Meaning |
+| --- | --- | --- | --- |
+| `--slots` | `getfastq_io_slots` | `0` | 1–999 concurrent commands. Zero bypasses preparation, checks, locks and PSI. |
+| `--pool` | `getfastq_io_dir` | unset | Absolute private pool directory required for enabled checks and commands. |
+| `--psi` | `getfastq_io_psi` | `0` | 1–100 percent. Zero disables pressure checks. |
+| `--wait-seconds` | `getfastq_io_wait_seconds` | `86400` | 1–99999999 seconds for one admission, including pressure waits. |
+
+Specify each option once. Use `--` before the command so that all following
+arguments reach it unchanged. Explicit flags take precedence over environment
+variables. Use decimal integers without leading zeros.
+Ordinary shell variables need to be passed as arguments or exported. For a
+local check of the disabled path, run `python3 "$gate" --slots 0 -- true`.
+
+At or above the threshold, the launcher waits for the local Linux
+`/proc/pressure/io` value `some avg10` to fall. This measures recent I/O
+stalls on the node and cannot measure load on a remote server. Missing or
+malformed readings, including duplicate fields, produce a warning and
+leave the slot limit in force.
+An invalid setting, pool error, active limit conflict or timeout stops the
+command before it starts. A filesystem call can itself stall past the
+deadline. The wrapper logs decisions to standard error.
+
+Use a filesystem with working **distributed POSIX record locks**. On Linux
+the wrapper checks the mounts of both the pool directory and `slots.v1`
+and rejects known local-only locking options. Verify locking
+between hosts on the intended mount. Separate home directories, node scratch
+and private container layers cannot coordinate jobs. In a container, mount
+the same prepared directory read-write, keep the UID and invoke the wrapper
+inside the container with the visible path. Preserve the directory name or,
+on Linux, bind the directory directly at `/gg_getfastq_io` and pass
+`--pool /gg_getfastq_io`. The wrapper checks that this path is a mount point
+but cannot verify the host source. Never delete or replace the
+pool or `slots.v1` while jobs are running or waiting. Change the limit only
+when the pool is idle.
+
+The launcher uses `exec` and preserves the command's exit status. A missing
+executable returns 127 and other execution errors return 126.
+The foreground process holds a slot while it waits
+for expansion tools such as fasterq-dump. Exit or termination releases the
+lock, including on command failure. The command must keep the inherited
+descriptor open and avoid opening and closing the lock file. Forked children
+do not inherit the lock. Cancel the whole job group if child processes could
+outlive the command. The wrapper does not supervise descendants or clean up
+partial outputs.
+
+### Reproduce the concurrency comparison
+
+Run the offline fixture from the repository root with Python and pytest.
+
+```bash
+python3 -m pytest -q -s workflow/tests/test_transcriptome_io.py::test_same_input_io_workers
+```
+
+Four processes in separate workspaces compress the same synthetic FASTQ with
+fixed gzip timestamps. A barrier makes overlap measurable. The test checks
+peak concurrent workers (four unwrapped and two limited), compares every
+output byte and decompresses each result to check the input. This measures
+command concurrency on one host. It makes no claim about download speed or
+cross-host locking.
+
+## Quantify one Run at a time
+
+Use [quantify_sequential_runs.py](../workflow/support/quantify_sequential_runs.py)
+when expanded reads for a species would take too much space and independent
+per-Run results are useful. **Sampling can change.** The required
+`--independent-run-budget` flag gives each Run its own native getfastq
+sampling budget. The same budget shared across a cohort can select different
+reads and yield different abundances. Use the normal cohort workflow when
+you need its sampling or a combined matrix.
+
+From the repository root on a host with the usual GeneGalleon runtime and
+public read access, substitute your [reviewed inputs](input-conventions.md#inputs-for-sequential-run-quantification).
+Choose a new directory under an existing trusted parent outside curated inputs.
+
+```bash
+GG_COMMON_TMP_ROOT=workspace GG_TASK_CPUS=8 \
+python3 workflow/support/quantify_sequential_runs.py \
+  --metadata /data/reviewed/Plant_one_metadata.tsv \
+  --representative-inputs /data/refinement/effective/sequence/inputs.tsv \
+  --output-root /work/plant-quant-01 \
+  --independent-run-budget
+```
+
+This example uses a published mixed sequence view. A genomic
+`effective/inputs.tsv` also works if its absolute paths match the mounted
+host view. Paths rooted in a previous container's `/workspace` are rejected.
+
+Each Run starts the native transcriptome entrypoint in the foreground with
+`GG_TRANSCRIPTOME_QUANTIFICATION_ONLY=1` and array task 1. The driver keeps
+native [scratch selection](temporary-storage.md#transcriptome-scratch-on-execution-nodes)
+and the four [getfastq I/O overrides](configuration-and-common-parameters.md#transcriptome-getfastq-io-admission).
+Use positive decimal integers without leading zeros for `GG_TASK_CPUS`,
+`GG_MEM_PER_CPU_GB`, `GG_MEM_TOTAL_GB` and any inherited `NSLOTS`,
+`SLURM_CPUS_PER_TASK`, `SLURM_MEM_PER_CPU` and `SLURM_MEM_PER_NODE`.
+The driver checks even overridden scheduler values before creating output.
+Only `GG_COMMON_TMP_ROOT=env` or `age:N` uses the inherited `TMPDIR`.
+The driver checks `auto` on the execution host before creating the generation
+and before each subsequent Run. A change in the selected scratch root stops
+the generation. The entrypoint also qualifies automatic scratch at launch.
+On NIG, keep both inputs off `/data1` or select `workspace` explicitly.
+Keep writable scratch and the enabled I/O pool separate from both input trees.
+The driver respects `GG_DOCKER_OFFLINE=1`, which blocks container network access and
+image pulls and can prevent fresh read acquisition. The driver isolates
+workspace and download paths and ignores inherited cache, bind, task and
+analysis overrides. Each workspace needs room for its own downloads,
+reference indexing, tool caches and retained results. Repeated setup and
+acquisition can increase runtime and total storage even as peak FASTQ use falls.
+
+`completed.tsv` lists validated Runs and relative workspace and output paths.
+Each `<Run>/output/transcriptome_quantification/` contains the standard quant
+directory, gzip merge matrices, metadata and provenance. Native cleanup retires
+the generated reads and task scratch. Before indexing a Run and starting the
+next, the driver requires a fresh `amalgkit` completion inventory and checks
+the single-species merge files, eligibility and library layout. It compares
+all three provenance records with the native defaults and actual files.
+Use an unmodified quantification configuration.
+It checks target lengths and gene assignments against the verified reference,
+matrix values against the Run's abundance table, and merged metadata against
+the reviewed technology, public source, sample identifiers, group, spot length
+and totals. The same public source restrictions and short-read limits apply
+to fields added during merge.
+It checks the mapping rate against run-info and compares merged statistics
+with getfastq, including missing values.
+Acquisition-only counters stay in `getfastq_stats.tsv`. It verifies removal
+markers and scans the workspace and its own external task scratch for leftover
+reads. It checks plain and gzip files for a FASTQ header, sequence and
+separator regardless of filename, so recompression or a truncated final
+record cannot hide a copy. It also compares digests for files matching a
+recorded compressed FASTQ size.
+The job's temporary directory must be gone even
+if the leftover files have unfamiliar names or compression. The driver
+refuses pre-existing scratch for that workspace and leaves other jobs'
+directories alone.
+
+On an error or interruption, keep the whole generation. Stop any surviving
+job processes before inspecting the last workspace, scratch and logs. Earlier
+indexed outputs remain available independently. The driver never adopts an
+existing root, resumes a partial generation or deletes failed work. To retry,
+prepare a reviewed TSV of the remaining Runs and choose another new root.
+Use the same reference when comparing results.
+
+For the offline storage comparison, put Bash 4+ on `PATH` and use Python
+3.10+ with pytest. The mock entrypoint runs the native FASTQ proof and
+task scratch helpers, which require that Python version.
+
+```bash
+python3 -m pytest -q -s workflow/tests/test_quantify_sequential_runs.py::test_peak_generated_reads
+```
+
+The test compares the peak sum of generated FASTQ file sizes for three equal
+synthetic Runs held together and for the same Runs through the CLI with a mock
+entrypoint. It checks identical mock abundances and a drop from three files
+to one. This measures generated FASTQ bytes only. It cannot establish total
+disk use, speed or equivalence of real sampled results.
+
 ## Family sequence and tree processing
 
 The FASTA index checks requested IDs and rejects collisions introduced by

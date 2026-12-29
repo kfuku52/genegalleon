@@ -568,6 +568,55 @@ range. Keep the generated metadata and quality sidecars. See
 explicit analysis selection, sensitivity replay and migration from older columns.
 
 
+### Transcriptome getfastq I/O admission
+
+For fresh assembly and quantification-only jobs, set these overrides on the
+native transcriptome entrypoint. The same `GG_TRANSCRIPTOME_` overrides apply
+when `GG_GENOME_ANNOTATION_RUN_TRANSCRIPT_QUANTIFICATION=1` hands the job to it.
+
+| Override | Default | Meaning |
+| --- | --- | --- |
+| `GG_TRANSCRIPTOME_GETFASTQ_IO_SLOTS` | `0` | Keep the existing direct command at zero. Use 1–999 for concurrent getfastq commands per UID and pool. |
+| `GG_TRANSCRIPTOME_GETFASTQ_IO_DIR` | empty | Required when enabled. Existing absolute host directory shared by participating jobs. |
+| `GG_TRANSCRIPTOME_GETFASTQ_IO_PSI` | `0` | At 1–100, wait while Linux I/O PSI `some avg10` is at or above this percentage. Zero disables the check. |
+| `GG_TRANSCRIPTOME_GETFASTQ_IO_WAIT_SECONDS` | `86400` | Admission deadline per attempt in seconds, 1–99999999. The command itself has no time limit from this setting. |
+
+For example, to allow two simultaneous commands, substitute an existing
+coordination directory visible from every execution host.
+
+```bash
+GG_TRANSCRIPTOME_GETFASTQ_IO_SLOTS=2 \
+GG_TRANSCRIPTOME_GETFASTQ_IO_DIR=/shared/project/coordination \
+bash workflow/gg_transcriptome_generation_entrypoint.sh
+```
+
+Use decimal integers without leading zeros. With zero slots the other settings
+are ignored. When enabled, host Python prepares a private
+`.genegalleon-getfastq-<uid>` directory (0700). Only this child is bound at
+`/gg_getfastq_io`. Use a consistent UID and limit, a stable directory outside
+disposable scratch, and a filesystem with working cross-node POSIX record
+locks. Avoid symlinks, parent traversal, the filesystem root, colons, commas
+and newlines. Never replace or delete `slots.v1` while jobs are active.
+An incompatible active limit or admission timeout fails the attempt.
+If PSI is unavailable, the helper logs a warning and enforces slots alone.
+
+Each foreground `amalgkit getfastq` command, including prefetched read
+processing, holds one slot until it exits. Each retry acquires its own slot.
+The limit counts commands across participating jobs. Per-run parallelism and
+provider download limits are unchanged. Metadata, option probes, validated
+cache hits, offline reuse, publication, assembly and quantification hold no
+slot. Check the attempt logs in [task scratch](temporary-storage.md) for waits
+and admission failures.
+
+When a rebuild is needed, enabled jobs refuse nonempty published or scratch
+getfastq directories before changing recovery files. Preserve those files and
+use zero slots for the existing recovery procedure. A legacy sibling marker
+(`<species>_safely_removed.txt`) survives admission failure and is cleared
+after fresh reads are published. Validated reuse still works.
+The separate frozen-package runner
+`workflow/support/transcriptome_read_preparation.py` clears inherited
+`GG_TRANSCRIPTOME_*` settings, so these overrides do not enable admission there.
+
 ### Shared runtime paths
 
 Advanced path knobs are handled outside the per-entrypoint config registry:

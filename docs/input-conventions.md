@@ -755,6 +755,62 @@ TaxID validation still checks that every reference alias belongs to the selected
 species. `quant/reference_aliases.tsv` records the actual staged prefix; merge
 uses a temporary metadata table that groups validated aliases under that species.
 
+### Inputs for sequential Run quantification
+
+The [sequential driver](workflow-efficiency.md#quantify-one-run-at-a-time)
+accepts a narrower input set than cohort quantification. Supply one reviewed
+UTF-8 `Genus_species_metadata.tsv` with a unique header, one row per Run and
+the original AMALGKIT fields. Use a simple binomial such as `Plant_one`.
+The driver reads one snapshot, checks the entire table before starting
+acquisition and copies the header and each row's values into a separate
+workspace in input order.
+
+- Use unique public `SRR`, `ERR` or `DRR` accessions in `run`. Confirm public
+  availability yourself. Preflight does no remote lookup.
+- Set `scientific_name` to the exact space-separated name, e.g. `Plant one`.
+  Leave `species_token` empty or use the exact filename prefix, e.g. `Plant_one`.
+  Keep any declared species TaxID consistent across rows.
+- Keep the original `biosample`, `experiment`, `bioproject` and `sample_group`
+  values when available. The driver checks supplied identifiers and sample
+  groups in each Run's merged metadata.
+- Use `lib_layout` of `single` or `paired` and explicit Illumina evidence in
+  `instrument`, `instrument_model` or `platform`. Only one FASTQ or a pair of
+  mates is supported. Keep native counts when available. Supply positive
+  whole numbers for `total_spots` and `total_bases`. Both `spot_length` and
+  the average bases per spot, when supplied or calculable, must be positive
+  and at most 1,000.
+- Leave `data_source` empty or use `sra`, `ncbi`, `ena`, `ddbj` or `public`.
+  Leave `read_count_status` empty or use `reported` or `measured`. GSA
+  metadata and pending input counts are unsupported.
+- Every row must be eligible. When used, set `exclusion` to `no` and
+  `is_sampled` to `yes` throughout. Leave `private_file` empty or set it to
+  `no`. Exclude private reads, local paths and custom download links. Use
+  accession-only sources or matching public SRA object links such as
+  `s3://sra-pub-run-odp/sra/SRR123456/SRR123456` in `AWS_Link`.
+
+Use a published [refinement view](main-stages-and-what-they-do.md#quantify-selected-transcripts).
+The native entrypoint mounts the external view read-only at its absolute host
+path and verifies the selected transcripts and gene mapping for each Run.
+
+- Use `effective/sequence/inputs.tsv` when refinement published this mixed
+  view with a transcript for your species. Its transcript paths are relative.
+- For genomic `effective/inputs.tsv`, the absolute CDS paths and selected
+  transcript and map paths must already match the host publication. A manifest
+  produced under another container's `/workspace/output/...` cannot be used
+  directly. Each Run has its own `/workspace`. The driver rejects this layout
+  before creating output. Use a compatible published view or the native
+  workflow in the original workspace. Do not edit the manifest or receipt.
+
+Keep the publication intact, including `receipt.json`, transcript FASTA and
+representative map. Use physical paths without symlinks, parent traversal,
+commas or colons. Keep the generation outside the input trees. Keep the
+reference and curated metadata outside the writable `workflow/` mount,
+the I/O pool and the selected scratch root, including automatic `/data1`
+on NIG. Keep the input files, publication and mounts stable throughout the
+invocation. Give the driver exclusive use of the fresh generation. It checks
+each Run at completion and the handoff to the next Run. It does not monitor
+older workspaces for later edits.
+
 ### Automated provider formatting helper
 
 Manual formatting can be replaced with `workflow/support/format_species_inputs.py`, which ports key rules from legacy raw genome formatting scripts such as:
