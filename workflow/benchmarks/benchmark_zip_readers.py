@@ -112,7 +112,10 @@ def fingerprint_archive(root, store):
     logical._reset_cache()
     manifests = []
     zip_metadata = []
+    signatures = {}
     for path in store._physical_archive_paths(root):
+        info = path.stat()
+        signatures[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         manifest = store.GeneFamilyOutputStore(root)._read_manifest(path)
         manifests.append(manifest)
         with store.zipfile.ZipFile(path) as archive:
@@ -126,7 +129,17 @@ def fingerprint_archive(root, store):
     indexes = {}
     for directory in (store.INDEX_DIR_NAME, store.SUBDIR_INDEX_DIR_NAME):
         for path in sorted((logical.archive_root / directory).glob('*.json')):
-            indexes[str(path.relative_to(logical.archive_root))] = json.loads(path.read_bytes())
+            index = json.loads(path.read_bytes())
+            for name, record in index['artifacts'].items():
+                if 'zip_signature' not in record:
+                    continue
+                # Each worker publishes a new inode. Validate its identity locally
+                # in both indexes, then compare only the stable size across workers.
+                artifact = logical._artifact_from_index_record(name, record)
+                if artifact.zip_signature != signatures[artifact.zip_path]:
+                    raise ValueError(f'Incorrect ZIP signature for {name} in {path}')
+                record['zip_signature'] = {'size': artifact.zip_signature[2]}
+            indexes[str(path.relative_to(logical.archive_root))] = index
     catalog = logical.archive_root / store.INDEX_CATALOG_FILE
     indexes[store.INDEX_CATALOG_FILE] = json.loads(catalog.read_bytes())
     epoch = (logical.archive_root / store.INDEX_EPOCH_FILE).read_text().strip()

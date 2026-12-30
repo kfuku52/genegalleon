@@ -127,11 +127,27 @@ LEGACY_OUTPUT_PATH_RULES: Tuple[Tuple[str, str, str, str], ...] = (
 LEGACY_SUBDIR_ALIASES = {
     legacy_subdir: current_subdir for legacy_subdir, _, current_subdir, _ in LEGACY_OUTPUT_PATH_RULES
 }
+_ALIASED_OUTPUT_SUBDIRS = frozenset(
+    subdir for legacy, _, current, _ in LEGACY_OUTPUT_PATH_RULES for subdir in (legacy, current)
+)
 SHARED_OUTPUT_SUBDIRS = frozenset({"parameters"})
 
 
+def _index_output_rules(column: int):
+    # Preserve suffix matching order if a directory has more than one rule.
+    grouped = {}
+    for rule in LEGACY_OUTPUT_PATH_RULES:
+        grouped.setdefault(rule[column], []).append(rule)
+    return grouped
+
+
+_RULES_BY_LEGACY_SUBDIR = _index_output_rules(0)
+_RULES_BY_CURRENT_SUBDIR = _index_output_rules(2)
+
+
 def canonical_output_path(subdir: str, name: str) -> Tuple[str, str]:
-    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in LEGACY_OUTPUT_PATH_RULES:
+    rules = _RULES_BY_LEGACY_SUBDIR.get(subdir, ()) if type(subdir) is str else LEGACY_OUTPUT_PATH_RULES
+    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in rules:
         if subdir != legacy_subdir or not name.endswith(legacy_suffix):
             continue
         family_id = name[: -len(legacy_suffix)]
@@ -142,7 +158,8 @@ def canonical_output_path(subdir: str, name: str) -> Tuple[str, str]:
 
 def _legacy_output_candidates(subdir: str, name: str) -> List[Tuple[str, str]]:
     candidates: List[Tuple[str, str]] = []
-    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in LEGACY_OUTPUT_PATH_RULES:
+    rules = _RULES_BY_CURRENT_SUBDIR.get(subdir, ()) if type(subdir) is str else LEGACY_OUTPUT_PATH_RULES
+    for legacy_subdir, legacy_suffix, current_subdir, current_suffix in rules:
         if subdir != current_subdir or not name.endswith(current_suffix):
             continue
         family_id = name[: -len(current_suffix)]
@@ -223,7 +240,10 @@ def _compression_for(path: Path, compression: str = "adaptive") -> int:
 
 
 def _stat_signature(path: Path) -> Tuple[int, int, int, int, int]:
-    stat_result = path.stat()
+    return _stat_result_signature(path.stat())
+
+
+def _stat_result_signature(stat_result: os.stat_result) -> Tuple[int, int, int, int, int]:
     return (
         int(stat_result.st_dev),
         int(stat_result.st_ino),
@@ -2154,6 +2174,12 @@ class GeneFamilyOutputStore:
         )
 
     def _latest_tombstone(self, subdir: str, name: str) -> Optional[Tuple[int, str]]:
+        if not self._tombstones:
+            _safe_logical_path(subdir, name)
+            return None
+        # Only hash plain strings before validation. Even str subclasses can be unhashable.
+        if type(subdir) is str and subdir not in _ALIASED_OUTPUT_SUBDIRS:
+            return self._tombstones.get(_safe_logical_path(subdir, name))
         records = [self._tombstones[path] for path in _equivalent_output_logical_paths(subdir, name)
                    if path in self._tombstones]
         return max(records, key=lambda record: (record[0], record[1] == "delete"), default=None)
@@ -2351,18 +2377,21 @@ class GeneFamilyOutputStore:
     ) -> List[str]:
         self._refresh_if_index_changed()
 
+        translate = type(subdir) is not str or subdir in _RULES_BY_LEGACY_SUBDIR
+
         def selected_name(name: str) -> bool:
             if family_ids is None:
                 return True
             assert family_from_name is not None
-            _, canonical_name = canonical_output_path(subdir, name)
-            return family_from_name(canonical_name) in family_ids
+            if translate:
+                _, name = canonical_output_path(subdir, name)
+            return family_from_name(name) in family_ids
 
-        live_names: Set[str] = set()
+        names: Set[str] = set()
         live_dir = self.root / subdir
         if live_dir.is_dir():
             with os.scandir(live_dir) as entries:
-                live_names.update(
+                names.update(
                     entry.name
                     for entry in entries
                     if not entry.name.startswith(".")
@@ -2374,7 +2403,7 @@ class GeneFamilyOutputStore:
         else:
             self._load_archives()
             archived_values = (artifact for artifact in self._archived.values() if artifact.subdir == subdir)
-        archived_names = {
+        names.update(
             artifact.name
             for artifact in archived_values
             if (
@@ -2382,12 +2411,11 @@ class GeneFamilyOutputStore:
                 or (artifact.family_id in family_ids if artifact.family_id is not None else selected_name(artifact.name))
             )
             and not self._archived_artifact_is_deleted(artifact)
-        }
-        metadata_names = set()
+        )
         if subdir == "artifact_provenance":
             children = archived_children(live_dir, observe=observe_path, include_name=selected_name)
-            metadata_names = {path.name for path in children if self._artifact_unchecked(subdir, path.name) is not None}
-        return sorted(live_names | archived_names | metadata_names)
+            names.update(path.name for path in children if self._artifact_unchecked(subdir, path.name) is not None)
+        return sorted(names)
 
     def _file_names_unlocked(
         self,
@@ -2395,6 +2423,7 @@ class GeneFamilyOutputStore:
         *,
         family_ids: Optional[Set[str]] = None,
         family_from_name: Optional[Callable[[str], Optional[str]]] = None,
+        single_pass: bool = False,
     ) -> List[str]:
         self._refresh_if_index_changed()
         physical_subdirs = {subdir}
@@ -2403,9 +2432,21 @@ class GeneFamilyOutputStore:
         )
         names: Set[str] = set()
         for physical_subdir in physical_subdirs:
-            for physical_name in self._physical_file_names_unlocked(
-                physical_subdir, family_ids=family_ids, family_from_name=family_from_name
-            ):
+            discard = single_pass and physical_subdir not in self._subdir_archived
+            try:
+                physical_names = self._physical_file_names_unlocked(
+                    physical_subdir, family_ids=family_ids, family_from_name=family_from_name
+                )
+            finally:
+                if discard:
+                    self._subdir_archived.pop(physical_subdir, None)
+            if type(physical_subdir) is str and physical_subdir not in _RULES_BY_LEGACY_SUBDIR:
+                # Already sorted and unique. Only legacy sources may rename a file.
+                if len(physical_subdirs) == 1:
+                    return physical_names
+                names.update(physical_names)
+                continue
+            for physical_name in physical_names:
                 canonical_subdir, canonical_name = canonical_output_path(
                     physical_subdir,
                     physical_name,
@@ -2417,6 +2458,12 @@ class GeneFamilyOutputStore:
     def file_names(self, subdir: str) -> List[str]:
         with self._read_lock():
             return self._file_names_unlocked(subdir)
+
+    def file_names_once(self, subdir: str) -> List[str]:
+        """List logical names without retaining indexes loaded only for this listing."""
+        # Keep the cache check, load and removal atomic with respect to other readers.
+        with self._read_lock(), self._cache_lock:
+            return self._file_names_unlocked(subdir, single_pass=True)
 
     def orthogroup_file_names(self, subdir: str, families: frozenset[str]) -> List[str]:
         with self._read_lock():
@@ -3782,10 +3829,47 @@ def _archive_chunk(
     return final_path, artifacts, signatures
 
 
+def _compaction_eviction_policy(artifacts: Iterable[Artifact]) -> Callable[[Mapping[Path, object], int], Path]:
+    """Keep readers needed soon when interleaved shards exceed the open file limit."""
+    if not isinstance(artifacts, Sequence):
+        # Do not consume a one-pass input ahead of the writer.
+        return lambda readers, position: next(iter(readers))
+
+    future = {}
+    valid_until = 0
+
+    def choose(readers: Mapping[Path, object], position: int) -> Path:
+        nonlocal valid_until
+        # Scan two blocks of paths, then reuse this index while evicting
+        # readers in the first block. Never read ZIP data ahead of time.
+        if position >= valid_until:
+            future.clear()
+            block = 4 * len(readers)
+            valid_until = position + block
+            end = min(len(artifacts), valid_until + block)
+            for i in range(end - 1, position, -1):
+                future.setdefault(artifacts[i].zip_path, []).append(i)
+        # Positions are stacked in reverse order. Prefer the oldest reader
+        # with no more uses in the window, otherwise the one needed last.
+        farthest = position
+        victim = next(iter(readers))
+        for path in readers:
+            uses = future.get(path)
+            while uses and uses[-1] <= position:
+                uses.pop()
+            if not uses:
+                return path
+            if uses[-1] > farthest:
+                farthest, victim = uses[-1], path
+        return victim
+
+    return choose
+
+
 def _compact_artifact_chunk(
     payload_root: Path,
     subdir: str,
-    artifacts: Sequence[Artifact],
+    artifacts: Iterable[Artifact],
     mode: str,
     archive_generation: int,
     *,
@@ -3822,17 +3906,18 @@ def _compact_artifact_chunk(
             ) as destination,
             contextlib.ExitStack() as source_stack,
         ):
-            source_archives: OrderedDict[Path, zipfile.ZipFile] = OrderedDict()
+            source_archives: OrderedDict[Path, Tuple[zipfile.ZipFile, Tuple[int, ...]]] = OrderedDict()
+            choose_victim = _compaction_eviction_policy(artifacts)
 
             def close_source_archives() -> None:
                 # Register only the current pool at cleanup. Per-open callbacks
                 # would keep evicted readers' central directories alive.
                 with contextlib.ExitStack() as closing:
-                    for source_archive in source_archives.values():
+                    for source_archive, _ in source_archives.values():
                         closing.callback(source_archive.close)
 
             source_stack.callback(close_source_archives)
-            for artifact in artifacts:
+            for position, artifact in enumerate(artifacts):
                 if artifact.zip_path is None or artifact.member_name is None:
                     raise ArchiveStoreError(f"Cannot compact live artifact: {artifact.logical_path}")
                 digest = hashlib.sha256()
@@ -3842,17 +3927,28 @@ def _compact_artifact_chunk(
                     zip_info.date_time = max((1980, 1, 1, 0, 0, 0), min((2107, 12, 31, 23, 59, 59), date_time))
                 zip_info.compress_type = _compression_for(Path(artifact.name), compression)
                 zip_info._compresslevel = compression_level
-                if artifact.zip_path.is_symlink() or artifact.zip_path.parent.is_symlink():
+                source_info = artifact.zip_path.lstat()
+                if stat.S_ISLNK(source_info.st_mode) or artifact.zip_path.parent.is_symlink():
                     raise ArchiveStoreError(f"Symlinked ZIP shards are not supported: {artifact.zip_path}")
-                source_archive = source_archives.get(artifact.zip_path)
-                if source_archive is None:
+                identity = _stat_result_signature(source_info)
+                cached = source_archives.get(artifact.zip_path)
+                # A reader kept across an eviction may now refer to an old
+                # file. Reopen it and verify the member against current bytes.
+                if cached is not None and cached[1] != identity:
+                    cached[0].close()
+                    del source_archives[artifact.zip_path]
+                    cached = None
+                if cached is None:
                     if len(source_archives) >= MAX_OPEN_COMPACTION_SOURCES:
-                        old_path, evicted_archive = next(iter(source_archives.items()))
-                        evicted_archive.close()
-                        source_archives.pop(old_path)
+                        old_path = choose_victim(source_archives, position)
+                        source_archives[old_path][0].close()
+                        del source_archives[old_path]
                     source_archive = zipfile.ZipFile(artifact.zip_path, "r")
-                    source_archives[artifact.zip_path] = source_archive
+                    source_archives[artifact.zip_path] = (source_archive, identity)
+                    if _stat_result_signature(os.fstat(source_archive.fp.fileno())) != identity:
+                        raise ArchiveStoreError(f"ZIP shard changed during compaction: {artifact.zip_path}")
                 else:
+                    source_archive = cached[0]
                     source_archives.move_to_end(artifact.zip_path)
                 with source_archive.open(artifact.member_name, "r") as source:
                     with destination.open(zip_info, mode="w", force_zip64=True) as target:

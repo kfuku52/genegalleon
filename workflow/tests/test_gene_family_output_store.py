@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from workflow.support.gene_family_output_store import (
+    LEGACY_OUTPUT_PATH_RULES,
     MANIFEST_MEMBER,
     MAX_REFERENCED_SHARDS_PER_SUBDIR,
     ArchiveStoreError,
@@ -433,6 +434,215 @@ def test_zip_only_file_listing_does_not_stat_each_archived_member(
 
     monkeypatch.setattr(store, "_live_artifact", unexpected_live_stat)
     assert store.file_names("mafft") == [f"{family_id}_cds.aln.fasta"]
+
+
+@pytest.fixture
+def listing_cache_root(tmp_path):
+    root = tmp_path / "orthogroup"
+    for relative in ("stat.branch/OG1.stat.branch.tsv", "stat.branch/OG2.stat.branch.tsv",
+                     "stat_branch/OG3_stat.branch.tsv", "mafft/OG1.cds.aln.fasta"):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("archived\n")
+    convert_storage_to_zip(root, "orthogroup", ["OG1", "OG2", "OG3"], orthogroup_id_from_name)
+    return root
+
+
+def test_listing_only_translates_names_from_legacy_sources(listing_cache_root, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    reports = listing_cache_root / "reports"
+    reports.mkdir()
+    for name in ("z.tsv", "a.tsv", ".hidden"):
+        (reports / name).write_text("live\n")
+    current = listing_cache_root / "stat_branch"
+    current.mkdir(exist_ok=True)
+    # One name overlaps a legacy path and the other overlaps a current ZIP member.
+    for name in ("OG1_stat.branch.tsv", "OG3_stat.branch.tsv"):
+        (current / name).write_text("live\n")
+    store = GeneFamilyOutputStore(listing_cache_root)
+    translated = []
+    original = module.canonical_output_path
+
+    def observed(subdir, name):
+        translated.append((subdir, name))
+        return original(subdir, name)
+
+    with store.read_snapshot():
+        monkeypatch.setattr(module, "canonical_output_path", observed)
+        assert store.file_names_once("reports") == ["a.tsv", "z.tsv"]
+        assert translated == []
+        assert store.file_names_once("stat_branch") == [f"OG{i}_stat.branch.tsv" for i in (1, 2, 3)]
+        assert translated == [("stat.branch", f"OG{i}.stat.branch.tsv") for i in (1, 2)]
+        assert not store._subdir_archived
+        translated.clear()
+        assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+        assert translated == [("mafft", "OG1.cds.aln.fasta")]
+        translated.clear()
+        assert store.orthogroup_file_names("stat_branch", frozenset({"OG1"})) == ["OG1_stat.branch.tsv"]
+        assert all(d == "stat.branch" for d, _ in translated)
+
+
+def test_tombstone_lookup_skips_alias_expansion_until_first_delete(listing_cache_root, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    store = GeneFamilyOutputStore(listing_cache_root)
+    expansions = []
+    equivalent = module._equivalent_output_logical_paths
+
+    def counted(subdir, name):
+        expansions.append((subdir, name))
+        return equivalent(subdir, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_equivalent_output_logical_paths", counted)
+        assert store.file_names_once("stat_branch") == [f"OG{i}_stat.branch.tsv" for i in (1, 2, 3)]
+        with store.open_binary("mafft", "OG1_cds.aln.fasta") as handle:
+            assert handle.read() == b"archived\n"
+        assert expansions == []
+
+    writer = GeneFamilyOutputStore(listing_cache_root)
+    writer.delete("mafft/OG1_cds.aln.fasta")
+    assert store.file_names("mafft") == []
+    assert not store.logical_exists("mafft/OG1_cds.aln.fasta")
+    writer.undelete("mafft/OG1.cds.aln.fasta")
+    assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+
+
+def test_tombstone_lookup_unmapped_directory_uses_only_the_exact_path(tmp_path, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    store = GeneFamilyOutputStore(tmp_path)
+    store._tombstones["results/OG1_stat.branch.tsv"] = (3, "delete")
+
+    def unexpected_expansion(subdir, name):
+        pytest.fail(f"Unexpected alias expansion for {subdir}/{name}")
+
+    monkeypatch.setattr(module, "_equivalent_output_logical_paths", unexpected_expansion)
+    assert store._latest_tombstone("results", "OG1_stat.branch.tsv") == (3, "delete")
+    assert store._latest_tombstone("results", "OG1.stat.branch.tsv") is None
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_tombstone_lookup_validates_paths(tmp_path, populated):
+    class UnhashablePath(str):
+        __hash__ = None
+
+    store = GeneFamilyOutputStore(tmp_path)
+    if populated:
+        store._tombstones["results/OG1.tsv"] = (1, "delete")
+        assert store._latest_tombstone(UnhashablePath("results"), "OG1.tsv") == (1, "delete")
+        store._tombstones["stat.branch/OG1.stat.branch.tsv"] = (2, "delete")
+        assert store._latest_tombstone(UnhashablePath("stat_branch"), "OG1_stat.branch.tsv") == (2, "delete")
+        store._tombstones["stat_branch/OG1_stat.branch.tsv"] = (3, "undelete")
+        assert store._latest_tombstone(UnhashablePath("stat.branch"), "OG1.stat.branch.tsv") == (3, "undelete")
+    for unsafe in ("", ".hidden", "a/b", r"a\b", [], UnhashablePath(".hidden")):
+        with pytest.raises(ArchiveStoreError, match="Unsafe logical subdirectory"):
+            store._latest_tombstone(unsafe, "file")
+        with pytest.raises(ArchiveStoreError, match="Unsafe logical filename"):
+            store._latest_tombstone("results", unsafe)
+
+
+@pytest.mark.parametrize(("old_dir", "old_suffix", "new_dir", "new_suffix"), LEGACY_OUTPUT_PATH_RULES)
+def test_tombstone_lookup_tracks_alias_generations(tmp_path, old_dir, old_suffix, new_dir, new_suffix):
+    store = GeneFamilyOutputStore(tmp_path)
+    old = (old_dir, "A.β_1" + old_suffix)
+    new = (new_dir, "A.β_1" + new_suffix)
+    store._tombstones["/".join(old)] = (5, "delete")
+    store._tombstones["/".join(new)] = (5, "undelete")
+    assert store._latest_tombstone(*new) == (5, "delete")
+    assert store._latest_tombstone(new_dir, new[1] + ".bak") is None
+    assert store._latest_tombstone(new_dir, new_suffix) is None
+
+    store._tombstones["/".join(new)] = (6, "undelete")
+    assert store._latest_tombstone(*old) == (6, "undelete")
+    store._tombstones.clear()
+    assert store._latest_tombstone(*old) is None
+
+
+def test_summary_listing_reuses_warm_indexes_and_preserves_ordinary_caching(listing_cache_root, monkeypatch):
+    from workflow.support import gene_family_output_store as module
+
+    store = GeneFamilyOutputStore(listing_cache_root)
+    store.delete("stat_branch/OG2_stat.branch.tsv")
+    live = store.root / "stat_branch"
+    live.mkdir(exist_ok=True)
+    for name in ("OG3_stat.branch.tsv", "OG4_stat.branch.tsv", ".hidden"):
+        (live / name).write_text("live\n")
+    (live / "link").symlink_to(live / "OG3_stat.branch.tsv")
+    expected = ["OG1_stat.branch.tsv", "OG3_stat.branch.tsv", "OG4_stat.branch.tsv"]
+    reads = []
+    read_index = module._index_json
+
+    def counted(path):
+        payload = read_index(path)
+        reads.append(payload["subdir"])
+        return payload
+
+    monkeypatch.setattr(module, "_index_json", counted)
+    with store.read_snapshot():
+        assert store.file_names_once("stat_branch") == expected
+        assert not store._subdir_archived
+        assert sorted(reads) == ["stat.branch", "stat_branch"]
+
+        assert store.artifact("stat.branch", "OG1.stat.branch.tsv") is not None
+        assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+        warm = store._subdir_archived.copy()
+        reads.clear()
+        assert store.file_names_once("stat_branch") == expected
+        assert store.file_names_once("mafft") == ["OG1_cds.aln.fasta"]
+        assert reads == ["stat_branch"]
+        assert store._subdir_archived.keys() == warm.keys()
+        assert all(store._subdir_archived[key] is index for key, index in warm.items())
+        for _ in range(2):
+            assert store.file_names("stat_branch") == expected
+        assert reads == ["stat_branch", "stat_branch"]
+
+
+def test_summary_listing_validates_legacy_index_records(listing_cache_root):
+    store = GeneFamilyOutputStore(listing_cache_root)
+    index_name = store._load_index_catalog()["subdir_indexes"]["stat.branch"]
+    path = store.archive_root / "index-by-subdir" / index_name
+    payload = json.loads(path.read_text())
+    payload["artifacts"]["stat.branch/OG1.stat.branch.tsv"]["member_name"] = "stat.branch/OG2.stat.branch.tsv"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ArchiveStoreError, match="member path mismatch"):
+        store.file_names_once("stat_branch")
+    assert not store._subdir_archived
+
+
+def test_summary_listing_releases_only_its_own_map_on_error(listing_cache_root, monkeypatch):
+    store = GeneFamilyOutputStore(listing_cache_root)
+    original = store._archived_artifact_is_deleted
+
+    def fail_during_listing(artifact):
+        if artifact.subdir == "mafft":
+            # An unrelated read while the temporary index is in use must survive.
+            assert store.file_names("stat_branch")
+            raise ValueError("listing failed")
+        return original(artifact)
+
+    monkeypatch.setattr(store, "_archived_artifact_is_deleted", fail_during_listing)
+    with store.read_snapshot():
+        with pytest.raises(ValueError, match="listing failed"):
+            store.file_names_once("mafft")
+        assert set(store._subdir_archived) == {"stat.branch", "stat_branch"}
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_summary_listing_keeps_family_indexes_without_subdirectory_lookup(listing_cache_root, scoped):
+    store = GeneFamilyOutputStore(listing_cache_root, family_filter="OG1" if scoped else None)
+    if not scoped:
+        (store.archive_root / "index-catalog.json").unlink()
+    with store.read_snapshot():
+        assert store.file_names("mafft") == ["OG1_cds.aln.fasta"]
+        archived = store._archived.copy()
+        expected = ["OG1_stat.branch.tsv"] if scoped else [f"OG{i}_stat.branch.tsv" for i in (1, 2, 3)]
+        assert store.file_names_once("stat_branch") == expected
+        assert set(store._subdir_archived) == (set() if scoped else {"mafft"})
+        assert archived and all(store._archived[key] is value for key, value in archived.items())
+        assert store.file_names("stat_branch") == expected
 
 
 def test_query_addition_uses_visible_parts_until_refinalized(tmp_path: Path):

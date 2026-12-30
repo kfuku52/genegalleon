@@ -2,6 +2,7 @@
 
 import contextlib
 import gc
+import hashlib
 import os
 import threading
 import weakref
@@ -228,24 +229,126 @@ def test_compaction_drops_evicted_reader_objects_and_preserves_payloads(tmp_path
     original = store_module.zipfile.ZipFile
     references = []
     max_alive = 0
+    max_open = 0
 
     def observed(path, *args, **kwargs):
-        nonlocal max_alive
+        nonlocal max_alive, max_open
         archive = original(path, *args, **kwargs)
         if Path(path).parent == source_root:
             references.append(weakref.ref(archive))
             max_alive = max(max_alive, sum(reference() is not None for reference in references))
+            max_open = max(max_open, sum(r() is not None and r().fp is not None for r in references))
         return archive
 
     monkeypatch.setattr(store_module.zipfile, 'ZipFile', observed)
     destination, compacted = store_module._compact_artifact_chunk(tmp_path / 'out', 'stat_branch',
         sorted(artifacts, key=lambda artifact: artifact.logical_path), 'orthogroup', 2)
     gc.collect()
+    # With one shard over capacity, only one of the second reads needs a reopen.
+    assert len(references) <= shards + 1
+    assert max_open <= store_module.MAX_OPEN_COMPACTION_SOURCES
     assert max_alive <= store_module.MAX_OPEN_COMPACTION_SOURCES + 1
     assert all(reference() is None for reference in references)
     assert len(compacted) == len(expected)
     with zipfile.ZipFile(destination) as archive:
+        assert archive.namelist() == [*sorted(expected), store_module.MANIFEST_MEMBER]
         assert {name: archive.read(name) for name in expected} == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_compaction_expires_unused_reader_choices_and_accepts_one_pass_inputs(tmp_path, monkeypatch, stream):
+    monkeypatch.setattr(store_module, "MAX_OPEN_COMPACTION_SOURCES", 2)
+    # At the first eviction neither old shard is visible in the next sixteen
+    # positions. At the second eviction shard 1 is needed immediately.
+    schedule = [0, 1] + [2] * 17 + [3, 1]
+    paths = [tmp_path / f"{i}.zip" for i in range(4)]
+    artifacts = []
+    with contextlib.ExitStack() as stack:
+        writers = [stack.enter_context(zipfile.ZipFile(path, "w")) for path in paths]
+        for i, shard in enumerate(schedule):
+            name = f"data/{i:02d}"
+            writers[shard].writestr(name, name.encode())
+            artifacts.append(store_module.Artifact(logical_path=name, subdir="data", name=Path(name).name,
+                                                    generation=1, zip_path=paths[shard], member_name=name))
+    original = zipfile.ZipFile
+    opened = []
+
+    def observed(path, *args, **kwargs):
+        if path in paths:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.zipfile, "ZipFile", observed)
+    source = iter(artifacts) if stream else artifacts
+    destination, records = store_module._compact_artifact_chunk(tmp_path / "out", "data", source, "orthogroup", 2)
+    assert opened == (paths + [paths[1]] if stream else paths)
+    assert [r.logical_path for r in records] == [a.logical_path for a in artifacts]
+    with original(destination) as archive:
+        for item in artifacts:
+            assert archive.read(item.logical_path) == item.logical_path.encode()
+
+
+@pytest.mark.parametrize("change", ["replace", "overwrite", "touch", "replace_same", "during_open"])
+def test_compaction_rechecks_a_reader_kept_across_eviction(tmp_path, monkeypatch, change):
+    monkeypatch.setattr(store_module, "MAX_OPEN_COMPACTION_SOURCES", 2)
+    original = zipfile.ZipFile
+    paths = [tmp_path / f"{i}.zip" for i in range(3)]
+    names = [f"data/{i}.txt" for i in range(4)]
+    for i, path in enumerate(paths):
+        with original(path, "w") as archive:
+            archive.writestr(names[i], b"original")
+            if not i:
+                archive.writestr(names[-1], b"original")
+    artifacts = [
+        store_module.Artifact(logical_path=name, subdir="data", name=Path(name).name, generation=1,
+                              zip_path=path, member_name=name, sha256=hashlib.sha256(b"original").hexdigest())
+        for name, path in zip(names, [*paths, paths[0]], strict=True)
+    ]
+    readers = []
+
+    def observed(path, *args, **kwargs):
+        if path == paths[2]:
+            before = paths[0].stat()
+            if change == "during_open":
+                changed = tmp_path / "replacement.zip"
+                changed.write_bytes(path.read_bytes())
+                changed.replace(path)
+            elif change == "replace_same":
+                changed = tmp_path / "replacement.zip"
+                changed.write_bytes(paths[0].read_bytes())
+                os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+                changed.replace(paths[0])
+            elif change in ("replace", "overwrite"):
+                # Keep a valid central directory and CRC in the changed file.
+                changed = tmp_path / "replacement.zip" if change == "replace" else paths[0]
+                with original(changed, "w") as archive:
+                    archive.writestr(names[0], b"original")
+                    archive.writestr(names[-1], b"modified")
+                if change == "replace":
+                    changed.replace(paths[0])
+            if change in ("touch", "overwrite"):
+                os.utime(paths[0], ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        archive = original(path, *args, **kwargs)
+        if path in paths:
+            readers.append(archive)
+        return archive
+
+    monkeypatch.setattr(store_module.zipfile, "ZipFile", observed)
+    previous = tmp_path / "out/data/data.pack-000002.zip"
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"previous archive")
+    if change in ("touch", "replace_same"):
+        destination, _ = store_module._compact_artifact_chunk(tmp_path / "out", "data", artifacts, "orthogroup", 2)
+        with original(destination) as archive:
+            assert [archive.read(name) for name in names] == [b"original"] * len(names)
+        assert len(readers) == 4
+    else:
+        error = "changed during compaction" if change == "during_open" else "SHA256 verification failed"
+        with pytest.raises(store_module.ArchiveStoreError, match=error):
+            store_module._compact_artifact_chunk(tmp_path / "out", "data", artifacts, "orthogroup", 2)
+        assert previous.read_bytes() == b"previous archive"
+    assert not list(previous.parent.glob(".*.partial.*"))
+    assert all(reader.fp is None for reader in readers)
 
 
 @pytest.mark.parametrize('failure', ['digest', 'crc', 'close'])

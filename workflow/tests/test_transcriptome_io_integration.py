@@ -271,3 +271,32 @@ def test_rebuild_refuses_nonempty_recovery_before_mutation(tmp_path, stage, dire
     assert all(row[1] == "getfastq-help" for row in trace)
     assert {p.name: p.read_text() for p in root.iterdir()} == expected
     assert (tmp_path / LEGACY).read_text() == "keep"
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_nig_copy_and_acquisition_share_one_slot(tmp_path, stage, busy):
+    dra = tmp_path / "local dra"
+    archive = dra / "sra/ByExp/sra/DRX/DRX123/DRX123456/DRR123456/DRR123456.sra"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"full SRA")
+    (tmp_path / "meta data.tsv").write_text("run\texperiment\nDRR123456\tDRX123456\n")
+    policy = tmp_path / POOL / "slots.v1"
+    policy.write_bytes(b"001")
+    policy.chmod(0o600)
+    with policy.open("r+b") as handle:
+        if busy:
+            fcntl.lockf(handle, fcntl.LOCK_EX, 1, 1)
+        result, trace = stage(gg_nig_dra_root=str(dra))
+    copied = "DRR123456/DRR123456.sra"
+    assert archive.read_bytes() == b"full SRA"
+    if busy:
+        assert result.returncode != 0 and "timed out" in result.stdout
+        assert not (tmp_path / "scratch/getfastq" / copied).exists()
+        assert all(row[1] != "getfastq" for row in trace)
+    else:
+        assert result.returncode == 0, result.stderr + result.stdout
+        log = (tmp_path / "scratch/amalgkit_getfastq.initial.log").read_text()
+        assert log.index("acquired slot 1/1") < log.index("hits=1")
+        assert [row[0] for row in trace if row[1] == "getfastq"] == [True]
+        staged = tmp_path / PUBLISHED / copied
+        assert staged.read_bytes() == archive.read_bytes() and not staged.samefile(archive)

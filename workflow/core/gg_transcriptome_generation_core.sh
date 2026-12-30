@@ -2481,6 +2481,20 @@ run_amalgkit_getfastq_attempt() {
 
   require_amalgkit_supported_options "getfastq" "${required_options[@]}" || return $?
 
+  # Seed only fresh runs after resume staging. Never put back an archive that
+  # AMALGKIT discarded during decoding or download recovery.
+  if [[ "${attempt_label}" == initial && -n "${gg_nig_dra_root:-}" && \
+        "${amalgkit_use_prefetched_reads:-0}" == 0 && "${selected_transcriptome_mode:-}" != fastq && \
+        "${amalgkit_read_source_format:-auto}" != fastq ]]; then
+    local -a nig_stage=(python "${gg_support_dir}/nig_local_sra.py" "${gg_nig_dra_root}"
+      "${file_amalgkit_metadata}" "${dir_tmp}/getfastq")
+    if [[ "${getfastq_io_slots-0}" != 0 ]]; then
+      # Admit the large copy and getfastq together under the same slot.
+      getfastq_cmd=("${nig_stage[@]}" --then "${getfastq_cmd[@]}")
+    else
+      "${nig_stage[@]}" || return $?
+    fi
+  fi
   if [[ "${getfastq_io_slots-0}" != 0 ]]; then
     getfastq_cmd=(python "${gg_support_dir}/getfastq_io.py" --pool "${getfastq_io_dir}"
       --slots="${getfastq_io_slots}" --psi="${getfastq_io_psi-0}" --wait-seconds="${getfastq_io_wait_seconds-86400}"

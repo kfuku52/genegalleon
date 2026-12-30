@@ -603,6 +603,7 @@ when `GG_GENOME_ANNOTATION_RUN_TRANSCRIPT_QUANTIFICATION=1` hands the job to it.
 
 | Override | Default | Meaning |
 | --- | --- | --- |
+| `GG_TRANSCRIPTOME_AMALGKIT_NIG_LOCAL_SRA` | `1` | Prefer full-quality local public archives on NIG. Use `0` to opt out. With I/O slots enabled the copy shares the initial getfastq slot. |
 | `GG_TRANSCRIPTOME_GETFASTQ_IO_SLOTS` | `0` | Keep the existing direct command at zero. Use 1–999 for concurrent getfastq commands per UID and pool. |
 | `GG_TRANSCRIPTOME_GETFASTQ_IO_DIR` | empty | Required when enabled. Existing absolute host directory shared by participating jobs. |
 | `GG_TRANSCRIPTOME_GETFASTQ_IO_PSI` | `0` | At 1–100, wait while Linux I/O PSI `some avg10` is at or above this percentage. Zero disables the check. |

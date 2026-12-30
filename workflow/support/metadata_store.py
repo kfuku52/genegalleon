@@ -17,13 +17,14 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import uuid
 import zlib
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PosixPath, PurePosixPath
 
 if __package__:
     from .shared_namespace_lock import namespace_lock
@@ -49,22 +50,26 @@ def signature(path):
 
 def scope(path):
     path = Path(os.path.abspath(path))
-    for root in (path, *path.parents):
-        if ((root.name in ROOTS and (root.name != "performance" or root.parent.name == "versions"))
-                or (root.name in INDEX_ROOTS and root.parent.name == ".gg_store")):
-            if root.is_symlink():
-                raise ValueError(f"Metadata root must be a physical directory: {root}")
-            if not root.exists():
-                return None
-            if not root.is_dir():
-                raise ValueError(f"Metadata root must be a physical directory: {root}")
-            if path != root:
-                for parent in path.parents:
-                    if parent == root:
-                        break
-                    if parent.is_symlink():
-                        raise ValueError(f"Symlinked metadata ancestor: {parent}")
-            return root
+    # Scan names first and construct parent paths only as needed.
+    parents = path.parents
+    for depth, name in enumerate(reversed(path.parts)):
+        if name not in ROOTS and name not in INDEX_ROOTS:
+            continue
+        root = parents[depth - 1] if depth else path
+        if ((name == "performance" and root.parent.name != "versions")
+                or (name in INDEX_ROOTS and root.parent.name != ".gg_store")):
+            continue
+        if root.is_symlink():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        if not root.exists():
+            return None
+        if not root.is_dir():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        for index in range(depth - 1):
+            parent = parents[index]
+            if parent.is_symlink():
+                raise ValueError(f"Symlinked metadata ancestor: {parent}")
+        return root
     return None
 
 
@@ -79,6 +84,13 @@ def _validate_key(raw):
 
 
 def _key(root, path):
+    # Match whole POSIX components, including the anchor, without resolving '..'.
+    # Leave other path types and relative_to errors to pathlib.
+    if type(root) is PosixPath and type(path) is PosixPath:
+        prefix, parts = root.parts, path.parts
+        size = len(prefix)
+        if 0 < size < len(parts) and parts[:size] == prefix:
+            return _validate_key("/".join(parts[size:]))
     return _validate_key(Path(path).relative_to(root).as_posix())
 
 
@@ -209,20 +221,35 @@ def _connection(root, observe=None):
             raise
         cache[key] = db
         while len(cache) > 8:
-            cache.popitem(last=False)[1].close()
+            _, evicted = cache.popitem(last=False)
+            if evicted not in getattr(_LOCAL, "streaming", ()):
+                evicted.close()
     cache.move_to_end(key)
     opened = cache[key], path, identity
     return opened
 
 
-def _query(root, sql, values=(), observe=None, *, require_database=False):
+def _query(root, sql, values=(), observe=None, *, require_database=False, collect=None):
     opened = _connection(root, observe)
     if opened is None:
         if require_database:
             raise FileNotFoundError(f"Missing metadata database at {root / DATABASE}")
         return []
     db, path, before = opened
-    rows = db.execute(sql, values).fetchall()
+    # Nested reads in a predicate can evict this connection. Defer its close
+    # until the last streaming cursor on it has closed.
+    if collect is not None:
+        active = getattr(_LOCAL, "streaming", ())
+        _LOCAL.streaming = (*active, db)
+    try:
+        with contextlib.closing(db.cursor()) as cursor:
+            cursor.execute(sql, values)
+            rows = cursor.fetchall() if collect is None else collect(cursor)
+    finally:
+        if collect is not None:
+            _LOCAL.streaming = active
+            if db not in active and db not in _LOCAL.connections.values():
+                db.close()
     # Restore must finish its identity check under lock even inside a read snapshot.
     if (_snapshot() is None or require_database) and _db_signature(path) != before:
         raise ValueError("Metadata database changed during read")
@@ -266,14 +293,19 @@ def archived_children(directory, *, directories=False, observe=None, include_nam
     if root is None:
         return []
     prefix = "" if directory == root else _key(root, directory) + "/"
-    rows = _query(root, "SELECT path FROM files WHERE path>=? AND path<? ORDER BY path",
-                  (prefix, prefix + chr(0x10ffff)), observe)
-    names = set()
-    for (key,) in rows:
-        _validate_key(key)
-        name, separator, _ = key[len(prefix):].partition("/")
-        if bool(separator) == directories and (include_name is None or include_name(name)):
-            names.add(name)
+
+    def selected_names(rows):
+        names = set()
+        start = len(prefix)
+        for (key,) in rows:
+            _validate_key(key)
+            name, separator, _ = (key[start:] if start else key).partition("/")
+            if bool(separator) == directories and (include_name is None or include_name(name)):
+                names.add(name)
+        return names
+
+    names = _query(root, "SELECT path FROM files WHERE path>=? AND path<? ORDER BY path",
+                   (prefix, prefix + chr(0x10ffff)), observe, collect=selected_names)
     return [directory / name for name in sorted(names)]
 
 
@@ -296,11 +328,12 @@ def _read_source(path, *, root=None):
     limit = body_limit(scope(path) if root is None else root)
     if before[3] > limit:
         raise ValueError(f"Metadata source exceeds bound: {path}")
+    read_size = before[3] + 1  # Probe for growth without allocating the full body limit.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         if (os.fstat(handle.fileno()).st_dev, os.fstat(handle.fileno()).st_ino) != before[:2]:
             raise ValueError("Metadata source replaced while opening")
-        raw = handle.read(limit + 1)
+        raw = handle.read(read_size)
     after = signature(path)
     if after != before:
         immutable = runtime and not before[2] & 0o222
@@ -313,7 +346,7 @@ def _read_source(path, *, root=None):
         with os.fdopen(fd, "rb") as handle:
             if (os.fstat(handle.fileno()).st_dev, os.fstat(handle.fileno()).st_ino) != before[:2]:
                 raise ValueError("Metadata source replaced while rereading")
-            repeated = handle.read(limit + 1)
+            repeated = handle.read(read_size)
         after = signature(path)
         if repeated != raw or after[:5] + after[6:7] + after[8:] != protected:
             raise ValueError("Metadata source changed while rereading")
@@ -837,7 +870,6 @@ def main():
         raw = _read_source(args.path)[0] if args.path.exists() else archived_bytes(args.path)
         if raw is None:
             raise FileNotFoundError(args.path)
-        import sys
         sys.stdout.buffer.write(raw)
         return
     print(json.dumps(result, sort_keys=True))

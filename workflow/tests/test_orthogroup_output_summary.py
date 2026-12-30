@@ -1,5 +1,8 @@
+import os
+from contextlib import contextmanager
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pandas
@@ -70,11 +73,134 @@ def test_batched_statistics_match_individual_pandas_reads(tmp_path, ncpu):
     assert result[reference.columns].to_csv(sep="\t") == reference.to_csv(sep="\t")
 
 
-def test_batched_statistics_still_reject_missing_columns(tmp_path):
+def test_statistics_reuse_only_exact_header_layouts_within_a_summary(tmp_path, monkeypatch):
     mod = load_module()
+    import alignment_statistics as stats
+
+    columns = mod._alignment_stats_columns()
+    names = ["Alignment_name", *columns[2:], *(f"extra_{i}" for i in range(22)), *columns[:2]]
+    orders = [names, names[::-1]]
+    families = [f"OG{i:03d}" for i in range(12)]
+    layouts = []
+    original = stats._column_layout
+
+    def count_layout(header, requested):
+        layouts.append(header)
+        return original(header, requested)
+
+    monkeypatch.setattr(stats, "_column_layout", count_layout)
+    for start in (1, 1001):
+        expected = []
+        for i, family in enumerate(families):
+            order = orders[i % 2]
+            values = [start + 10 * i + j for j in range(len(columns))]
+            expected.append(values)
+            fields = dict(zip(columns, map(str, values), strict=True))
+            fields["Alignment_name"] = family
+            record = "\t".join(fields.get(name, "0") for name in order)
+            (tmp_path / f"{family}_stats.tsv").write_bytes(("\t".join(order) + "\r\n" + record + "\r\n").encode())
+        frame = pandas.DataFrame({"Total": 1}, index=families)
+        result = mod.get_alignment_stats(frame, str(tmp_path), "original", 1)
+        assert result[[f"{col}_original" for col in columns]].values.tolist() == expected
+    assert layouts == ["\t".join(order).encode() for order in orders] * 2
+
+
+def test_statistics_recheck_rows_and_rewind_for_pandas(tmp_path, monkeypatch):
+    mod = load_module()
+    import alignment_statistics as stats
+
+    columns = mod._alignment_stats_columns()
+    header = b"Name\tExtra\t" + "\t".join(columns).encode() + b"\n"
+    row = b"family\t0\t7\t101\t707\t3\t0.2\t19\t11\t0.43"
+    data = header + row
+    limit = data.replace(b"family", b"x" * (8192 - len(data) + len(b"family")))
+    accepted = (b"", b"NA", b"NaN", b"nan", b"0." + b"1" * 24, b"9" * 15)
+    rejected = (b'"0.4"', b"1e-4", b"-1", b".4", b"1.", b" 4", b"null", b"9" * 16, b"0." + b"1" * 25)
+    fast = [data, limit, *(data.replace(b"0.43", value) for value in accepted)]
+    fallback = [
+        data.replace(b"Extra", b"Name"),
+        data.replace(b"Extra", b"GC_content"),
+        data.replace(b"family", b'"name"'),
+        data.replace(b"family", b"caf\xc3\xa9"),
+        data.replace(b"family", b"x\0"),
+        data.rsplit(b"\t", 1)[0],
+        data + b"\t9",
+        data + b"\n\n",
+        data + b"\n" + row,
+        limit + b"\n",
+        *(data.replace(b"0.43", value) for value in rejected),
+    ]
+    families = [f"OG{i:03d}" for i in range(len(fast) + len(fallback))]
+    for family, content in zip(families, fast + fallback, strict=True):
+        (tmp_path / f"{family}_stats.tsv").write_bytes(content)
+    reads = []
+    original = stats._read_alignment_stats_file
+
+    def record_read(handle, family, requested):
+        assert handle.tell() == 0
+        reads.append(family)
+        return original(handle, family, requested)
+
+    monkeypatch.setattr(stats, "_read_alignment_stats_file", record_read)
+    frame = pandas.DataFrame({"Total": 1}, index=families)
+    mod.get_alignment_stats(frame, str(tmp_path), "original", 1)
+    assert reads == families[len(fast):]
+
+
+@pytest.mark.parametrize("count", [2, 37])
+def test_parallel_statistics_bound_files_and_share_futures(tmp_path, monkeypatch, count):
+    mod = load_module()
+    import alignment_statistics as stats
+
+    directory = tmp_path / "alignment_stats_original"
+    directory.mkdir()
+    families = [f"OG{i:03d}" for i in range(count)]
+    names = [f"{family}_stats.tsv" for family in families]
+    for i, name in enumerate(names):
+        _write_alignment_stats(directory / name, i)
+    store = mod.GeneFamilyOutputStore(tmp_path)
+    open_binary = store.open_binary
+    bounded = stats.bounded_results
+    opened, sizes = [], []
+    barrier = Barrier(2)
+
+    @contextmanager
+    def overlap(subdir, name):
+        with open_binary(subdir, name) as handle:
+            opened.append(name)
+            # A slow first read must not prevent refilling the queue through the last file.
+            if name in (names[0], names[-1]):
+                barrier.wait(timeout=10)
+            yield handle
+
+    def count_batches(executor, function, arguments, max_pending):
+        for batch in bounded(executor, function, arguments, max_pending):
+            assert len(batch) * max_pending <= 2 * 8
+            sizes.append(len(batch))
+            yield batch
+
+    monkeypatch.setattr(store, "open_binary", overlap)
+    monkeypatch.setattr(stats, "bounded_results", count_batches)
+    frame = pandas.DataFrame({"Total": 1}, index=families[::-1])
+    result = mod.get_alignment_stats(frame, str(directory), "original", 2, store, directory.name)
+    assert result["No_of_taxa_original"].tolist() == list(reversed(range(count)))
+    assert sorted(opened) == names
+    assert sum(sizes) == count
+    if count > 2:
+        assert len(sizes) <= count // 2
+
+
+@pytest.mark.parametrize("ncpu,count", [(1, 1), (2, 20)])
+def test_batched_statistics_still_reject_missing_columns(tmp_path, ncpu, count):
+    mod = load_module()
+    families = [f"OG{i}" for i in range(1, count + 1)]
+    for family in families[1:]:
+        _write_alignment_stats(tmp_path / f"{family}_stats.tsv", 7)
     (tmp_path / "OG1_stats.tsv").write_text("No_of_taxa\tGC_content\n2\t0.4\n")
+    frame = pandas.DataFrame({"Total": 1}, index=families)
     with pytest.raises(ValueError, match="Usecols"):
-        mod.get_alignment_stats(pandas.DataFrame({"Total": [1]}, index=["OG1"]), str(tmp_path), "original", 1)
+        mod.get_alignment_stats(frame, str(tmp_path), "original", ncpu)
+    assert frame.columns.tolist() == ["Total"]
 
 
 def test_extract_orthogroup_id_requires_boundary_after_numeric_id():
@@ -246,12 +372,32 @@ def test_get_alignment_stats_ignores_non_file_entries_in_alignment_stats_dir(tmp
     alignment_stats_dir.mkdir()
     _write_alignment_stats(alignment_stats_dir / "HOG0000010_alignment_stats.original.tsv", 7)
     (alignment_stats_dir / "HOG0000011_placeholder").mkdir()
+    (alignment_stats_dir / "HOG0000010.0").mkdir()
+    (alignment_stats_dir / "HOG0000010.1").symlink_to("HOG0000010.1")
+    _write_alignment_stats(alignment_stats_dir / "HOG0000010_second.tsv", 9)
 
     out = mod.get_alignment_stats(df.copy(), str(alignment_stats_dir), "original", ncpu=1)
     assert out.loc["HOG0000010", "No_of_taxa_original"] == 7
 
 
-def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path):
+def test_alignment_stats_skip_overlong_path_before_selecting_duplicate(tmp_path):
+    mod = load_module()
+    first = "OG1_alignment_stats.original.tsv"
+    second = "OG1_b.tsv"
+    _write_alignment_stats(tmp_path / first, 7)
+    _write_alignment_stats(tmp_path / second, 9)
+    # Pad the directory argument without creating a deep directory tree.
+    padding = os.pathconf(tmp_path, "PC_PATH_MAX") - 24 - len(os.fsencode(tmp_path))
+    directory = str(tmp_path) + "/" * padding
+    assert not os.path.isfile(directory + first)
+    assert os.path.isfile(directory + second)
+
+    frame = pandas.DataFrame({"Total": [1]}, index=["OG1"])
+    out = mod.get_alignment_stats(frame, directory, "original", ncpu=1)
+    assert out.loc["OG1", "No_of_taxa_original"] == 9
+
+
+def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path, monkeypatch):
     mod = load_module()
     dir_og = tmp_path / "orthogroup"
     family_id = "HOG0000010"
@@ -273,6 +419,13 @@ def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path):
     _write_alignment_stats(alignment_stats_path, 13, reverse_columns=True)
     family_ids, family_from_name = family_context("orthogroup", genecount=genecount)
     archive_completed_outputs(dir_og, "orthogroup", family_ids, family_from_name)
+    store = mod.GeneFamilyOutputStore(dir_og)
+
+    def open_store(root):
+        assert Path(root) == dir_og
+        return store
+
+    monkeypatch.setattr(mod, "GeneFamilyOutputStore", open_store)
 
     out_tsv = tmp_path / "orthogroup_summary.tsv"
     mod.run(
@@ -289,6 +442,7 @@ def test_run_reads_orthogroup_artifacts_from_zip_shards(tmp_path):
     assert out.loc[family_id, "tree_plot"] == 1
     assert out.loc[family_id, "No_of_taxa_original"] == 13
     assert out.loc[family_id, "GC_content_original"] == 0.4
+    assert set(store._subdir_archived) == {"alignment_stats_original"}
 
 
 def test_run_reads_current_statistics_with_legacy_other_members_from_zip(tmp_path):

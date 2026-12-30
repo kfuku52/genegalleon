@@ -101,6 +101,61 @@ printf '%s\\n' "$@" > {shlex.quote(str(observed_args))}
     assert "GeneGalleon BUSCO compatibility: created" in completed.stderr
 
 
+@pytest.mark.parametrize("alias", ["same_path", "symlink", "hardlink"])
+def test_hmmsearch_wrapper_rejects_recursive_file_aliases(tmp_path: Path, alias: str):
+    wrapper = tmp_path / "wrapper"
+    shutil.copyfile(HMMSEARCH_WRAPPER_PATH, wrapper)
+    wrapper.chmod(0o700)
+    real = wrapper
+    if alias != "same_path":
+        real = tmp_path / "real search"
+        if alias == "symlink":
+            real.symlink_to(wrapper)
+        else:
+            os.link(wrapper, real)
+    completed = subprocess.run(
+        ["bash", str(wrapper), "--help"], capture_output=True, text=True, timeout=5,
+        env={**os.environ, "GG_REAL_HMMSEARCH": str(real)}, check=False,
+    )
+    assert completed.returncode == 1
+    assert "resolves to the GeneGalleon wrapper itself" in completed.stderr
+
+
+@pytest.mark.parametrize("exit_code", [0, 37])
+def test_hmmsearch_wrapper_forwards_without_readlink_processes(tmp_path: Path, exit_code: int):
+    bin_dir = tmp_path / "bin"
+    marker = tmp_path / "unexpected-readlink"
+    _write_executable(bin_dir / "readlink", f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 97\n")
+    real = tmp_path / "real search"
+    _write_executable(real, '#!/bin/sh\nprintf "%s\\0" "$@"\nexit ' + str(exit_code) + '\n')
+    link = tmp_path / "linked search"
+    link.symlink_to(real)
+    argv = ["--cpu", "1", "marker with spaces.hmm", "input[*].faa"]
+    completed = subprocess.run(
+        ["bash", str(HMMSEARCH_WRAPPER_PATH), *argv], capture_output=True, timeout=5,
+        env={**os.environ, "GG_REAL_HMMSEARCH": str(link), "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]},
+        check=False,
+    )
+    assert completed.returncode == exit_code
+    assert completed.stdout == b"\0".join(x.encode() for x in argv) + b"\0"
+    assert not completed.stderr
+    assert not marker.exists()
+
+
+def test_hmmsearch_wrapper_preserves_real_hmmer_help(tmp_path: Path):
+    real = shutil.which("hmmsearch")
+    if real is None:
+        pytest.skip("HMMER is not installed")
+    expected = subprocess.run([real, "-h"], capture_output=True, check=True)
+    completed = subprocess.run(
+        ["bash", str(HMMSEARCH_WRAPPER_PATH), "-h"], capture_output=True, timeout=10,
+        env={**os.environ, "GG_REAL_HMMSEARCH": real}, check=False,
+    )
+    assert completed.returncode == expected.returncode
+    assert completed.stdout == expected.stdout
+    assert completed.stderr == expected.stderr
+
+
 def test_gg_run_busco_with_metaeuk_modified_fas_compat_wraps_busco_env(tmp_path: Path):
     bin_dir = tmp_path / "bin"
     real_hmmsearch = bin_dir / "hmmsearch"

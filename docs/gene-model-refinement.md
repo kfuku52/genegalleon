@@ -2060,6 +2060,23 @@ effect for backwards compatibility. Excluded CDS-only species are evaluated
 unchanged in every stage and marked not analysed. Historical two-stage reports
 remain renderable.
 
+The HMMER compatibility wrapper checks file identity with Bash's built-in
+`-ef` test. This removes two `readlink` processes per HMM while rejecting
+recursive direct paths, symbolic links and hard links. Argument forwarding,
+exit codes and the existing missing-MetaEuk-input link remain unchanged.
+
+An isolated no-op-search benchmark on Linux x86_64 / Python 3.12.15 in the
+fixed project SIF measured 128 dispatches per trial. One warmup and five
+alternating paired trials gave median wall times of 2.560 / 1.153 seconds,
+child CPU times of 1.114 / 0.409 seconds, and peak child RSS of 18.28 / 18.23
+MiB. Every ordered argument/output fingerprint matched. The 55.0% wall-time
+reduction covers wrapper dispatch only, excluding HMMER and whole-BUSCO work.
+The fixed older SIF passed 77 affected tests; its current-runtime freshness
+gate failed, so this is component evidence rather than release qualification.
+Reproduce through the runtime wrapper with
+`python workflow/benchmarks/benchmark_busco_wrapper.py --baseline /path/to/old/hmmsearch --candidate /path/to/new/hmmsearch --result /tmp/wrapper.json`.
+Keep both wrapper paths on the same filesystem and use the same runtime.
+
 ## Known-annotation holdout evaluation
 
 `workflow/support/benchmark_gene_model_holdout.py` accepts a

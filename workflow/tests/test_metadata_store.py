@@ -4,10 +4,12 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -16,6 +18,10 @@ if str(SUPPORT) not in sys.path:
     sys.path.insert(0, str(SUPPORT))
 import metadata_store as store  # noqa: E402
 import workflow_observation as observer  # noqa: E402
+
+# Older pathlib versions bind stat and lstat on a shared accessor at import time.
+_STAT_OWNER = getattr(Path(), "_accessor", os)
+_LSTAT_OWNER = _STAT_OWNER if hasattr(_STAT_OWNER, "lstat") else os
 
 
 def closed_attempt(root, number=1, state="exited"):
@@ -38,6 +44,146 @@ def closed_attempt(root, number=1, state="exited"):
 
 def pack(root, **kwargs):
     return store.pack(root, writers_stopped=True, delete_originals=True, **kwargs)
+
+
+def _metadata_outcome(function, *args):
+    try:
+        return function(*args)
+    except (OSError, ValueError, TypeError) as error:
+        return type(error), str(error)
+
+
+def test_metadata_scope_constructs_only_required_parents(tmp_path, monkeypatch):
+    root = tmp_path / "observations"
+    root.mkdir()
+    path = root / "attempt" / "run.json"
+    parents_type = type(path.parents)
+    get_parent = parents_type.__getitem__
+    constructed = []
+
+    def track(parents, index):
+        parent = get_parent(parents, index)
+        constructed.append(parent)
+        return parent
+
+    monkeypatch.setattr(parents_type, "__getitem__", track)
+    assert store.scope(path) == root
+    assert constructed == [root, path.parent]
+
+
+@pytest.mark.parametrize("replacement", ["missing", "file"])
+def test_metadata_scope_rechecks_between_probes(tmp_path, monkeypatch, replacement):
+    root = tmp_path / "versions"
+    root.mkdir()
+    is_symlink = Path.is_symlink
+
+    def replace_after_check(path):
+        result = is_symlink(path)
+        if path == root:
+            root.rmdir()
+            if replacement == "file":
+                root.touch()
+        return result
+
+    monkeypatch.setattr(Path, "is_symlink", replace_after_check)
+    outcome = _metadata_outcome(store.scope, root / "run.log")
+    if replacement == "missing":
+        assert outcome is None
+    else:
+        assert outcome == (ValueError, f"Metadata root must be a physical directory: {root}")
+
+
+def test_metadata_scope_rechecks_replaced_directories(tmp_path):
+    root = tmp_path / "observations"
+    parent = root / "attempt"
+    path = parent / "missing" / "run.json"
+    parent.mkdir(parents=True)
+    with store.read_snapshot():
+        for directory, message in ((parent, "Symlinked metadata ancestor"),
+                                   (root, "Metadata root must be a physical directory")):
+            assert store.scope(path) == root
+            target = directory.rename(tmp_path / ("old-" + directory.name))
+            directory.symlink_to(target, target_is_directory=True)
+            assert _metadata_outcome(store.scope, path) == (ValueError, f"{message}: {directory}")
+            target.rename(tmp_path / ("moved-" + directory.name))
+            assert _metadata_outcome(store.scope, path) == (ValueError, f"{message}: {directory}")
+            directory.unlink()
+        assert store.scope(path) is None
+        root.touch()
+        assert _metadata_outcome(store.scope, path) == (ValueError, f"Metadata root must be a physical directory: {root}")
+
+
+def test_metadata_scope_nearest_registered_root(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    outer = Path.cwd() / "observations"
+    for name in ("versions/performance", ".gg_store/index", ".gg_store/index-by-subdir", "runtime"):
+        inner = outer / name
+        inner.parent.mkdir(parents=True, exist_ok=True)
+        assert store.scope(inner / "file") is None  # Missing inner roots take precedence too.
+        inner.mkdir()
+        assert store.scope(inner) == inner
+        assert store.scope(f"observations/{name}/sub/file") == inner
+    for name in ("performance", "index", "index-by-subdir"):
+        (outer / name).mkdir()
+        assert store.scope(outer / name / "file") == outer
+    assert store.scope("observations/runtime/../file") == outer
+    alias = tmp_path / "alias"
+    alias.symlink_to(outer, target_is_directory=True)
+    assert store.scope(alias / "runtime" / "file") == alias / "runtime"
+
+
+def test_metadata_scope_lookup_errors_match_pathlib(tmp_path, monkeypatch):
+    def original(root):
+        if root.is_symlink():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        if not root.exists():
+            return None
+        if not root.is_dir():
+            raise ValueError(f"Metadata root must be a physical directory: {root}")
+        return root
+
+    (tmp_path / "file").touch()
+    (tmp_path / "loop").symlink_to("loop")
+    for name in ("missing", "file", "loop", "x" * 4096, "bad\0name"):
+        root = tmp_path / name / "versions"
+        assert _metadata_outcome(store.scope, root / "file") == _metadata_outcome(original, root)
+
+    def lookup(function, path, code, failures):
+        probes = 0
+
+        def probe(*args, **kwargs):
+            nonlocal probes
+            probes += 1
+            if failures is None or probes in failures:
+                raise OSError(code, "injected lookup failure", str(root))
+            return directory
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_STAT_OWNER, "stat", probe)
+            patch.setattr(_LSTAT_OWNER, "lstat", probe)
+            outcome = _metadata_outcome(function, path)
+            assert probes
+            return outcome, probes
+
+    root = tmp_path / "versions"
+    root.mkdir()
+    directory = root.lstat()
+    for code in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EBADF, errno.EACCES, errno.EIO):
+        for failures in (None, {1}, {2}, {3}, {1, 3}):
+            expected = lookup(original, root, code, failures)
+            assert lookup(store.scope, root / "file", code, failures) == expected, (code, failures)
+
+
+def test_metadata_key_matches_lexical_relative_to(tmp_path):
+    def original(root, path):
+        return store._validate_key(Path(path).relative_to(root).as_posix())
+
+    for root in (tmp_path / "observations", Path("observations"), Path("."), Path("parent/../observations")):
+        for path in (root, root / "run.json", root / "attempt" / "run.json", root / "a/./b//c",
+                     root / "../outside", root / "a/../b", root / "bad\0name", root / "a/bad\0name",
+                     Path(str(root) + "-other") / "run.json", Path("relative"), tmp_path / "absolute"):
+            for args in ((root, path), (root, str(path)), (str(root), path)):
+                assert _metadata_outcome(store._key, *args) == _metadata_outcome(original, *args), args
 
 
 @contextlib.contextmanager
@@ -127,6 +273,137 @@ def test_filtered_archive_listing_still_validates_unselected_paths(tmp_path):
         store.archived_children(root, include_name=lambda name: name == "OG1.json")
 
 
+def archive_listing_root(tmp_path, keys):
+    root = tmp_path / "resource_metrics"
+    for key in keys:
+        path = root / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+    pack(root)
+    return root
+
+
+def test_archived_children_missing_empty_and_unsafe_database(tmp_path):
+    root = tmp_path / "resource_metrics"
+    root.mkdir()
+    database = root / store.DATABASE
+    observed = []
+    with store.read_snapshot():
+        assert store.archived_children(root, observe=observed.append) == []
+        assert store.archived_children(root, directories=True, observe=observed.append) == []
+    assert observed == [database] and not database.exists()
+    pack(root)
+    assert store.archived_children(root) == []
+    database.chmod(0o620)
+    with pytest.raises(ValueError, match="owned regular file"):
+        store.archived_children(root)
+
+
+@pytest.mark.parametrize("directories", [False, True])
+def test_archived_children_bounds_read_ahead_in_one_pass(tmp_path, monkeypatch, directories):
+    prefix = "group/" if directories else ""
+    root = archive_listing_root(tmp_path, (f"{prefix}{i}.json" for i in range(128)))
+    db, _, _ = store._connection(root)
+    validate = store._validate_key
+    fetched = checked = 0
+    cursors = set()
+
+    def track(cursor, row):
+        nonlocal fetched
+        cursors.add(cursor)
+        fetched += 1
+        assert fetched - checked <= 32
+        return row
+
+    def check(key):
+        nonlocal checked
+        checked += 1
+        return validate(key)
+
+    monkeypatch.setattr(db, "row_factory", track)
+    monkeypatch.setattr(store, "_validate_key", check)
+    if directories:
+        assert store.archived_children(root, directories=True) == [root / "group"]
+    else:
+        assert store.archived_children(root, include_name=lambda name: name == "42.json") == [root / "42.json"]
+    assert fetched == checked == 128
+    cursor, = cursors
+    with pytest.raises(sqlite3.ProgrammingError):
+        cursor.fetchone()
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_archive_listing_closes_cursor_on_error(tmp_path, monkeypatch, unsafe):
+    root = archive_listing_root(tmp_path, ("a.json", "b.json", "c.json", "d.json"))
+    database = root / store.DATABASE
+    if unsafe:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE files SET path='b/../skip.json' WHERE path='b.json'")
+    reader, _, _ = store._connection(root)
+    cursors = []
+    monkeypatch.setattr(reader, "row_factory", lambda cursor, row: cursors.append(cursor) or row)
+    seen = []
+
+    def include(name):
+        seen.append(name)
+        if not unsafe:
+            raise RuntimeError("predicate failed")
+        return True
+
+    error, message = (ValueError, "Unsafe metadata key") if unsafe else (RuntimeError, "predicate failed")
+    with pytest.raises(error, match=message):
+        store.archived_children(root, include_name=include)
+    assert seen == ["a.json"]
+    with pytest.raises(sqlite3.ProgrammingError):
+        cursors[0].fetchone()
+    with contextlib.closing(sqlite3.connect(database, timeout=0)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+
+
+def test_archived_children_nested_reads_preserve_predicate_order_and_prefix(tmp_path):
+    keys = ("é/β/1.json", "é/a/2.json", "é/a/1.json", "é/a-/1.json", "é/ω.json", "éx/other/1.json")
+    root = archive_listing_root(tmp_path, keys)
+    group = root / "é"
+    reader, _, _ = store._connection(root)
+    seen = []
+
+    def include(name):
+        seen.append(name)
+        if len(seen) == 1:
+            assert store.archived_children(group) == [group / "ω.json"]
+            # Nested lookups can evict the outer reader from the connection cache.
+            for i in range(9):
+                other = tmp_path / str(i) / root.name
+                other.mkdir(parents=True)
+                shutil.copy(root / store.DATABASE, other)
+                assert store.archived_exists(other / "é/ω.json")
+        return len(seen) != 2
+
+    assert store.archived_children(group, directories=True, include_name=include) == [
+        group / "a", group / "a-", group / "β"]
+    assert seen == ["a-", "a", "a", "β"]
+    with pytest.raises(sqlite3.ProgrammingError):
+        reader.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_archive_listing_fences_database_replacement(tmp_path, snapshot):
+    root = archive_listing_root(tmp_path, ["a.json"])
+    database = root / store.DATABASE
+    replacement = tmp_path / "replacement"
+    shutil.copy(database, replacement)
+    observed = []
+
+    def replace(name):
+        replacement.replace(database)
+        return True
+
+    with pytest.raises(ValueError, match="changed during observation" if snapshot else "changed during read"):
+        with store.read_snapshot() if snapshot else contextlib.nullcontext():
+            assert store.archived_children(root, observe=observed.append, include_name=replace) == [root / "a.json"]
+    assert observed == [database]
+
+
 def test_public_status_identical_with_live_and_archived_attempts(tmp_path):
     root = tmp_path / "observations"
     closed = closed_attempt(root)
@@ -140,6 +417,82 @@ def test_public_status_identical_with_live_and_archived_attempts(tmp_path):
     after = json.loads(subprocess.run(argv, capture_output=True, text=True, check=True).stdout)
     for key in ("records", "fingerprints", "inventory_count", "inventory_sha256", "root_identity"):
         assert after[key] == before[key]
+
+
+@pytest.mark.parametrize("directory", ["observations", ".gg_store/index", "runtime"])
+@pytest.mark.parametrize("size", [0, 512])
+def test_metadata_source_read_sizes(tmp_path, monkeypatch, directory, size):
+    root = tmp_path / directory
+    root.mkdir(parents=True)
+    path = root / "source.json"
+    raw = b"x" * size
+    path.write_bytes(raw)
+    immutable = directory == "runtime"
+    if immutable:
+        path.chmod(0o444)
+    requests = []
+    fdopen = os.fdopen
+
+    @contextlib.contextmanager
+    def track(fd, mode):
+        with fdopen(fd, mode) as handle, mock.patch.object(handle, "read", wraps=handle.read) as read:
+            yield handle
+            requests.extend(read.call_args_list)
+        if immutable and len(requests) == 1:
+            os.link(path, tmp_path / "link")
+
+    monkeypatch.setattr(store.os, "fdopen", track)
+    result = store._read_source(path, root=root)
+    assert result == (raw, store.signature(path))
+    assert requests == [mock.call(size + 1)] * (2 if immutable else 1)
+
+
+@pytest.mark.parametrize("raw,changed", [(b"", b"!"), (b"old", b"old!"), (b"old", b"ol")])
+def test_metadata_source_length_checks(tmp_path, monkeypatch, raw, changed):
+    monkeypatch.setattr(store, "MAX_BODY", len(raw))
+    path = tmp_path / "source"
+    path.write_bytes(raw)
+    before = store.signature(path)
+    assert store._read_source(path) == (raw, before)
+    path.write_bytes(changed)
+    if len(changed) > len(raw):
+        with pytest.raises(ValueError, match="Metadata source exceeds bound"):
+            store._read_source(path)
+    # Keep both path signatures identical so only the byte count reveals the change.
+    monkeypatch.setattr(store, "signature", lambda _: before)
+    with pytest.raises(ValueError, match="^Metadata source changed while reading$"):
+        store._read_source(path)
+
+
+@pytest.mark.parametrize("body", [b"new", b"ol", b"old!", None], ids=["rewrite", "shrink", "grow", "replace"])
+def test_metadata_source_rejects_changed_immutable_reread(tmp_path, monkeypatch, body):
+    root = tmp_path / "runtime"
+    root.mkdir()
+    path = root / "VERSION"
+    path.write_bytes(b"old")
+    path.chmod(0o444)
+    signature = store.signature
+
+    def snapshots():
+        yield signature(path)
+        os.link(path, tmp_path / "link")
+        linked = signature(path)
+        if body is None:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"old")
+            replacement.replace(path)
+        else:
+            path.chmod(0o600)
+            path.write_bytes(body)
+            path.chmod(0o444)
+        # Only link churn is visible to the path checks.
+        yield linked
+        yield linked
+
+    monkeypatch.setattr(store, "signature", mock.Mock(side_effect=snapshots()))
+    reason = "replaced" if body is None else "changed"
+    with pytest.raises(ValueError, match=f"^Metadata source {reason} while rereading$"):
+        store._read_source(path, root=root)
 
 
 def test_source_change_before_publication_keeps_originals(tmp_path, monkeypatch):

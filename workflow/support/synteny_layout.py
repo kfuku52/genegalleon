@@ -7,12 +7,15 @@ deliberately separate: its objective, exactness claims and defaults are public.
 import itertools
 import math
 import random
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
 
 EXACT_STATES = 20_000
+_EDGE_CACHE_SIZE = 1024
+_CROSSING_LIST_LIMIT = 2048
 MODES = {"none", "order", "order_orientation"}
 TRACK_FIELDS = {"species", "bed", "seqids", "groups", "fixed_order", "orientation", "fixed_orientation", "colors", "labels"}
 OPTIONS = {"mode", "seed", "restarts", "max_rounds"}
@@ -111,27 +114,30 @@ def read_blocks(edges, ranks, selected):
         seen.add(tuple(sorted(pair)))
         a, b = pair
         rows, omitted = [], 0
-        for line in Path(edge["blocks"]).read_text(encoding="utf-8").splitlines():
-            if not line.strip() or (line.startswith("#") and "*" not in line.split()[0]) or line.startswith("StartGeneA"):
-                continue
-            fields = line.split()
-            fields[0] = fields[0].split("*", 1)[-1]
-            if len(fields) != 6 or fields[5] not in ("+", "-"):
-                raise ValueError("Invalid JCVI simple block")
-            try:
-                if int(fields[4]) <= 0:
-                    raise ValueError("Nonpositive block score")
-                p, q = [ranks[a][g] for g in fields[:2]], [ranks[b][g] for g in fields[2:4]]
-            except (KeyError, ValueError) as error:
-                raise ValueError("Invalid layout block score or gene identifier") from error
-            if p[0][0] != p[1][0] or q[0][0] != q[1][0]:
-                raise ValueError("A layout ribbon cannot span multiple chromosomes")
-            if p[0][0] not in selected[a] or q[0][0] not in selected[b]:
-                omitted += 1
-                continue
-            if fields[5] == "-":
-                q.reverse()  # The same interpretation as native JCVI SimpleFile.
-            rows.append((p[0][0], p[0][1], p[1][1], q[0][0], q[0][1], q[1][1]))
+        with Path(edge["blocks"]).open(encoding="utf-8") as source:
+            # Preserve splitlines() handling of non-ASCII line boundaries.
+            for line in itertools.chain.from_iterable(map(str.splitlines, source)):
+                if not line.strip() or (line.startswith("#") and "*" not in line.split()[0]) or line.startswith("StartGeneA"):
+                    continue
+                fields = line.split()
+                fields[0] = fields[0].split("*", 1)[-1]
+                if len(fields) != 6 or fields[5] not in ("+", "-"):
+                    raise ValueError("Invalid JCVI simple block")
+                try:
+                    if int(fields[4]) <= 0:
+                        raise ValueError("Nonpositive block score")
+                    left, left_end = ranks[a][fields[0]], ranks[a][fields[1]]
+                    right, right_end = ranks[b][fields[2]], ranks[b][fields[3]]
+                except (KeyError, ValueError) as error:
+                    raise ValueError("Invalid layout block score or gene identifier") from error
+                if left[0] != left_end[0] or right[0] != right_end[0]:
+                    raise ValueError("A layout ribbon cannot span multiple chromosomes")
+                if left[0] not in selected[a] or right[0] not in selected[b]:
+                    omitted += 1
+                    continue
+                if fields[5] == "-":
+                    right, right_end = right_end, right  # Same interpretation as native JCVI SimpleFile.
+                rows.append((left[0], left[1], left_end[1], right[0], right[1], right_end[1]))
         result.append((a, b, rows))
         excluded.append(omitted)
     if not result or not any(rows for _, _, rows in result):
@@ -143,32 +149,55 @@ def read_blocks(edges, ranks, selected):
 
 
 def crossing_weight(x, y, weights):
-    """Weighted midpoint inversions, excluding ties, in O(B log B) space/time.
+    """Weighted midpoint inversions, excluding ties, in O(B log B) time.
 
     Fenwick storage is linear in block count; no all-block-pairs matrix is
     allocated for fragmented genomes. These are not Bézier area intersections.
     """
     order = np.lexsort((y, x))
-    yy = np.searchsorted(np.unique(y), y) + 1
-    tree = np.zeros(int(max(yy, default=0)) + 1)
+    size = len(order)
+    if size == 0:
+        return 0.
+    levels = np.unique(y)
+    limit = len(levels) + 1
+    ranks = np.searchsorted(levels, np.asarray(y)[order]) + 1
+    del levels
+    xs = np.asarray(x)[order]
+    weights = np.asarray(weights)[order]
+    del order
+
+    # Lists are fast on small edges. On large edges, view the contiguous
+    # sorted buffers to get Python scalars without retaining one per block.
+    # On some platforms longdouble compares equal to float but exposes
+    # buffer format 'g', which memoryview cannot index.
+    compact = size > _CROSSING_LIST_LIMIT
+    xs = memoryview(xs) if compact and xs.dtype.type is np.float64 and xs.dtype.isnative else xs.tolist()
+    ranks = memoryview(ranks) if compact else ranks.tolist()
+    if weights.dtype == float:
+        use_views = compact and weights.dtype.type is np.float64
+        weights = memoryview(weights) if use_views else weights.tolist()
+        # Even a large edge can have few distinct y ranks.
+        tree = memoryview(np.zeros(limit)) if use_views and limit > _CROSSING_LIST_LIMIT else [0.] * limit
+    else:
+        # Preserve NumPy's scalar promotion for callers with other dtypes.
+        tree = np.zeros(limit)
     total, crossings, start = 0., 0., 0
-    while start < len(order):
-        stop = start + 1
-        while stop < len(order) and x[order[stop]] == x[order[start]]:
-            stop += 1
-        for index in order[start:stop]:
-            rank, prefix = int(yy[index]), 0.
-            while rank:
-                prefix += tree[rank]
-                rank -= rank & -rank
-            crossings += weights[index] * max(0., total - prefix)
-        for index in order[start:stop]:
-            rank = int(yy[index])
-            while rank < len(tree):
-                tree[rank] += weights[index]
+    for i, rank in enumerate(ranks):
+        prefix = 0.
+        while rank:
+            prefix += tree[rank]
+            rank -= rank & -rank
+        crossings += weights[i] * max(0., total - prefix)
+        # Query the whole equal-x group before inserting any of its weights.
+        if i + 1 < size and xs[i + 1] == xs[i]:
+            continue
+        while start <= i:
+            rank, weight = ranks[start], weights[start]
+            while rank < limit:
+                tree[rank] += weight
                 rank += rank & -rank
-            total += weights[index]
-        start = stop
+            total += weight
+            start += 1
     return float(crossings)
 
 
@@ -179,7 +208,9 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
     if scale_mode not in {"shared", "independent"} or not 0 <= xstart < xend <= 1:
         raise ValueError("Invalid layout scale or horizontal extent")
     species, initial, ranks, counts, units, directions, locks = prepare_tracks(tracks, genomes)
-    blocks, excluded = read_blocks(edges, ranks, initial)
+    # These count maps have exactly the selected identifiers as keys.
+    blocks, excluded = read_blocks(edges, ranks, counts)
+    del ranks
     ys = list(np.linspace(.8, .2, len(tracks))) if ys is None else list(ys)
     if (len(ys) != len(tracks) or any(not math.isfinite(y) or not 0 < y < 1 for y in ys)
             or any(a <= b for a, b in zip(ys, ys[1:], strict=False))
@@ -196,12 +227,17 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
     if scale_mode == "shared":
         ratios = [min(ratios)] * len(tracks)
     widths = [{s: n * ratio for s, n in c.items()} for c, ratio in zip(counts, ratios, strict=True)]
-    cached = []
-    for a, b, rows in blocks:
-        sa, pa, qa, sb, pb, qb = zip(*rows, strict=True) if rows else ([], [], [], [], [], [])
-        pa, qa, pb, qb = [np.asarray(x, dtype=float) for x in (pa, qa, pb, qb)]
+
+    def prepare_edge(a, b, rows):
+        # Build columns directly, without an iterator and argument per block.
+        sa, sb = [r[0] for r in rows], [r[3] for r in rows]
+        pa, qa, pb, qb = (np.fromiter(map(itemgetter(i), rows), dtype=float, count=len(rows))
+                          for i in (1, 2, 4, 5))
         weights = (abs(pa - qa) * ratios[a] + abs(pb - qb) * ratios[b]) / 2
-        cached.append((a, b, list(sa), pa, qa, list(sb), pb, qb, weights))
+        return a, b, sa, pa, qa, sb, pb, qb, weights
+
+    cached = [prepare_edge(a, b, rows) for a, b, rows in blocks]
+    del blocks
     total_weight = sum(float(w.sum()) for *_, w in cached)
     pair_weight = sum(float((w.sum()**2 - (w * w).sum()) / 2) for *_, w in cached)
 
@@ -215,22 +251,56 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
             offsets.append(row)
         return offsets
 
+    def edge_score(edge, offsets, orientation):
+        a, b, sa, pa, qa, sb, pb, qb, w = edge
+        points = []
+        for side, seqs, first, last in ((a, sa, pa, qa), (b, sb, pb, qb)):
+            reverse = np.array([orientation[side][s] for s in seqs], dtype=bool)
+            maximum = np.array([counts[side][s] - 1 for s in seqs])
+            start = np.array([offsets[side][s] for s in seqs])
+            points.append((start + ratios[side] * np.where(reverse, maximum - first, first),
+                           start + ratios[side] * np.where(reverse, maximum - last, last)))
+        (p, q), (r, s) = points
+        x, y = (p + q) / 2, (r + s) / 2
+        length = float(np.sum(w * np.hypot((x - y) * figsize[0], (ys[a] - ys[b]) * figsize[1])))
+        twist = float(w[(q - p) * (s - r) < 0].sum())
+        return length, crossing_weight(x, y, w), twist
+
+    # One LRU for this layout. The edge index fixes the signed blocks and
+    # geometry. Skip caching when one pass would overflow, or for a single pair.
+    ordinal = [{s: i for i, s in enumerate(row)} for row in initial]
+    edge_scores = None
+    if mode != "none" and len(tracks) > 2 and len(cached) <= _EDGE_CACHE_SIZE:
+        edge_scores = OrderedDict()
+
     def measure(orders, orientation):
-        offsets = track_offsets(orders)
+        offsets = None
+        if edge_scores is not None:
+            # One byte per seqid (seven bits of ordinal and one flip bit).
+            # Bypass edges with larger tracks instead of retaining large keys.
+            signed = [bytes(2 * ordinal[i][s] + orientation[i][s] for s in row) if len(row) <= 128 else None
+                      for i, row in enumerate(orders)]
         length, crossing, twist = 0., 0., 0.
-        for a, b, sa, pa, qa, sb, pb, qb, w in cached:
-            points = []
-            for side, seqs, first, last in ((a, sa, pa, qa), (b, sb, pb, qb)):
-                reverse = np.array([orientation[side][s] for s in seqs], dtype=bool)
-                maximum = np.array([counts[side][s] - 1 for s in seqs])
-                start = np.array([offsets[side][s] for s in seqs])
-                points.append((start + ratios[side] * np.where(reverse, maximum - first, first),
-                               start + ratios[side] * np.where(reverse, maximum - last, last)))
-            (p, q), (r, s) = points
-            x, y = (p + q) / 2, (r + s) / 2
-            length += float(np.sum(w * np.hypot((x - y) * figsize[0], (ys[a] - ys[b]) * figsize[1])))
-            twist += float(w[(q - p) * (s - r) < 0].sum())
-            crossing += crossing_weight(x, y, w)
+        for index, edge in enumerate(cached):
+            cache_key = None
+            if edge_scores is not None:
+                left, right = signed[edge[0]], signed[edge[1]]
+                if left is not None and right is not None:
+                    cache_key = index, left, right
+            components = edge_scores.get(cache_key) if cache_key is not None else None
+            if components is not None:
+                edge_scores.move_to_end(cache_key)
+            else:
+                if offsets is None:
+                    offsets = track_offsets(orders)
+                components = edge_score(edge, offsets, orientation)
+                if cache_key is not None:
+                    if len(edge_scores) == _EDGE_CACHE_SIZE:
+                        edge_scores.popitem(last=False)
+                    edge_scores[cache_key] = components
+            length += components[0]
+            crossing += components[1]
+            twist += components[2]
         parts = {"length": length / (total_weight * math.hypot(*figsize)) if total_weight else 0.,
                  "crossing": crossing / pair_weight if pair_weight else 0.,
                  "twist": twist / total_weight if total_weight else 0.}
@@ -276,7 +346,27 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
             return sum(sums[s][0] for s in group) / weight if weight else starts[side][group[0]]
         return [s for group in sorted(groups, key=group_center) for s in group]
 
-    ordinal = [{s: i for i, s in enumerate(row)} for row in initial]
+    def order_candidates(state, side):
+        # Keep only the current trial and winner for long tracks.
+        if tracks[side].get("fixed_order", False):
+            return
+        yield barycentric_order(state, side)
+        current = state[0][side]
+        arranged = arranged_units(current, side)
+        start = 0
+        for j in range(len(arranged) - 1):
+            left, right = arranged[j], arranged[j + 1]
+            order = current.copy()
+            order[start:start + len(left) + len(right)] = right + left
+            yield order
+            start += len(left)
+        start = 0
+        for group in arranged:
+            for k in range(start, start + len(group) - 1):
+                order = current.copy()
+                order[k], order[k + 1] = order[k + 1], order[k]
+                yield order
+            start += len(group)
 
     def key(state):
         orders, orientation = state
@@ -346,22 +436,10 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
             for _ in range(max_rounds):
                 changed = False
                 for i, track in enumerate(tracks):
-                    candidates = []
-                    if not track.get("fixed_order", False):
-                        candidates.append(barycentric_order(state, i))
-                        arranged = arranged_units(state[0][i], i)
-                        for j in range(len(arranged) - 1):
-                            order = arranged[:j] + [arranged[j + 1], arranged[j]] + arranged[j + 2:]
-                            candidates.append([s for group in order for s in group])
-                        for j, group in enumerate(arranged):
-                            for k in range(len(group) - 1):
-                                swapped = group[:k] + [group[k + 1], group[k]] + group[k + 2:]
-                                order = arranged[:j] + [swapped] + arranged[j + 1:]
-                                candidates.append([s for part in order for s in part])
                     # Best local move against the complete graph, not separate
                     # pairwise decisions for a middle track.
                     winner, score = None, current
-                    for order in candidates:
+                    for order in order_candidates(state, i):
                         trial = copy_state(state)
                         trial[0][i] = order
                         value = consider(trial)
@@ -398,6 +476,6 @@ def optimize_layout(tracks, genomes, edges, *, mode="order_orientation", scale_m
               "orientation_changed": best[1] != directions, "coordinate_system": "gene_rank",
               "scale_mode": scale_mode, "track_ratios": ratios, "gaps": gaps, "xstart": xstart, "xend": xend,
               "figsize_inches": list(figsize), "ys": ys,
-              "displayed_block_counts": [len(rows) for _, _, rows in blocks], "excluded_block_counts": excluded,
+              "displayed_block_counts": [len(weights) for *_, weights in cached], "excluded_block_counts": excluded,
               "constraints": [{k: t[k] for k in ("groups", "fixed_order", "fixed_orientation") if k in t} for t in tracks]}
     return best[0], best[1], report

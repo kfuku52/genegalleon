@@ -12,20 +12,15 @@ import os
 import re
 import sys
 import time
+from bisect import bisect_right
 from pathlib import Path
-
-from metadata_store import archived_children, archived_exists
-from metadata_store import scope as metadata_scope
 
 # Disable bytecode and the optional persistent digest cache before importing
 # workflow libraries: even a query against a read-only workspace must work.
 sys.dont_write_bytecode = True
 os.environ.pop("GG_CONTENT_DIGEST_CACHE", None)
-import artifact_provenance as provenance
-import producer_graph
-from artifact_audit_runtime import validate_observation
-from gene_family_output_store import GeneFamilyOutputStore, archive_queue_status, read_only_observation
-from terminal_artifact_validation import verify_terminal_profile
+from metadata_store import archived_children, archived_exists
+from metadata_store import scope as metadata_scope
 from workflow_observation import contract_arguments, read_regular_json, strict_json_loads
 
 ARCHIVED_OBSERVATION_DIRECTORIES_V1 = True
@@ -54,19 +49,24 @@ def legacy_baseline(payload):
         "provenance_state", "optional_output_provenance_state"))
 
 
-def inventory(directory, *, pattern=None, directories=False, limit=10000):
-    """Bound allocation and propagate I/O errors that pathlib glob suppresses."""
-    selected = []
+def _physical_entries(directory):
     try:
-        physical = os.scandir(directory)
+        return os.scandir(directory)
     except FileNotFoundError:
         root = metadata_scope(directory)
         if (Path(directory).is_symlink() or root is None or root.name != "observations"
                 or Path(directory).parent != root or re.fullmatch('[a-f0-9]{32}', Path(directory).name) is None
-                or not archived_exists(Path(directory) / "run.json", observe=provenance.observe_path)):
+                or not archived_exists(Path(directory) / "run.json", observe=_metadata_observer.observe_path)):
             raise
-        physical = contextlib.nullcontext(())
-    with physical as entries:
+        return contextlib.nullcontext(())
+
+
+def _inventory_names(directory, *, pattern=None, directories=False, limit):
+    """List sorted basenames, counting live entries before deduplicating the union."""
+    # Preserve the archive's ordered runs so sorted() can merge them cheaply.
+    names = {}
+    live_count = 0
+    with _physical_entries(directory) as entries:
         for entry in entries:
             if entry.name.startswith("."):
                 continue
@@ -74,19 +74,78 @@ def inventory(directory, *, pattern=None, directories=False, limit=10000):
                 continue
             if pattern is not None and not (entry.name.startswith(pattern) and entry.name.endswith(".json")):
                 continue
-            selected.append(Path(entry.path))
-            if len(selected) > limit:
+            live_count += 1
+            if live_count > limit:
                 raise ValueError("observation inventory exceeds configured bound")
-    selected = set(selected)
-    for path in archived_children(directory, directories=directories, observe=provenance.observe_path):
-        if path.name.startswith("."):
-            continue
-        if pattern is not None and not (path.name.startswith(pattern) and path.name.endswith(".json")):
-            continue
-        selected.add(path)
-        if len(selected) > limit:
+            names[entry.name] = None
+
+    overflow = False
+
+    def collect_name(name):
+        nonlocal overflow
+        if not overflow and not name.startswith("."):
+            if pattern is None or (name.startswith(pattern) and name.endswith(".json")):
+                names[name] = None
+                overflow = len(names) > limit
+        return False  # Keep the basename without asking archived_children to construct a Path.
+
+    # Finish validating every archive key before reporting an inventory overflow.
+    for _ in archived_children(directory, directories=directories, observe=_metadata_observer.observe_path,
+                               include_name=collect_name):
+        pass
+    if overflow:
+        raise ValueError("observation inventory exceeds configured bound")
+    return sorted(names)
+
+
+def inventory(directory, *, pattern=None, directories=False, limit=10000):
+    """Bound allocation and propagate I/O errors that pathlib glob suppresses."""
+    names = _inventory_names(directory, pattern=pattern, directories=directories, limit=limit)
+    parent = Path(directory)
+    return [parent / name for name in names]
+
+
+def _attempt_inventory(directory):
+    """Collect evidence once, reporting each bound at its original validation step."""
+    limits = {"error-": 10000, "contract-": 10000, "progress-": 64, "result-": 64}
+    # Keep only basenames. Dicts deduplicate and retain the archive's sorted runs.
+    names = {prefix: {} for prefix in limits}
+    live_counts = dict.fromkeys(limits, 0)
+
+    def collect_name(name, *, live=False):
+        if not name.endswith(".json"):
+            return False
+        # Each evidence prefix ends at the first hyphen. No hyphen gives "".
+        prefix = name[:name.find("-") + 1]
+        group = names.get(prefix)
+        if group is None:
+            return False
+        group[name] = None
+        # Count physical entries before deduplicating the merged inventory.
+        if live:
+            live_counts[prefix] += 1
+        count = live_counts[prefix] if live else len(group)
+        if count > limits[prefix]:
+            if live and prefix == "error-":
+                raise ValueError("observation inventory exceeds configured bound")
+            # Validate remaining archive keys and earlier evidence first.
+            names[prefix] = None
+        return False  # archived_children need not build a second list of paths.
+
+    with _physical_entries(directory) as entries:
+        for entry in entries:
+            collect_name(entry.name, live=True)
+    for _ in archived_children(directory, observe=_metadata_observer.observe_path, include_name=collect_name):
+        pass
+    if names["error-"] is None:
+        raise ValueError("observation inventory exceeds configured bound")
+
+    def paths(prefix):
+        if names[prefix] is None:
             raise ValueError("observation inventory exceeds configured bound")
-    return sorted(selected)
+        return (directory / name for name in sorted(names[prefix]))
+
+    return paths
 
 
 def read_run(path):
@@ -214,15 +273,21 @@ def status(args):
 
 def attempt_observation(directory):
     """One bounded attempt, with the same receipts and errors as legacy status."""
+    record, _ = _attempt_observation_with_size(directory)
+    return record
+
+
+def _attempt_observation_with_size(directory):
     record = read_run(directory / "run.json")
+    paths = _attempt_inventory(directory)
     errors, contracts = [], []
-    for path in inventory(directory, pattern="error-"):
+    for path in paths("error-"):
         error = read_json(path)
         if (not isinstance(error, dict) or error.get("schema") != "genegalleon-observation-v1"
                 or not isinstance(error.get("error_code"), str)):
             raise ValueError("invalid error observation")
         errors.append(error)
-    for path in inventory(directory, pattern="contract-"):
+    for path in paths("contract-"):
         receipt = read_contract(path, record["attempt_id"])
         contracts.append({**{name: receipt[name] for name in (
             "family_id", "step", "operation", "exit_code", "observed_at_ns", "manifest_sha256")},
@@ -231,16 +296,18 @@ def attempt_observation(directory):
     for prefix, field, result in (("progress-", "progress_evidence", False),
                                   ("result-", "audit_result_evidence", True)):
         evidence = []
-        for path in inventory(directory, pattern=prefix, limit=64):
+        for path in paths(prefix):
             if path.name != prefix + "artifact_audit.json":
                 raise ValueError("unsupported step observation filename")
             evidence.append(validate_observation(read_regular_json(path, 65536), record["attempt_id"],
                             result=result, started_at_ns=record["started_at_ns"]))
         if evidence:
             record[field] = evidence
-    if len(json.dumps(record, sort_keys=True, allow_nan=False).encode()) > MAX_JSON_BYTES:
+    # Page accounting uses the validated JSON size. Fingerprints use compact JSON.
+    size = len(json.dumps(record, sort_keys=True, allow_nan=False).encode())
+    if size > MAX_JSON_BYTES:
         raise ValueError("one attempt observation exceeds size bound")
-    return record
+    return record, size
 
 
 def status_page(args):
@@ -252,12 +319,13 @@ def status_page(args):
     physical = root.resolve(strict=True)
     st = physical.stat()
     identity = digest([str(physical), st.st_dev, st.st_ino])
-    directories = inventory(root, directories=True, limit=args.max_records)
-    names = [path.name for path in directories]
-    if any(re.fullmatch(r"[0-9a-f]{32}", name) is None for name in names):
+    names = _inventory_names(root, directories=True, limit=args.max_records)
+    attempt_pattern = re.compile(r"[0-9a-f]{32}")
+    if not all(map(attempt_pattern.fullmatch, names)):
         raise ValueError("invalid attempt directory identity")
     membership = digest(names)
     after = ""
+    start = 0
     if args.page_cursor:
         try:
             if len(args.page_cursor) > 4096:
@@ -266,9 +334,12 @@ def status_page(args):
             if (not isinstance(token, dict) or token.get("schema") != "genegalleon-status-page-v1"
                     or token.get("root_identity") != identity or token.get("inventory_sha256") != membership
                     or token.get("page_size") != args.page_size
-                    or not isinstance(token.get("after"), str) or token["after"] not in names):
+                    or not isinstance(token.get("after"), str)):
                 raise ValueError("cursor identity or inventory changed")
             after = token["after"]
+            start = bisect_right(names, after)
+            if not start or names[start - 1] != after:
+                raise ValueError("cursor identity or inventory changed")
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise InvalidCursor("status cursor is invalid or its inventory changed") from exc
     known = {}
@@ -278,24 +349,23 @@ def status_page(args):
             if (not isinstance(value, dict) or value.get("schema") != "genegalleon-status-known-v1"
                     or value.get("root_identity") != identity or not isinstance(value.get("records"), dict)
                     or len(value["records"]) > STATUS_PAGE_SIZE
-                    or any(re.fullmatch(r"[0-9a-f]{32}", key) is None or not isinstance(sha, str)
+                    or any(attempt_pattern.fullmatch(key) is None or not isinstance(sha, str)
                            or re.fullmatch(r"[0-9a-f]{64}", sha) is None for key, sha in value["records"].items())):
                 raise ValueError("invalid known-record cursor")
             known = value["records"]
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise InvalidCursor("known-record cursor is invalid or belongs to another directory") from exc
-    selected = [path for path in directories if path.name > after][:args.page_size]
     records, fingerprints = [], []
     size = 0
-    for path in selected:
-        row = attempt_observation(path)
+    for name in names[start:start + args.page_size]:
+        row, row_size = _attempt_observation_with_size(root / name)
         sha = digest(row)
-        changed = known.get(path.name) != sha
-        row_size = len(json.dumps(row, sort_keys=True, allow_nan=False).encode()) if changed else 0
-        if fingerprints and size + row_size + 256 > STATUS_PAGE_BYTES:
+        changed = known.get(name) != sha
+        charge = 256 + (row_size if changed else 0)
+        if fingerprints and size + charge > STATUS_PAGE_BYTES:
             break
-        size += row_size + 256
-        fingerprints.append([path.name, sha])
+        size += charge
+        fingerprints.append([name, sha])
         if changed:
             records.append(row)
     last = fingerprints[-1][0] if fingerprints else after
@@ -304,7 +374,7 @@ def status_page(args):
              "inventory_sha256": membership, "page_size": args.page_size, "after": last}
     cursor = base64.b64encode(json.dumps(token, separators=(",", ":")).encode()).decode() if more else None
     # Membership must remain unchanged while this page's records were read.
-    if [path.name for path in inventory(root, directories=True, limit=args.max_records)] != names:
+    if _inventory_names(root, directories=True, limit=args.max_records) != names:
         raise InvalidCursor("status inventory changed during the page read")
     return envelope("status", status_protocol="attempt-pages-v1", complete=True, errors=[],
                     root_identity=identity, inventory_sha256=membership, inventory_count=len(names),
@@ -673,7 +743,7 @@ def runtime(args):
                     coverage="recorded-attempt-only")
 
 
-def main(argv=None):
+def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("capabilities").set_defaults(handler=capabilities)
@@ -742,7 +812,10 @@ def main(argv=None):
     runtime_parser = commands.add_parser("runtime")
     runtime_parser.add_argument("--attempt", type=Path, required=True)
     runtime_parser.set_defaults(handler=runtime)
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def _run(args):
     try:
         with read_only_observation():
             result = args.handler(args)
@@ -756,5 +829,30 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def main(argv=None):
+    return _run(_parse_args(argv))
+
+
+# Only a parsed, standalone status query can omit the family archive guards.
+# observe_files still fences every observed path and the SQLite read snapshot.
+_cli_args = _parse_args(None) if __name__ == "__main__" else None
+if _cli_args is not None and _cli_args.command == "status":
+    import workflow_observation as _metadata_observer
+    from workflow_observation import observe_files as read_only_observation
+
+    def validate_observation(*args, **kwargs):
+        # Only attempts with audit progress or result evidence need the validator.
+        from artifact_audit_runtime import validate_observation as validate
+        return validate(*args, **kwargs)
+else:
+    # Library callers expect these bindings to be available and patchable on import.
+    import artifact_provenance as provenance
+    import producer_graph
+    from artifact_audit_runtime import validate_observation
+    from gene_family_output_store import GeneFamilyOutputStore, archive_queue_status, read_only_observation
+    from terminal_artifact_validation import verify_terminal_profile
+
+    _metadata_observer = provenance
+
+if _cli_args is not None:
+    sys.exit(_run(_cli_args))

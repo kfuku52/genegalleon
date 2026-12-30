@@ -109,19 +109,36 @@ def read_regular_bytes(path, limit=8 * 1024 * 1024):
         if raw is None:
             raise
         return raw
-    with os.fdopen(descriptor, "rb") as handle:
-        before = os.fstat(handle.fileno())
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError(f"Input must be a regular file: {path}")
-        raw = handle.read(limit + 1)
-        after = os.fstat(handle.fileno())
+    try:
+        # Keep ownership even when fdopen rejects the descriptor (e.g. a directory).
+        with os.fdopen(descriptor, "rb", buffering=0, closefd=False) as handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"Input must be a regular file: {path}")
+            # Read ordinary files in one piece, then probe EOF cheaply. Virtual
+            # or growing files can have more data than st_size suggests.
+            remaining = limit + 1
+            size = max(1, before.st_size)
+            chunks = []
+            while remaining > 0:
+                chunk = handle.read(min(size, remaining))
+                if chunk is None:  # O_NONBLOCK, no data available yet.
+                    raise BlockingIOError(f"Input read would block: {path}")
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+                size = 1 if len(chunks) == 1 else 64 * 1024
+            after = os.fstat(handle.fileno())
+    finally:
+        os.close(descriptor)
     def signature(value):
         return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
     if signature(before) != signature(after) or signature(after) != signature(path.lstat()):
         raise ValueError(f"Input changed during observation: {path}")
-    if len(raw) > limit:
+    if remaining <= 0:
         raise ValueError(f"Input exceeds {limit} bytes: {path}")
-    return raw
+    return b"".join(chunks)
 
 
 def read_regular_json(path, limit=8 * 1024 * 1024):

@@ -1,9 +1,13 @@
 """Compatibility and read-only contracts for the scheduler-neutral public API."""
+import base64
 import concurrent.futures
+import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
 import os
+import runpy
 import shlex
 import shutil
 import signal
@@ -13,6 +17,8 @@ import threading
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -29,6 +35,107 @@ def observer_module(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("kind, expected", [
+    ("directory", pytest.raises(IsADirectoryError)),
+    ("fdopen_error", pytest.raises(OSError, match="fdopen failed")),
+    ("read_error", pytest.raises(OSError, match="read failed")),
+    ("would_block", pytest.raises(BlockingIOError)),
+    ("fifo", pytest.raises(ValueError, match="must be a regular file")),
+    ("file", contextlib.nullcontext()),
+])
+def test_read_regular_bytes_closes_descriptor(tmp_path, observer_module, monkeypatch, kind, expected):
+    path = tmp_path / "error-test.json"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_bytes(b"{}")
+
+    fdopen = os.fdopen
+    descriptor = stream = None
+
+    def track_fdopen(fd, *args, **kwargs):
+        nonlocal descriptor, stream
+        descriptor = fd
+        if kind == "fdopen_error":
+            raise OSError("fdopen failed")
+        stream = fdopen(fd, *args, **kwargs)  # Keep it alive so GC cannot mask a leak.
+        if kind in ("read_error", "would_block"):
+            # A short read before a failure must never become a successful result.
+            stream.read = Mock(side_effect=[b"{", OSError("read failed") if kind == "read_error" else None])
+        return stream
+
+    monkeypatch.setattr(os, "fdopen", track_fdopen)
+    with expected:
+        assert observer_module.read_regular_bytes(path, limit=2) == b"{}"
+    assert stream is None or stream.closed
+    with pytest.raises(OSError) as closed:
+        os.fstat(descriptor)
+    assert closed.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("reported, actual, limit", [
+    (0, 0, 8 * 1024 * 1024), (512, 512, 8 * 1024 * 1024),
+    (128 * 1024, 128 * 1024, 8 * 1024 * 1024), (0, 512, 8 * 1024 * 1024),
+    (3, 128 * 1024, 8 * 1024 * 1024), (0, 0, 0), (0, 1, 0),
+    (512, 7, 7), (3, 7, 7), (3, 9, 7), (7, 7, 7), (9, 9, 7),
+])
+def test_read_regular_bytes_bounded_reads(tmp_path, observer_module, monkeypatch, reported, actual, limit):
+    import io
+
+    path = tmp_path / "receipt"
+    path.write_bytes(b"x" * reported)  # Keep both real signatures stable while varying the readable bytes.
+    source = io.BytesIO(bytes(i % 251 for i in range(actual)))
+    requests = []
+    fdopen = os.fdopen
+
+    def read(size):
+        assert 0 < size <= limit + 1 - source.tell()
+        requests.append(size)
+        return source.read(size)
+
+    def tracked(fd, *args, **kwargs):
+        stream = fdopen(fd, *args, **kwargs)
+        stream.read = read
+        return stream
+
+    monkeypatch.setattr(os, "fdopen", tracked)
+    if actual > limit:
+        with pytest.raises(ValueError, match=f"Input exceeds {limit} bytes"):
+            observer_module.read_regular_bytes(path, limit)
+    else:
+        assert observer_module.read_regular_bytes(path, limit) == source.getvalue()
+    assert source.tell() == min(actual, limit + 1)
+    assert requests[0] <= reported + 1
+    assert max(requests[1:], default=0) <= 64 * 1024
+    assert len(requests) <= (2 if reported == actual else 8)
+
+
+@pytest.mark.parametrize("change", ["grow", "replace"])
+def test_read_regular_bytes_change_precedes_limit(tmp_path, observer_module, monkeypatch, change):
+    path = tmp_path / "receipt"
+    path.write_bytes(b"ab" if change == "grow" else b"abc")
+    fstat = os.fstat
+    calls = 0
+
+    def change_after_stat(fd):
+        nonlocal calls
+        result = fstat(fd)
+        calls += 1
+        if change == "grow" and calls == 1:
+            path.write_bytes(b"abc")
+        if change == "replace" and calls == 2:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"xyz")
+            replacement.replace(path)
+        return result
+
+    monkeypatch.setattr(os, "fstat", change_after_stat)
+    with pytest.raises(ValueError, match="Input changed during observation"):
+        observer_module.read_regular_bytes(path, limit=2)
 
 
 @pytest.mark.parametrize(('budget', 'count', 'limit'), [(None, 96, 1), ('1', 96, 1), ('4', 32, 1),
@@ -1193,6 +1300,318 @@ def paged_observations(tmp_path, count=3):
     return directory
 
 
+@pytest.mark.parametrize("count,options", [(0, []), (1, ["--page-size", "1"])], ids=["empty", "tiny-page"])
+def test_status_startup_skips_unused_artifact_imports(tmp_path, count, options):
+    root = paged_observations(tmp_path, count)
+    before = snapshot(root)
+    # Measure work, not elapsed time. A fresh interpreter must actually serve the query.
+    result = subprocess.run([sys.executable, "-B", "-X", "importtime", str(API),
+                             "status", "--directory", str(root), *options], text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    response = json.loads(result.stdout)
+    assert response["complete"] and response["read_only"]
+    assert response["inventory_count"] == len(response["records"]) == count
+    assert snapshot(root) == before
+    modules = {line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines()
+               if line.startswith("import time:")}
+    assert {"metadata_store", "workflow_observation"} <= modules
+    unused = {"artifact_provenance", "gene_family_output_store", "orthofinder_output_store",
+              "producer_graph", "terminal_artifact_validation", "artifact_audit_runtime"}
+    assert not (modules & unused)
+
+
+def test_status_startup_library_import_ignores_callers_argv():
+    code = """import sys
+import workflow_api as api
+assert api.provenance is sys.modules["artifact_provenance"]
+assert api.read_only_observation is sys.modules["gene_family_output_store"].read_only_observation
+assert api.validate_observation is sys.modules["artifact_audit_runtime"].validate_observation
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", code, "status"], cwd=SUPPORT,
+                            text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_status_cli_fences_sources_after_read(tmp_path, monkeypatch, capsys, packed):
+    monkeypatch.syspath_prepend(str(SUPPORT))
+    import metadata_store
+    import workflow_observation
+
+    root = paged_observations(tmp_path, 1)
+    run = next(root.glob("*/run.json"))
+    if packed:
+        metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    read = workflow_observation.read_regular_json
+
+    def read_then_change(path, limit):
+        value = read(path, limit)
+        if path == run:
+            if packed:
+                (root / (metadata_store.DATABASE + "-journal")).touch()
+            else:
+                path.write_text("{}")
+        return value
+
+    monkeypatch.setattr(workflow_observation, "read_regular_json", read_then_change)
+    monkeypatch.setattr(sys, "argv", [str(API), "status", "--directory", str(root)])
+    monkeypatch.setenv("GG_CONTENT_DIGEST_CACHE", str(tmp_path / "forbidden.sqlite3"))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    with pytest.raises(SystemExit) as exit_status:
+        runpy.run_path(str(API), run_name="__main__")
+    assert exit_status.value.code == 2
+    assert sys.dont_write_bytecode and "GG_CONTENT_DIGEST_CACHE" not in os.environ
+    error = json.loads(capsys.readouterr().out)
+    assert error["error_code"] == "query_unavailable"
+    assert error["detail"] == ("Published metadata must be a closed, standalone SQLite database" if packed else
+                               f"Path changed during observation; retry: {run}")
+
+
+def test_status_cli_optimization_keeps_verify_archive_guard(project):
+    workspace, root, *_ = project
+    # A normal producer read against an existing archive would create namespace locks.
+    (root / ".gg_store").mkdir()
+    before = snapshot(workspace)
+    response = verify(project, "--require-step", "status")
+    assert [row["step"] for row in response["contracts"]] == ["summary_statistics", "status"]
+    assert response["completion_state"] == "unverified"
+    assert snapshot(workspace) == before
+
+
+@pytest.fixture
+def status_api(monkeypatch):
+    monkeypatch.syspath_prepend(str(SUPPORT))
+    import workflow_api
+    return workflow_api
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_attempt_inventory_scans_once_and_merges_live_and_packed(tmp_path, status_api, monkeypatch, capsys, paged):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 2)
+    mixed, packed = sorted(root.iterdir())
+    error = {"schema": "genegalleon-observation-v1", "error_code": "archived"}
+    (mixed / "error-z.json").write_text(json.dumps(error))
+    (mixed / "error-a.json").write_text(json.dumps(error))
+    (mixed / "unrelated.json").write_text("{}")
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    packed.rmdir()
+    (mixed / "error-a.json").write_text(json.dumps(dict(error, error_code="live")))
+    (mixed / "error-m.json").write_text(json.dumps(dict(error, error_code="middle")))
+    for name in (".error-hidden.json", "contract.json", "progress-x.json.tmp", "result-x.JSON", "error-no-extension"):
+        (mixed / name).write_text("invalid")
+
+    scans, lookups = [], []
+    scandir, archived_children = os.scandir, status_api.archived_children
+
+    def scan(directory):
+        if directory in (root, mixed, packed):
+            scans.append(directory)
+        return scandir(directory)
+
+    def children(directory, **kwargs):
+        lookups.append(directory)
+        assert kwargs["observe"] is status_api.provenance.observe_path
+        return archived_children(directory, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", scan)
+    monkeypatch.setattr(status_api, "archived_children", children)
+    options = ["--page-size", "2"] if paged else []
+    assert status_api.main(["status", "--directory", str(root), *options]) == 0
+    response = json.loads(capsys.readouterr().out)
+    assert scans == lookups == [root, mixed, packed] + ([root] if paged else [])
+    assert response["complete"] and response["inventory_count"] == 2
+    first, second = response["records"]
+    assert [item["error_code"] for item in first["error_evidence"]] == ["live", "middle", "archived"]
+    assert second["error_evidence"] == []
+
+
+def test_attempt_inventory_defers_archived_paths_until_requested(tmp_path, status_api, monkeypatch):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 1)
+    attempt = next(root.iterdir())
+    names = ["error-z.json", "contract-b.json", "contract-a-1.json", "error-a.json", "contract.json"]
+    for name in names:
+        (attempt / name).write_text("{}")
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    attempt.rmdir()
+    built = []
+    join = type(attempt).__truediv__
+
+    def track(parent, name):
+        if parent == attempt and name in names:
+            built.append(name)
+        return join(parent, name)
+
+    monkeypatch.setattr(type(attempt), "__truediv__", track)
+    paths = status_api._attempt_inventory(attempt)
+    assert not built
+    errors = paths("error-")
+    assert next(errors).name == "error-a.json"
+    assert built == ["error-a.json"]
+    assert [path.name for path in paths("contract-")] == ["contract-a-1.json", "contract-b.json"]
+    assert built == ["error-a.json", "contract-a-1.json", "contract-b.json"]
+
+
+def test_attempt_inventory_checks_late_keys_before_reporting_archive_overflow(tmp_path, status_api, monkeypatch):
+    attempt = next(paged_observations(tmp_path, 1).iterdir())
+
+    def children(directory, *, include_name, **kwargs):
+        for index in range(10001):
+            include_name(f"error-{index}.json")
+        raise ValueError("Unsafe metadata key")
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="Unsafe metadata key"):
+        status_api.attempt_observation(attempt)
+
+
+@pytest.mark.parametrize("prefix,limit,invalid", [
+    ("error-", 10000, "invalid error observation"),
+    ("contract-", 10000, "invalid contract observation"),
+    ("progress-", 64, "unsupported step observation filename"),
+    ("result-", 64, "unsupported step observation filename"),
+])
+@pytest.mark.parametrize("source", ["live", "packed", "mixed"])
+def test_attempt_inventory_limits_and_duplicates(tmp_path, status_api, monkeypatch, prefix, limit, invalid, source):
+    attempt = next(paged_observations(tmp_path, 1).iterdir())
+    (attempt / f"{prefix}00000.json").write_text("{}")
+
+    def entries():
+        for index in range(live_count):
+            name = f"{prefix}{index:05d}.json"
+            yield SimpleNamespace(name=name, path=attempt / name)
+
+    def children(directory, *, include_name=None, **kwargs):
+        # Repeat the last live path in the archive, then supply the rest.
+        for index in range(live_count - 1, count):
+            name = f"{prefix}{index:05d}.json"
+            if include_name is None or include_name(name):
+                yield directory / name
+                yield directory / name  # Repeated archive paths also count only once.
+
+    monkeypatch.setattr(os, "scandir", lambda directory: contextlib.nullcontext(entries()))
+    monkeypatch.setattr(status_api, "archived_children", children)
+    # Exactly at the limit, validation must reach the malformed first file.
+    for count, reason in [(limit, invalid), (limit + 1, "observation inventory exceeds configured bound")]:
+        live_count = {"live": count, "packed": 1, "mixed": count // 2}[source]
+        with pytest.raises(ValueError, match=reason):
+            status_api.attempt_observation(attempt)
+
+
+def test_attempt_inventory_validates_earlier_evidence_before_later_overflow(tmp_path, status_api, monkeypatch):
+    attempt = next(paged_observations(tmp_path, 1).iterdir())
+    (attempt / "error-bad.json").write_text("{}")
+    (attempt / "contract-bad.json").write_text("{}")
+    (attempt / "progress-live.json").write_text("{}")
+
+    def children(directory, *, include_name=None, **kwargs):
+        included = 0
+        for index in range(1000):
+            for name in (f"other-{index}.json", f"error-{index}.json.bak", f"progress-{index}.json"):
+                if include_name is None or include_name(name):
+                    included += 1
+                    assert included <= 64  # 63 remaining slots and one extra to detect overflow.
+                    yield directory / name
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="invalid error observation"):
+        status_api.attempt_observation(attempt)
+    (attempt / "error-bad.json").unlink()
+    with pytest.raises(ValueError, match="invalid contract observation"):
+        status_api.attempt_observation(attempt)
+    (attempt / "contract-bad.json").unlink()
+    with pytest.raises(ValueError, match="observation inventory exceeds configured bound"):
+        status_api.attempt_observation(attempt)
+
+
+def test_inventory_names_counts_live_entries_before_merging_paths(tmp_path, status_api, monkeypatch):
+    entries = [SimpleNamespace(name=name, path=tmp_path / name) for name in (
+        "contract-b.json", "contract-b.json", ".contract-x.json", "contract-a.json.tmp", "other.json")]
+    monkeypatch.setattr(os, "scandir", lambda directory: contextlib.nullcontext(entries))
+    seen = []
+
+    def children(directory, *, include_name=None, **kwargs):
+        for name in ("other.json", "contract-a.json", "contract-a.json", "contract-b.json", "contract-c.txt"):
+            seen.append(name)
+            if include_name is None or include_name(name):
+                yield directory / name
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="observation inventory exceeds configured bound"):
+        status_api.inventory(tmp_path, pattern="contract-", limit=1)
+    assert not seen
+    assert status_api.inventory(tmp_path, pattern="contract-", limit=2) == [
+        tmp_path / "contract-a.json", tmp_path / "contract-b.json"]
+
+
+def test_inventory_names_limits_archive_paths_but_validates_late_keys(tmp_path, status_api, monkeypatch):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 12)
+    attempts = sorted(root.iterdir())
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    for path in attempts:
+        path.rmdir()
+
+    def children(directory, **kwargs):
+        paths = metadata_store.archived_children(directory, **kwargs)
+        assert len(paths) <= 6  # Allow at most one extra name to signal overflow.
+        return paths
+
+    monkeypatch.setattr(status_api, "archived_children", children)
+    with pytest.raises(ValueError, match="observation inventory exceeds configured bound"):
+        status_api.inventory(root, directories=True, limit=5)
+
+    validate = metadata_store._validate_key
+
+    def unsafe_last(key):
+        return validate("../unsafe" if key == attempts[-1].name + "/run.json" else key)
+
+    monkeypatch.setattr(metadata_store, "_validate_key", unsafe_last)
+    with pytest.raises(ValueError, match="Unsafe metadata key"):
+        status_api.inventory(root, directories=True, limit=5)
+
+
+def test_paged_status_builds_only_selected_attempt_paths(tmp_path, status_api, monkeypatch, capsys):
+    import metadata_store
+
+    root = paged_observations(tmp_path, 24)
+    attempts = sorted(root.iterdir())
+    names = [path.name for path in attempts]
+    metadata_store.pack(root, writers_stopped=True, delete_originals=True)
+    for path in attempts[::2]:
+        path.rmdir()
+    (root / ".hidden").mkdir()
+    (root / "unrelated").touch()
+    argv = ["status", "--directory", str(root), "--page-size", "2", "--max-records", "24"]
+    assert status_api.main(argv) == 0
+    cursor = json.loads(capsys.readouterr().out)["next_cursor"]
+    built = set()
+    join = type(root).__truediv__
+
+    def track(path):
+        if path.parent == root and path.name in names:
+            built.add(path.name)
+        return path
+
+    monkeypatch.setattr(status_api, "Path", lambda value: track(Path(value)))
+    monkeypatch.setattr(type(root), "__truediv__", lambda parent, name: track(join(parent, name)))
+    assert status_api.main([*argv, "--page-cursor", cursor]) == 0
+    page = json.loads(capsys.readouterr().out)
+    assert built == set(names[2:4])
+    assert [row["attempt_id"] for row in page["records"]] == names[2:4]
+    assert page["inventory_sha256"] == hashlib.sha256(json.dumps(names, separators=(",", ":")).encode()).hexdigest()
+
+    cursor_payload = json.loads(base64.b64decode(cursor))
+    cursor_payload["after"] = "f" * 32
+    absent = base64.b64encode(json.dumps(cursor_payload).encode()).decode()
+    assert status_api.main([*argv, "--page-cursor", absent]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "cursor_invalid"
+
+
 def test_paged_status_preserves_inventory_and_bounds_cursors(tmp_path):
     directory = paged_observations(tmp_path)
     before = snapshot(directory)
@@ -1247,6 +1666,84 @@ def test_paged_status_does_not_treat_evidence_errors_as_cursor_errors(tmp_path):
     value = json.loads(result.stdout)
     assert result.returncode == 2 and value["complete"] is False
     assert value["error_code"] == "query_unavailable"
+
+
+@pytest.mark.parametrize("mutation,code", [("membership", "cursor_invalid"), ("evidence", "query_unavailable")])
+def test_paged_status_detects_mutations_during_read(tmp_path, status_api, monkeypatch, capsys, mutation, code):
+    root = paged_observations(tmp_path, 1)
+    target = next(root.iterdir()) / "error-live.json"
+    target.write_text(json.dumps({"schema": "genegalleon-observation-v1", "error_code": "original"}))
+    read_json = status_api.read_json
+
+    def read_then_change(path):
+        value = read_json(path)
+        if path == target:
+            if mutation == "membership":
+                (root / ("f" * 32)).mkdir()
+            else:
+                target.write_text("{}")
+        return value
+
+    monkeypatch.setattr(status_api, "read_json", read_then_change)
+    assert status_api.main(["status", "--directory", str(root), "--page-size", "1"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == code
+
+
+def test_paged_status_measures_each_row_once_and_keeps_compact_fingerprints(tmp_path, status_api, monkeypatch, capsys):
+    root = paged_observations(tmp_path, 2)
+    dumps = json.dumps
+    measurements = []
+
+    def counted(value, **kwargs):
+        if isinstance(value, dict) and "error_evidence" in value and "separators" not in kwargs:
+            measurements.append(value["attempt_id"])
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", counted)
+    assert status_api.main(["status", "--directory", str(root), "--page-size", "2"]) == 0
+    page = json.loads(capsys.readouterr().out)
+    assert measurements == [path.name for path in sorted(root.iterdir())]
+    expected = []
+    for row in page["records"]:
+        compact = dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        expected.append([row["attempt_id"], hashlib.sha256(compact).hexdigest()])
+    assert page["fingerprints"] == expected
+
+
+def test_paged_status_charges_exact_row_bytes_and_each_fingerprint(tmp_path, status_api, monkeypatch, capsys):
+    root = paged_observations(tmp_path, 2)
+    for attempt in root.iterdir():
+        (attempt / "error-unicode.json").write_text('{"schema":"genegalleon-observation-v1","error_code":"é"}')
+    command = ["status", "--directory", str(root)]
+    argv = [*command, "--page-size", "2"]
+    assert status_api.main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    known = tmp_path / "known.json"
+    known.write_text(json.dumps({"schema": "genegalleon-status-known-v1", "root_identity": first["root_identity"],
+                                 "records": dict(first["fingerprints"][:1])}))
+    argv += ["--known-records-file", str(known)]
+    row = first["records"][1]
+    size = len(json.dumps(row, sort_keys=True, allow_nan=False).encode())
+    assert (status_api.MAX_JSON_BYTES, status_api.STATUS_PAGE_BYTES) == (8 * 1024**2, 12 * 1024**2)
+    monkeypatch.setattr(status_api, "MAX_JSON_BYTES", size)
+    monkeypatch.setattr(status_api, "STATUS_PAGE_BYTES", size + 2 * 256)
+    assert status_api.main(argv) == 0
+    exact = json.loads(capsys.readouterr().out)
+    assert exact["records"] == [row] and exact["fingerprints"] == first["fingerprints"]
+    assert exact["snapshot_complete"] and exact["next_cursor"] is None
+
+    monkeypatch.setattr(status_api, "STATUS_PAGE_BYTES", size + 2 * 256 - 1)
+    assert status_api.main(argv) == 0
+    split = json.loads(capsys.readouterr().out)
+    assert split["records"] == [] and split["fingerprints"] == first["fingerprints"][:1]
+    assert status_api.main([*argv, "--page-cursor", split["next_cursor"]]) == 0
+    assert json.loads(capsys.readouterr().out)["records"] == [row]
+
+    # The unchanged first row must still pass validation even though only its fingerprint is charged.
+    monkeypatch.setattr(status_api, "MAX_JSON_BYTES", size - 1)
+    assert status_api.main([*command, "--page-size", "1", "--known-records-file", str(known)]) == 2
+    error = json.loads(capsys.readouterr().out)
+    assert error["error_code"] == "query_unavailable" and error["detail"] == "one attempt observation exceeds size bound"
 
 
 def test_paged_status_has_a_payload_bound_independent_of_page_count(tmp_path):
