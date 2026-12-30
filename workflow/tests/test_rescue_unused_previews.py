@@ -98,7 +98,7 @@ def execute(module, root, inputs, monkeypatch, *, cache, gemoma, fallback,
         "files": copy.deepcopy(inputs["files"]),
         "gemoma_jar": "toy.jar" if gemoma else None,
         "output_storage": {"format": storage, "retain_search_inputs": False},
-        "parameters": {"minimum_coverage": .95, "minimum_identity": .5,
+        "parameters": {"min_cds_nt": 0, "minimum_coverage": .95, "minimum_identity": .5,
                        "max_intron": 100, "unanchored_min_species": 2,
                        "genome_fallback": int(fallback), "terminal_max_extension": 30},
     }

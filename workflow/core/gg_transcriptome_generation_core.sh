@@ -185,6 +185,11 @@ capture_busco_failure_context() {
 
   repro_dir="${dir_transcriptome_assembly_output}/busco_repro/${sp_ub}/${stage_key}"
   echo "Capturing BUSCO repro artifacts to: ${repro_dir}"
+  # Keep a standalone, plain FASTA in the repro bundle, even for linked inputs.
+  if [[ "${input_fasta}" == *.gz ]]; then
+    seqkit seq --threads "${GG_TASK_CPUS}" "${input_fasta}" --out-file "${input_fasta%.gz}" || return 1
+    input_fasta=${input_fasta%.gz}
+  fi
   capture_busco_repro_artifacts \
     "${repro_dir}" \
     "${input_fasta}" \
@@ -197,7 +202,7 @@ capture_busco_failure_context() {
 cleanup_busco_stage_temp_artifacts() {
   local input_fasta=$1
   rm -rf -- "./busco_tmp"
-  rm -f -- "${input_fasta}"
+  rm -f -- "${input_fasta}" "${input_fasta%.gz}"
   rm -f -- "./busco_tmp.stderr.log"
 }
 
@@ -1004,6 +1009,11 @@ amalgkit_matrix_path() {
 publish_amalgkit_matrix() {
   local src=$1 dest=$2 staged
   [[ -s "${src}" ]] || { echo "Missing or empty merge matrix: ${src}" >&2; return 1; }
+  if [[ "${src}" == *.gz ]]; then
+    [[ "${dest}" == *.gz ]] && gzip -t -- "${src}" || return 1
+    mv_out "${src}" "${dest}"
+    return $?
+  fi
   if [[ "${dest}" != *.gz ]]; then
     mv_out "${src}" "${dest}"
     return $?
@@ -1022,7 +1032,7 @@ resolve_amalgkit_merge_output_prefix() {
   local canonical_prefix=$3
   local support_dir=${4:-${gg_support_dir:-}}
 
-  python - "${metadata_file}" "${merge_dir}" "${canonical_prefix}" "${support_dir}" <<'PY'
+  python - "${metadata_file}" "${merge_dir}" "${canonical_prefix}" "${support_dir}" "${5:-}" <<'PY'
 import csv
 import sys
 from pathlib import Path
@@ -1056,7 +1066,8 @@ if len(metadata_prefixes) > 1:
     )
 
 prefix = metadata_prefixes[0] if metadata_prefixes else canonical_prefix_normalized
-candidate = merge_dir / prefix / f"{prefix}_eff_length.tsv"
+suffix = sys.argv[5] if len(sys.argv) > 5 else ""
+candidate = merge_dir / prefix / f"{prefix}_eff_length.tsv{suffix}"
 if candidate.is_file() and candidate.stat().st_size > 0:
     print(prefix)
     raise SystemExit(0)
@@ -4873,7 +4884,10 @@ if [[ "${effective_assembly_method}" == 'rna-bloom2' && -s "${file_isoform}" && 
 
   recreate_dir "./corset_work"
   cd "./corset_work" || exit 1
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_isoform}" --out-file "assembly.fa"
+  # minimap2 can accept truncated gzip streams without reporting an error.
+  if [[ "${file_isoform}" == *.gz ]]; then
+    gzip -t -- "${file_isoform}" || exit 1
+  fi
 
   corset_bams=()
   corset_names=()
@@ -4892,9 +4906,9 @@ if [[ "${effective_assembly_method}" == 'rna-bloom2' && -s "${file_isoform}" && 
       -N 50 \
       --secondary=yes \
       -t "${GG_TASK_CPUS}" \
-      "assembly.fa" \
+      "${file_isoform}" \
       "${long_fastq}" \
-      | samtools view -@ "${GG_TASK_CPUS}" -b -o "${bam_file}" -
+      | samtools view -S -@ "${GG_TASK_CPUS}" -b -o "${bam_file}" -
     corset_bams+=( "${bam_file}" )
     corset_names+=( "${sample_name}" )
     corset_groups+=( "1" )
@@ -5400,6 +5414,7 @@ if [[ ${longestcds_contamination_needs_update} -eq 1 && ${run_longestcds_contami
   fi
 
   python "${gg_support_dir}/remove_contaminated_sequences.py" \
+    --out_file "tmp.longestcds.clean.fa.gz" --require-nonempty \
     --fasta_file "${file_longestcds}" \
     --mmseqs2taxonomy_tsv "${file_longestcds_mmseqs2taxonomy}" \
     --fx2tab_tsv "${file_longestcds_fx2tab}" \
@@ -5409,11 +5424,9 @@ if [[ ${longestcds_contamination_needs_update} -eq 1 && ${run_longestcds_contami
     --rename_seq "no" \
     --verbose "no"
 
-  if [[ -s "clean_sequences.fa" && -s "lineage_compatibility.tsv" ]]; then
+  if [[ -s "tmp.longestcds.clean.fa.gz" && -s "lineage_compatibility.tsv" ]]; then
     echo "Output file detected for the task: ${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "clean_sequences.fa" --out-file "tmp.longestcds.clean.fa.gz"
     mv_out "tmp.longestcds.clean.fa.gz" "${file_longestcds_contamination_removal_fasta}"
-    rm -f -- "clean_sequences.fa"
     mv_out "lineage_compatibility.tsv" "${file_longestcds_contamination_removal_tsv}"
   fi
   gg_artifact_record "${longestcds_contamination_provenance_args[@]}"
@@ -5444,7 +5457,7 @@ if [[ ${busco_isoforms_needs_update} -eq 1 && ${run_busco_isoforms} -eq 1 ]]; th
   busco_stage_status=0
   rm -f -- "${file_busco_full_cdna_isoforms}" "${file_busco_short_cdna_isoforms}"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_isoform}" --out-file "busco_infile_cdna.fa"
+  busco_infile=$(gg_stage_busco_fasta "${file_isoform}" "busco_infile_cdna.fa" "${GG_TASK_CPUS}") || exit $?
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
     echo "Failed to prepare BUSCO dataset: ${busco_lineage_resolved}"
@@ -5453,23 +5466,23 @@ if [[ ${busco_isoforms_needs_update} -eq 1 && ${run_busco_isoforms} -eq 1 ]]; th
   dir_busco_lineage="${dir_busco_db}/lineages/${busco_lineage_resolved}"
 
   set +e
-  run_busco_with_capture "cdna_isoforms" "busco_infile_cdna.fa"
+  run_busco_with_capture "cdna_isoforms" "${busco_infile}"
   busco_stage_status=$?
   set -e
   if [[ ${busco_stage_status} -eq 10 ]]; then
     echo "Skipping BUSCO outputs for cDNA isoforms because BUSCO hit the known MetaEuk transcriptome bug."
-    cleanup_busco_stage_temp_artifacts "busco_infile_cdna.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   elif [[ ${busco_stage_status} -ne 0 ]]; then
     exit 1
   else
     if ! copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_busco_full_cdna_isoforms}" "${file_busco_short_cdna_isoforms}"; then
       echo "Failed to locate normalized BUSCO outputs for cDNA isoforms. Capturing repro artifacts."
-      capture_busco_failure_context "cdna_isoforms" "busco_infile_cdna.fa" "./busco_tmp.stderr.log" || true
+      capture_busco_failure_context "cdna_isoforms" "${busco_infile}" "./busco_tmp.stderr.log" || true
       echo "Failed to locate normalized BUSCO outputs for cDNA isoforms. Exiting."
       exit 1
     fi
-    cleanup_busco_stage_temp_artifacts "busco_infile_cdna.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   fi
   gg_artifact_record "${busco_isoforms_provenance_args[@]}"
@@ -5500,7 +5513,7 @@ if [[ ${busco_longest_cds_needs_update} -eq 1 && ${run_busco_longest_cds} -eq 1 
   busco_stage_status=0
   rm -f -- "${file_busco_full_longest_cds}" "${file_busco_short_longest_cds}"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_longestcds}" --out-file "busco_infile_cds.fa"
+  busco_infile=$(gg_stage_busco_fasta "${file_longestcds}" "busco_infile_cds.fa" "${GG_TASK_CPUS}") || exit $?
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
     echo "Failed to prepare BUSCO dataset: ${busco_lineage_resolved}"
@@ -5509,23 +5522,23 @@ if [[ ${busco_longest_cds_needs_update} -eq 1 && ${run_busco_longest_cds} -eq 1 
   dir_busco_lineage="${dir_busco_db}/lineages/${busco_lineage_resolved}"
 
   set +e
-  run_busco_with_capture "longest_cds" "busco_infile_cds.fa"
+  run_busco_with_capture "longest_cds" "${busco_infile}"
   busco_stage_status=$?
   set -e
   if [[ ${busco_stage_status} -eq 10 ]]; then
     echo "Skipping BUSCO outputs for longest CDS because BUSCO hit the known MetaEuk transcriptome bug."
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   elif [[ ${busco_stage_status} -ne 0 ]]; then
     exit 1
   else
     if ! copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_busco_full_longest_cds}" "${file_busco_short_longest_cds}"; then
       echo "Failed to locate normalized BUSCO outputs for longest CDS. Capturing repro artifacts."
-      capture_busco_failure_context "longest_cds" "busco_infile_cds.fa" "./busco_tmp.stderr.log" || true
+      capture_busco_failure_context "longest_cds" "${busco_infile}" "./busco_tmp.stderr.log" || true
       echo "Failed to locate normalized BUSCO outputs for longest CDS. Exiting."
       exit 1
     fi
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   fi
   gg_artifact_record "${busco_longest_cds_provenance_args[@]}"
@@ -5556,7 +5569,7 @@ if [[ ${busco_filtered_needs_update} -eq 1 && ${run_busco_contamination_removed_
   busco_stage_status=0
   rm -f -- "${file_busco_full_longest_cds_filtered}" "${file_busco_short_longest_cds_filtered}"
 
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_longestcds_contamination_removal_fasta}" --out-file "busco_infile_cds.fa"
+  busco_infile=$(gg_stage_busco_fasta "${file_longestcds_contamination_removal_fasta}" "busco_infile_cds.fa" "${GG_TASK_CPUS}") || exit $?
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
     echo "Failed to prepare BUSCO dataset: ${busco_lineage_resolved}"
@@ -5565,23 +5578,23 @@ if [[ ${busco_filtered_needs_update} -eq 1 && ${run_busco_contamination_removed_
   dir_busco_lineage="${dir_busco_db}/lineages/${busco_lineage_resolved}"
 
   set +e
-  run_busco_with_capture "contamination_removed_longest_cds" "busco_infile_cds.fa"
+  run_busco_with_capture "contamination_removed_longest_cds" "${busco_infile}"
   busco_stage_status=$?
   set -e
   if [[ ${busco_stage_status} -eq 10 ]]; then
     echo "Skipping BUSCO outputs for contamination-removed longest CDS because BUSCO hit the known MetaEuk transcriptome bug."
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   elif [[ ${busco_stage_status} -ne 0 ]]; then
     exit 1
   else
     if ! copy_busco_tables "./busco_tmp" "${busco_lineage_resolved}" "${file_busco_full_longest_cds_filtered}" "${file_busco_short_longest_cds_filtered}"; then
       echo "Failed to locate normalized BUSCO outputs for contamination-removed longest CDS. Capturing repro artifacts."
-      capture_busco_failure_context "contamination_removed_longest_cds" "busco_infile_cds.fa" "./busco_tmp.stderr.log" || true
+      capture_busco_failure_context "contamination_removed_longest_cds" "${busco_infile}" "./busco_tmp.stderr.log" || true
       echo "Failed to locate normalized BUSCO outputs for contamination-removed longest CDS. Exiting."
       exit 1
     fi
-    cleanup_busco_stage_temp_artifacts "busco_infile_cds.fa"
+    cleanup_busco_stage_temp_artifacts "${busco_infile}"
     echo "$(date): End: ${task}"
   fi
   gg_artifact_record "${busco_filtered_provenance_args[@]}"
@@ -5858,23 +5871,32 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
     "${gg_support_dir}" \
     "${GG_TAXONOMY_DBFILE}"
 
-  amalgkit merge \
+  # Resumed workspaces can contain a mix of existing plain and gzip matrices.
+  merge_root="./merge"
+  merge_suffix=""
+  merge_options=()
+  if [[ "${file_amalgkit_merge_efflen}" == *.gz && "${file_amalgkit_merge_count}" == *.gz && "${file_amalgkit_merge_tpm}" == *.gz ]]; then
+    merge_root="./merge_gzip_matrices"
+    merge_suffix=".gz"
+    merge_options+=(--gzip-matrices)
+  fi
+  amalgkit merge "${merge_options[@]}" \
     --out_dir "./" \
     --threads "${GG_TASK_CPUS}" \
     --metadata "${merge_metadata_file}"
 
   if merge_output_prefix=$(resolve_amalgkit_merge_output_prefix \
     "${merge_metadata_file}" \
-    "./merge" \
+    "${merge_root}" \
     "${sp_ub}" \
-    "${gg_support_dir}"); then
-    merge_output_dir="./merge/${merge_output_prefix}"
+    "${gg_support_dir}" "${merge_suffix}"); then
+    merge_output_dir="${merge_root}/${merge_output_prefix}"
     echo "Copying amalgkit merge outputs from: ${merge_output_dir}"
-    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_eff_length.tsv" "${file_amalgkit_merge_efflen}" || exit $?
-    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_est_counts.tsv" "${file_amalgkit_merge_count}" || exit $?
-    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_tpm.tsv" "${file_amalgkit_merge_tpm}" || exit $?
-    mv_out "./merge/metadata.tsv" "${file_amalgkit_merge_metadata}"
-    rm -rf -- "./merge"
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_eff_length.tsv${merge_suffix}" "${file_amalgkit_merge_efflen}" || exit $?
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_est_counts.tsv${merge_suffix}" "${file_amalgkit_merge_count}" || exit $?
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_tpm.tsv${merge_suffix}" "${file_amalgkit_merge_tpm}" || exit $?
+    mv_out "${merge_root}/metadata.tsv" "${file_amalgkit_merge_metadata}"
+    rm -rf -- "${merge_root}"
     if [[ -L ./quant ]]; then
       rm -f -- ./quant
     elif [[ ${quant_merge_scratch_ready} -eq 0 ]]; then
@@ -5885,7 +5907,7 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
     fi
     rm -f -- "${merge_metadata_file}"
   else
-    echo "amalgkit merge outputs were not found for the metadata scientific_name prefix under: ./merge"
+    echo "amalgkit merge outputs were not found for the metadata scientific_name prefix under: ${merge_root}"
   fi
   gg_artifact_record "${merge_provenance_args[@]}"
   echo "$(date): End: ${task}"

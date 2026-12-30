@@ -227,7 +227,8 @@ def test_taxon_selection_rejects_duplicate_or_unknown_ids(tmp_path, labels):
     assert run(aln, tree, '--taxa-list', taxa).returncode == 2
 
 
-def test_native_concat_stage_passes_constraint_and_invalidates_checkpoint(tmp_path):
+@pytest.mark.parametrize('taxa_only', [False, True])
+def test_native_concat_stage_passes_constraint_and_invalidates_checkpoint(tmp_path, taxa_only):
     # Execute the real ordered core stage, with real IQ-TREE; only presentation
     # and artifact RPC plumbing are replaced by local fixture implementations.
     aln, constraint = fixture(tmp_path)
@@ -238,6 +239,13 @@ def test_native_concat_stage_passes_constraint_and_invalidates_checkpoint(tmp_pa
                    '>D\nFCDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWF\n'
                    '>E\nACDEFGHIKLMNPQKSTVWYACDEFGHIKLMNPQRSTVWF\n'
                    '>F\nACDEFGHIKLMNPQKSTVWYACDEFGHIKLMNPQRSTVWY\n')
+    taxa = tmp_path / 'taxa.txt'
+    if taxa_only:
+        data = gzip.compress(aln.read_bytes())
+        aln = tmp_path / 'input.fa.gz'
+        aln.write_bytes(data)
+        taxa.write_text('A\nC\nD\nE\n')
+    original = aln.read_bytes()
     core = CORE.read_text()
     start = core.index('task="IQ-TREE of the concatenated alignment with a Protein')
     end = core.index('task="Rooting of IQ-TREE\'s protein tree"', start)
@@ -252,7 +260,6 @@ def test_native_concat_stage_passes_constraint_and_invalidates_checkpoint(tmp_pa
                        f'exec {iqtree} "${{args[@]}}"\n')
     wrapper.chmod(0o755)
     prelude = '''set -euo pipefail
-species_tree_iqtree_taxa=''
 species_tree_topology_constraint_scope=complete
 run_concat_iqtree_protein=1
 GG_TASK_CPUS=1
@@ -269,18 +276,28 @@ gg_count_fasta_records() { grep -c '^>' "$1"; }
 cp_out() { cp "$1" "$2"; }
 '''
     env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
-               gg_support_dir=str(HELPER.parent), file_concat_pep=str(aln),
-               species_tree_topology_constraint=str(constraint), dir_tmp=str(tmp_path),
+               gg_support_dir=str(HELPER.parent), file_concat_pep=aln.name,
+               species_tree_iqtree_taxa=str(taxa) if taxa_only else '',
+               species_tree_topology_constraint='' if taxa_only else str(constraint), dir_tmp=str(tmp_path),
                dir_concat_iqtree_pep=str(tmp_path / 'iqtree'), genome_evolution_provenance_dir=str(tmp_path),
                file_concat_iqtree_pep=str(tmp_path / 'published.nwk'))
     result = subprocess.run(['bash', '-c', prelude + body], env=env, cwd=tmp_path,
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert run(aln, constraint, '--tree', tmp_path / 'published.nwk').returncode == 0
+    assert aln.read_bytes() == original
     log = (tmp_path / 'iqtree/tmp.concat.pep.input.fasta.log').read_text()
-    assert '-g ' + str(constraint) in log and '-redo' in log
-    assert 'topology_constraint=' + str(constraint) in (tmp_path / 'contract.txt').read_text()
-    assert json.loads((tmp_path / 'iqtree/topology_constraint.result.json').read_text())['result_constraint_verified']
+    assert '-s tmp.concat.pep.input.fasta ' in log and '-redo' in log
+    assert not (tmp_path / 'iqtree/tmp.concat.pep.input.fasta').exists()
+    report = json.loads((tmp_path / 'iqtree/topology_constraint.result.json').read_text())
+    assert report['result_constraint_verified'] and report['alignment_taxa'] == 6
+    contract = (tmp_path / 'contract.txt').read_text()
+    if taxa_only:
+        assert 'selected_taxa=' + str(taxa) in contract and report['selected_taxa'] == 4
+        assert run(aln, '', '--taxa-list', taxa, '--tree', tmp_path / 'published.nwk').returncode == 0
+    else:
+        assert '-g ' + str(constraint) in log and report['selected_taxa'] == 6
+        assert 'topology_constraint=' + str(constraint) in contract
+        assert run(aln, constraint, '--tree', tmp_path / 'published.nwk').returncode == 0
 
 
 def test_constraint_change_invalidates_tree_contract_only(tmp_path):

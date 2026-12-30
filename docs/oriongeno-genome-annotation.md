@@ -30,6 +30,25 @@ repair, `genome.acquired.json` includes the source and repaired hashes and
 insertion offsets from the original decoded stream. Use a fresh acquisition
 workspace to repair a malformed genome already bound in an older cohort.
 
+## Short CDS review before formatting
+
+The OrionGeno primary formatter applies the
+[shared length settings](configuration-and-common-parameters.md#short-predicted-coding-sequences)
+before choosing representatives. It checks spliced genomic CDSs on their
+annotated strand. An omitted stop counts only when the adjacent genomic codon
+supplies it. The check leaves native coordinates intact. By default it withholds
+complete models under 93 nt and keeps other transcripts sharing the same gene.
+
+In the prediction directory, `formatted/<generation>/admitted.gff3` is the
+formatter input and `formatted/<generation>/short_cds.tsv` is the review table.
+If no coding models remain, normal requirements for a nonempty annotation
+still apply. Inspect the audit before retrying. The raw GFF, prediction
+receipts and `candidate_inputs.tsv` retain the full prediction. Candidate import
+can evaluate it under its own frozen settings. The formatting generation binds
+the floor, review file bytes and policy implementation. A change requires
+fresh formatting under the normal stale artifact rules. Use the verified CPU
+resume mode above to reuse inference.
+
 ## Native prediction
 
 Run the genome annotation entrypoint in an explicitly allocated CUDA GPU job.

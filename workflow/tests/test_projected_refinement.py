@@ -62,6 +62,17 @@ def test_projection_conflicts_take_priority_over_off_locus_rows(conflict):
         assert claims == {('d', 'q'): expected}
 
 
+def test_boundary_claims_withhold_competing_copies_on_one_path():
+    hit = dict(donor='d', query='q', coverage=1., identity=1.)
+    row = dict(seqid='c', strand='+', cds=[[0, 300, 0]], support=[hit, dict(hit, donor='e')])
+    other = dict(row, support=[dict(hit, query='r')])
+    request = {'projected_fissions': {'s': [row, other]}}
+    claims = splits.merge_projection_claims(request, 's', {'d', 'e'}, refine.DEFAULTS, retain_paths=True)
+    assert claims == {('d', 'q'): 'conflicting_projection_query', ('d', 'r'): 'conflicting_projection_query',
+                      ('e', 'q'): splits.coding_shape(row)}
+    assert splits.merge_projection_claims(request, 's', {'d', 'e'}, refine.DEFAULTS) == dict.fromkeys(claims)
+
+
 def setup_search(tmp_path, case):
     panel = {'donors': {'target': ['d1', 'd2']},
              'sister_clades': {'target': [[['d1']], [['d2']]]}}
@@ -90,6 +101,7 @@ def hit(protein, donor, query, start=0, length=None):
     ('junction', 'possible_target_fusion_replicated_junction'), ('strict', 'insufficient_unambiguous_projections'),
     ('short', 'short_coding_intron'), ('near_tie', 'insufficient_collinear_donor_species'),
     ('missing_hit', 'insufficient_collinear_donor_species'), ('weak_hit', 'insufficient_collinear_donor_species'),
+    ('short_daughter', 'short_complete_cds'),
 ])
 def test_projected_fission_without_native(tmp_path, monkeypatch, case, reason):
     strand = '-' if case == 'minus' else '+'
@@ -155,10 +167,15 @@ def test_projected_fission_without_native(tmp_path, monkeypatch, case, reason):
                 bridge_witnesses['c', strand, head[1], b[0]].update({'r1': (1, 2), 'r2': (2, 3)})
             return {}
         monkeypatch.setattr(refine, 'native_rna_counts', witnesses)
-    decisions = []
+    decisions, short_audit = [], []
+    if case == 'short_daughter':
+        request['parameters'] = dict(refine.DEFAULTS, min_cds_nt=len(left))
     genes, _, _, _, audit = refine._prepare_reviewed_models(
         request, 'target', None, selected, donor_search=search, genome=Genome(dna), ownership=index,
-        fission_decisions=decisions, rna_counts=counts)
+        fission_decisions=decisions, rna_counts=counts, short_audit=short_audit)
+    if case == 'short_daughter':
+        assert len(short_audit) == 1 and short_audit[0][6] == len(right)
+        assert selected == {'target_fusion': {'candidate_id': original['candidate_id']}}
     assert [r['reason'] for r in decisions] == [reason] * (2 if case == 'strict' else 1)
     exclusions = {'fusion': 'competing_fusion', 'tie': 'ambiguous_protein_hit', 'near_tie': 'ambiguous_protein_hit',
                   'missing_hit': 'missing_paired_protein_hit', 'weak_hit': 'insufficient_homology',
@@ -219,6 +236,18 @@ def complementary_projection(tmp_path, monkeypatch):
 
     case.evaluate = evaluate
     return case
+
+
+@pytest.mark.parametrize('dispersed', [True, False])
+def test_protein_boundary_modes_leave_projection_decisions_unchanged(complementary_projection, dispersed):
+    case = complementary_projection
+    if dispersed:
+        case.search.positions['d1']['x'] = ('x', 'other', '+', 10, 370)
+    ordinary = case.evaluate()
+    assert bool(case.genes) != dispersed
+    for mode in ('anchored', 'boundary'):
+        case.search.protein_boundary_mode = mode
+        assert case.evaluate() == ordinary
 
 
 @pytest.mark.parametrize('missing', ['first', 'second', 'below_threshold'])
@@ -647,8 +676,12 @@ def test_complementary_hits_nominate_but_never_vote(tmp_path, direction, reverse
     ('separate', 'separate_collinear_donor_genes'), ('rna', 'original_fragment_supported_by_rna'),
     ('short', 'short_coding_intron'), ('ambiguous', 'insufficient_unambiguous_projections'),
     ('lost_splice', 'replicated_lost_junction'), ('new_splice', 'merge_applied'),
+    ('short_merge', 'short_complete_cds'),
+    ('combined_positive', 'merge_applied'), ('combined_one_branch', 'merge_support_on_one_sister_branch'),
 ])
 def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
+    combined = case.startswith('combined_')
+    case = case.removeprefix('combined_')
     first, last = 'ATG' + 'GCT' * 119, 'CAA' * 110 + 'TAA'
     if case == 'lost_splice':
         first = first[:180] + 'GTT' + 'GCT' * 8 + 'CAG' + first[210:]
@@ -670,6 +703,15 @@ def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
         rows[0]['support'].append(dict(rows[0]['support'][0], query='paralog'))
     search = setup_search(tmp_path, case)
     joined = str(Seq(first + last).translate())[:-1]
+    if combined:
+        from workflow.tests.test_protein_evidence import evidence
+
+        def search_both(proteins):
+            assert set(proteins) == {joined, *(m['protein'] for m in fragments)}
+            return {joined: evidence(), fragments[0]['protein']: evidence('A', 'X'),
+                    fragments[1]['protein']: evidence('B', 'Y')}
+
+        search.protein_evidence = SimpleNamespace(search=search_both)
     def alignments(species, proteins, **kwargs):
         for donor in ('d1', 'd2'):
             if joined in proteins:
@@ -697,11 +739,22 @@ def test_projected_merge_without_native(tmp_path, monkeypatch, case, reason):
                 bridge_witnesses[('c', strand, *site)].update({'r1': (1, 2), 'r2': (2, 3)})
             return {}
         monkeypatch.setattr(refine, 'native_rna_counts', witnesses)
-    decisions = []
+    decisions, short_audit = [], []
+    if case == 'short_merge':
+        request['parameters'] = dict(refine.DEFAULTS, min_cds_nt=len(first + last) + 1)
     genes, _, audit, _, _ = refine._prepare_reviewed_models(
         request, 'target', None, selected, donor_search=search, genome=Genome(dna), ownership=index,
-        merge_decisions=decisions, rna_counts=counts)
+        merge_decisions=decisions, rna_counts=counts, short_audit=short_audit)
+    if case == 'short_merge':
+        assert len(short_audit) == 1 and short_audit[0][6] == len(first + last)
+        assert selected == {m['source_gene_id']: {'candidate_id': m['candidate_id']} for m in fragments}
     assert [r['reason'] for r in decisions] == [reason]
+    if combined:
+        comparison = decisions[0]['protein_evidence']
+        assert comparison['reason'] == 'concordant_split'
+        assert ('panel_merge_vs_split' in comparison['conflicts']) == (reason == 'merge_applied')
+    else:
+        assert 'protein_evidence' not in decisions[0]
     if reason == 'merge_applied':
         assert len(genes) == len(audit) == 1
         assert audit[0]['cds_sha256'] == hashlib.sha256((first + last).encode()).hexdigest()
@@ -887,6 +940,7 @@ def test_ordinary_bridge_evidence(tmp_path, monkeypatch, case, reason):
         assert [h['donor'] for h in row['support']] == (['d1', 'd2'] if same else ['d3', 'd4'])
 
 
+@pytest.mark.parametrize('boundary_mode', ['default', 'boundary'])
 @pytest.mark.parametrize(('case', 'outcome'), [
     ('positive', 'merge_applied'), ('three_only', 'merge_applied'), ('minimum_three', 'merge_applied'),
     ('boundary', 'merge_applied'), ('opposite', 'merge_applied'), ('intervening', 'changed_projection_ownership'),
@@ -897,6 +951,7 @@ def test_ordinary_bridge_evidence(tmp_path, monkeypatch, case, reason):
     ('one_branch', 'merge_support_on_one_sister_branch'), ('no_tree', 'species_tree_unavailable'),
     ('minimum', 'insufficient_anchored_donor_support'), ('self', 'not_external_donor'),
     ('unanchored', 'missing_internal_anchors'), ('outside', 'off_locus_protein'),
+    ('absent', 'missing_conserved_flanks'),
     ('missing', 'missing_donor_position'), ('different_query', 'projection_query_mismatch'),
     ('ambiguous', 'ambiguous_projection'), ('flagged', 'off_locus_projection'),
     ('near_tie', 'ambiguous_protein_hit'), ('fragment_tie', 'rival_fragment_assignment'),
@@ -906,7 +961,7 @@ def test_ordinary_bridge_evidence(tmp_path, monkeypatch, case, reason):
     ('separate', 'separate_collinear_donor_genes'), ('rna', 'original_fragment_supported_by_rna'),
     ('rival', 'competing_model_edit'), ('other_locus', 'conflicting_projection_query'),
 ])
-def test_coanchored_merge_after_ordinary_projection_abstains(tmp_path, monkeypatch, case, outcome):
+def test_coanchored_merge_after_ordinary_projection_abstains(tmp_path, monkeypatch, case, outcome, boundary_mode):
     first = ('TTG' if case in ('ttg', 'other_code', 'ordinary', 'strict') else 'ATG') + 'GCT' * 119
     intron, second = 'GTTGTTTAA' + 'C' * 60 + 'AG', 'ATG' + 'CAA' * 109 + 'TAA'
     dna = 'C' * 500 + first + intron + second
@@ -944,6 +999,8 @@ def test_coanchored_merge_after_ordinary_projection_abstains(tmp_path, monkeypat
 
     def flanks(species, donor):
         calls.append(donor)
+        if donor == 'd3' and case == 'absent':
+            return None
         if (donor == 'd2' and case != 'ordinary') or (donor == 'd3' and case == 'outside'):
             return [elsewhere], target
         lo, hi = ('hi', 'lo') if donor == 'd3' else ('lo', 'hi')
@@ -957,7 +1014,7 @@ def test_coanchored_merge_after_ordinary_projection_abstains(tmp_path, monkeypat
         panel['sister_clades']['target'] = [[donors]]
     if case == 'no_tree':
         panel.pop('sister_clades')
-    search = splits.DonorSearch(panel, None, tmp_path, 1, flanking_blocks=flanks)
+    search = splits.DonorSearch(panel, None, tmp_path, 1, flanking_blocks=flanks, protein_boundary_mode=boundary_mode)
     for donor in donors:
         search.positions[donor] = dict(q=('q', 'd', '-' if donor == 'd3' else '+', 200, 900),
                                        lo=('lo', 'd', '+', 0, 100), hi=('hi', 'd', '+', 1000, 1100),
@@ -1044,6 +1101,13 @@ def test_coanchored_merge_after_ordinary_projection_abstains(tmp_path, monkeypat
     assert len(calls) == len(set(calls))
     record, = [r for r in decisions if r['cds_sha256'] == hashlib.sha256((first+second).encode()).hexdigest()]
     json.dumps([audit, decisions])
+    if boundary_mode == 'default':
+        assert 'merge_flanks' not in record
+    elif case in ('absent', 'outside', 'unanchored', 'missing'):
+        locations = record['merge_flanks']
+        assert locations['projections']['d2']['q'] == 'outside'
+        assert locations['proteins']['d3']['q'] == {
+            'absent': 'absent', 'outside': 'outside', 'unanchored': 'ambiguous', 'missing': 'unresolved_position'}[case]
     if case == 'intervening':
         assert not batches and not genes and record['reason'] == outcome
         return

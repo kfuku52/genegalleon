@@ -9,6 +9,8 @@
 : "${GG_COMMON_DOWNLOADS_ROOT:=}" # Optional absolute shared asset cache; the caller must bind it into the container at the same path.
 
 : "${GG_COMMON_REPRESENTATIVE_INPUTS:=}" # Optional verified effective/inputs.tsv from gene-model refinement.
+: "${GG_COMMON_GENE_MODEL_MIN_CDS_NT:=93}" # Stop-inclusive complete predicted CDS floor in nt, 0 disables.
+: "${GG_COMMON_GENE_MODEL_SHORT_CDS_EXCEPTIONS:=}" # Reviewed species and CDS SHA-256 table.
 : "${GG_COMMON_GENETIC_CODE:=1}" # NCBI genetic code table ID used for translation/ORF-related steps.
 : "${GG_COMMON_GZIP_FINAL_OUTPUTS:=1}" # Compress newly published rescue, refinement and expression files. Set 0 for plain files.
 : "${GG_COMMON_BUSCO_LINEAGE:=eukaryota_odb12}" # Shared BUSCO lineage dataset default; override per workflow when a narrower lineage or auto inference is needed.

@@ -128,6 +128,15 @@ This example uses a published mixed sequence view. A genomic
 `effective/inputs.tsv` also works if its absolute paths match the mounted
 host view. Paths rooted in a previous container's `/workspace` are rejected.
 
+For retries, add `--reuse-from /work/plant-quant-01` and choose a new
+`--output-root`. Only indexed, independently sampled Runs are eligible.
+The driver checks the metadata, bound transcript FASTA path and digest,
+gene map, native settings and output proofs before copying the validated
+quantification directory. It checks the copy again before indexing it.
+New Runs and changed metadata or reference inputs trigger acquisition.
+A broken completion proof stops reuse. Keep the source generation read-only
+and use the same tool environment. This option does not import cohort ZIPs.
+
 Each Run starts the native transcriptome entrypoint in the foreground with
 `GG_TRANSCRIPTOME_QUANTIFICATION_ONLY=1` and array task 1. The driver keeps
 native [scratch selection](temporary-storage.md#transcriptome-scratch-on-execution-nodes)
@@ -177,9 +186,9 @@ directories alone.
 
 On an error or interruption, keep the whole generation. Stop any surviving
 job processes before inspecting the last workspace, scratch and logs. Earlier
-indexed outputs remain available independently. The driver never adopts an
-existing root, resumes a partial generation or deletes failed work. To retry,
-prepare a reviewed TSV of the remaining Runs and choose another new root.
+indexed outputs remain available independently. The driver never writes to an
+existing root or deletes failed work. To retry, use a new root with the
+reuse option above or supply a reviewed TSV of the remaining Runs.
 Use the same reference when comparing results.
 
 For the offline storage comparison, put Bash 4+ on `PATH` and use Python
@@ -231,6 +240,13 @@ summaries use the exact tree recorded by the LCA reconciliation step.
 The gene structure panel maps introns on the full MAFFT alignment because
 MaxAlign may already have removed columns from the analysis alignment.
 
+CSUBST site plots read the existing trimmed and untrimmed FASTA files,
+including gzip inputs. The wrapper checks compressed text through the gzip
+trailer without saving plain copies. Direct CSUBST plots escape commas in
+alignment and domain paths. Batch plots require literal paths so the worker
+can check input and output conflicts before rendering. Recoded site panels
+still use generated alignments.
+
 CodeML receives plain FASTA and an explicit PAML tree count, including
 when the alignment is compressed and no names need shortening. Long names
 use one mapping for both files. Foreground marks stay on the corresponding
@@ -246,18 +262,51 @@ For `latest`, GeneGalleon keeps its existing `genegalleon-latest` cache.
 
 ## Species-tree processing
 
+IQ-TREE reads compressed alignments directly for unconstrained concatenated
+searches, ASTRAL branch lengths, IQ2MC step 2 and duplicate-aware BUSCO trees.
+ASTRAL branch-length optimization and IQ2MC step 2 check gzip integrity with
+`gzip -t` because they do not count sequences with SeqKit first. A damaged
+gzip stops the stage, even when ASTRAL could fall back to an unoptimized
+tree. Single-copy searches use checksum-verified gzip snapshots. Locus
+workers reject zero-byte inputs before checking the sequence count.
+ASTRAL and duplicate-aware BUSCO publish their tree directories only after
+the stage succeeds, so a retry cannot reuse partial results.
+Taxon selection, topology constraints and CDS-to-protein translation still
+produce the required FASTA inputs. Explicit output prefixes keep IQ-TREE
+files separate from inputs.
+
 NWKIT exports all requested ASTRAL support trees in one call per source
 tree. Forced internal labels replace old names directly. Outgroup rooting
 checks exact tip names in the parsed tree. CDSKIT translation does
 not add SeqKit reading-frame suffixes, so no suffix cleanup is required.
 
-Species-tree alignments use CDSKIT `automated1` with protein scoring and
+Species-tree alignment uses `cdskit align --pair` for batches of up to
+32 independent families per worker. MAFFT still runs separately for each
+family. Single-copy inputs with fewer than two records are skipped during
+the alignment read. Duplicate-aware BUSCO inputs retain singletons.
+Each invocation stages its outputs together and leaves earlier outputs in
+place if an alignment fails.
+
+For orthogroup extraction, `nwkit subtree` selects the rooted subtree and
+matches its leaves against the alignment. The rooted output keeps those
+matches. The second tree and the final FASTA keep the subset also present
+in the original IQ-TREE tree, preserving support values and sequence order.
+The two intersections run in memory. CDS mode still runs CDSKIT hammer.
+
+For gzip destinations, `amalgkit merge --gzip-matrices` writes the three
+compressed species matrices directly. The workflow tests each gzip stream
+before moving it and keeps metadata plain. A resumed run with any plain
+matrix uses the standard merge and preserves each existing format.
+Contamination removal writes the filtered CDS, genome and longest CDS
+FASTA directly to gzip. An empty selection stops publication.
+
+Species-tree alignment trimming uses CDSKIT `automated1` with protein scoring and
 projection onto the original triplets in CDS mode. Each worker processes
 up to 32 files per CDSKIT process with one scoring thread. This amortizes
 Python startup for short alignments. Each batch stages all output files
 before publication. The workflow records the stage after every worker succeeds.
 
-Rebuild the runtime with the current NWKIT and CDSKIT APIs before use.
+Rebuild the runtime with the current NWKIT, CDSKIT and AMALGKIT APIs before use.
 See [configuration](configuration-and-common-parameters.md) for how to
 migrate previous trimming settings and rebuild tracked outputs.
 

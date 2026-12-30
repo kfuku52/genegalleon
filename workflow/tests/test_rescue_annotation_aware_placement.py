@@ -22,6 +22,18 @@ def owner(gene, start, end, *, strand="+", cds=None, seqid="s"):
             "start": start, "end": end, "cds": cds or [[start, end]]}
 
 
+def test_genome_only_and_off_interval_support_share_no_copy_assignment():
+    rows = [model("A", "x"), model("B", "y", problems=["outside_expected_synteny_interval"])]
+    existing = [owner("other", 500, 800)]
+    reassess_unanchored_models(rows, minimum_species=2, ownership=OwnershipIndex(existing))
+    for row in rows:
+        evidence = row["placement_evidence"]
+        assert evidence["independent_donor_species"] == ["A", "B"]
+        assert evidence["orthology"] == evidence["expected_copy"] == "unassigned"
+    accepted = [m for m in consolidate(rows, existing, "T") if m["status"] == "accepted"]
+    assert len(accepted) == 1 and {h["donor"] for h in accepted[0]["support"]} == {"A", "B"}
+
+
 def test_shared_025679_009647_locus_keeps_gene_discovery_separate_from_copy_assignment():
     rows = [model("Trip", "025679", length=630), model("Trip", "009647", length=630),
             model("Dion", "q", length=630),

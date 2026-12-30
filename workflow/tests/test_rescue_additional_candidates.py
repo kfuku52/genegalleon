@@ -655,7 +655,8 @@ def test_cache_unsafe_receipt_path_is_rejected(tmp_path):
 def test_rescue_config_overrides_are_exported_and_forwarded_to_plan(tmp_path, native_inputs, enable):
     from workflow.support.entrypoint_config_schema import parse_entrypoint
     root = Path(__file__).resolve().parents[2]
-    new_parameters = {"prediction_cache": ("", "old verified predictions"), "max_genome_queries": ("20000", "17"),
+    new_parameters = {"rrna_reference": ("", "/local references/rrna.fa.gz"),
+                      "prediction_cache": ("", "old verified predictions"), "max_genome_queries": ("20000", "17"),
                       "unanchored_min_species": ("1", "3"), "terminal_max_extension": ("300", "180"),
                       "terminal_max_unaligned_c_overhang": ("2", "1")}
     metadata = {parameter.name: parameter for parameter in parse_entrypoint("gg_input_generation_entrypoint.sh")}

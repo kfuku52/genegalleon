@@ -720,6 +720,7 @@ def _run_one(pair, phase, report, contract, cpus):
         with tempfile.TemporaryDirectory(prefix="gg-refinement-busco-") as scratch:
             scratch = Path(scratch)
             translation = {}
+            busco_input = scratch / "input.fasta"
             if protein_mode:
                 code = contract["translation"]["genetic_codes"][pair["species"]]
                 if "protein_input" in key:
@@ -742,13 +743,19 @@ def _run_one(pair, phase, report, contract, cpus):
                 shutil.copyfile(scratch / "input.fasta", directory / "protein.faa")
                 translation = {"protein_sha256": digest(directory / "protein.faa"),
                                "translation_audit_sha256": digest(directory / "translation_audit.json")}
+            elif source.suffix == ".gz":
+                # BUSCO reads gzip, but some predictors stop before the trailer.
+                # Verify every member, keeping the before/after digest checks.
+                with gzip.open(source, "rb") as src:
+                    while src.read(1024 * 1024):
+                        pass
+                busco_input = scratch / "input.fasta.gz"
+                busco_input.symlink_to(source.absolute())
             else:
-                opener = gzip.open if source.suffix == ".gz" else open
-                with opener(source, "rb") as src, (scratch / "input.fasta").open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                shutil.copyfile(source, busco_input)
             support = Path(__file__).resolve().parent
             command = ["bash", "-c", 'source "$1"; gg_run_busco_with_metaeuk_modified_fas_compat "${@:2}"',
-                       "gg-busco", str(support / "gg_busco.sh"), "--in", str(scratch / "input.fasta"),
+                       "gg-busco", str(support / "gg_busco.sh"), "--in", str(busco_input),
                        "--mode", contract.get("mode", "transcriptome"), "--out", "busco", "--out_path", str(scratch),
                        "--cpu", str(cpus), "--evalue", "1e-03", "--limit", "20", "--offline",
                        "--lineage_dataset", contract["lineage_path"], "--download_path", contract["download_path"]]

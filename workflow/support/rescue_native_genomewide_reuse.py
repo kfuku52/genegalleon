@@ -34,6 +34,10 @@ _NATIVE_SEARCH_EQUIVALENT_SOURCES = (
     '6f1fa188a4085a0e4b7df1876e42eca428eaf785d79443fef244e5829f909ad1',
     '901954bfbbc99266d3629e4e977005d21f5c3f172e4931ea6c47e4674c4d6082',
     'e42807ab37114c5c4e1d687cb333b29f180b0ad21f1a8ed744091a7973490975',
+    # Only short-CDS defaulting and verification changed in build_plan and _prepare_raw.
+    '68f397f738404ca1092528f778f46f09a1d8242fd9006f1e04a7cc2526c2473c',
+    # Only block raw native extension of a screened plan. Search and scoring are unchanged.
+    '06b4c8534a4abf1b367344956efe6c89444b2515a0e191dedc51ea4e4dbcebda',
 )
 _PRIOR_PROTEIN_SCORERS = {
     (None, None, None),
@@ -242,7 +246,10 @@ def freeze_completed(plan, output, producer_source, *, names=None):
     prior=r.load(previous,inspect_only=True)
     if not prior['request'].get('oriongeno_genomewide'):
         raise ValueError('Completed-worker reuse requires the same genomewide search scope')
-    if scientific_signature(prior)!=scientific_signature(plan):
+    # A completed worker bypasses admission replay, so its length decisions
+    # must have been made under the identical policy implementation.
+    if (prior['request']['tools'].get('short_cds_implementation') != plan['request']['tools'].get('short_cds_implementation')
+            or scientific_signature(prior) != scientific_signature(plan)):
         raise ValueError('Completed native workers differ from the new scientific scope')
     if producer_source is None:
         sources = list(archived_sources(previous))

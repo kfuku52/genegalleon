@@ -215,20 +215,29 @@ def test_cds_final_columns_follow_occupancy_filter(tmp_path):
 @pytest.mark.parametrize("mode", ["protein", "cds"])
 def test_species_alignment_uses_selected_translation_table(tmp_path, mode):
     core = (CORE.parent / "gg_genome_evolution_core.sh").read_text()
-    helper = core[core.index("align_species_family() {"):core.index('task="MAFFT alignment"')]
+    helper = core[core.index("align_species_families() {"):core.index('task="MAFFT alignment"')]
     sequence = "ATGTGA" if mode == "cds" else "MW"
     data = f">A\n{sequence}\n>B\n{sequence}\n"
     (tmp_path / "raw.fa").write_text(data)
     marker = core[core.index("write_busco_marker() {"):core.index('task="Generating FASTA files for species-tree BUSCO genes"')]
     script = marker + helper + '''
 write_busco_marker raw.fa source.fa.gz none
-mv_out() { mv -- "$1" "$2"; }
-align_species_family source.fa.gz aligned.fa.gz family
+GG_GENOME_PARALLEL_JOBS=1
+gg_find_file_basenames() { printf '%s\\n' source.fa.gz small.fa; }
+wait_until_jobn_le() { :; }
+gg_background_register() { wait "$1"; }
+wait_for_background_jobs() { :; }
+head -2 raw.fa > small.fa
+align_species_families . '*' . .aln.gz skip
+test ! -e small.aln.gz
+align_species_families . '*' . .keep.gz keep
+test -s small.keep.gz
 '''
     subprocess.run(["bash", "-euc", script], cwd=tmp_path, check=True,
                    env=dict(os.environ, input_sequence_mode=mode, genetic_code="2"))
     assert gzip.decompress((tmp_path / "source.fa.gz").read_bytes()).decode() == data
-    assert gzip.decompress((tmp_path / "aligned.fa.gz").read_bytes()).decode() == data
+    assert gzip.decompress((tmp_path / "source.aln.gz").read_bytes()).decode() == data
+    assert gzip.decompress((tmp_path / "small.keep.gz").read_bytes()).decode() == f">A\n{sequence}\n"
 
 
 @pytest.mark.parametrize("bad_tree", [False, True])

@@ -79,9 +79,11 @@ def launch(tmp_path, native_python):
                  "GG_TRANSCRIPTOME_AMALGKIT_QUANT_STORAGE", "GG_TRANSCRIPTOME_AMALGKIT_USE_PREFETCHED_READS"):
         env[name] = str(tmp_path / "outside")
 
-    def invoke(fault="", budget=True, manifest=inputs, output=root, source=metadata, merged=None, **settings):
+    def invoke(fault="", budget=True, manifest=inputs, output=root, source=metadata, merged=None, reuse=None, **settings):
         (workflow / "fault").write_text(json.dumps([fault, merged or {}]))
         cmd = [sys.executable, script, "--metadata", source, "--representative-inputs", manifest, "--output-root", output]
+        if reuse:
+            cmd.extend(["--reuse-from", reuse])
         if budget:
             cmd.append("--independent-run-budget")
         return subprocess.run(cmd, cwd=tmp_path, env={**env, **settings}, capture_output=True, text=True, timeout=60)
@@ -92,6 +94,24 @@ def launch(tmp_path, native_python):
 def index(root):
     with (root / "completed.tsv").open() as stream:
         return list(csv.DictReader(stream, delimiter="\t"))
+
+
+def test_verified_reuse_without_read_acquisition(launch):
+    invoke, root, _, _ = launch
+    initial = invoke()
+    assert not initial.returncode, initial.stderr
+    second = root.with_name("second")
+    result = invoke(output=second, reuse=root)
+    assert not result.returncode, result.stderr
+    assert result.stdout.count("Reused verified Run") == len(RUNS)
+    assert index(root) == index(second)
+    assert (root.parent / "calls").read_text().splitlines() == list(RUNS)
+    original = root / RUNS[0] / OUTPUT / "amalgkit_quant" / SPECIES / RUNS[0] / f"{RUNS[0]}_abundance.tsv"
+    duplicate = second / original.relative_to(root)
+    assert original.read_bytes() == duplicate.read_bytes() and not original.samefile(duplicate)
+    original.write_text("broken")
+    assert invoke(output=root.with_name("third"), reuse=root).returncode
+    assert (root.parent / "calls").read_text().splitlines() == list(RUNS)
 
 
 def test_peak_generated_reads(launch):

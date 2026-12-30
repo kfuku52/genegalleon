@@ -4,6 +4,7 @@ import csv
 import gzip
 import importlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,10 @@ def completed(tmp_path, request):
         files.update({str(p): rescue.digest(p) for p in directory.iterdir()})
     defaults = {a.dest: a.default for a in rescue.parser()._subparsers._group_actions[0].choices['plan']._actions}
     params = {key: defaults[key] for key in rescue.PARAMETERS}
+    if getattr(request, 'param', None) == 'pre-length-policy':
+        del params['min_cds_nt']
+    else:
+        params['min_cds_nt'] = 0  # The replay fixture has nine-base coding paths.
     history_case = getattr(request, 'param', None)
     targets = names[:1] if history_case == 'donor-only' else names
     plan = {'output': str(root), 'species': targets, 'common_references': [names[1]],
@@ -96,6 +101,11 @@ def completed(tmp_path, request):
             'request': {'schema': rescue.SCHEMA, 'sources': sources, 'files': files, 'parameters': params,
                         'tools': tools, 'species_profiles': {}, 'gemoma_jar': None,
                         'output_storage': {'format': 'compact', 'retain_search_inputs': False}}}
+    if history_case == 'screened':
+        reference = tmp_path / 'rrna.fa'
+        reference.write_text('>test\n' + 'AGCT' * 45 + '\n')
+        plan['request']['rrna'] = rescue.rescue_rrna.configure(tmp_path / 'unused', SimpleNamespace(rrna_reference=reference))
+        files[str(reference)] = rescue.digest(reference)
     if history_case in {'separate-history', 'separate-code', 'duplicate-history'}:
         ancestor = tmp_path / 'separate-annotation-history'
         ancestor.mkdir()
@@ -164,6 +174,27 @@ def completed(tmp_path, request):
             (tmp / 'unknown.txt').write_text('complete original publication\n')
         rescue.stage(root, Path('rescued') / name, rescue.rescue_key(root, plan, name), build)
     return root, source, plan, rows
+
+
+@pytest.mark.parametrize('completed', ['screened'], indirect=True)
+def test_screened_replay_retains_reference_and_rechecks_admission(completed, tmp_path):
+    previous, producer, old, _ = completed
+    output = tmp_path / 'screened-replay'
+    plan = replay.build_plan(previous, producer, output)
+    assert plan['request']['rrna'] == old['request']['rrna']
+    replay.prepare(output, plan, 2)
+    directory = rescue.rescue(output, plan, 'Target_species', 2)
+    assert len(list(store.iter_accepted_models(directory))) == 1
+    assert json.loads((directory / 'rrna_candidates.json').read_text())['flagged'] == 0
+    with pytest.raises(ValueError, match='genomewide'):
+        replay.build_plan(previous, producer, tmp_path / 'forbidden', native_extension=True)
+    native = importlib.import_module('rescue_native_genomewide')
+    with pytest.raises(ValueError, match='genomewide rRNA'):
+        native.build_plan(previous, tmp_path / 'no-archived-source')
+    assert not (tmp_path / 'no-archived-source').exists()
+    (previous / 'augmented').symlink_to(tmp_path / 'Target_species', target_is_directory=True)
+    with pytest.raises(ValueError, match='Unsafe rRNA output'):
+        rescue.load(previous)
 
 
 @pytest.mark.parametrize('completed', ['legacy', 'full', 'summary'], indirect=True)
@@ -516,3 +547,110 @@ def test_replayed_merge_publication_keeps_each_search_origin(tmp_path):
     assert [(h['donor'], h['projection_origin']) for h in row['support']] == [
         ('d1', 'architecture'), ('d1', 'model_repair'), ('d2', 'architecture')]
     assert not any(h.get('ambiguous_projection') for h in row['support'])
+
+
+@pytest.mark.parametrize('completed', ['pre-length-policy'], indirect=True)
+def test_replay_of_pre_policy_evidence_applies_new_default(completed, tmp_path):
+    previous, producer, old, rows = completed
+    output = tmp_path / 'new-policy'
+    plan = replay.build_plan(previous, producer, output)
+    assert 'min_cds_nt' not in old['request']['parameters']
+    assert plan['request']['parameters']['min_cds_nt'] == 93
+    replay.prepare(output, plan, 1)
+    worker = rescue.rescue(output, plan, 'Target_species', 1)
+    current = list(store.iter_models(worker))
+    assert current[0]['status'] == 'unresolved' and 'short_complete_cds' in current[0]['problems']
+    assert current[1] == rows[1] and not list(store.iter_accepted_models(worker))
+    decision, = rescue.table(worker / 'short_cds.tsv')
+    assert decision['decision'] == 'withhold' and decision['cds_nt'] == '9'
+
+
+@pytest.mark.parametrize('group', ['te_only', 'both', 'other_only', 'no_informative_hit'])
+def test_protein_filter_replays_only_accepted_paths_and_preserves_inputs(completed, tmp_path, monkeypatch, group):
+    policy = importlib.import_module('protein_evidence')
+    previous, source, _, _ = completed
+    baseline = tmp_path / 'baseline'
+    plan = replay.build_plan(previous, source, baseline)
+    replay.prepare(baseline, plan, 1)
+    for species in plan['species']:
+        rescue.rescue(baseline, plan, species, 1)
+    worker = baseline / 'rescued/Target_species'
+    primary, = store.iter_accepted_models(worker)
+    before = rescue.hash_outputs(baseline)
+    evidence = object.__new__(policy.ProteinEvidence)
+    evidence.cpus = 1
+    evidence.contract = {'schema': 1, 'test': group}
+    evidence.check = lambda: None
+    queries = []
+
+    def search(proteins):
+        proteins = list(proteins)
+        queries.extend(proteins)
+        return {p: {'swissprot': {'strong': group}, 'omamer': {'intact': True}} for p in proteins}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Protein filtering must not rerun predictions or raw validation')
+
+    evidence.search = search
+    monkeypatch.setattr(rescue, 'search_intervals', forbidden)
+    monkeypatch.setattr(rescue, 'validate_model', forbidden)
+    result = tmp_path / 'filtered'
+    exported = policy.replay_rescue(baseline, result, evidence)
+    assert json.loads((result / 'plan.json').read_text())['donors'] == plan['donors']
+    filtered = result / 'rescued/Target_species'
+    paths = list(store.iter_accepted_models(filtered))
+    assert paths == ([] if group == 'te_only' else [primary])
+    audit, = json.loads((filtered / 'protein_evidence.json').read_text())['paths']
+    assert audit['admitted'] == (group != 'te_only')
+    rows = list(store.iter_models(filtered))
+    assert rows[1] == list(store.iter_models(worker))[1]
+    assert rows[0]['problems'] == ([policy.TE_REASON] if group == 'te_only' else [])
+    entry = next(row for row in rescue.table(exported / 'inputs.tsv') if row['species'] == 'Target_species')
+    assert entry['original_cds'] == '1' and int(entry['rescued_models']) == len(paths)
+    assert ('Target_species_g', 'ATGCCCTAA') in [(q, p) for q, _, p in rescue.fasta_records(Path(entry['cds']))]
+    policy.replay_rescue(baseline, result, evidence)
+    assert queries == ['MK'] and rescue.hash_outputs(baseline) == before
+    evidence.contract = {'schema': 2}
+    with pytest.raises(ValueError):
+        policy.replay_rescue(baseline, result, evidence)
+
+
+def test_protein_evidence_script_replays_short_paths_without_search(completed, tmp_path):
+    """Exercise the documented commands in fresh interpreters, including worker imports."""
+    previous, source, _, _ = completed
+    baseline = tmp_path / 'baseline'
+    plan = replay.build_plan(previous, source, baseline)
+    replay.prepare(baseline, plan, 1)
+    for species in plan['species']:
+        rescue.rescue(baseline, plan, species, 1)
+    before = rescue.hash_outputs(baseline)
+    command = [sys.executable, SUPPORT / 'protein_evidence.py']
+    for name in ('sp.pep', 'sp.mmseqs', 'sp.mmseqs.dbtype', 'meta.tsv', 'oma.h5'):
+        (tmp_path / name).write_text('unused database\n')
+    config = tmp_path / 'evidence.json'
+    config.write_bytes(subprocess.check_output([
+        *command, 'pin', '--swissprot-prefix', tmp_path / 'sp', '--swissprot-metadata', tmp_path / 'meta.tsv',
+        '--omamer-db', tmp_path / 'oma.h5', '--cache', tmp_path / 'cache']))
+    # No search is permitted. Only tool identity checks should run, even
+    # in runtimes where OMAmer is unavailable on this architecture.
+    for name in ('mmseqs', 'omamer'):
+        tool = tmp_path / name
+        tool.write_text('#!/bin/sh\n[ "$1" = version ] || exit 1\necho test\n')
+        tool.chmod(0o700)
+    metadata = tmp_path / 'omamer-0.dist-info'
+    metadata.mkdir()
+    (metadata / 'METADATA').write_text('Name: omamer\nVersion: 0\n')
+    env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ['PATH'],
+               PYTHONPATH=str(tmp_path) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    output = tmp_path / 'filtered'
+    run = [*command, 'rescue', '--previous-output', baseline, '--output', output, '--protein-evidence', config]
+    for unique in (1, 0):
+        result = json.loads(subprocess.check_output(run, env=env, text=True).splitlines()[-1])
+        assert result['counts'] == dict(batch_unique=unique, omamer_searched=0, swissprot_searched=0)
+        assert (Path(result['augmented']) / 'inputs.tsv').is_file()
+    worker = output / 'rescued/Target_species'
+    row, = json.loads((worker / 'protein_evidence.json').read_text())['paths']
+    assert row['reason'] == 'too_short' and row['admitted'] and not row['withhold']
+    assert row['evidence']['length'] == 2 and row['evidence']['swissprot']['group'] == 'not_assessed'
+    assert list(store.iter_accepted_models(worker)) == list(store.iter_accepted_models(baseline / 'rescued/Target_species'))
+    assert rescue.hash_outputs(baseline) == before

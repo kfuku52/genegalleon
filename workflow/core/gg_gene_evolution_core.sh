@@ -224,13 +224,24 @@ resolve_query_blast_evalue() {
     echo "query_blast_evalue=auto requires a non-empty query FASTA: ${query_fasta}"
     return 1
   fi
-  if ! query_blast_stats=$(seqkit stats --tabular "${query_fasta}" | awk 'NR==2 {gsub(/,/, "", $4); gsub(/,/, "", $6); gsub(/,/, "", $7); gsub(/,/, "", $8); print $4, $6, $7, $8}'); then
+  # Read the numeric columns from the right so whitespace in the path is harmless.
+  # SeqKit can exit successfully with just a header for a damaged gzip stream.
+  if ! query_blast_stats=$(seqkit stats --tabular "${query_fasta}" | awk -F '\t' '
+    NR == 2 && NF >= 8 {
+      stats = $(NF - 4) " " $(NF - 2) " " $(NF - 1) " " $NF
+      gsub(/,/, "", stats)
+      print stats
+    }'); then
     echo "Failed to calculate query FASTA length statistics for query_blast_evalue=auto: ${query_fasta}"
     return 1
   fi
   read -r query_blast_query_num_seqs query_blast_query_min_aa_len query_blast_query_avg_aa_len query_blast_query_max_aa_len <<< "${query_blast_stats}"
   if [[ ! "${query_blast_query_max_aa_len}" =~ ^[0-9]+$ ]]; then
     echo "Failed to parse max query amino-acid length for query_blast_evalue=auto: ${query_fasta}"
+    return 1
+  fi
+  if [[ ! "${query_blast_query_num_seqs}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "query_blast_evalue=auto requires a positive sequence count: ${query_fasta}"
     return 1
   fi
   if ! effective_query_blast_evalue=$(awk -v max_len="${query_blast_query_max_aa_len}" -v cutoffs="${cutoffs}" '
@@ -279,22 +290,21 @@ resolve_query_blast_evalue() {
 }
 
 prepare_synteny_evalue_fasta() {
-  local outfile="$1"
-
+  synteny_evalue_tmp_fasta=""
   if [[ -s "${file_og_query_aa_fasta}" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_query_aa_fasta}" --out-file "${outfile}"
-    return
+    synteny_evalue_query_fasta="${file_og_query_aa_fasta}"
+  elif [[ "${input_sequence_mode}" == "protein" ]]; then
+    synteny_evalue_query_fasta="${file_og_primary_fasta}"
+  else
+    synteny_evalue_query_fasta=$(mktemp "${dir_tmp}/synteny.evalue.aa.XXXXXXXX") || return 1
+    synteny_evalue_tmp_fasta="${synteny_evalue_query_fasta}"
+    seqkit translate \
+      --allow-unknown-codon \
+      --transl-table "${genetic_code}" \
+      --threads "${GG_TASK_CPUS}" \
+      "${file_og_primary_fasta}" \
+      --out-file "${synteny_evalue_tmp_fasta}"
   fi
-  if [[ "${input_sequence_mode}" == "protein" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_primary_fasta}" --out-file "${outfile}"
-    return
-  fi
-  seqkit translate \
-    --allow-unknown-codon \
-    --transl-table "${genetic_code}" \
-    --threads "${GG_TASK_CPUS}" \
-    "${file_og_primary_fasta}" \
-    --out-file "${outfile}"
 }
 
 binarize_species_trait() {
@@ -2301,9 +2311,7 @@ PY
         gg_background_register "$!"
       fi
     elif [[ ${query_blast_method} == "diamond" ]]; then
-      sp_cds_diamond_fasta="${sp_cds_blastdb}.diamond.fasta"
-      echo "diamond input CDS file: ${sp_cds}"
-      echo "diamond translated protein file: ${sp_cds_diamond_fasta}"
+      echo "diamond input sequence file: ${sp_cds}"
       echo "diamond database file: ${sp_cds_blastdb}.dmnd"
       if [[ ! -e "${sp_cds_blastdb}".dmnd || ! -s "${db_signature_file}" || "$(< "${db_signature_file}")" != "${db_source_signature}" ]]; then
         db_lock_file="${sp_cds_blastdb}.diamond.build.lock"
@@ -2328,27 +2336,36 @@ PY
             fi
             echo "Generating DIAMOND database: ${sp_cds}"
             echo "Generating DIAMOND database: ${sp_cds}" >&2
-            if [[ "${query_reference_kind}" == "protein" ]]; then
-              seqkit seq --threads "${db_threads_per_job}" "${sp_cds}" > "${sp_cds_diamond_fasta}"
+            # Keep any generated FASTA separate from the read-only source.
+            diamond_tmp=""
+            if [[ "${query_reference_kind}" == protein && "${sp_cds}" == *.gz ]]; then
+              gzip -t -- "${sp_cds}" || exit 1
+              sp_cds_diamond_fasta="${sp_cds}"
             else
-              seqkit seq --remove-gaps --threads 1 "${sp_cds}" |
-                seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${db_threads_per_job}" |
-                filter_translated_fasta_for_diamond \
-                  > "${sp_cds_diamond_fasta}"
-            fi
-            if [[ "$(head -c 1 "${sp_cds_diamond_fasta}")" != '>' ]]; then
-              sed -e "1d" "${sp_cds_diamond_fasta}" > "${sp_cds_diamond_fasta}.tmp"
-              mv_out "${sp_cds_diamond_fasta}.tmp" "${sp_cds_diamond_fasta}"
-            fi
-            if [[ ! -s "${sp_cds_diamond_fasta}" ]]; then
-              echo "Translated FASTA for DIAMOND is empty: ${sp_cds_diamond_fasta}. Exiting."
-              exit 1
+              diamond_tmp="${sp_cds_blastdb}.diamond.fasta"
+              sp_cds_diamond_fasta="${diamond_tmp}"
+              if [[ "${query_reference_kind}" == "protein" ]]; then
+                seqkit seq --threads "${db_threads_per_job}" "${sp_cds}" > "${sp_cds_diamond_fasta}"
+              else
+                seqkit seq --remove-gaps --threads 1 "${sp_cds}" |
+                  seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${db_threads_per_job}" |
+                  filter_translated_fasta_for_diamond \
+                    > "${sp_cds_diamond_fasta}"
+              fi
+              if [[ "$(head -c 1 "${sp_cds_diamond_fasta}")" != '>' ]]; then
+                sed -e "1d" "${sp_cds_diamond_fasta}" > "${sp_cds_diamond_fasta}.tmp"
+                mv_out "${sp_cds_diamond_fasta}.tmp" "${sp_cds_diamond_fasta}"
+              fi
+              if [[ ! -s "${sp_cds_diamond_fasta}" ]]; then
+                echo "Translated FASTA for DIAMOND is empty: ${sp_cds_diamond_fasta}. Exiting."
+                exit 1
+              fi
             fi
             if ! diamond makedb --in "${sp_cds_diamond_fasta}" --db "${sp_cds_blastdb}" --threads "${db_threads_per_job}"; then
               echo "diamond makedb failed for ${sp_cds}. Exiting."
               exit 1
             fi
-            rm -f -- "${sp_cds_diamond_fasta}"
+            if [[ -n "${diamond_tmp}" ]]; then rm -f -- "${diamond_tmp}"; fi
             printf '%s\n' "${db_source_signature}" > "${db_signature_file}"
           fi
         ) &
@@ -2359,8 +2376,14 @@ PY
   wait_for_background_jobs
   rm -f -- "${species_cds_digest_table}"
   echo "db_files: ${db_files[*]}"
-  query_aa_local="${og_id}.query.aa.tmp.for_blast.fasta"
-  seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_query_aa_fasta}" --out-file "${query_aa_local}"
+  if [[ "${query_blast_method}" == diamond ]]; then
+    # DIAMOND may return partial hits on a truncated gzip stream.
+    gzip -t -- "${file_og_query_aa_fasta}" || exit 1
+    query_aa_local="${file_og_query_aa_fasta}"
+  else
+    query_aa_local="${og_id}.query.aa.tmp.for_blast.fasta"
+    seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_query_aa_fasta}" --out-file "${query_aa_local}"
+  fi
   resolve_query_blast_evalue "${query_blast_evalue}" "${query_aa_local}" "${query_blast_auto_evalue_maxlen_cutoffs}"
   if [[ "$(printf '%s' "${query_blast_evalue}" | tr '[:upper:]' '[:lower:]')" == "auto" ]]; then
     echo "query BLAST auto E-value: query_count=${query_blast_query_num_seqs} min_aa_len=${query_blast_query_min_aa_len} avg_aa_len=${query_blast_query_avg_aa_len} max_aa_len=${query_blast_query_max_aa_len}"
@@ -2458,7 +2481,7 @@ PY
       rm -f -- "${tmp_diamond_out}"
     done
   fi
-  rm -f -- "${query_aa_local}"
+  if [[ "${query_blast_method}" == tblastn ]]; then rm -f -- "${query_aa_local}"; fi
 
   python "${gg_support_dir}/annotate_blast_coverage.py" \
     --in blast_out.tsv \
@@ -3592,28 +3615,17 @@ PY
   )
   echo "Seed genes for orthogroup extraction: ${comma_separated_genes}"
 
-  nwkit subtree --infile "${subtree_input}" --smallest yes --leaves "${comma_separated_genes}" \
-    --orthogroup yes --dup-conf-score-threshold 0 --outfile "${og_id}.orthogroup_seed.tmp.nwk" || exit $?
-
-  nwkit intersection \
-    --infile "${og_id}.orthogroup_seed.tmp.nwk" \
-    --outfile "${og_id}.orthogroup_extraction.rooted.tmp.nwk" \
-    --seqin "${file_og_trimmed_aln_analysis}" \
-    --seqout "${og_id}.orthogroup_extraction.seed.tmp.fasta" \
-    --match "complete"
-
   intersection_output="${og_id}.orthogroup_extraction.out.fa.gz"
   if [[ "${input_sequence_mode}" == cds ]]; then
     intersection_output="${og_id}.orthogroup_extraction.intersected.tmp.fasta"
   fi
-  # Preserve IQ-TREE support values in the extracted unrooted tree.
-  nwkit intersection \
-    --infile "${file_og_iqtree_tree}" \
-    --outfile "${og_id}.orthogroup_extraction.tmp.nwk" \
-    --seqin "${og_id}.orthogroup_extraction.seed.tmp.fasta" \
-    --seqout "${intersection_output}" \
-    --match "complete"
-  rm -f -- "${og_id}.orthogroup_seed.tmp.nwk" "${og_id}.orthogroup_extraction.seed.tmp.fasta"
+  # Select once and preserve the original IQ-TREE support on the companion tree.
+  nwkit subtree --infile "${subtree_input}" --smallest yes --leaves "${comma_separated_genes}" \
+    --orthogroup yes --dup-conf-score-threshold 0 \
+    --outfile "${og_id}.orthogroup_extraction.rooted.tmp.nwk" \
+    --infile2 "${file_og_iqtree_tree}" \
+    --tree-out "${og_id}.orthogroup_extraction.tmp.nwk" \
+    --seqin "${file_og_trimmed_aln_analysis}" --seqout "${intersection_output}" || exit $?
 
   if [[ "${input_sequence_mode}" == cds ]]; then
     cdskit hammer --nail 4 --codon_table "${genetic_code}" --seq_file "${intersection_output}" \
@@ -6247,20 +6259,20 @@ if [[ ${gene_evolution_plot_only} -ne 1 ]] && [[ ${treevis_synteny} -eq 1 || ${t
     else
       synteny_evalue="${query_blast_evalue}"
       if [[ "$(printf '%s' "${query_blast_evalue}" | tr '[:upper:]' '[:lower:]')" == "auto" ]]; then
-        synteny_evalue_query_fasta="${og_id}.synteny.evalue.aa.tmp.fasta"
-        if ! prepare_synteny_evalue_fasta "${synteny_evalue_query_fasta}"; then
-          rm -f -- "${synteny_evalue_query_fasta}"
+        synteny_evalue_status=0
+        if ! prepare_synteny_evalue_fasta; then
           echo "Failed to prepare amino-acid FASTA for synteny query_blast_evalue=auto: ${file_og_primary_fasta}"
-          exit 1
+          synteny_evalue_status=1
+        elif ! resolve_query_blast_evalue "${query_blast_evalue}" "${synteny_evalue_query_fasta}" "${query_blast_auto_evalue_maxlen_cutoffs}"; then
+          synteny_evalue_status=1
         fi
-        if ! resolve_query_blast_evalue "${query_blast_evalue}" "${synteny_evalue_query_fasta}" "${query_blast_auto_evalue_maxlen_cutoffs}"; then
-          rm -f -- "${synteny_evalue_query_fasta}"
-          exit 1
+        if [[ -n "${synteny_evalue_tmp_fasta}" ]]; then
+          rm -f -- "${synteny_evalue_tmp_fasta}"
         fi
+        [[ ${synteny_evalue_status} -eq 0 ]] || exit 1
         synteny_evalue="${effective_query_blast_evalue}"
         echo "synteny auto E-value: query_count=${query_blast_query_num_seqs} min_aa_len=${query_blast_query_min_aa_len} avg_aa_len=${query_blast_query_avg_aa_len} max_aa_len=${query_blast_query_max_aa_len}"
         echo "synteny auto E-value: cutoffs=${query_blast_auto_evalue_maxlen_cutoffs} effective_synteny_evalue=${synteny_evalue}"
-        rm -f -- "${synteny_evalue_query_fasta}"
       fi
       python "${gg_support_dir}/synteny_neighbors.py" "${representative_map_args[@]}" "${synteny_genetic_code_args[@]}" \
         --focal_cds_fasta "${file_og_primary_fasta}" \

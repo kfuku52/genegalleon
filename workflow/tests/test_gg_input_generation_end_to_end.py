@@ -340,7 +340,9 @@ def _install_fake_toolchain(root: Path) -> Path:
             infile = Path(parse("--in"))
             header = "unknown_gene"
             if infile.exists():
-                with infile.open("rt", encoding="utf-8") as handle:
+                import gzip
+                opener = gzip.open if infile.suffix == ".gz" else open
+                with opener(infile, "rt", encoding="utf-8") as handle:
                     for line in handle:
                         if line.startswith(">"):
                             header = line[1:].strip().split()[0]
@@ -1574,6 +1576,10 @@ def test_busco_failure_keeps_native_empty_predictions_and_exit_status(tmp_path):
     context = json.loads(records[0].read_text())
     assert context['status'] == 'failed' and context['exit_code'] == 37
     assert context['mode'] == 'transcriptome'
+    assert any(row['path'] == 'input.fasta.gz' and row['size'] > 0 and not row['symlink']
+               for row in context['files'])
+    with gzip.open(records[0].parent / 'input.fasta.gz', 'rb') as handle:
+        assert handle.read().startswith(b'>')
     assert any(row['path'].endswith('.fas') and row['size'] == 0 for row in context['files'])
     assert 'complete_percent' not in context
     assert not list((root / 'species_cds_busco_short').glob('*.txt'))

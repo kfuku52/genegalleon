@@ -52,6 +52,7 @@ gene_model_rescue_guide_minimum_shared="${gene_model_rescue_guide_minimum_shared
 gene_model_rescue_guide_dir="${gene_model_rescue_guide_dir:-}"
 gene_model_rescue_guide_cache="${gene_model_rescue_guide_cache:-}"
 gene_model_rescue_dir="${gene_model_rescue_dir:-}"
+gene_model_rescue_rrna_reference="${gene_model_rescue_rrna_reference:-}"
 gene_model_rescue_prediction_cache="${gene_model_rescue_prediction_cache:-}"
 gene_model_rescue_model_storage="${gene_model_rescue_model_storage:-compact}"
 gene_model_rescue_diagnostics="${gene_model_rescue_diagnostics:-}"
@@ -64,6 +65,8 @@ gene_model_rescue_minimum_broad_coverage="${gene_model_rescue_minimum_broad_cove
 gene_model_rescue_minimum_lower_coverage_identity="${gene_model_rescue_minimum_lower_coverage_identity:-0.70}"
 gene_model_rescue_minimum_identity="${gene_model_rescue_minimum_identity:-0.5}"
 gene_model_rescue_max_interval="${gene_model_rescue_max_interval:-200000}"
+gene_model_min_cds_nt="${gene_model_min_cds_nt-93}"
+gene_model_short_cds_exceptions="${gene_model_short_cds_exceptions-}"
 gene_model_rescue_max_intron="${gene_model_rescue_max_intron:-20000}"
 gene_model_species_profiles="${gene_model_species_profiles:-}"
 gene_model_genome_index_cache="${gene_model_genome_index_cache:-}"
@@ -308,11 +311,15 @@ case "${gene_model_refinement_dir}" in /*) ;; *) gene_model_refinement_dir="${PW
 gene_model_rescue_dir="${gene_model_rescue_dir:-${input_generation_root}/gene_model_rescue}"
 case "${gene_model_rescue_dir}" in /*) ;; *) gene_model_rescue_dir="${PWD}/${gene_model_rescue_dir}" ;; esac
 case "${gene_model_rescue_swissprot_dir}" in ""|/*) ;; *) gene_model_rescue_swissprot_dir="${PWD}/${gene_model_rescue_swissprot_dir}" ;; esac
+if [[ -n "${gene_model_rescue_rrna_reference}" && -z "${gene_model_rescue_guide_dir}" ]]; then
+  gene_model_rescue_guide_dir="${gene_model_rescue_dir%/}.guide_tree"
+fi
 gene_model_rescue_guide_dir="${gene_model_rescue_guide_dir:-${gene_model_rescue_dir}/guide_tree}"
 gene_model_rescue_guide_cache="${gene_model_rescue_guide_cache:-$(dirname "${gene_model_rescue_dir}")/busco_guide_sketch_cache}"
 case "${gene_model_rescue_guide_dir}" in /*) ;; *) gene_model_rescue_guide_dir="${PWD}/${gene_model_rescue_guide_dir}" ;; esac
 case "${gene_model_rescue_guide_cache}" in /*) ;; *) gene_model_rescue_guide_cache="${PWD}/${gene_model_rescue_guide_cache}" ;; esac
 case "${gene_model_rescue_donor_plan:-}" in ""|/*) ;; *) gene_model_rescue_donor_plan="${PWD}/${gene_model_rescue_donor_plan}" ;; esac
+case "${gene_model_rescue_rrna_reference}" in ""|/*) ;; *) gene_model_rescue_rrna_reference="${PWD}/${gene_model_rescue_rrna_reference}" ;; esac
 case "${gene_model_rescue_tree}" in auto|/*) ;; *) gene_model_rescue_tree="${PWD}/${gene_model_rescue_tree}" ;; esac
 case "${gene_model_rescue_gemoma_jar}" in ""|/*) ;; *) gene_model_rescue_gemoma_jar="${PWD}/${gene_model_rescue_gemoma_jar}" ;; esac
 input_generation_tmp_root="${input_generation_root}/tmp"
@@ -1717,7 +1724,7 @@ run_species_busco_for_one_file() {
     seqkit translate --transl-table "${GG_COMMON_GENETIC_CODE:-1}" --threads "${busco_threads}" \
       "${seq_full}" --out-file "${busco_input_fasta}" || return $?
   else
-    seqkit seq --threads "${busco_threads}" "${seq_full}" --out-file "${busco_input_fasta}" || return $?
+    busco_input_fasta=$(gg_stage_busco_fasta "${seq_full}" "${busco_input_fasta}" "${busco_threads}") || return $?
   fi
 
   if ! dir_busco_db=$(ensure_busco_download_path "${gg_workspace_dir}" "${busco_lineage_resolved}"); then
@@ -1730,7 +1737,7 @@ run_species_busco_for_one_file() {
   if (
     cd "${busco_work_root}"
     GG_BUSCO_TIMEOUT_SECONDS="${busco_timeout_seconds}" gg_run_busco_with_metaeuk_modified_fas_compat \
-      --in "input.fasta" \
+      --in "${busco_input_fasta##*/}" \
       --mode "${species_busco_mode}" \
       --out "busco_tmp" \
       --cpu "${busco_threads}" \
@@ -2737,6 +2744,7 @@ prepare_gene_model_rescue() {
   }
   rescue_args=(plan "${rescue_args[@]}" --cds-dir "${species_cds_dir}" --gff-dir "${species_gff_dir}"
     --genome-dir "${species_genome_dir}" --busco-dir "${species_busco_short_dir}"
+    --min-cds-nt "${gene_model_min_cds_nt}"
     --tree "${rescue_tree}" --output "${gene_model_rescue_dir}" --model-storage "${gene_model_rescue_model_storage}"
     --common-references "${gene_model_rescue_common_references}" --nearest-references "${gene_model_rescue_nearest_references}"
     --minimum-busco "${gene_model_rescue_minimum_busco}" --minimum-coverage "${gene_model_rescue_minimum_coverage}"
@@ -2748,8 +2756,10 @@ prepare_gene_model_rescue() {
     --unanchored-min-species "${gene_model_rescue_unanchored_min_species}"
     --terminal-max-extension "${gene_model_rescue_terminal_max_extension}"
     --terminal-max-unaligned-c-overhang "${gene_model_rescue_terminal_max_unaligned_c_overhang}")
+  [[ -z "${gene_model_short_cds_exceptions}" ]] || rescue_args+=(--short-cds-exceptions "${gene_model_short_cds_exceptions}")
   [[ -z "${assembly_dir}" ]] || rescue_args+=(--transcriptome-assembly-dir "${assembly_dir}")
   [[ -z "${gene_model_rescue_model_repair_targets}" ]] || rescue_args+=(--model-repair-targets "${gene_model_rescue_model_repair_targets}")
+  [[ -z "${gene_model_rescue_rrna_reference}" ]] || rescue_args+=(--rrna-reference "${gene_model_rescue_rrna_reference}")
   [[ -z "${gene_model_rescue_prediction_cache}" ]] || rescue_args+=(--prediction-cache "${gene_model_rescue_prediction_cache}")
   local oriongeno_inputs
   oriongeno_inputs=$(resolve_oriongeno_candidate_inputs) || return $?
@@ -2836,7 +2846,9 @@ prepare_gene_model_refinement() {
     --minimum-coverage "${gene_model_rescue_minimum_coverage}" --minimum-identity "${gene_model_rescue_minimum_identity}"
     --minimum-broad-coverage "${gene_model_rescue_minimum_broad_coverage}"
     --minimum-lower-coverage-identity "${gene_model_rescue_minimum_lower_coverage_identity}"
+    --min-cds-nt "${gene_model_min_cds_nt}"
     --max-intron "${gene_model_rescue_max_intron}" --max-interval "${gene_model_rescue_max_interval}")
+  [[ -z "${gene_model_short_cds_exceptions}" ]] || refinement_args+=(--short-cds-exceptions "${gene_model_short_cds_exceptions}")
   if [[ -n "${gene_model_rescue_donor_plan:-}" ]]; then
     refinement_args+=(--donor-plan "${gene_model_rescue_donor_plan}")
   fi

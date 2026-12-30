@@ -18,6 +18,7 @@ def test_individual_tree_interruption_preserves_previous_output_and_reuses_verif
     core = CORE_PATH.read_text()
     functions = core[core.index("species_tree_materialize_directory() {"):
                      core.index("species_tree_materialize_managed_directories_for_files_mode() {")]
+    functions += core[core.index("remove_iqtree_scratch() {"):core.index("optimize_astral_tree_branch_lengths() {")]
     functions += core[core.index("species_tree_prepare_individual() {"):core.index("species_tree_check_directory() {")]
     label = "protein" if kind == "pep" else "DNA"
     start = core.index(f'task="IQ-TREE for individual single-copy {label} trees"')
@@ -41,9 +42,12 @@ def test_individual_tree_interruption_preserves_previous_output_and_reuses_verif
     tool.write_text('''#!/bin/bash
 set -eu
 while [[ $# -gt 0 ]]; do
+  if [[ "$1" == -s ]]; then alignment=$2; fi
   if [[ "$1" == --prefix ]]; then name=$2; break; fi
   shift
 done
+[[ "$alignment" == "$TEST_ROOT"/.individual-*/[0-9a-f]*.fa.gz ]]
+cmp "$alignment" "$TEST_ROOT/single_copy_trimal/${name#tmp.}.trimal.fa.gz"
 echo "$name" >> "$TEST_ROOT/calls"
 if [[ "$name" == tmp.fail && "$FAIL" == 1 ]]; then exit 11; fi
 printf '(A,B,C);\\n' > "$name.treefile"
@@ -73,7 +77,7 @@ gg_artifact_record() { echo published >> "$TEST_ROOT/publications"; }
 species_tree_check_directory() { :; }
 ''' + functions + stage
 
-    def execute(fail=True, model="A", policy="stop"):
+    def execute(fail=True, model="A", policy="stop", empty_locus=False):
         calls = tmp_path / "calls"
         calls.unlink(missing_ok=True)
         env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "TEST_ROOT": str(tmp_path),
@@ -82,8 +86,10 @@ species_tree_check_directory() { :; }
                "artifact_legacy_policy": "adopt", "gg_debug_mode": "0"}
         proc = subprocess.run([BASH_FOR_TESTS, "-c", script, "stage", str(WORKFLOW_DIR / "support")],
                               cwd=tmp_path, text=True, capture_output=True, timeout=40, env=env)
-        if fail:
+        if fail or empty_locus:
             assert proc.returncode != 0, proc.stdout
+            if empty_locus:
+                assert "Empty alignment: empty.trimal.fa.gz" in proc.stderr
             assert not (tmp_path / "publications").exists()
             if kind == "pep":
                 assert (previous / "previous.nwk").read_text() == "complete\n"
@@ -112,6 +118,13 @@ species_tree_check_directory() { :; }
     tool.write_text(tool.read_text() + "# different executable\n")
     assert execute(model="B") == all_jobs
     assert execute(model="B", policy="rebuild") == all_jobs
+    # A zero-byte gzip must stop publication even when every other locus
+    # succeeds. The genuine two-sequence alignment remains a normal skip.
+    empty = inputs / "empty.trimal.fa.gz"
+    empty.write_bytes(b"")
+    assert execute(fail=False, model="C", empty_locus=True) == all_jobs
+    assert empty.read_bytes() == b""
+    empty.unlink()
     assert execute(fail=False, model="B") == ["tmp.fail"]
     assert (tmp_path / "publications").read_text() == "published\n"
     assert not archive.exists()

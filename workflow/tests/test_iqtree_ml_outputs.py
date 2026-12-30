@@ -1,5 +1,6 @@
 """Run the actual inference stages and verify ML topology publication and reuse."""
 import gzip
+import json
 import os
 import random
 import subprocess
@@ -57,7 +58,7 @@ gg_artifact_prepare_stage() {
   printf '%s\\n' "$artifact_legacy_policy" > "$dir_tmp/legacy-policy.txt"
 }
 gg_artifact_record() { :; }
-gg_count_fasta_records() { grep -c '^>' "$1"; }
+gg_count_fasta_records() { seqkit seq --threads 1 "$1" | grep -c '^>'; }
 ensure_dir() { mkdir -p "$1"; }
 assert_gene_evolution_aa_model_for_protein_mode() { :; }
 build_iqtree_mem_args() { IQTREE_MEM_ARGS=(-mem 1G); }
@@ -104,16 +105,18 @@ def assert_contract_requires_regeneration(tmp_path, parameter):
     assert provenance('needs-run', args).returncode == 1
 
 
-@pytest.mark.parametrize('stage,generax,ntaxa,fast_threshold,bootstrap', [
-    ('gene', 0, 6, 2000, True),
-    ('gene', 1, 6, 2000, False),
-    ('gene', 0, 6, 5, False),
-    ('gene', 0, 3, 2000, False),
-    ('protein', 0, 6, 2000, True),
-    ('dna', 0, 6, 2000, True),
+@pytest.mark.parametrize('stage,generax,ntaxa,fast_threshold,bootstrap,compressed', [
+    ('gene', 0, 6, 2000, True, False),
+    ('gene', 1, 6, 2000, False, False),
+    ('gene', 0, 6, 5, False, False),
+    ('gene', 0, 3, 2000, False, False),
+    ('protein', 0, 6, 2000, True, False),
+    ('dna', 0, 6, 2000, True, False),
+    ('protein', 0, 3, 2000, False, True),
+    ('dna', 0, 3, 2000, False, True),
 ])
 def test_native_stages_publish_ml_tree_and_invalidate_consensus_contract(
-        tmp_path, stage, generax, ntaxa, fast_threshold, bootstrap):
+        tmp_path, stage, generax, ntaxa, fast_threshold, bootstrap, compressed):
     alignment = tmp_path / 'input.fa'
     write_alignment(alignment, stage, ntaxa)
     output_dir = tmp_path / 'output'
@@ -121,11 +124,20 @@ def test_native_stages_publish_ml_tree_and_invalidate_consensus_contract(
     published = output_dir / 'iqtree_tree' / 'OG0001_iqtree.nwk'
     published.parent.mkdir()
     iqtree_dir = output_dir / 'iqtree'
+    if compressed:
+        data = gzip.compress(alignment.read_bytes())
+        alignment = tmp_path / 'inputs' / 'input.fa.gz'
+        alignment.parent.mkdir()
+        alignment.write_bytes(data)
+        iqtree_dir.mkdir()
+        prefix = 'tmp.concat.pep.input.fasta' if stage == 'protein' else 'tmp.concat.cds.input.fasta'
+        (iqtree_dir / prefix).write_text('unrelated')
+    concat = str(alignment.relative_to(tmp_path)) if compressed else str(alignment)
     env = dict(os.environ, gg_support_dir=str(SUPPORT), gg_workspace_dir=str(tmp_path),
         dir_output_active=str(output_dir), dir_tmp=str(tmp_path),
         genome_evolution_provenance_dir=str(output_dir),
         file_og_trimmed_aln_analysis=str(alignment), file_og_iqtree_tree=str(published),
-        file_concat_pep=str(alignment), file_concat_cds=str(alignment),
+        file_concat_pep=concat, file_concat_cds=concat,
         dir_concat_iqtree_pep=str(iqtree_dir), dir_concat_iqtree_dna=str(iqtree_dir),
         file_concat_iqtree_pep=str(published), file_concat_iqtree_dna=str(published),
         run_generax=str(generax), iqtree_fast_mode_gt=str(fast_threshold), artifact_legacy_policy='adopt')
@@ -158,6 +170,11 @@ def test_native_stages_publish_ml_tree_and_invalidate_consensus_contract(
         assert internal and all(node.support is not None and 0 <= node.support <= 100 for node in internal)
         assert source.with_suffix('.contree').is_file()
     log = completed.stdout if large_gene_search else source.with_suffix('.log').read_text()
+    if compressed:
+        assert f'-s {alignment} ' in log and f'-pre {prefix} ' in log
+        assert source == iqtree_dir / (prefix + '.treefile')
+        assert (iqtree_dir / prefix).read_text() == 'unrelated'
+        assert list(alignment.parent.iterdir()) == [alignment] and alignment.read_bytes() == data
     if fixed:
         assert '-T 1' in log and '--threads-max' not in log
         assert 'search_threads=1' in (tmp_path / 'contract.txt').read_text().splitlines()
@@ -172,6 +189,220 @@ def test_native_stages_publish_ml_tree_and_invalidate_consensus_contract(
     previous = published.read_bytes()
     assert_contract_requires_regeneration(tmp_path, 'tree_output=treefile')
     assert published.read_bytes() == previous
+
+
+@pytest.mark.parametrize('stage', ['astral', 'iq2mc'])
+@pytest.mark.parametrize('case', ['gzip', 'plain', 'empty', 'truncated', 'crc', 'trailing-junk', 'tool-failure'])
+def test_branch_length_and_dating_input_stays_compressed_in_scratch(tmp_path, stage, case):
+    core = (ROOT / 'workflow/core/gg_genome_evolution_core.sh').read_text()
+    filename = 'concat.cds.trimal.fa' if case == 'plain' else 'concat.cds.trimal.fa.gz'
+    source = tmp_path / 'input data' / filename
+    source.parent.mkdir()
+    fasta = b'>A\nATA\n>B\nAGT\n>C\nATT\n'
+    compressed = gzip.compress(fasta)
+    data = {
+        'plain': fasta,
+        'empty': b'',
+        'truncated': compressed[:-3],
+        'crc': compressed[:-8] + bytes([compressed[-8] ^ 1]) + compressed[-7:],
+        'trailing-junk': compressed + b'junk',
+    }.get(case, compressed)
+    source.write_bytes(data)
+    (tmp_path / 'tree').write_text('(A,B,C);\n')
+    stale = tmp_path / 'tmp.astral.dna.concat.fasta'
+    stale.write_text('unrelated')
+    # IQ-TREE can accept trailing junk. Separately simulate a nonzero exit
+    # after writing plausible outputs from a valid alignment.
+    script = r'''set -euo pipefail
+dir_tmp=$PWD
+file_concat_cds=$1
+iqtree_status=$2
+GG_TASK_CPUS=2
+iqtree_full_mem_args=(-mem 1G)
+cp_out() { cp "$1" "$2"; }
+iqtree() {
+  printf '%s\n' "$PWD" "$@" > "$dir_tmp/args"
+  while [[ $1 != --prefix ]]; do shift; done
+  if [[ "$2" == iq2mc ]]; then
+    for file in iq2mc.{mcmctree.ctl,mcmctree.hessian,rooted.nwk,dummy.phy}; do echo result > "$file"; done
+  else
+    echo '(A,B,C);' > "$2.treefile"
+  fi
+  return "$iqtree_status"
+}
+'''
+    if stage == 'astral':
+        start = core.index('remove_iqtree_scratch() {')
+        script += core[start:core.index('orthofinder_output_directory_cleanup() {', start)] + r'''
+python() { cp "$5" "$7"; }
+root_species_tree() { cp "$1" "$2"; }
+nwkit() { cp "$3" "${!#}"; }
+optimize_astral_tree_branch_lengths tree "$file_concat_cds" GTR published dna || exit 1
+'''
+    else:
+        parameters = tmp_path / 'mcmctree_parameter_estimation'
+        parameters.mkdir()
+        sentinels = [parameters / name for name in ('.unrelated', 'iq2mc.input.fasta')]
+        for sentinel in sentinels:
+            sentinel.write_text('keep')
+        outputs = [parameters / ('iq2mc.' + suffix) for suffix in
+                   ('mcmctree.ctl', 'mcmctree.hessian', 'rooted.nwk', 'dummy.phy')]
+        for output in outputs:
+            output.write_text('stale')
+        start = core.index('task="IQ2MC step 2 (')
+        script += core[core.index('clear_directory_contents_safe() {'):core.index('sync_genome_busco_summary_table_from_shared() {')]
+        script += 'dir_species_tree=$PWD\n'
+        script += core[core.index('file_iq2mc_prefix='):core.index('file_mcmctree_raw_output=')]
+        script += r'''
+source "$3/gg_util/07_execution_runtime.sh"
+genome_evolution_provenance_dir=$PWD
+run_mcmctree1=1
+file_constrained_tree=tree
+nucleotide_model=GTR
+iq2mc_binary=iqtree
+mcmc_birth_death_sampling=1
+mcmc_clock_model=2
+mcmc_burnin=10
+mcmc_sampfreq=1
+mcmc_nsample=20
+gg_step_start() { :; }
+ensure_dir() { mkdir -p "$1"; }
+gg_artifact_contract_init() { iq2mc_provenance_args=(contract); }
+gg_artifact_prepare_stage() { printf -v "$1" 1; }
+normalize_iq2mc_constraint_tree() { test -s "$1"; }
+resolve_mcmctree_time_scale_factor() { echo 1; }
+scale_mcmctree_calibrations_file() { cp "$1" "$2"; }
+scale_mcmctree_ctl_rootage_file() { cp "$1" "$2"; }
+gg_artifact_record() { echo "$1" > published; }
+''' + core[start:core.index('task="IQ2MC step 3 (', start)]
+    success = case in ('gzip', 'plain')
+    tool_status = '17' if case == 'tool-failure' else '0'
+    result = subprocess.run(['bash', '-c', script, stage, str(source.relative_to(tmp_path)), tool_status, str(SUPPORT)],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) == success, result.stdout + result.stderr
+    assert list(source.parent.iterdir()) == [source] and source.read_bytes() == data
+    assert stale.read_text() == 'unrelated'
+    assert (tmp_path / 'published').is_file() == success
+    assert not list(tmp_path.glob('tmp.iq2mc.work.*'))
+    assert not list(tmp_path.glob('tmp.astral.dna.optimized.*'))
+    if stage == 'iq2mc':
+        assert all(sentinel.read_text() == 'keep' for sentinel in sentinels)
+        for output in outputs:
+            if success:
+                assert output.read_text() == 'result\n'
+            else:
+                assert not output.exists()
+    if case in ('empty', 'truncated', 'crc', 'trailing-junk'):
+        assert 'Invalid gzip alignment' in result.stderr
+        assert not (tmp_path / 'args').exists()
+        return
+    cwd, *args = (tmp_path / 'args').read_text().splitlines()
+    assert Path(cwd) / args[args.index('-s') + 1] == source
+    prefix = args[args.index('--prefix') + 1]
+    if stage == 'astral':
+        assert prefix == 'tmp.astral.dna.optimized' and args[args.index('--seed') + 1] == '12345'
+        assert args[args.index('-te') + 1] == 'tmp.astral.dna.topology.nwk'
+    else:
+        assert prefix == 'iq2mc' and Path(cwd).parent == tmp_path and not Path(cwd).exists()
+        assert Path(args[args.index('-te') + 1]) == Path(cwd) / 'iq2mc.scaled.constraint.nwk'
+
+
+@pytest.mark.parametrize('kind,label', [('pep', 'protein'), ('dna', 'DNA')])
+@pytest.mark.parametrize('corrupt', [True, False])
+def test_astral_fallback_is_only_for_recoverable_optimization_failures(tmp_path, kind, label, corrupt):
+    core = (ROOT / 'workflow/core/gg_genome_evolution_core.sh').read_text()
+    start = core.index(f'task="ASTRAL of individual single-copy {label} trees"')
+    end = core.index('species_tree_archive_directory ', start)
+    genes = tmp_path / 'genes'
+    genes.mkdir()
+    tree = '((A,B),(C,D));\n'
+    (genes / 'eligible.nwk').write_text(tree)
+    alignment = tmp_path / 'concat.fa.gz'
+    data = gzip.compress(b'>A\nACT\n>B\nAGT\n>C\nATT\n>D\nATG\n')
+    script = r'''set -euo pipefail
+gg_support_dir=$1
+source "$gg_support_dir/gg_util.sh"
+dir_tmp=$PWD
+gg_workspace_dir=$PWD
+gg_workspace_output_dir=$PWD
+genome_evolution_provenance_dir=$PWD
+artifact_legacy_policy=adopt
+run_astral_pep=1 run_astral_dna=1
+dir_single_copy_iqtree_pep=$PWD/genes dir_single_copy_iqtree_dna=$PWD/genes
+dir_astral_pep=$PWD/results dir_astral_dna=$PWD/results
+file_concat_pep=concat.fa.gz file_concat_cds=concat.fa.gz
+protein_model=LG nucleotide_model=GTR astral_min_tips=4
+species_tree_rooting_method=midpoint species_tree_rooting_value=''
+species_tree_topology_constraint='' species_tree_iqtree_taxa=''
+GG_TASK_CPUS=1
+iqtree_full_mem_args=(-mem 1G)
+species_tree_materialize_directory() { :; }
+gg_step_start() { :; }
+gg_step_skip() { echo skipped; }
+if ! type mapfile >/dev/null 2>&1; then
+  mapfile() { local line; while IFS= read -r line; do tree_files+=("$line"); done; }
+fi
+astral-hybrid() { cp "$2" "$4"; echo log >&2; }
+python() {
+  if [[ "$1" != -m ]]; then command python "$@"; return; fi
+  if [[ "$3" == topology ]]; then cp "$5" "$7"; return; fi
+  local tree=$5
+  shift 5
+  while (( $# )); do cp "$tree" "$3"; shift 3; done
+}
+# Bypass the python() stub for locks so the heartbeat's parent PID matches BASHPID.
+gg_shared_lock_python() { type -P python; }
+root_species_tree() { cp "$1" "$2"; }
+Rscript() { local tree=${4#--infile=}; cp "$tree" "${tree%.nwk}.pdf"; }
+render_astral_labels() { local tree; for tree in "$@"; do cp "$tree" "${tree%.nwk}.pdf"; done; }
+transfer_deferred_astral_label_tree_roots() { :; }
+nwkit() { cp "$3" "${!#}"; }
+iqtree() {
+  echo "$2" >> called
+  while [[ $1 != --prefix ]]; do shift; done
+  if [[ "$FAIL_IQTREE" == 1 ]]; then echo partial > "$2.treefile"; return 17; fi
+  echo '((A:1,B:1):1,(C:1,D:1):1);' > "$2.treefile"
+}
+'''
+    script += core[core.index('file_astral_tree_dna_q1='):core.index('file_concat_cds=')]
+    script += core[core.index('save_astral_label_tree() {'):core.index('render_astral_labels() {')]
+    script += core[core.index('count_newick_tips() {'):core.index('orthofinder_output_directory_cleanup() {')]
+
+    def run():
+        return subprocess.run(['bash', '-c', script + core[start:end], 'astral', str(SUPPORT)],
+                              cwd=tmp_path, capture_output=True, text=True, timeout=30,
+                              env=dict(os.environ, FAIL_IQTREE='0' if corrupt else '1'))
+
+    output = tmp_path / 'results' / f'single_copy.astral.{kind}.optimized.nwk'
+    manifest = tmp_path / f'species_tree.astral_{kind}.json'
+    if corrupt:
+        alignment.write_bytes(data + b'junk')
+        for _ in range(2):
+            result = run()
+            assert 'kept=1, skipped=0' in result.stdout, result.stdout + result.stderr
+            assert result.returncode == 2 and 'Invalid gzip alignment' in result.stderr
+            assert alignment.read_bytes() == data + b'junk'
+            assert not (tmp_path / 'called').exists()
+            assert not output.parent.exists() and not manifest.exists()
+            assert not list(tmp_path.glob('tmp.astral.*'))
+    alignment.write_bytes(data)
+    result = run()
+    assert result.returncode == 0 and 'kept=1, skipped=0' in result.stdout, result.stdout + result.stderr
+    assert alignment.read_bytes() == data
+    assert not list(tmp_path.glob('tmp.astral.*'))
+    assert (output.parent / f'single_copy.astral.{kind}.log').read_text() == 'log\n'
+    assert (output.parent / f'single_copy.astral.{kind}.q1.nwk').read_text().strip() == tree.strip()
+    assert (output.parent / 'README.txt').is_file()
+    assert json.loads(manifest.read_text())['step'] == f'species_tree_astral_{kind}'
+    if corrupt:
+        assert output.read_text().strip() == '((A:1,B:1):1,(C:1,D:1):1);'
+        assert output.with_suffix('.pdf').read_bytes() == output.read_bytes()
+    else:
+        assert 'Falling back to unoptimized ASTRAL' in result.stdout
+        assert output.read_text().strip() == tree.strip()
+    cached = run()
+    assert cached.returncode == 0 and 'skipped' in cached.stdout, cached.stdout + cached.stderr
+    assert (tmp_path / 'called').read_text().splitlines() == [alignment.name]
 
 
 @pytest.mark.parametrize("mode", [

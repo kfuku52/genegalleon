@@ -1450,7 +1450,35 @@ def test_real_miniprot_repairs_source_cds_mismatch_without_changing_coordinates(
     assert len(matching) == 1
 
 
-def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_targets(tmp_path):
+def test_screened_donors_keep_clean_isoforms_and_reject_both_sequence_sources(tmp_path):
+    rrna = refinement.rescue.rescue_rrna
+    reference = tmp_path / 'rna.fa'
+    rng = random.Random(1676)
+    hit = ''.join(rng.choices('AGTC', k=180))
+    clean = ''.join(rng.choices('AGTC', k=180))
+    reference.write_text('>test\n' + hit + '\n')
+    report = tmp_path / 'rrna_input.tsv'
+    spec = rrna.rna.reference(reference)
+    rrna.rna.screen(spec, [('raw', hit), ('kept', clean)], report)
+    request = {'rrna': spec, 'rrna_reports': {'plant': [str(report)]}}
+
+    def isoform(key, dna, source):
+        return dict(candidate_id=key, cds=dna, coding_key=key, source_fasta_ids=source, quality={'usable': True})
+
+    records = [isoform('reconstructed', hit, []), isoform('source', clean, ['raw']),
+               isoform('unaffected', clean, ['kept'])]
+    locus = dict(gene_id='gene', candidates=records, source_baseline_candidate_id='source')
+    catalog = dict(loci=[locus], summary={}, excluded_loci=[])
+    rrna.donor_catalog(request, 'plant', catalog, tmp_path)
+    assert locus['candidates'] == [records[-1]]
+    assert catalog['summary']['loci'] == 1 and catalog['summary']['usable_candidates'] == 1
+    assert 'source_baseline_candidate_id' not in locus
+    assert catalog['withheld_rrna_candidates'] == ['reconstructed', 'source']
+    assert not catalog['excluded_loci']
+
+
+@pytest.mark.parametrize('screen', [False, True])
+def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_targets(tmp_path, screen):
     fixture = import_module('test_rescue_gene_models_runtime')
     data = fixture.hidden_models.__wrapped__(tmp_path)
     _, names, truth = data
@@ -1461,13 +1489,35 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
         dst.mkdir(parents=True)
         source, = (tmp_path / role).glob(target + '.*')
         source.rename(dst / source.name)
-    panel, _, _ = fixture.make_plan(data, directory_name='donors')
+    reference = tmp_path / 'rrna.fa'
+    if screen:
+        # A hidden target hit with synonymous substitutions. Donors encode
+        # the identical protein but must pass the nucleotide screen themselves.
+        codons = CodonTable.standard_dna_table.forward_table
+        synonyms = {codon: next((other for other, aa in codons.items() if aa == value and other != codon), codon)
+                    for codon, value in codons.items()}
+        novel = ''.join(synonyms.get(truth[11][i:i+3], truth[11][i:i+3]) for i in range(0, len(truth[11]), 3))
+        assert Seq(novel).translate() == Seq(truth[11]).translate()
+        genome, = (target_files / 'genome').glob('*.fa')
+        cds, = (target_files / 'cds').glob('*.fa')
+        annotation, = (target_files / 'gff').glob('*.gff3')
+        genome.write_text(genome.read_text().replace(truth[11], novel))
+        cds.write_text(cds.read_text().replace(f'>{target}_g11\n{truth[11]}\n', ''))
+        annotation.write_text(''.join(row for row in annotation.read_text().splitlines(keepends=True)
+                                      if 'g11' not in row))
+        reference.write_text('>original\n' + truth[1] + '\n>hidden\n' + novel + '\n')
+    options = ('--rrna-reference', reference) if screen else ()
+    panel, _, _ = fixture.make_plan(data, directory_name='donors', extra_args=options)
     fixture.cli('prepare', '--output', panel)
     rescue_root = tmp_path / 'target_rescue'
     fixture.cli('plan', '--cds-dir', target_files / 'cds', '--gff-dir', target_files / 'gff',
                 '--genome-dir', target_files / 'genome', '--busco-dir', target_files / 'busco',
-                '--tree', tmp_path / 'tree.nwk', '--output', rescue_root, '--donor-plan', panel)
+                '--tree', tmp_path / 'tree.nwk', '--output', rescue_root, '--donor-plan', panel, *options)
     prepared = panel / 'prepared' / donors[0]
+    if screen:
+        blocked_anchors = [row['original_id'] for row in refinement.read_table(prepared / 'genes.id_map.tsv')
+                           if row['status'] == 'rrna_like_cds']
+        assert blocked_anchors == [donors[0] + '_g1']
     receipt_path = prepared / 'receipt.json'
     receipt_before = receipt_path.read_bytes()
     changed = json.loads(receipt_before)
@@ -1508,6 +1558,25 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
     donor_paths = sorted(cache.glob('catalog/*/receipt.json'))
     assert len(donor_paths) == len(donors)
     donor_mtimes = {p: p.stat().st_mtime_ns for p in donor_paths}
+    assert truth[1] in effective_cds  # Original annotation remains in the target.
+    if screen:
+        audit = genome_output / 'effective' / 'final_audit'
+        assert json.loads((audit / 'summary.json').read_text())[target]['rrna_like_cds'] >= 1
+        assert (audit / target / 'representatives.tsv').stat().st_size
+        assert (audit / target / 'issues.tsv').stat().st_size
+        assert novel not in effective_cds
+        worker = rescue_root / 'rescued' / target
+        blocked = [row for row in json.loads((worker / 'models.json').read_text()) if row.get('sequence') == novel]
+        assert blocked and all(row['status'] == 'unresolved' and 'rrna_like_cds' in row['problems'] for row in blocked)
+        assert json.loads((worker / 'rrna_candidates.json').read_text())['flagged'] == 1
+        report = rescue_root / 'augmented' / 'rrna' / target
+        assert json.loads((report / 'rrna_anchors.json').read_text())['withheld'] == 1
+        assert json.loads((report / 'published.json').read_text())['flagged'] == 0
+        for path in donor_paths:
+            donor = json.loads((path.parent / 'catalog.json').read_text())
+            assert donor['summary']['loci'] == 17
+            assert donor['withheld_rrna_loci'] == [donor['species'] + '_g1']
+            assert truth[1] not in (path.parent / 'all_isoforms.cds.fa').read_text()
 
     assemblies = tmp_path / 'assembly' / 'assembled_transcripts_with_isoforms'
     assemblies.mkdir(parents=True)
@@ -1527,6 +1596,7 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
         assert set(recorded) == set(donors) - {name}
         cli('run', '--output', output, '--cpus', 2)
         cli('qc', '--output', output)
+        assert (output / 'effective' / 'final_audit' / name / 'analysis.tsv').is_file() == screen
         initial = output / 'selection_initial'
         final = output / 'selection_final'
         for filename in ('selection.json', 'representative_map.tsv'):
@@ -1549,6 +1619,18 @@ def test_fixed_panel_refinement_reuses_donors_and_isolates_genome_and_assembly_t
     report = cli('run', '--output', genome_output, '--cpus', 2)
     assert 'Reused effective' in report.stdout
     assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == before
+    if screen:
+        with pytest.raises(ValueError, match='screened prediction cache'):
+            args = refinement.rescue.parser().parse_args([
+                'plan', '--cds-dir', str(tmp_path / 'cds'), '--gff-dir', str(tmp_path / 'gff'),
+                '--genome-dir', str(tmp_path / 'genome'), '--busco-dir', str(tmp_path / 'busco'),
+                '--tree', str(tmp_path / 'tree.nwk'), '--output', str(tmp_path / 'unguarded'),
+                '--prediction-cache', str(panel)])
+            refinement.rescue.build_plan(args)
+        reference.write_text('>changed\n' + truth[2] + '\n')
+        for loader, directory in ((refinement.load, genome_output), (refinement.rescue.load, rescue_root)):
+            with pytest.raises(ValueError, match='Changed rRNA'):
+                loader(directory)
 
 
 def test_fixed_refinement_reuses_exact_real_miniprot_search(tmp_path, monkeypatch):

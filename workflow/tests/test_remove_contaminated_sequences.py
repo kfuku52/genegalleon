@@ -184,3 +184,50 @@ def test_main_all_foreign_writes_empty_fasta(tmp_path, monkeypatch):
     assert (tmp_path / "clean_sequences.fa").read_bytes() == b""
     lineage = pandas.read_csv(tmp_path / "lineage_compatibility.tsv", sep="\t")
     assert lineage["is_compatible_lineage"].tolist() == [False]
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_direct_gzip_fasta_matches_plain_output(tmp_path, monkeypatch, rename):
+    prepare_main(tmp_path, monkeypatch,
+                 ">one desc\n" + "ACGT" * 23 + "\n>two\nACG\n>three\nTGC\n",
+                 [("two", 3, "foreign"), ("one", 92, "focal"), ("three", 3, "unknown")],
+                 extension="fa.gz", rename=rename)
+    contamination.main()
+    plain = tmp_path / "clean_sequences.fa"
+    expected = plain.read_bytes()
+    plain.unlink()
+    dest = tmp_path / "result.fa.gz"
+    sys.argv.extend(["--out_file", str(dest), "--require-nonempty"])
+    contamination.main()
+    assert not plain.exists()
+    assert gzip.decompress(dest.read_bytes()) == expected
+    first = dest.read_bytes()
+    contamination.main()
+    assert dest.read_bytes() == first
+
+
+@pytest.mark.parametrize("fault", ["empty", "corrupt", "missing"])
+def test_direct_gzip_preserves_previous_output_on_failure(tmp_path, monkeypatch, fault):
+    rows = [("one", 4, "foreign" if fault == "empty" else "focal")]
+    if fault == "missing":
+        rows.append(("absent", 3, "focal"))
+    src = prepare_main(tmp_path, monkeypatch, ">one\nACGT\n", rows, extension="fa.gz")
+    if fault == "corrupt":
+        src.write_bytes(src.read_bytes()[:-6])
+    dest = tmp_path / "result.fa.gz"
+    old = gzip.compress(b">previous\nTTT\n")
+    dest.write_bytes(old)
+    sys.argv.extend(["--out_file", str(dest), "--require-nonempty"])
+    with pytest.raises({"corrupt": EOFError, "empty": ValueError, "missing": KeyError}[fault]):
+        contamination.main()
+    assert dest.read_bytes() == old
+
+
+@pytest.mark.parametrize("output", ["source.fa", "lineage_compatibility.tsv", "taxonomy.tsv"])
+def test_direct_clean_fasta_rejects_conflicts(tmp_path, monkeypatch, output):
+    src = prepare_main(tmp_path, monkeypatch, ">one\nACGT\n", [("one", 4, "focal")])
+    sys.argv.extend(["--out_file", output])
+    with pytest.raises(SystemExit) as error:
+        contamination.main()
+    assert error.value.code == 2
+    assert src.read_text() == ">one\nACGT\n"

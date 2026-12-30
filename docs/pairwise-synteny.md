@@ -17,6 +17,11 @@ CDS translation uses `genetic_code` and the existing per-species
 internal stops, duplicate FASTA IDs, ambiguous ID aliases and conflicting
 annotation coordinates are errors.
 
+For local synteny in `gg_gene_evolution`, SeqKit reads the query protein FASTA
+directly, including gzip input, to set the automatic E-value. If that file is
+absent, SeqKit reads the primary protein FASTA in protein mode or translates
+the primary CDS into a temporary FASTA in CDS mode.
+
 The planning CLI's `--representative-map` and `--representative-inputs` paths
 are optional. Omission uses ordinary inputs; an explicit path must still name
 a valid file and retains the existing hash-bound bundle checks.
@@ -373,7 +378,10 @@ unknown result statuses, and mismatched report/codon-semantics versions are erro
 not missing biological evidence.
 
 Each unique lifted-anchor gene pair is aligned by MAFFT in protein space and
-back-translated with CDSKIT. Native batched YN00 uses equal path weights
+back-translated with CDSKIT. The workflow streams the alignments into a
+gzip-compressed TSV that CDSKIT `dnds` reads directly. The workflow retains
+that same file as `aligned_pairs.tsv.gz` only after validating `ds.tsv`.
+Native batched YN00 uses equal path weights
 (`weighting=0`), pair-specific F3x4 frequencies and kappa. Missing/gapped codons
 are removed jointly. Alignment and estimator batch workers use the allocated
 CPUs; BLAS/OpenMP threads within the dS process are limited to one per worker

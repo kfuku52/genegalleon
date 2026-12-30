@@ -341,6 +341,33 @@ keep their original filenames and hashes on reuse. Manifests and merge
 metadata remain plain text. Exact source CDS copies and the separate
 per-run quantification archive setting retain their existing formats.
 
+## Short predicted coding sequences
+
+Genome annotation and input generation share two settings. Set them once in
+`workflow/gg_common_params.sh` or use the editable blocks and scoped overrides.
+
+| Entrypoint setting | Common default | Value |
+| --- | --- | --- |
+| `gene_model_min_cds_nt` | `GG_COMMON_GENE_MODEL_MIN_CDS_NT=93` | Nonnegative integer in nucleotides, 0 disables the length gate |
+| `gene_model_short_cds_exceptions` | `GG_COMMON_GENE_MODEL_SHORT_CDS_EXCEPTIONS` (empty) | Path to a [reviewed TSV](input-conventions.md#reviewed-short-cds-exceptions) visible inside the container |
+
+The override prefixes are `GG_GENOME_ANNOTATION_` and `GG_INPUT_`. For example,
+`GG_INPUT_GENE_MODEL_MIN_CDS_NT=0` disables the gate for that input-generation
+run. Use the same settings in both stages to keep the same reviewed sequences.
+The independent rescue and refinement `plan` commands accept `--min-cds-nt` and
+`--short-cds-exceptions`. They default to 93 and no exceptions.
+
+Count spliced nucleotides including the terminal stop under the target genetic
+code. A 90-nt CDS encodes 29 amino acids plus stop and is withheld by default.
+A 93-nt CDS encodes 30 amino acids plus stop and passes this check. Introns and
+UTRs contribute no bases. The separate `min_intron` setting controls intron size.
+
+The gate covers [OrionGeno formatting](oriongeno-genome-annotation.md),
+[genomic rescue](gene-model-rescue.md) and [genomic refinement](gene-model-refinement.md).
+Ordinary formatting, public source annotations, partial input models and
+transcriptome-only selection retain their existing rules. Disabling this gate
+leaves every other quality and evidence requirement in force.
+
 ## Mixed genetic code datasets
 
 `GG_COMMON_GENETIC_CODE` and the local `genetic_code` parameter still act as a single default code.

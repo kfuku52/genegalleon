@@ -41,13 +41,18 @@ else:
 try:
     import annevo_gene_models
     import gene_model_transcriptome as transcriptome
+    import protein_evidence as protein_policy
     import refinement_accession_rna
+    import refinement_final_audit
     import refinement_native_splits
+    import refinement_protein_boundaries
     import refinement_rna
+    import refinement_split_busco
     import refinement_transcript_repairs as transcript_repairs_module
     import refinement_transcriptome_edges
     import rescue_gene_models as rescue
     import rescue_split_replay
+    import short_cds_policy as short_cds
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from filesystem_io import (
         copy_final_file,
@@ -83,14 +88,19 @@ except ImportError:
     from . import (
         annevo_gene_models,
         refinement_accession_rna,
+        refinement_final_audit,
         refinement_native_splits,
+        refinement_protein_boundaries,
         refinement_rna,
+        refinement_split_busco,
         refinement_transcriptome_edges,
         rescue_split_replay,
     )
     from . import gene_model_transcriptome as transcriptome
+    from . import protein_evidence as protein_policy
     from . import refinement_transcript_repairs as transcript_repairs_module
     from . import rescue_gene_models as rescue
+    from . import short_cds_policy as short_cds
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
     from .filesystem_io import (
         copy_final_file,
@@ -130,7 +140,7 @@ OWNERSHIP_ATTRIBUTES = frozenset(('ID', 'Parent', 'gene_id', 'transcript_id'))
 DEFAULTS = dict(policy='conserved', mode='conservative', isoform_adoption='rna_required', min_margin=0.10, min_support=2,
                 minimum_coverage=0.70, minimum_identity=0.50, minimum_broad_coverage=0.90,
                 minimum_lower_coverage_identity=0.70, max_intron=20000,
-                padding=2000, max_interval=200000, candidate_limit=32)
+                padding=2000, max_interval=200000, candidate_limit=32, min_cds_nt=short_cds.DEFAULT_MIN_CDS_NT)
 
 
 # Invocation-local reuse avoids re-reading every catalog for every target worker.
@@ -181,7 +191,7 @@ def implementation():
                sys.modules[rescue.validate_model.__module__], sys.modules[atomic_json.__module__],
                sys.modules[build_store.__module__])
     support = Path(__file__).parent
-    dependencies = ('cds_model_normalisation.py', 'gff_feature_structure.py', 'gff_attribute_syntax.py',
+    dependencies = ('short_cds_policy.py', 'short_cds_gff.py', 'cds_model_normalisation.py', 'gff_feature_structure.py', 'gff_attribute_syntax.py',
                     'fasta_sequence_store.py', 'filesystem_io.py', 'species_labeling.py', 'pairwise_synteny.py',
                     'representative_selection.py', 'rescue_anchor_admission.py', 'gene_model_species_profiles.py',
                     'format_species_writers.py', 'format_species_common.py', 'format_species_constants.py',
@@ -190,7 +200,9 @@ def implementation():
                     'rescue_homology_policy.py', 'rescue_path_compatibility.py', 'rescue_boundary_revalidation.py',
                     'rescue_model_store.py', 'rescue_prediction_cache.py', 'rescue_raw_validation.py', 'supervised_pool.py',
                     'rescue_prepared_snapshot.py', 'rescue_source_verification.py', 'refinement_receipt_snapshot.py',
-                    'refinement_input_snapshot.py', 'refinement_native_splits.py', 'refinement_transcript_repairs.py', 'rescue_split_replay.py', 'annevo_gene_models.py', 'oriongeno_runtime.py', 'oriongeno_model_profiles.py', 'transcript_utrs.py', 'genome_sequence_identity.py',
+                    'refinement_input_snapshot.py', 'refinement_native_splits.py', 'refinement_protein_boundaries.py',
+                    'refinement_reverse_search.py',
+                    'refinement_transcript_repairs.py', 'rescue_split_replay.py', 'annevo_gene_models.py', 'oriongeno_runtime.py', 'oriongeno_model_profiles.py', 'transcript_utrs.py', 'genome_sequence_identity.py',
                     'gene_model_source_retention.py', 'gene_model_transcriptome.py', 'rename_rnabloom_transcripts.py',
                     'model_protein_correspondence.py', 'refinement_rna.py', 'refinement_accession_rna.py',
                     'refinement_transcriptome_edges.py')
@@ -345,7 +357,7 @@ def freeze_native_split_panel(oriongeno, sources, anchor_root, anchor_sha, rescu
 
 def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_profiles=None, annevo_inputs=None, oriongeno_inputs=None, *, split_model_merges=None, model_repairs=None, transcriptome_inputs=None, rna_bam_dir=None, transcriptome_assembly_dir=None,
          assembly_genetic_codes=None, assembly_cpus=1, donor_plan=None, target=None, species_tree=None, accession_rna=None,
-         cpus=1, **parameters):
+         cpus=1, min_cds_nt=short_cds.DEFAULT_MIN_CDS_NT, short_cds_exceptions=None, **parameters):
     if type(cpus) is not int or cpus < 1:
         raise ValueError('--cpus must be positive')
     root = Path(output).resolve()
@@ -359,6 +371,7 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             transcriptome_sources = transcriptome.read_sources(transcriptome_inputs)
         receipts = {}
         pool = None
+        rrna, rrna_reports = None, {}
         genomic_targets = []
         if rescue_output:
             if inputs:
@@ -372,6 +385,8 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             files = [str(anchor_root / 'plan.json')]
             augmented = anchor_root / 'augmented'
             pool = anchors['request'].get('fixed_donor_pool')
+            if anchors['request'].get('rrna') and not pool:
+                raise ValueError('Use fixed-panel rescue before refinement with an rRNA screen')
             if donor_plan and (not pool or Path(donor_plan).resolve() != Path(pool['root'])):
                 raise ValueError('Refinement donor plan must match the rescue donor plan')
             if pool:
@@ -495,6 +510,22 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             transcriptome_proof.read(expected_donors, expected=expected_donors)
             transcriptome_proof.read([donor_plan_path], expected={donor_plan_path: pool['plan_sha256']})
             files.append(donor_plan_path)
+            rrna = donor_record['request'].get('rrna')
+            if anchor_root and anchors['request'].get('rrna') != rrna:
+                raise ValueError('Rescue and refinement must share the donor rRNA policy')
+            if rrna:
+                files.append(rrna['file'])
+                for name in fixed_donors:
+                    directory = donor_root / 'prepared' / name
+                    key = {'plan': pool['plan_sha256'], 'species': name}
+                    if not rescue.verified_dependency(rescue_proof, directory, key):
+                        raise ValueError('Missing or corrupt rRNA donor preparation: ' + name)
+                    receipt = directory / 'receipt.json'
+                    if 'prepared_receipts' in pool:
+                        rescue_proof.check({receipt: pool['prepared_receipts'][name]})
+                    rescue.rescue_rrna.check_panel(directory, rrna)
+                    rrna_reports[name] = [str(directory / f'rrna_{part}.tsv') for part in ('input', 'corrected')]
+                    files.extend([str(receipt), *rrna_reports[name]])
         elif target:
             raise ValueError('--target requires a fixed donor plan')
         if sources.keys() & transcriptome_sources.keys():
@@ -507,7 +538,9 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             files.extend(s[k] for s in transcriptome_sources.values()
                          for k in ('fasta', 'transcript_gene_map', 'transcript') if k in s)
         inherited = {k: v for k, v in anchors['request']['parameters'].items() if k.startswith('terminal_')} if anchor_root else {}
-        params = {**DEFAULTS, **inherited, **parameters}
+        params = {**DEFAULTS, **inherited, **parameters, **short_cds.freeze(min_cds_nt, short_cds_exceptions)}
+        if short_cds_exceptions:
+            files.append(params['short_cds_exceptions']['path'])
         if params['policy'] not in {'longest', 'conserved'} or params['mode'] not in {'off', 'audit', 'conservative'}:
             raise ValueError('Unknown selection policy/refinement mode')
         if params['isoform_adoption'] not in {'rna_required', 'conservation_supported'}:
@@ -666,6 +699,9 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
                    'revision_model_stores': revision_model_stores,
                    'revision_donor_maps': revision_donor_maps,
                    'miniprot': {'path': tool, 'sha256': digest(tool)} if tool else None}
+        if short_cds_exceptions:
+            table = params['short_cds_exceptions']
+            rescue.require_same_key(table['sha256'], request['files'][table['path']])
         if anchor_root:
             rescue.require_same_key(anchor_plan_sha, request['files'][str(anchor_root / 'plan.json')])
         if any(request['files'][path] != expected for path, expected in publications.items()):
@@ -693,6 +729,9 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             request['target_species'] = targets
             request['fixed_donors'] = fixed_donors
             request['donor_plan_path'] = donor_plan_path
+            if rrna:
+                request.update(rrna=rrna, rrna_reports=rrna_reports)
+                rescue.rescue_rrna.validate(request)
         if not edges and transcriptome_sources and len(sources) + len(transcriptome_sources) > 1:
             diamond = shutil.which('diamond')
             if not diamond:
@@ -725,7 +764,10 @@ def donor_cache(request):
 
 def donor_catalog_key(request, name):
     source = request['sources'][name]
-    return {'schema': 1, 'species': name, 'genetic_code': source['genetic_code'],
+    policy = {}
+    if 'rrna' in request:
+        policy = {'rrna': request['rrna'], 'reports': [request['files'][p] for p in request['rrna_reports'][name]]}
+    return {**policy, 'schema': 1, 'species': name, 'genetic_code': source['genetic_code'],
             'files': {role: request['files'][source[role]] for role in ('fasta', 'gff', 'genome')},
             'implementation': request['implementation'], 'dependencies': request['dependencies']}
 
@@ -757,6 +799,7 @@ def load(root, names=None):
     if _INPUT_SNAPSHOT is not None:
         _INPUT_SNAPSHOT.verify_plan(root, value)
     request = value['request']
+    rescue.rescue_rrna.validate(request)
     if request['schema'] != SCHEMA or request['implementation'] != implementation() or request['dependencies'] != dependency_identities():
         raise ValueError('Refinement implementation changed; use a new output directory')
     source_paths = {name: [source[k] for k in ('fasta', 'gff', 'genome')]
@@ -887,6 +930,8 @@ def catalog_species(root, value, name):
 
         def build_donor(tmp):
             catalog = build_catalog(name, source['fasta'], source['gff'], source['genome'], source['genetic_code'])
+            if request.get('rrna'):
+                rescue.rescue_rrna.donor_catalog(request, name, catalog, tmp)
             for locus in catalog['loci']:
                 locus['fixed_representative'] = True
             write_catalog(catalog, tmp)
@@ -920,6 +965,9 @@ def catalog_species(root, value, name):
                     candidate['quality']['rna_supported'] = bool(paths)
                     candidate.setdefault('support', {})['rna_paths'] = paths
         params = parameters_for(value['request'], name)
+        short_audit = []
+        short_cds.filter_catalog(catalog, params, short_audit)
+        short_cds.write(tmp, short_audit)
         for gene in catalog['loci']:
             for candidate in gene['candidates']:
                 if candidate.get('rescue_alternative_coding_path'):
@@ -1191,15 +1239,25 @@ def _correspondence(root, value, db, cpus, comparison_cache, anchor_plan=None, p
         sequence_edges = set()
         if request['edges']:
             valid = defaultdict(set)
+            excluded = set()
+            for species in set(target_species(value)) & request['sources'].keys():
+                metadata = json.loads((catalog_directory(root, value, species) / 'catalog_metadata.json').read_text())
+                excluded.update((species, gene) for gene in metadata.get('withheld_short_loci', ()))
+            for species in request.get('rrna_reports', ()):
+                metadata = json.loads((catalog_directory(root, value, species) / 'catalog_metadata.json').read_text())
+                excluded.update((species, gene) for gene in metadata.get('withheld_rrna_loci', ()))
             for species, gene in iter_locus_keys(db):
                 valid[species].add(gene)
             for row in read_table(request['edges']):
                 a, b, ga, gb = (row[k] for k in ('species_a', 'species_b', 'gene_a', 'gene_b'))
-                if a == b or ga not in valid.get(a, set()) or gb not in valid.get(b, set()):
+                if a == b or ((a, ga) not in excluded and ga not in valid.get(a, set())) or (
+                        (b, gb) not in excluded and gb not in valid.get(b, set())):
                     raise ValueError('Correspondence references absent locus or same species: ' + str(row))
                 weight = float(row.get('weight') or 1)
                 if not math.isfinite(weight) or weight <= 0 or weight > 1:
                     raise ValueError('Invalid correspondence weight')
+                if (a, ga) in excluded or (b, gb) in excluded:
+                    continue
                 sequence_only = any(n in request.get('transcriptome_sources', {}) for n in (a, b))
                 ambiguity = (row.get('ambiguous') or '').strip().lower()
                 if sequence_only:
@@ -1609,7 +1667,7 @@ def introduces_short_intron(path, originals, minimum):
     return True
 
 
-def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
+def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash, *, short_audit=None):
     """Require target ownership, intact genomic ORF and independent support."""
     rna_rows = rna_path_index(rna_rows)
     models = iter(models)
@@ -1794,6 +1852,10 @@ def classify_predictions(models, catalog, edges, params, rna_rows, genome_hash):
             row['problems'].append('no_qualifying_donor_alignment')
         if len(row['donors']) < params['min_support'] and not row['rna_paths']:
             row['problems'].append('insufficient_independent_support')
+        if (row['candidate']['quality'].get('valid_orf')
+                and not short_cds.allows(params, catalog['species'], 'refinement_prediction', row['candidate'],
+                                         short_audit, support={'donors': row['donors'], 'rna_paths': row['rna_paths']})):
+            row['problems'].append(short_cds.PROBLEM)
         row['status'] = 'accepted' if not row['problems'] and params['mode'] == 'conservative' else 'proposal'
         valid_original = any(c['quality'].get('valid_orf') for c in loci[row['gene_id']]['candidates'])
         row['change_type'] = ('model_revision' if row.get('same_coordinate_source_repair')
@@ -2198,7 +2260,10 @@ def predict_species(root, value, name, cpus=1):
                                                value['request'].get('rna_bams', {}).get(name, []), validated, tmp))
         if validated:
             catalog['annotation_spans'] = annotation_ownership_spans(source['gff'], catalog)
-        predictions = classify_predictions(validated, catalog, edges, params, rna, value['request']['files'][source['genome']])
+        short_audit = []
+        predictions = classify_predictions(validated, catalog, edges, params, rna, value['request']['files'][source['genome']],
+                                           short_audit=short_audit)
+        short_cds.write(tmp, short_audit)
         atomic_json(tmp / 'predictions.json', predictions)
         atomic_json(tmp / 'nominations.json', {'queries': list(queries.values()), 'proposals': proposals})
         atomic_json(tmp / 'summary.json', {'queries': len(queries), 'windows': len(windows), 'alignments': len(validated),
@@ -2709,6 +2774,32 @@ def automatic_coding_gain(original, checked, *, syntenic):
             and ((quality['has_start'] and same_start) or (quality['has_stop'] and same_stop)))
 
 
+def _reciprocal_partial_extension(original, checked, support, params):
+    """Allow a partial terminal exon to end at a new splice on the incomplete side."""
+    quality = original['quality']
+    if (not quality['partial'] or quality['has_start'] == quality['has_stop']
+            or any('internal_gap_locus' in h for h in support)
+            or len(checked['sequence']) - len(original['cds']) < max(45, .10 * len(original['cds']))):
+        return []
+    old, new = original['blocks'], checked['cds']
+    _, frame = coding_overlap({**original, 'cds': old}, checked)
+    if frame < .90 * len(original['cds']) or len(new) <= len(old):
+        return []
+    # Compare from the known terminus toward the unfinished one.
+    if quality['has_stop']:
+        old, new = old[::-1], new[::-1]
+    side = 0 if (original['strand'] == '+') == quality['has_start'] else 1
+    last = len(old) - 1
+    if old[:last] != new[:last] or old[last][side] != new[last][side]:
+        return []
+    strong = [h for h in support if h.get('reciprocal_locus') == original['source_gene_id']
+              and h.get('query') and not h.get('ambiguous_projection') and h['identity'] >= .50 and h['coverage'] >= .90]
+    donors = {h['donor'] for h in strong}
+    if len(donors) < max(2, params['min_support']) or len({(h['donor'], h['query']) for h in strong}) != len(donors):
+        return []
+    return strong
+
+
 def repair_coordinates(review):
     blocks = review['cds']
     return {'seqid': review['seqid'], 'strand': review['strand'], 'cds': blocks,
@@ -2754,6 +2845,8 @@ def automatic_model_choices(options, originals, ownership, genome, code, params,
                 continue
             if review['kind'] == 'coding_path':
                 gain = automatic_coding_gain(original, checked, syntenic=syntenic)
+                if not gain and (strong := _reciprocal_partial_extension(original, checked, support, params)):
+                    gain, support, basis = True, strong, 'reciprocal_partial_cds_extension'
                 ordinary = {h['donor'] for h in support if 'internal_gap_locus' not in h}
                 if not gain or len(ordinary) < max(2, params['min_support']):
                     gap_donors = {h['donor'] for h in support if 'internal_gap_locus' in h or 'syntenic_locus' in h}
@@ -3179,7 +3272,7 @@ def _verify_shifted_joins(joined, shifts, ownership, genome, slides=(), native_p
 
 
 def nominate_native_models(extensions, merges, originals, ownership, genome, code, params,
-                           request, name, rna_counts, automatic, records):
+                           request, name, rna_counts, automatic, records, *, sequence_merges=False):
     projections = request.get('automatic_split_merges', {}).get(name, ())
     if not (extensions or merges or projections):
         return {}
@@ -3270,8 +3363,41 @@ def nominate_native_models(extensions, merges, originals, ownership, genome, cod
                                  projection_claims=claims, decision=record)
             review.update(basis='miniprot_and_complementary_donor_proteins', projection_source='miniprot',
                           projection_support=row['support'])
+    verifiers = {s for s, c in joined.items() if c.get('verification_only')}
     if shifts or slides:
         _verify_shifted_joins(joined, shifts, ownership, genome, slides.items(), merges)
+    if sequence_merges:
+        # Keep verifier chains and previously resolved paths out of the new nomination.
+        rows = {coding_shape(row): row for row in projections}
+        held = {s for s in rows if records[s]['reason'] == 'insufficient_unambiguous_projections'
+                and queries.get(s) and not records[s]['ambiguous_donor_species']}
+        paths = chain(merges, (repair_coordinates(rows[s]) for s in rows if s in held))
+        extra = refinement_native_splits.nominate(
+            paths, originals, ownership, genome, code, params, name,
+            existing | joined.keys() | verifiers | (rows.keys() - held), comparative=True, sequence_only=True)
+        for shape, item in extra.items():
+            review = item['review']
+            if shape in rows:
+                row = rows[shape]
+                if review['cds_sha256'] != row['cds_sha256'] or review['owner_overlap'] != row['owner_overlap']:
+                    records[shape]['reason'] = 'changed_projection_cds_or_ownership'
+                    continue
+                review.update(projection_source='miniprot', projection_support=row['support'])
+            item['sequence_only'] = True
+            joined[shape] = item
+        claims = refinement_native_splits.merge_projection_claims(request, name, donors, params, retain_paths=True)
+        for shape, item in joined.items():
+            if item.get('source_fragments') and not item.get('verification_only'):
+                item['sequence_claims'] = claims
+                path = item['checked']
+                span = {**path, 'cds': [[path['start'], path['end']]]}
+                junctions = transcript_repairs_module.junctions(path['cds'])
+                item['unsafe_boundaries'] = (
+                    rescue.split_model_geometry(path, ownership) != item['review']['owner_overlap']
+                    or any(transcript_repairs_module.junctions(m['blocks']) - junctions for m in item['protect_rna_paths'])
+                    or any(o['gene_id'] not in item['windows'] or o.get('transcript_cds')
+                           or sorted(o['cds']) != sorted(b[:2] for b in originals[o['gene_id']]['blocks'])
+                           for o in ownership.overlapping(span)))
     return {shape: candidate for shape, candidate in (extensions | joined).items() if shape not in existing}
 
 
@@ -3498,7 +3624,7 @@ def reusable_transcript_prediction(gene, shape, selected_id):
 
 
 def publish_transcript_repairs(proposals, anchored, name, code, params, genome, request, search,
-                               supplied, owners, selected, repaired, audit, transcript_repairs, blocked):
+                               supplied, owners, selected, repaired, audit, transcript_repairs, blocked, short_audit=None):
     """Publish supported isoforms; promotion is a separate, per-gene decision."""
     sites, paths = {}, {}
     translations = defaultdict(set)
@@ -3549,6 +3675,12 @@ def publish_transcript_repairs(proposals, anchored, name, code, params, genome, 
         ordinary = {h['donor'] for h in support if owner in (h.get('reciprocal_locus'), h.get('syntenic_locus'))}
         conserved_gain = (len(ordinary) >= max(2, params['min_support'])
                           and automatic_coding_gain(source, checked, syntenic=syntenic_gain))
+        if (not conserved_gain and not accession and rna < 2
+                and (strong := _reciprocal_partial_extension(source, checked, support, params))):
+            conserved_gain = True
+            support = strong
+            independent = {h['donor'] for h in strong}
+            row = {**row, 'support': support}
         partial = not refinement_native_splits.complete_source_orf(source)
         independent_native = bool(item.get('windows') and partial)
         direct = rna >= 2 or bool(accession)
@@ -3574,6 +3706,9 @@ def publish_transcript_repairs(proposals, anchored, name, code, params, genome, 
             candidate['support']['oriongeno'] = [{'native_transcript_id': t} for t in sorted(set(row['oriongeno_transcripts']))]
         candidate['quality'] = validate_candidate(candidate, code)
         if not candidate['quality']['valid_orf']:
+            continue
+        if not short_cds.allows(params, name, 'transcript_repair', candidate, short_audit,
+                                support={'donors': sorted(independent), 'rna_witnesses': rna, 'accession_rna': accession}):
             continue
         record = {**row, 'species': name, 'gene_id': gene['gene_id'], 'derived_from_transcripts': tids,
                   'source_transcript_id': candidate['source_transcript_id'], 'basis': basis,
@@ -3628,9 +3763,10 @@ def publish_transcript_repairs(proposals, anchored, name, code, params, genome, 
             audit.append(record)
 
 
-def _merge_competitors(native, other_edits, splits, originals, transcripts, extra_paths=()):
+def _merge_competitors(native, other_edits, splits, originals, transcripts, extra_paths=(), *, include_extra=False):
     paths, owners = [], Counter()
-    for row in chain(other_edits, (c['review'] for c in native.values() if not c.get('verification_only'))):
+    for row in chain(other_edits, (c['review'] for c in native.values() if not c.get('verification_only')
+                                   and (include_extra or not c.get('sequence_only')))):
         owners.update(item['gene_id'] for item in row['owner_overlap'])
         paths.append({**repair_coordinates(row), 'gene_id': row['candidate_id']})
     for item in transcripts:
@@ -3664,12 +3800,20 @@ def _uncontested_bridges(bridges, native, other_edits, splits, originals, transc
     """Resolve conventional edits first. Even a pending split or transcript has priority."""
     if not bridges:
         return
-    owners, index = _merge_competitors(native, other_edits, splits, originals, transcripts)
+    other_edits = list(other_edits)
+    indexes = {}
     for row, checked in bridges:
+        sequence = row.get('basis') == refinement_native_splits.SEQUENCE_MERGE_POLICY['route']
+        if sequence not in indexes:
+            indexes[sequence] = _merge_competitors(native, other_edits, splits, originals, transcripts,
+                                                    include_extra=sequence)
+        owners, index = indexes[sequence]
         # The original, longer proposal reserves both footprints. An edit
         # touching only its insertion must still compete with the native join.
         proposal = row['fallback'].get('donor_shift', {}).get('proposal')
         span = repair_coordinates(proposal) if proposal else checked
+        if sequence:
+            span = {**span, 'cds': [[span['start'], span['end']]]}
         if (any(owners[item['gene_id']] > 1 for item in row['owner_overlap'])
                 or index.overlapping(span, owner=(proposal or row)['candidate_id'])):
             row['fallback']['reason'] = 'competing_model_edit'
@@ -3693,6 +3837,14 @@ def _unsupported_partition_variant(native, rival, record):
             and any(coding_shape(a) == coding_shape(b) for a, b in parts))
 
 
+def _split_span(proposal):
+    span = proposal['source_span']
+    regions = (span, *proposal['paths'])
+    start = min(path['start'] for path in regions)
+    end = max(path['end'] for path in regions)
+    return {**span, 'start': start, 'end': end, 'cds': [[start, end]]}
+
+
 def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
     """A weaker split cannot displace or put an existing choice into conflict."""
     fallback = [key for key, record in decisions.items()
@@ -3713,7 +3865,9 @@ def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
         proposal = proposals[key]
         owner = proposal['owner']
         rivals = by_owner[owner] - {key}
-        if len(rivals) == 1:
+        fixed = decisions[key].get('basis') == refinement_protein_boundaries.FIXED_DONOR
+        footprint = [_split_span(proposal)] if fixed else proposal['paths']
+        if len(rivals) == 1 and not fixed:
             rival, = rivals
             if _unsupported_partition_variant(proposal, proposals[rival], decisions.get(rival, {})):
                 decisions[key]['fallback']['unsupported_same_partition_projection'] = [
@@ -3721,23 +3875,59 @@ def _hold_competing_fallbacks(proposals, decisions, transcript_edits=()):
                 rivals.clear()
         if rivals:
             decisions[key]['reason'] = 'competing_splits'
-        elif any(paths.overlapping(path, owner=owner) for path in proposal['paths']):
+        elif any(paths.overlapping(path, owner=owner) for path in footprint):
             decisions[key]['reason'] = 'overlapping_splits'
-        elif owner in edit_owners or any(edits.overlapping(path) for path in proposal['paths']):
+        elif owner in edit_owners or any(edits.overlapping(path) for path in footprint):
             decisions[key]['reason'] = 'competing_model_edit'
 
 
-def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, rna_counts=None, fission_decisions=None, merge_decisions=None, transcript_repairs=None):
+def assess_protein_alternatives(evidence, species, code, params, genome, originals, splits, native, automatic,
+                                options, records, decisions):
+    """Batch both architectures, including validated candidates held by the panel."""
+    alternatives = {}
+    merges = {coding_shape(row): (row, None) for row in options}
+    merges.update({shape: (c['review'], c['checked']) for shape, c in native.items()
+                   if len(c['review']['owner_overlap']) >= 2})
+    merges.update({coding_shape(row): (row, checked) for row, checked in automatic if not row.get('kind')})
+    for shape, (review, checked) in merges.items():
+        owners = [h['gene_id'] for h in review['owner_overlap']]
+        if shape not in records:
+            records[shape] = dict(species=species, source_gene_ids=owners, candidate_id=review['candidate_id'],
+                                  cds_sha256=review['cds_sha256'], reason='merge_not_applied')
+            decisions.append(records[shape])
+        record = records[shape]
+        if not all(g in originals for g in owners):
+            record['protein_evidence'] = {'reason': 'ineligible_or_protected_source'}
+            continue
+        if checked is None:
+            checked = rescue.validate_model({**repair_coordinates(review), 'frameshift': False,
+                                              'coverage': 1., 'identity': 1.}, genome, code, params)
+        if (checked['problems'] or coding_shape(checked) != shape
+                or hashlib.sha256(checked['sequence'].encode()).hexdigest() != record['cds_sha256']):
+            record['protein_evidence'] = {'reason': 'invalid_or_changed_merge_cds'}
+            continue
+        fusion = protein_policy.swiss.protein(checked['sequence'], code)
+        alternatives[shape] = fusion, [originals[g].get('protein') for g in record['source_gene_ids']]
+    results = refinement_native_splits.assess_proposals(evidence, splits, merges=alternatives, native=native)
+    for shape in merges.keys() & results.keys():
+        records[shape]['protein_evidence'] = results[shape]
+        if native.get(shape, {}).get('sequence_only'):
+            native[shape]['decision'] = records[shape]
+    return {key: results[key] for key in splits}
+
+
+def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, rna_counts=None, fission_decisions=None,
+                            merge_decisions=None, transcript_repairs=None, short_audit=None, protein_evidence=None):
     """Recheck merge and repair paths against the frozen target inputs."""
     native = request.get('oriongeno', {}).get('predictions', {}).get(name)
     if donor_search is None or name not in donor_search.panel['donors']:
         return _prepare_reviewed_models(request, name, db, selected, rna_counts=rna_counts,
                                         fission_decisions=fission_decisions, merge_decisions=merge_decisions,
-                                        transcript_repairs=transcript_repairs)
+                                        transcript_repairs=transcript_repairs, short_audit=short_audit, protein_evidence=protein_evidence)
     if not native:
         return _prepare_reviewed_models(request, name, db, selected, donor_search=donor_search,
                                         rna_counts=rna_counts, fission_decisions=fission_decisions,
-                                        merge_decisions=merge_decisions, transcript_repairs=transcript_repairs)
+                                        merge_decisions=merge_decisions, transcript_repairs=transcript_repairs, short_audit=short_audit, protein_evidence=protein_evidence)
     source = request['sources'][name]
     with open_text(Path(source['gff'])) as handle:
         ownership = rescue.OwnershipIndex(rescue.original_ownership(handle, rescue.attributes))
@@ -3750,13 +3940,15 @@ def prepare_reviewed_models(request, name, db, selected, *, donor_search=None, r
                                         genome=genome, ownership=ownership, native_paths=native_paths,
                                         fission_groups=fission_groups, extensions=extensions, rna_counts=rna_counts,
                                         fission_decisions=fission_decisions, merge_decisions=merge_decisions, single_paths=single_paths,
-                                        transcript_repairs=transcript_repairs)
+                                        transcript_repairs=transcript_repairs, short_audit=short_audit, protein_evidence=protein_evidence)
 
 
 def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                              genome=None, ownership=None, native_paths=None, fission_groups=None,
                              extensions=None, rna_counts=None, fission_decisions=None, merge_decisions=None,
-                             single_paths=None, transcript_repairs=None):
+                             single_paths=None, transcript_repairs=None, short_audit=None, protein_evidence=None):
+    if protein_evidence is None:
+        protein_evidence = getattr(donor_search, 'protein_evidence', None)
     if transcript_repairs is None:
         transcript_repairs = {}
     single_paths = single_paths or {}
@@ -3893,18 +4085,43 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 published_native, split_originals, ownership, genome, code, parameters, name, existing))
         native = nominate_native_models(
             extensions or {}, native_paths or [], split_originals, ownership, genome, code, parameters,
-            request, name, rna_counts, automatic, merge_records) if donor_search is not None else {}
+            request, name, rna_counts, automatic, merge_records,
+            sequence_merges=protein_evidence is not None) if donor_search is not None else {}
         split_proposals = {}
         if donor_search is not None and (fission_groups or projected_paths):
             blocked = rescue.OwnershipIndex([{**repair_coordinates(row), 'gene_id': row['candidate_id']}
                                              for row in chain(merges, repairs, (row for row, _ in automatic))])
             split_proposals = refinement_native_splits.nominate_fissions(
                 fission_groups or {}, split_originals, genome, code, parameters, blocked)
+            if protein_evidence is not None:
+                for proposal in split_proposals.values():
+                    proposal['target_locus'] = owners[proposal['owner']]['gene_id']
+            busco = getattr(donor_search, 'split_busco', None)
+            if busco is not None:
+                for proposal in split_proposals.values():
+                    owner = proposal['owner']
+                    if refinement_protein_boundaries.native_pair(proposal):
+                        assessment = busco.assess(name, owners[owner]['gene_id'], split_originals[owner]['cds'], proposal)
+                        if assessment:
+                            proposal['split_busco'] = assessment
             projected = refinement_native_splits.projected_fissions(
                 projected_paths, split_originals, ownership, genome, code, parameters, blocked, name,
                 donor_search.panel['donors'][name], fission_decisions)
             for key, proposal in projected.items():
                 split_proposals.setdefault(key, proposal)
+        if protein_evidence is not None:
+            merge_sources = dict(split_originals)
+            for review in merges:
+                for overlap in review['owner_overlap']:
+                    owner = overlap['gene_id']
+                    gene = owners[owner]
+                    for model in gene['candidates']:
+                        if (model['candidate_id'] == selected[gene['gene_id']]['candidate_id']
+                                and model['quality']['usable']):
+                            merge_sources[owner] = model
+            architectures = assess_protein_alternatives(
+                protein_evidence, name, code, parameters, genome, merge_sources, split_proposals, native, automatic,
+                chain(split_options, published_native, merges), merge_records, merge_decisions)
         projected_transcripts, native_transcripts = {}, {}
         accession_entries = request.get('accession_rna', {}).get(name, ())
         rna_available = bool(accession_entries or request.get('rna_bams', {}).get(name)
@@ -3981,11 +4198,19 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                        if model['origin'] == 'original')
             return not introduces_short_intron(row, parents, minimum_intron)
 
-        automatic = [(row, checked) for row, checked in automatic if eligible_path(row)]
+        def length_allowed(row, checked):
+            kind = 'model_repair' if row.get('kind') else 'split_model_merge'
+            allowed = short_cds.allows(parameters, name, kind, {**checked, 'candidate_id': row['candidate_id']},
+                                       short_audit, support=row.get('support'))
+            if not allowed and coding_shape(row) in merge_records:
+                merge_records[coding_shape(row)]['reason'] = short_cds.PROBLEM
+            return allowed
+
+        automatic = [(row, checked) for row, checked in automatic if eligible_path(row) and length_allowed(row, checked)]
         other_edits = chain(merges, repairs, (row for row, _ in automatic))
         for choice in _uncontested_bridges(bridges, native, other_edits, split_proposals.values(),
                                             split_originals, projected_transcripts.values()):
-            if eligible_path(choice[0]):
+            if eligible_path(choice[0]) and length_allowed(*choice):
                 automatic.append(choice)
                 native_choices.append(choice)
         owner_groups = {row['candidate_id']: frozenset(h['gene_id'] for h in row['owner_overlap'])
@@ -3999,7 +4224,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             kind = review.get('kind')
             blocks = review['cds']
             coordinates = repair_coordinates(review)
-            if checked is not None:
+            manual = checked is None
+            if not manual:
                 conflicts = automatic_paths.overlapping(coordinates, owner=identifier)
                 group = owner_groups.get(identifier)
                 if group in preferred:
@@ -4031,6 +4257,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             if (checked['problems'] or checked['cds'] != blocks
                     or hashlib.sha256(sequence.encode()).hexdigest() != review['cds_sha256']):
                 raise ValueError('Approved model no longer has a complete validated CDS: ' + identifier)
+            if manual and not length_allowed(review, checked):
+                continue
 
             source_id, gene_id, gene_token, transcript = identifier, identifier, identifier, identifier + '.t1'
             audit = {**review, 'species': name}
@@ -4093,6 +4321,14 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                     record.update(adopted_candidate_id=identifier, adopted_cds_sha256=review['cds_sha256'])
                 if record is not None:
                     record.update(reason='merge_applied', basis=review.get('basis'), gene_id=gene_id)
+                    if protein_evidence is not None:
+                        applied = merge_records[shape]
+                        if applied is not record:
+                            applied.update(reason='merge_applied', basis=review.get('basis'), gene_id=gene_id)
+                        comparison = applied['protein_evidence']
+                        if comparison.get('distinct_intact_hogs') or comparison.get('separate_swissprot'):
+                            comparison['conflicts'].append('reviewed_merge_vs_split' if manual else 'panel_merge_vs_split')
+                        audit['protein_evidence'] = comparison
             selected[gene_id] = {'species': name, 'gene_id': gene_id, 'candidate_id': identifier,
                                  'source_transcript_id': transcript,
                                  'status': 'repaired_model' if kind else 'merged_split_model',
@@ -4102,6 +4338,7 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             if review.get('projection_source'):
                 selected[gene_id]['reason'] = review['basis']
             footprints.append({**coordinates, 'gene_id': identifier})
+        approved_paths = rescue.OwnershipIndex(footprints)
         if split_proposals:
             # New native repairs are selected after the shared search. Their
             # footprints still take precedence over a competing split.
@@ -4115,11 +4352,21 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 evidence = ({'projection_paths': proposal['projection_paths']} if proposal.get('projection_paths') else
                             {'oriongeno_transcripts': [p['native_transcript_id'] for p in proposal['paths']
                                                        if 'native_transcript_id' in p]})
+                if protein_evidence is not None:
+                    evidence['protein_evidence'] = architectures[key]
+                if 'split_busco' in proposal:
+                    evidence['split_busco'] = proposal['split_busco']
                 fission_decisions.append({'species': name, 'source_gene_id': proposal['owner'],
                                           **evidence, 'reason': 'competing_model_edit'})
             accession_keys = {key for key in proposals.keys() & anchored.keys()
                               if not proposals[key].get('projection_paths')}
             options = {'accession_keys': accession_keys} if accession_keys else {}
+            if protein_evidence is not None:
+                options['architectures'] = architectures
+            if ((protein_evidence is not None or getattr(donor_search, 'protein_boundary_mode', 'default') != 'default')
+                    and any(refinement_protein_boundaries.native_pair(c) for c in proposals.values())):
+                options['boundary_claims'] = refinement_native_splits.merge_projection_claims(
+                    request, name, set(donor_search.panel['donors'][name]), parameters, retain_paths=True)
             decisions = donor_search.fission_support(name, proposals, parameters, batch=batch, **options)
             _hold_competing_fallbacks(split_proposals, decisions, projected_transcripts.values())
             entries = request.get('rna_bams', {}).get(name, [])
@@ -4161,7 +4408,26 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 if proposal.get('projection_paths'):
                     record.setdefault('basis', 'miniprot_and_collinear_donor_gene_pairs')
                     record['projection_paths'] = proposal['projection_paths']
-                if any(introduces_short_intron(path, [original], minimum_intron) for path in proposal['paths']):
+                # Evaluate every daughter before retiring a single source locus.
+                admitted = [short_cds.allows(parameters, name, 'fused_model_split', path, short_audit,
+                                             support=record.get('support')) for path in proposal['paths']]
+                if (record.get('basis') in (refinement_split_busco.BASIS, refinement_protein_boundaries.SHORT_PAIR,
+                                            refinement_protein_boundaries.FIXED_DONOR)
+                        and record['reason'] == 'supported_split'):
+                    # The two native paths already have one owner each. Also
+                    # protect internal genes absent from the prepared BED.
+                    if record['basis'] == refinement_protein_boundaries.FIXED_DONOR:
+                        interval = _split_span(proposal)
+                        if approved_paths.overlapping(interval):
+                            record['reason'] = 'competing_model_edit'
+                    else:
+                        span = proposal['source_span']
+                        interval = {**span, 'cds': [[span['start'], span['end']]]}
+                    if {g['gene_id'] for g in ownership.overlapping(interval)} != {owner}:
+                        record['reason'] = 'conflicting_source_ownership'
+                if not all(admitted):
+                    record['reason'] = short_cds.PROBLEM
+                elif any(introduces_short_intron(path, [original], minimum_intron) for path in proposal['paths']):
                     record['reason'] = 'short_coding_intron'
                 elif key in checked:
                     count = counts.get(witness_key, 0)
@@ -4200,6 +4466,12 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 decision['reason'] = 'split_applied'
                 loci, audit = adopt_fused_model_split(
                     name, proposal, decision['support'], owners[owner]['gene_id'], code, selected)
+                if decision.get('basis') in (refinement_protein_boundaries.ANCHORED, refinement_protein_boundaries.BOUNDARY,
+                                              protein_policy.SPLIT_BASIS, refinement_split_busco.BASIS,
+                                              refinement_protein_boundaries.SHORT_PAIR,
+                                              refinement_protein_boundaries.FIXED_DONOR):
+                    for locus in loci:
+                        selected[locus['gene_id']]['reason'] = decision['basis']
                 new_genes.extend(loci)
                 fission_audit.append({**decision, **audit})
             if fission_decisions is not None:
@@ -4223,7 +4495,7 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             if eligible:
                 remaining[shape] = {**proposal, 'prediction': prediction}
         publish_transcript_repairs(remaining, anchored, name, code, parameters, genome, request, donor_search,
-                                   rna_counts, owners, selected, repaired, repair_audit, transcript_repairs, blocked)
+                                   rna_counts, owners, selected, repaired, repair_audit, transcript_repairs, blocked, short_audit)
         for owner, tid in sorted(phase_options.keys() & independent):
             model = phase_models[owner, tid][0]
             row = phase_options[owner, tid][0]
@@ -4244,6 +4516,8 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
             candidate['quality'] = validate_candidate(candidate, code)
             if not candidate['quality']['valid_orf']:
                 continue
+            if not short_cds.allows(parameters, name, 'phase_repair', candidate, short_audit, support=row.get('support')):
+                continue
             chosen = selected[gene_id]
             promote = chosen['candidate_id'] == model['candidate_id']
             transcript_repairs_module.register(transcript_repairs, candidate)
@@ -4257,7 +4531,6 @@ def _prepare_reviewed_models(request, name, db, selected, *, donor_search=None,
                 repaired[gene_id] = candidate
                 selected[gene_id] = {**chosen, 'candidate_id': identifier, 'status': 'repaired_model',
                                      'reason': 'automatic_model_repair'}
-    approved_paths = rescue.OwnershipIndex(footprints)
     for path in footprints:
         if approved_paths.overlapping(path, owner=path['gene_id']):
             raise ValueError('Approved model coding paths overlap: ' + path['gene_id'])
@@ -4445,7 +4718,42 @@ def native_fission_blocks(root, request, selection, selection_sha, proof, used_r
     return load_pair
 
 
-def finalize(root, value, *, cpus=1):
+def effective_policy_key(request, mode, evidence, split_busco=None):
+    key = refinement_protein_boundaries.mode_key(mode)
+    audit = {'final_audit': digest(Path(refinement_final_audit.__file__))} if request.get('rrna') else {}
+    if evidence is None:
+        if split_busco is not None:
+            raise ValueError('--split-busco requires --protein-evidence')
+        return {**key, **audit}
+    if key:
+        raise ValueError('Choose one protein evidence policy')
+    evidence.check()
+    if request.get('rescue_output'):
+        path = Path(request['rescue_output']) / 'plan.json'
+        raw = path.read_bytes()
+        rescue.require_same_key(request['files'][str(path)], hashlib.sha256(raw).hexdigest())
+        cache = json.loads(raw)['request'].get('admission_cache') or {}
+        contract = cache.get('contract', {})
+        if contract.get('scope') == 'protein_evidence':
+            rescue.require_same_key(contract['policy']['databases'], evidence.contract['databases'])
+    key['protein_evidence'] = evidence.contract
+    if request.get('native_split_panel'):
+        key['short_pair_policy'] = refinement_protein_boundaries.SHORT_PAIR_POLICY
+        key['fixed_donor_split_policy'] = refinement_protein_boundaries.FIXED_DONOR_POLICY
+        key['sequence_merge_policy'] = refinement_native_splits.SEQUENCE_MERGE_POLICY
+    if split_busco is not None:
+        split_busco.check()
+        targets = request['sources'].keys() & set(request.get('target_species', request['sources']))
+        if split_busco.backgrounds.keys() - targets:
+            raise ValueError('Split BUSCO species must be genomic refinement targets')
+        key['split_busco'] = split_busco.contract
+    return {**key, **audit}
+
+
+def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_evidence=None, split_busco=None):
+    pilot_key = effective_policy_key(value['request'], protein_boundary_mode, protein_evidence, split_busco)
+    if split_busco is not None:
+        split_busco.check(output=root)
     final = select(root, value, predictions=True, cpus=cpus)
     db = catalog_index(root, value, predictions=True, cpus=cpus)
     dependencies = {'selection': digest(final / 'receipt.json'),
@@ -4466,11 +4774,13 @@ def finalize(root, value, *, cpus=1):
                                  if s['status'] == 'ambiguous_correspondence'}
         new_genes_by_species, repaired_by_species, retired_by_species = {}, {}, {}
         merges, repairs, fissions, fission_decisions, merge_decisions = [], [], [], [], []
+        short_audit = []
         rna_counts = rna_witness_counts(read_table(request['rna'])) if request.get('rna') else {}
         with tempfile.TemporaryDirectory(prefix='native-split-', dir=tmp) as scratch:
             donor_search = (refinement_native_splits.DonorSearch(
                 panel, db, Path(scratch) / 'protein_search', cpus, rna_counts,
-                flanking_blocks=flanking_blocks) if panel else None)
+                flanking_blocks=flanking_blocks, protein_boundary_mode=protein_boundary_mode,
+                protein_evidence=protein_evidence, split_busco=split_busco) if panel else None)
             for name in sorted(targets & request['sources'].keys()):
                 if parameters_for(request, name)['mode'] != 'conservative':
                     continue
@@ -4478,7 +4788,8 @@ def finalize(root, value, *, cpus=1):
                 all_repairs = {}
                 new_genes, _, merge_audit, repair_audit, fission_audit = prepare_reviewed_models(
                     request, name, db, selected, donor_search=donor_search, rna_counts=rna_counts,
-                    fission_decisions=fission_decisions, merge_decisions=merge_decisions, transcript_repairs=all_repairs)
+                    fission_decisions=fission_decisions, merge_decisions=merge_decisions, transcript_repairs=all_repairs,
+                    short_audit=short_audit, protein_evidence=protein_evidence)
                 selected_by_species[name] = list(selected.values())
                 new_genes_by_species[name] = new_genes
                 by_gene = defaultdict(list)
@@ -4533,6 +4844,9 @@ def finalize(root, value, *, cpus=1):
             copy_final_file(source['gff'], source_annotation)
             with open_text(source_annotation, newline='') as handle:
                 original = collapse_coge_export_copies(handle.read())
+            if catalog.get('withheld_short_transcripts'):
+                from short_cds_gff import prune
+                original = ''.join(prune(original.splitlines(keepends=True), set(catalog['withheld_short_transcripts'])))
             source_graph = _gff_source_graph(original, retain_attributes=False)
             retired = retired_by_species.get(name, set())
             new_genes = new_genes_by_species.get(name, [])
@@ -4627,6 +4941,8 @@ def finalize(root, value, *, cpus=1):
                     else:
                         predicted_rows.append(candidate_gff(gene, candidate, name))
                     changes.append({**chosen, 'selected_origin': candidate['origin']})
+            if split_busco is not None:
+                split_busco.verify_background(name, paths['cds'], fissions)
             selected_gff = _selected_gff_source_rows(
                 source_graph, original_transcripts, canonical_cds_phases=canonical_cds_phases) + ''.join(predicted_rows)
             del original_transcripts, predicted_rows, canonical_cds_phases
@@ -4687,6 +5003,8 @@ def finalize(root, value, *, cpus=1):
             rows.append(row)
         rescue.write_tsv(tmp / 'effective_exclusions.tsv', ('species', 'gene_id', 'candidate_id', 'reason'), exclusions)
         atomic_json(tmp / 'gene_bounds_changes.json', gene_bounds_audit)
+        short_cds.write(tmp, short_audit, include=(root / stage_name / name
+                        for name in sorted(targets & request['sources'].keys()) for stage_name in ('catalog', 'predictions')))
         atomic_json(tmp / 'unpublished_candidates.json', unpublished_candidates)
         rescue.write_tsv(tmp / 'utr_summary.tsv', ('species', 'representatives', 'exported_transcripts', 'with_5prime_utr', 'with_3prime_utr', 'with_both_utrs'), utr_summaries)
         rescue.write_tsv(tmp / 'translation_admission.tsv.gz', ('species', 'gene_id', 'candidate_id', 'status', 'quality'), translation_audit)
@@ -4697,6 +5015,19 @@ def finalize(root, value, *, cpus=1):
             rescue.write_tsv(tmp / 'inputs.tsv', fields, [[r[k] for k in fields] for r in rows])
         sequence_summary = (write_sequence_view(tmp, db, request, selected_by_species, retired_by_species, coding_audit)
                             if request.get('transcriptome_sources') else {})
+        if request.get('rrna'):
+            audit = {}
+            for name in sorted(targets):
+                genomic = name in request['sources']
+                base = tmp if genomic else tmp / 'sequence'
+                code = request['sources' if genomic else 'transcriptome_sources'][name]['genetic_code']
+                audit[name] = refinement_final_audit.audit(
+                    tmp / 'final_audit' / name, name, request['rrna'],
+                    final_path(base / ('analysis_cds' if genomic else 'species_cds') / (name + '.fa')),
+                    final_path(base / 'species_protein' / (name + '.fa')), code,
+                    final_path(base / 'analysis_gff' / (name + '.gff3')) if genomic else None,
+                    final_path(base / 'species_cds' / (name + '.fa')) if genomic else None)
+            atomic_json(tmp / 'final_audit' / 'summary.json', audit)
         atomic_json(tmp / 'changes.json', changes)
         atomic_json(tmp / 'summary.json', {'species': len(rows), 'loci': len(changes),
                                          'changed_representatives': sum(r['status'] in {'conserved', 'sequence_repaired', 'merged_split_model', 'split_fused_model', 'repaired_model'} for r in changes),
@@ -4716,8 +5047,21 @@ def finalize(root, value, *, cpus=1):
             def check_flanking_dependencies():
                 proof.check(used_anchor_receipts)
 
-        return stage(root, 'effective', {'dependencies': dependencies}, build, cpus=cpus,
-                     dependency_check=check_flanking_dependencies)
+        def check_dependencies():
+            if check_flanking_dependencies:
+                check_flanking_dependencies()
+            if protein_evidence is not None:
+                protein_evidence.check()
+            if split_busco is not None:
+                split_busco.check()
+
+        result = stage(root, 'effective', {'dependencies': dependencies, **pilot_key}, build, cpus=cpus,
+                       dependency_check=check_dependencies if protein_evidence is not None else check_flanking_dependencies)
+        if protein_evidence is not None:
+            protein_evidence.check()
+        if split_busco is not None:
+            split_busco.check()
+        return result
 
 
 EFFECTIVE_VIEW_NAMES = {
@@ -4916,7 +5260,8 @@ def verify_quant_transcripts(inputs, species, output_map):
     return str(reference)
 
 
-def inspect_stages(root, value, cpus=1, *, effective_verification=None):
+def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_boundary_mode='default',
+                   protein_evidence=None, split_busco=None):
     """Check the required dependency graph, including absent publications.
 
     A receipt's own key is not evidence that it belongs to this run or its
@@ -5012,7 +5357,8 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None):
     final_selection_dependencies['initial'] = prediction_dependencies['initial']
     expected['selection_final'] = {'dependencies': final_selection_dependencies}
     expected['effective'] = {'dependencies': {'selection': receipt_hash(Path('selection_final')), 'catalog': catalogs,
-                                            'index': final_index}}
+                                            'index': final_index},
+                             **effective_policy_key(value['request'], protein_boundary_mode, protein_evidence, split_busco)}
     result = {}
     for relative, key in expected.items():
         key = {'plan': plan_hash, **key}
@@ -5028,6 +5374,10 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None):
             result[relative] = json.loads(receipt)['key'] == key
         else:
             result[relative] = verify(root / relative, key)
+    if protein_evidence is not None:
+        protein_evidence.check()
+    if split_busco is not None:
+        split_busco.check()
     return result | anchors
 
 
@@ -5035,6 +5385,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('plan')
+    short_cds.add_arguments(prep)
     prep.add_argument('--output', required=True, type=Path)
     prep.add_argument('--inputs', type=Path)
     prep.add_argument('--transcriptome-assembly-dir', type=Path, help='Discover assemblies in standard transcriptome generation output')
@@ -5056,6 +5407,8 @@ def parser():
     prep.add_argument('--annevo-inputs', type=Path, help='Source-bound native ANNEVO candidate TSV: species,gff,receipt')
     prep.add_argument('--species-profiles', type=Path, help='Explicit target-species prediction parameter overrides (TSV)')
     for key, default in DEFAULTS.items():
+        if key == 'min_cds_nt':
+            continue  # Registered by the shared length policy with strict integer parsing.
         prep.add_argument('--' + key.replace('_', '-'), type=type(default), default=default)
     assembly = sub.add_parser('prepare-transcriptome', help='Extract one CDS per assembled transcript without collapsing isoforms')
     assembly.add_argument('--assembly', type=Path, required=True)
@@ -5073,6 +5426,9 @@ def parser():
         s.add_argument('--task-index', type=int)
         s.add_argument('--cpus', type=int, default=1)
         s.add_argument('--comparison-cache', type=Path)
+        if command in ('finalize', 'run', 'status', 'qc'):
+            s.add_argument('--protein-evidence', type=Path, help='Pinned Swiss-Prot + OMAmer policy JSON for effective models')
+            s.add_argument('--split-busco', type=Path, help='Pinned paired transcriptome BUSCO JSON (requires --protein-evidence)')
     check = sub.add_parser('verify-inputs')
     check.add_argument('--inputs', required=True, type=Path)
     check.add_argument('--species', help='Return the verified file for one exact species and field')
@@ -5122,12 +5478,25 @@ def _main(args):
              transcriptome_assembly_dir=args.transcriptome_assembly_dir,
              assembly_genetic_codes=args.assembly_genetic_codes, assembly_cpus=args.assembly_cpus, donor_plan=args.donor_plan, target=args.target,
              species_tree=args.species_tree, accession_rna=args.accession_rna, cpus=args.cpus,
+             short_cds_exceptions=args.short_cds_exceptions,
              **{k: getattr(args, k) for k in DEFAULTS})
         return
     if args.cpus < 1:
         raise ValueError('--cpus must be positive')
     root = args.output.resolve()
+    split_busco = None
+    if getattr(args, 'split_busco', None):
+        if not args.protein_evidence:
+            raise ValueError('--split-busco requires --protein-evidence')
+        split_busco = refinement_split_busco.SplitBusco(args.split_busco)
     value = load(root)
+    evidence = None
+    if getattr(args, 'protein_evidence', None):
+        roots = [root]
+        if value['request'].get('rescue_output'):
+            roots.append(value['request']['rescue_output'])
+        evidence = protein_policy.ProteinEvidence(args.protein_evidence, args.cpus, roots=roots)
+        effective_policy_key(value['request'], 'default', evidence, split_busco)
     names = target_species(value) if args.command in {'predict', 'run'} else value['species']
     if args.task_index is not None:
         if not 1 <= args.task_index <= len(names):
@@ -5143,12 +5512,15 @@ def _main(args):
         for name in names:
             predict_species(root, value, name, args.cpus)
     if args.command in {'finalize', 'run'}:
-        finalize(root, value, cpus=args.cpus)
+        finalize(root, value, cpus=args.cpus, protein_evidence=evidence, split_busco=split_busco)
+        if evidence is not None:
+            print(json.dumps({'protein_evidence_searches': evidence.counts}))
     if args.command in {'status', 'qc'}:
         effective_verification = (FreshDigestBatch()
                                   if args.command == 'qc' and set(target_species(value)) & value['request']['sources'].keys()
                                   else None)
-        stages = inspect_stages(root, value, args.cpus, effective_verification=effective_verification)
+        stages = inspect_stages(root, value, args.cpus, effective_verification=effective_verification,
+                                protein_evidence=evidence, split_busco=split_busco)
         result = {'species': len(target_species(value)), 'stages': stages}
         if args.command == 'qc' and not all(result['stages'].values()):
             invalid = [name for name, valid in result['stages'].items() if not valid]
@@ -5156,9 +5528,13 @@ def _main(args):
         load(root)
         if effective_verification is not None:
             effective_verification.check()
+        if split_busco is not None:
+            split_busco.check()
         print(json.dumps(result, sort_keys=True))
         return
     load(root)
+    if split_busco is not None:
+        split_busco.check()
 
 
 def main():

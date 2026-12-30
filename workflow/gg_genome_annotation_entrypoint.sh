@@ -116,6 +116,8 @@ run_annotation=0 # Combine GFF, UniProt, domain, taxonomy, and sequence-derived 
 run_paralog_ks=0 # Estimate the distribution of Ks between paralogs with CDSKIT and NWKIT.
 
 # Genome workflow flags
+gene_model_min_cds_nt="${GG_COMMON_GENE_MODEL_MIN_CDS_NT:-93}" # Minimum complete predicted CDS including stop, 0 disables.
+gene_model_short_cds_exceptions="${GG_COMMON_GENE_MODEL_SHORT_CDS_EXCEPTIONS:-}" # Optional reviewed species/CDS hash TSV.
 genome_annotation_backend="oriongeno" # none|annevo|oriongeno; predict from species_genome without replacing curated inputs.
 oriongeno_model_profile="auto" # auto|plants|mammals|birds|fish|other_vertebrates|arthropods|other_invertebrates|fungi.
 oriongeno_taxid_map="" # Explicit species/taxid TSV for auto model selection.

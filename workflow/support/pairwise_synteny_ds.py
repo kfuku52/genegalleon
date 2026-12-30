@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import gzip
 import hashlib
 import io
 import json
@@ -145,7 +144,8 @@ def align_pair(pair, sequences, code, *, env=None):
 
 
 def prepare_pairs(analysis, cds_paths, species, code, output, cpus=1, limit=0):
-    from cdskit.atomicio import atomic_text_writer, validate_distinct_paths
+    from cdskit.atomicio import validate_distinct_paths
+    from cdskit.tsvio import atomic_tsv_writer
 
     if cpus < 1 or limit < 0:
         raise ValueError("cpus must be positive; limit must be nonnegative")
@@ -158,13 +158,12 @@ def prepare_pairs(analysis, cds_paths, species, code, output, cpus=1, limit=0):
         pairs = sorted(random.Random(1).sample(pairs, min(limit, len(pairs))))
     if any(pair[i] not in sequences[i] for pair in pairs for i in (0, 1)):
         raise ValueError("An anchor gene has no selected CDS")
-    with atomic_text_writer(output, newline="") as handle, ThreadPoolExecutor(max_workers=cpus) as workers:
-        writer = csv.DictWriter(handle, fieldnames=PAIR_COLUMNS, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
+    with atomic_tsv_writer(output) as writer, ThreadPoolExecutor(max_workers=cpus) as workers:
+        writer.writerow(PAIR_COLUMNS)
         with closing(ordered_bounded_results(workers, lambda pair: align_pair(pair, sequences, code),
                                              ((pair,) for pair in pairs), max_pending=cpus * 8)) as aligned:
             for i, row in enumerate(aligned, 1):
-                writer.writerow(row)
+                writer.writerow([row[field] for field in PAIR_COLUMNS])
                 if i % 100 == 0:
                     print(f"Aligned {i}/{len(pairs)} anchor pairs", flush=True)
         validate_distinct_paths(inputs, [output])
@@ -200,6 +199,7 @@ def estimate_ds(plan, output, cpus):
     from collections import Counter
     from types import SimpleNamespace
 
+    from cdskit.atomicio import atomic_output_path, validate_distinct_paths
     from cdskit.codonutil import CODON_SEMANTICS_VERSION
     from cdskit.dnds import METHOD, REPORT_COLUMNS, dnds_main
     from cdskit.tsvio import TSV_REPORT_SCHEMA_VERSION
@@ -213,22 +213,26 @@ def estimate_ds(plan, output, cpus):
         code = sources["target"]["genetic_code"]
         if code != sources["query"]["genetic_code"]:
             raise ValueError("dS estimation requires the same genetic code for both species")
-        audit = directory / "aligned_pairs.tsv"
-        count = prepare_pairs(analysis, [sources[side]["fasta"] for side in ("target", "query")],
-                              [pair[f"{side}_species"] for side in ("target", "query")], code, audit, cpus)
-        dnds_main(SimpleNamespace(pairs_file=str(audit), outfile=str(directory / "ds.tsv"), codontable=code, threads=cpus))
-        fields, rows, lookup = read_ds(directory / "ds.tsv")
-        expected = {a + "|" + b for a, b in anchor_pairs(analysis / "target.query.lifted.anchors")}
-        if fields != list(REPORT_COLUMNS) or set(lookup) != expected or len(rows) != count:
-            raise ValueError("CDSKIT did not retain all unique anchor pairs")
-        if any(row["method"] != METHOD or int(row["codon_table"]) != code for row in rows):
-            raise ValueError("CDSKIT report method or genetic code differs from the requested estimator")
-        if any(row["schema_version"] != str(TSV_REPORT_SCHEMA_VERSION)
-               or row["codon_semantics_version"] != str(CODON_SEMANTICS_VERSION) for row in rows):
-            raise ValueError("CDSKIT report schema or codon semantics differs from the requested estimator")
-        with audit.open("rb") as source, gzip.open(directory / "aligned_pairs.tsv.gz", "wb") as dest:
-            shutil.copyfileobj(source, dest)
-        audit.unlink()  # Only our scratch uncompressed copy; the audited alignment remains.
+        cds_paths = [sources[side]["fasta"] for side in ("target", "query")]
+        inputs = [analysis, *cds_paths]
+        audit = directory / "aligned_pairs.tsv.gz"
+        report = directory / "ds.tsv"
+        # Keep the exact gzip input private until the estimator's report is validated.
+        validate_distinct_paths(inputs, [audit])
+        with atomic_output_path(audit) as pending:
+            count = prepare_pairs(analysis, cds_paths, [pair["target_species"], pair["query_species"]],
+                                  code, Path(pending), cpus)
+            dnds_main(SimpleNamespace(pairs_file=pending, outfile=str(report), codontable=code, threads=cpus))
+            fields, rows, lookup = read_ds(report)
+            expected = {a + "|" + b for a, b in anchor_pairs(analysis / "target.query.lifted.anchors")}
+            if fields != list(REPORT_COLUMNS) or set(lookup) != expected or len(rows) != count:
+                raise ValueError("CDSKIT did not retain all unique anchor pairs")
+            if any(row["method"] != METHOD or int(row["codon_table"]) != code for row in rows):
+                raise ValueError("CDSKIT report method or genetic code differs from the requested estimator")
+            if any(row["schema_version"] != str(TSV_REPORT_SCHEMA_VERSION)
+                   or row["codon_semantics_version"] != str(CODON_SEMANTICS_VERSION) for row in rows):
+                raise ValueError("CDSKIT report schema or codon semantics differs from the requested estimator")
+            validate_distinct_paths(inputs, [audit])
         summary = {"unique_anchor_pairs": count, "status_counts": dict(Counter(row["status"] for row in rows)),
                    "genetic_code": code, "tools": plan["ds_tools"], "alignment": list(MAFFT_ARGS),
                    "pairwise_deletion": "nonconcrete codons, gaps and terminal unconditional stops",

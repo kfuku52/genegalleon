@@ -32,7 +32,7 @@ def fixture(*, intact=False):
 
 
 def classify(catalog, models, edges, rna=()):
-    return refinement.classify_predictions(models, catalog, edges, refinement.DEFAULTS, list(rna), 'assembly')
+    return refinement.classify_predictions(models, catalog, edges, dict(refinement.DEFAULTS, min_cds_nt=0), list(rna), 'assembly')
 
 
 class Genome:
@@ -57,6 +57,119 @@ def rescue_model(models, *, extra_metrics=True):
         extra['alignment'] = {'coverage': 1.0, 'identity': 1.0, 'problems': []}
     raw['support'] = [raw['evidence'], extra]
     return raw
+
+
+@pytest.mark.parametrize('case', ['no_anchor', 'contrary', 'full', 'rival', 'weak', 'wrong_side', 'weak_projection'])
+def test_reciprocal_terminal_deficit_through_projection_and_extension(tmp_path, case):
+    rescue, params = refinement.rescue, refinement.DEFAULTS
+    dna = 'ATG' + 'GCT' * 128 + 'TAA'
+    original = {'species': 'T', 'source_gene_id': 'g', 'candidate_id': 'g.t', 'seqid': 'chr1',
+                'strand': '+', 'blocks': [[100, 400, 0]], 'cds': dna[:300]}
+    original['quality'] = refinement.validate_candidate(original)
+    ownership = rescue.OwnershipIndex([{'gene_id': 'g', 'seqid': 'chr1', 'strand': '+', 'start': 100, 'end': 400,
+                                        'cds': [[100, 400]]}])
+    prepared = tmp_path / 'prepared' / 'T'
+    prepared.mkdir(parents=True)
+    (prepared / 'genes.id_map.tsv').write_text('jcvi_id\tlocus_id\tstatus\nt\tg\tselected\n')
+    (prepared / 'genes.bed').write_text('chr1\t100\t400\tt\t0\t+\nchr1\t600\t720\tr\t0\t+\n')
+    proteins = {'T': {'t': original['protein'], 'r': original['protein'][:40]}}
+    jobs = []
+    for d in ('A', 'B'):
+        reverse = d == 'B'
+        jobs.append({'id': d, 'a': d if reverse else 'T', 'b': 'T' if reverse else d})
+        root = tmp_path / 'synteny' / d
+        root.mkdir(parents=True)
+        anchors = [['q', 'r'] if reverse else ['r', 'q']] if case in ('contrary', 'full') else []
+        (root / 'blocks.json').write_text(json.dumps([anchors]))
+        proteins[d] = {'q': str(Seq(dna[:-3]).translate())}
+        # 95 target residues and <75% donor coverage. A single unmatched
+        # terminal deficit cannot independently nominate this search.
+        if case == 'full':
+            # A longer alignment with a small overhang at each end falls
+            # outside the one-sided terminal screen.
+            p = proteins['T']['t']
+            proteins[d]['q'] = 'MVGFL' + p[:50] + 'EGTVT' + p[50:] + 'TGGFV'
+            row = ('q t 95 105 0 1 6 110 1 100 0 200\n' if reverse else 't q 95 105 0 1 1 100 6 110 0 200\n')
+        elif reverse:
+            coords = '35 129 6 100' if case == 'wrong_side' else '1 95 1 95'
+            row = f'q t {49 if case == "weak" else 95} 95 0 0 {coords} 0 200\n'
+            if case == 'rival':
+                row += 'q r 90 40 0 0 1 40 1 40 0 195\n'
+        else:
+            row = 't q 95 95 0 0 1 95 1 95 0 200\n'
+        (root / 'target.query.last').write_text(row)
+    plan = {'donors': {'T': ['A', 'B']}, 'synteny_jobs': jobs}
+    targets = rescue.automatic_model_repair_targets(tmp_path, plan, 'T', proteins, params)
+    if case == 'full':
+        assert len(targets) == 2 and all(t['reciprocal_locus'] == 'g' and t['sequence_extension'] for t in targets)
+        return
+    if case in ('rival', 'weak', 'wrong_side'):
+        assert not targets
+        return
+    assert len(targets) == 2 and all(t['terminal_side'] == 'C' and 'syntenic_locus' not in t for t in targets)
+    queries = {t['donor']: dict(t, seqid='chr1', start=100, end=490) for t in targets}
+    predictions = [{'query': d, 'strand': '+', 'cds': [[0, 390, 0]], 'frameshift': False, 'identity': .8,
+                    'coverage': .89 if case == 'weak_projection' and d == 'B' else .97} for d in queries]
+    genome = Genome(dna)
+    models = rescue.validate_model_repair_predictions(predictions, queries, ownership, genome, 1, params)
+    rows = rescue.model_repair_candidates(models, ownership, 'T', None)
+    adopted = refinement.automatic_model_choices({'g': rows}, {'g': (original, original)}, ownership, genome, 1, params)
+    if case == 'weak_projection':
+        assert len(models) == 1 and not adopted
+    else:
+        assert len(adopted) == 1 and adopted[0][0]['basis'] == 'comparative_terminal_extension'
+        assert adopted[0][1]['sequence'] == dna
+
+
+@pytest.mark.parametrize('case', ['partial', 'weak_added', 'intact'])
+def test_native_extension_uses_both_protein_windows_without_flanks(tmp_path, monkeypatch, case):
+    from workflow.tests.test_projected_refinement import hit, setup_search
+
+    native = refinement.refinement_native_splits
+    dna = 'ATG' + 'GCT' * 29 + 'ATG' + 'CAA' * 99 + 'TAA'
+    start = 190 if case == 'intact' else 193
+    end = len(dna) + 100
+    original = {'source_gene_id': 'g', 'cds': dna[start-100:], 'blocks': [[start, end, 0]],
+                'strand': '+', 'seqid': 'chr1'}
+    original['quality'] = refinement.validate_candidate(original)
+    path = {'native_transcript_id': 'n', 'cds': [[100, end, 0]], 'start': 100, 'end': end,
+            'strand': '+', 'seqid': 'chr1'}
+    params, genome = refinement.DEFAULTS, Genome(dna)
+    candidates = native.nominate_extensions({'g': [path]}, {'g': original}, genome, 1, params, 'target')
+    if case == 'intact':
+        assert not candidates
+        return
+    search = setup_search(tmp_path, case)
+    search.positions.clear()
+    protein = str(Seq(dna).translate())[:-1]
+    hits = [hit(protein, d, 'q') for d in ('d1', 'd2')]
+    if case == 'weak_added':
+        # Whole-protein coverage alone would pass, but the added window fails.
+        hits[1] = (*hits[1][:2], '120', 10, 130)
+        hits[1][1]['coverage'] = 120 / 130
+    monkeypatch.setattr(search, 'alignments', lambda *args, **kwargs: iter(hits))
+    choices = refinement.native_model_choices(candidates, params, {}, 'target', search, genome, {})
+    assert len(choices) == int(case == 'partial')
+    if choices:
+        assert choices[0][0]['basis'] == 'oriongeno_partial_cds_extension'
+        assert choices[0][1]['sequence'] == dna
+
+
+@pytest.mark.parametrize('case', ['strong', 'weak', 'intact', 'rival', 'minimum'])
+def test_partial_terminal_exon_requires_strong_reciprocal_projections(case):
+    source = 'ATG' + 'GCT' * 98 + ('TAA' if case == 'intact' else 'GCT')
+    original = {'source_gene_id': 'g', 'cds': source, 'blocks': [[0, 300, 0]],
+                'strand': '+', 'seqid': 'c'}
+    original['quality'] = refinement.validate_candidate(original)
+    revised = {'seqid': 'c', 'strand': '+', 'cds': [[0, 288, 0], [400, 472, 0]],
+               'sequence': original['cds'][:288] + 'CAA' * 23 + 'TAA'}
+    hits = [{'donor': d, 'query': 'q', 'identity': .80, 'coverage': .95, 'reciprocal_locus': 'g'} for d in 'AB']
+    if case == 'weak':
+        hits[0]['identity'] = .49
+    if case == 'rival':
+        hits.append(dict(hits[0], query='other'))
+    params = dict(refinement.DEFAULTS, min_support=3 if case == 'minimum' else 2)
+    assert bool(refinement._reciprocal_partial_extension(original, revised, hits, params)) == (case == 'strong')
 
 
 def resolve(donor, query):
@@ -177,7 +290,7 @@ def test_split_model_proposal_requires_adjacent_same_strand_coding_owners(case):
                 sequence='ATG' + 'AAA' * 18 + 'TAA', coverage=1.0, identity=1.0,
                 problems=['frameshift' if case == 'frameshift' else 'unanchored_genome_search'],
                 evidence={'donor': 'Species_donor', 'query': 'donor_gene'})
-    models = rescue.consolidate([path], owners, 'Species_target')
+    models = rescue.consolidate([path], owners, 'Species_target', params={'min_cds_nt': 0})
     assert models[0]['status'] == 'unresolved'
     proposals = rescue.split_model_candidates(models, rescue.OwnershipIndex(owners), 'Species_target')
     assert len(proposals) == (1 if case == 'adjacent' else 0)
@@ -203,7 +316,7 @@ def test_split_model_proposal_uses_one_path_for_all_fragments(widths, gap_gene):
     path = dict(seqid='chr1', strand='+', cds=blocks, sequence='ATG' + 'AAA' * (sum(widths) // 3 - 2) + 'TAA',
                 coverage=1.0, identity=1.0, problems=[],
                 evidence={'donor': 'Species_donor', 'query': 'donor_gene'})
-    models = rescue.consolidate([path], owners, 'Species_target')
+    models = rescue.consolidate([path], owners, 'Species_target', params={'min_cds_nt': 0})
     assert models[0]['status'] == 'unresolved'
     proposals = rescue.split_model_candidates(models, rescue.OwnershipIndex(owners), 'Species_target')
     if gap_gene:
@@ -341,7 +454,7 @@ def test_gene_level_primary_fasta_does_not_mark_rescue_alternative_as_mismatched
     for mode, evidence, admitted in [('rna_required', None, False), ('conservation_supported', None, True),
                                     ('rna_required', rna, True)]:
         root = tmp_path / ('catalog_' + mode + ('_rna' if evidence else ''))
-        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode)
+        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode, min_cds_nt=0)
         directory = refinement.catalog_species(root, value, 'Species_target')
         row = json.loads((directory / 'loci.jsonl').read_text())
         candidate, = [c for c in row['candidates'] if c.get('rescue_alternative_coding_path')]
@@ -353,13 +466,26 @@ def test_gene_level_primary_fasta_does_not_mark_rescue_alternative_as_mismatched
         assert len(full['loci'][0]['candidates']) == 2
         assert all(c['quality']['usable'] for c in full['loci'][0]['candidates'])
         assert refinement.verify_inputs(effective / 'inputs.tsv')
+    # A frozen alternative with full RNA evidence still requires a length exception.
+    root = tmp_path / 'length_gate'
+    value = refinement.plan(root, inputs=inputs, edges=edges, rna=rna, mode='off', min_cds_nt=18)
+    effective = refinement.finalize(root, value)
+    decision, = refinement.read_table(effective / 'short_cds.tsv')
+    assert decision['cds_nt'] == '12' and decision['decision'] == 'withhold'
+    assert json.loads(decision['support'])['rna_paths']
+    with refinement.open_text(effective / 'full_annotation/Species_target.gff3.gz') as stream:
+        full_text = stream.read()
+    assert 'ID=primary;' in full_text and 'ID=alternative;' not in full_text
+    with refinement.open_text(effective / 'source_annotation/Species_target.gff3.gz') as stream:
+        assert stream.read() == gff.read_text()
+    assert refinement.verify_inputs(effective / 'inputs.tsv')
     # A marker supplied through explicit inputs cannot waive a partial ORF,
     # even when target RNA follows exactly that incomplete coding path.
     gff.write_text(gff.read_text().replace('CDS\t21\t26', 'CDS\t21\t23'))
     rna.write_text(rna.read_text().replace('[[0,6],[20,26]]', '[[0,6],[20,23]]'))
     for mode, evidence in [('conservation_supported', None), ('rna_required', rna)]:
         root = tmp_path / ('partial_' + mode)
-        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode)
+        value = refinement.plan(root, inputs=inputs, edges=edges, rna=evidence, mode='off', isoform_adoption=mode, min_cds_nt=0)
         directory = refinement.catalog_species(root, value, 'Species_target')
         locus = json.loads((directory / 'loci.jsonl').read_text())
         candidate, = [c for c in locus['candidates'] if c.get('rescue_alternative_coding_path')]
@@ -399,7 +525,7 @@ def test_refinement_prediction_completes_genomic_terminus_before_normal_acceptan
                 for regions in windows.values() for region in regions]
     monkeypatch.setattr(refinement.rescue, 'search_intervals', local_search)
     root = tmp_path / 'refinement'
-    value = refinement.plan(root, inputs=inputs, edges=edges)
+    value = refinement.plan(root, inputs=inputs, edges=edges, min_cds_nt=0)
     directory = refinement.predict_species(root, value, 'Species_target')
     predicted, = json.loads((directory / 'predictions.json').read_text())
     assert predicted['status'] == 'accepted' and predicted['change_type'] == 'model_revision'
@@ -407,6 +533,18 @@ def test_refinement_prediction_completes_genomic_terminus_before_normal_acceptan
     assert predicted['candidate']['blocks'] == [[0, 18, 0]]
     assert predicted['candidate']['quality']['representative_eligible']
     assert all(a['terminal_completion']['status'] == 'completed' for a in predicted['alignments'])
+
+    current = tmp_path / 'default'
+    plan = refinement.plan(current, inputs=inputs, edges=edges)
+    assert plan['request']['parameters']['min_cds_nt'] == 93
+    directory = refinement.predict_species(current, plan, 'Species_target')
+    proposal, = json.loads((directory / 'predictions.json').read_text())
+    assert proposal['status'] == 'proposal' and 'short_complete_cds' in proposal['problems']
+    decision, = refinement.read_table(directory / 'short_cds.tsv')
+    assert decision['decision'] == 'withhold' and decision['cds_nt'] == '18'
+    assert json.loads(decision['support'])['donors'] == names[1:]
+    with pytest.raises(ValueError):
+        refinement.plan(current, inputs=inputs, edges=edges, min_cds_nt=0)
 
 
 def test_rescue_query_resolution_requires_usable_exact_frozen_protein(tmp_path):

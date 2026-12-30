@@ -1,5 +1,32 @@
 # Synteny-guided gene-model rescue
 
+For the opt-in [combined Swiss-Prot and OMAmer pilot](protein-evidence.md), use the direct stage commands.
+
+## Complete CDS length at admission
+
+The [shared floor](configuration-and-common-parameters.md#short-predicted-coding-sequences)
+defaults to 93 nt including the stop. Use `plan --min-cds-nt 0` to disable
+it or `plan --short-cds-exceptions reviews.tsv` for
+[reviewed exact sequences](input-conventions.md#reviewed-short-cds-exceptions).
+Rescue checks the validated spliced sequence after supported terminal
+completion and before ranking primary and alternative paths. This covers
+local and genome-wide searches, native predictions, GeMoMa, retained paths,
+replay and donor-free additions. Prior adoption cannot override the gate.
+A withheld path carries `short_complete_cds` in its admission reasons.
+
+Inspect `rescued/<species>/short_cds.tsv` for worker decisions and
+`augmented/short_cds.tsv` for the combined audit. The augmented view also
+checks complete input CDS paths identified as OrionGeno, ANNEVO or GeneGalleon
+predictions. Matching FASTA records are identified by annotation ID and exact
+DNA. The source files and frozen search evidence remain intact.
+
+The plan binds the threshold, exception contents and implementation. Use a
+fresh output directory to change them. An ordinary plan may reuse compatible
+raw searches via `--prediction-cache` and reassesses adoption. Admission
+replay and extension plans inherit the producer settings, using 93 and no
+exceptions for older plans without this policy. Direct import of a completed
+worker requires matching scientific settings and policy code.
+
 ## Admit OrionGeno models at uncovered loci
 
 The input-generation entrypoint enables this route when OrionGeno inputs
@@ -19,7 +46,7 @@ These models contribute zero donor support and leave orthology and expected
 copy unassigned. Cross-species rescue and refinement retain their own gates.
 To extend a completed rescue with frozen OrionGeno inputs, run
 `rescue_gene_models.py oriongeno-extend --previous-output old --output new`.
-This keeps the audited donor-supported calls, copies the verified prepared and
+This rechecks the length of prior calls, copies the verified prepared and
 synteny stages, and appends the new rows to the compact model store. It does
 not repeat Miniprot, DIAMOND or OrionGeno. Use a separate output directory.
 
@@ -429,14 +456,20 @@ recorded alongside the donor alignment. Where the target lacks a resolved
 syntenic anchor, reciprocal protein matches from the existing comparison can
 nominate the same search. These matches must cover at least 90% of the shorter
 target and 75% of the donor, and both proteins must have a unique best partner.
-Refinement can adopt a reciprocal-match extension only when it preserves the
-source CDS in full and in frame.
+If the block points elsewhere, a reciprocal match reaching 90% coverage of
+both proteins and 50% identity can still nominate a single-owner extension.
+Refinement rechecks source retention, reading frame and ownership before
+adopting an extension, including [partial terminal exons](gene-model-refinement.md#automatic-single-locus-model-repairs).
 
 Rescue also checks the same alignments for a shared N-terminal or C-terminal
 deficit, or a gap inside an otherwise aligned protein. Each donor protein must
 be a unique best hit for the target, with the same type of deficit in at least
-two species and a matching synteny anchor in at least one. Miniprot projects
-these proteins in the target gene window. An internal gap repair that relies
+two species and a matching synteny anchor in at least one. For a terminal
+deficit without a matching anchor, two unique reciprocal matches on the
+same side can nominate the search at 50% identity, 90% target coverage
+and 65% donor coverage. Each newly nominated projection must cover at least
+90% of the donor at 50% identity or better and match one coding owner.
+Miniprot projects these proteins in the target gene window. An internal gap repair that relies
 on this evidence requires a partial source CDS, at least 90% in-frame retention,
 and target RNA supporting the revised path or each new splice. Replicated RNA
 for a conflicting original splice holds the repair. Admission replay revalidates
@@ -639,6 +672,11 @@ Input generation exposes this as
 `GG_INPUT_GENE_MODEL_RESCUE_TREE`, since the automatic guide only sees inputs
 in the target workspace. Use the resulting augmented publication directly in
 [fixed-panel refinement](gene-model-refinement.md#use-the-same-fixed-donors-for-rescue-and-refinement).
+
+To screen rRNA-like evidence, pass the same `--rrna-reference` FASTA to
+the donor and target plans. For input generation, set
+`GG_INPUT_GENE_MODEL_RESCUE_RRNA_REFERENCE`. See the
+[scope, audit files and restart rules](rrna-screen.md).
 
 ## Commands and outputs
 

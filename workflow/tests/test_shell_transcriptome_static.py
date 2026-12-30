@@ -482,10 +482,10 @@ def test_transcriptome_core_captures_busco_repro_artifacts_on_failure_paths():
     assert 'if gg_busco_stderr_matches_known_metaeuk_modified_fas_bug "${stderr_log}"; then' in text
     assert "return 10" in text
     assert "Skipping BUSCO outputs for longest CDS because BUSCO hit the known MetaEuk transcriptome bug." in text
-    assert 'run_busco_with_capture "cdna_isoforms" "busco_infile_cdna.fa"' in text
-    assert 'run_busco_with_capture "longest_cds" "busco_infile_cds.fa"' in text
-    assert 'run_busco_with_capture "contamination_removed_longest_cds" "busco_infile_cds.fa"' in text
-    assert 'capture_busco_failure_context "cdna_isoforms" "busco_infile_cdna.fa" "./busco_tmp.stderr.log"' in text
+    assert 'run_busco_with_capture "cdna_isoforms" "${busco_infile}"' in text
+    assert 'run_busco_with_capture "longest_cds" "${busco_infile}"' in text
+    assert 'run_busco_with_capture "contamination_removed_longest_cds" "${busco_infile}"' in text
+    assert 'capture_busco_failure_context "cdna_isoforms" "${busco_infile}" "./busco_tmp.stderr.log"' in text
 
 
 def test_transcriptome_core_uses_array_for_assembly_stat_input_files():

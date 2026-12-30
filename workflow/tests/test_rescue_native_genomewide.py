@@ -283,6 +283,67 @@ def test_donor_free_native_uses_genomic_qc_and_one_model_per_gene(tmp_path, stra
                                  rescue.OwnershipIndex([]), models)
         assert second["genes"]["native"]["status"] == "already_rescued"
         assert models == [model]
+        withheld, rows = [], []
+        minimum = len(model["sequence"]) + 1
+        result = admission.admit(frozen, "Target_species", sequence, 1,
+                                 dict(refinement.DEFAULTS, min_cds_nt=minimum),
+                                 rescue.OwnershipIndex([]), withheld, short_audit=rows)
+        assert withheld == [] and result["genes"]["native"]["reasons"] == ["short_complete_cds"]
+        assert {row[2] for row in rows} == {"native.t", "native.alt"}
+        assert all(row[11] == "none" for row in rows)
+
+
+def test_rrna_paired_admission_equals_full_blast_after_model_changes(tmp_path, monkeypatch):
+    rrna = rescue.rescue_rrna
+    rng = random.Random(104)
+    truth = ''.join(rng.choices('ACGT', k=300))
+    reverse = str(Seq(truth).reverse_complement()).lower().replace('t', 'u')
+    reference = tmp_path / 'rrna.fa'
+    reference.write_text('>rrna\n' + truth + '\n')
+    spec = rrna.rna.reference(reference)
+    monkeypatch.setattr(rrna.rna, 'BATCH_BP', 105_000)
+
+    def model(key, dna):
+        return dict(query=key, sequence=dna, problems=[])
+
+    models = [model(str(i), ''.join(rng.choices('ACGT', k=300))) for i in range(760)]
+    models[0]['sequence'] = truth
+    models[400]['sequence'] = reverse
+    models[705]['sequence'] = truth[:150] + 'N' + truth[151:]
+    pair = rrna.rna.ScreenPair()
+    rrna.classify(spec, copy.deepcopy(models[:350]), tmp_path / 'preview.tsv', pair=pair)
+    models[1]['sequence'] = truth
+    models[2]['sequence'] = truth[:100] + 'ACG' + truth[100:]
+    baseline = copy.deepcopy(models)
+    rrna.classify(spec, models, tmp_path / 'fast.tsv', pair=pair)
+    monkeypatch.setattr(rrna.rna, '_word_table', lambda _: None)
+    rrna.classify(spec, baseline, tmp_path / 'full.tsv')
+    assert models == baseline
+    assert [m['query'] for m in models if m['problems']] == ['0', '1', '2', '400', '705']
+    for ext in ('tsv', 'paths.tsv', 'json'):
+        assert (tmp_path / f'fast.{ext}').read_bytes() == (tmp_path / f'full.{ext}').read_bytes()
+
+
+def test_rrna_applies_to_native_paths_before_ranking_and_final_publication(tmp_path):
+    admission = importlib.import_module('rescue_oriongeno_admission')
+    genome, frozen, _, _ = fixture(tmp_path, strand='-', aliases=True)
+    original, guarded = [], []
+    with catalog.indexed_genome(genome) as sequence:
+        args = frozen, 'Target_species', sequence, 1, refinement.DEFAULTS, rescue.OwnershipIndex([])
+        admission.admit(*args, original)
+        reference = tmp_path / 'reference.fa'
+        reference.write_text('>reverse\n' + str(Seq(original[0]['sequence']).reverse_complement()) + '\n')
+        policy = rescue.rescue_rrna.rna.reference(reference)
+        result = admission.admit(*args, guarded, rrna=policy, workdir=tmp_path)
+    assert guarded == []
+    assert result['genes']['native']['status'] == 'withheld_rrna'
+    assert set(result['genes']['native']['withheld_rrna_transcripts']) == {'native.t', 'native.alt'}
+    assert json.loads((tmp_path / 'rrna_native.json').read_text())['checked'] == 1
+    assert len((tmp_path / 'rrna_native.paths.tsv').read_text().splitlines()) == 3
+    original[0]['model_id'] = 'blocked'
+    with pytest.raises(ValueError, match='rRNA-like path blocked'):
+        rescue.rescue_rrna.final_check(policy, [{'model_id': 'clean', 'sequence': 'ATGAAATAA',
+                                                 'alternative_coding_paths': original}], tmp_path)
 
 
 def test_completed_extension_reuses_old_searches_and_publishes_new_native_rescue(hidden_models, monkeypatch):

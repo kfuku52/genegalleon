@@ -1,4 +1,5 @@
 import csv
+import gzip
 import json
 import os
 import random
@@ -943,6 +944,59 @@ def write_small_ds_analysis(tmp_path):
     return analysis, sources
 
 
+def test_dS_retains_the_exact_gzip_read_by_cdskit_and_matches_plain_cli(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import cdskit.dnds
+
+    from workflow.support import pairwise_synteny_ds as ds
+
+    analysis, sources = write_small_ds_analysis(tmp_path)
+    root = tmp_path / "output/genome_evolution/synteny/analysis"
+    root.mkdir(parents=True)
+    analysis = analysis.rename(root / "pair")
+    plain = tmp_path / "plain pairs.tsv"
+    result = subprocess.run(
+        [sys.executable, ds.__file__, "--analysis", analysis, "--target-cds", sources[0], "--query-cds", sources[1],
+         "--target-species", "Target_species", "--query-species", "Query_species", "--output", plain],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["prepared_pairs"] == 2
+    expected = "pair_id\ttarget_gene\tquery_gene\tsequence_1\tsequence_2\n" + "".join(
+        f"Target_species_gene{i}|Query_species_gene{i}\tTarget_species_gene{i}\tQuery_species_gene{i}\tATGGCT\tATGGCT\n"
+        for i in (1, 2))
+    assert plain.read_bytes() == expected.encode()
+    reference = tmp_path / "reference.tsv"
+    estimate = cdskit.dnds.dnds_main
+    estimate(SimpleNamespace(pairs_file=str(plain), outfile=str(reference), codontable=1, threads=1))
+
+    directory = tmp_path / "ds/pair"
+    audit = directory / "aligned_pairs.tsv.gz"
+    observed = []
+
+    def check_input(args):
+        pending = Path(args.pairs_file)
+        assert pending.suffix == ".gz" and not audit.exists()
+        assert not (directory / "aligned_pairs.tsv").exists()
+        assert gzip.decompress(pending.read_bytes()) == plain.read_bytes()
+        observed.append(pending.stat())
+        return estimate(args)
+
+    monkeypatch.setattr(cdskit.dnds, "dnds_main", check_input)
+    inputs = {side: {"fasta": str(path), "genetic_code": 1}
+              for side, path in zip(("target", "query"), sources, strict=True)}
+    plan = {"workspace": str(tmp_path), "ds_tools": {"method": cdskit.dnds.METHOD}, "pairs": [
+        {"analysis_id": "pair", "target_species": "Target_species", "query_species": "Query_species", "ds": inputs}]}
+    ds.estimate_ds(plan, tmp_path / "ds", 1)
+    assert len(observed) == 1 and os.path.samestat(observed[0], audit.stat())
+    assert set(directory.iterdir()) == {audit, directory / "ds.tsv", directory / "summary.json"}
+    assert gzip.decompress(audit.read_bytes()) == plain.read_bytes()
+    assert (directory / "ds.tsv").read_bytes() == reference.read_bytes()
+    summary = json.loads((directory / "summary.json").read_text())
+    assert summary["unique_anchor_pairs"] == sum(summary["status_counts"].values()) == 2
+    assert summary["tools"] == plan["ds_tools"]
+
+
 @pytest.mark.parametrize("collision", ["cds", "symlink", "hardlink", "analysis"])
 def test_codon_alignment_output_cannot_overwrite_inputs(tmp_path, collision):
     from workflow.support.pairwise_synteny_ds import prepare_pairs
@@ -963,12 +1017,16 @@ def test_codon_alignment_output_cannot_overwrite_inputs(tmp_path, collision):
     assert sources[0].read_bytes() == original
 
 
-def test_failed_codon_alignment_preserves_existing_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["pairs.tsv", "pairs.tsv.gz"])
+def test_failed_codon_alignment_preserves_existing_output(tmp_path, monkeypatch, name):
     from workflow.support import pairwise_synteny_ds as ds
 
     analysis, sources = write_small_ds_analysis(tmp_path)
-    output = tmp_path / "pairs.tsv"
-    output.write_text("previous complete result\n")
+    output = tmp_path / name
+    previous = b"previous complete result\n"
+    if output.suffix == ".gz":
+        previous = gzip.compress(previous)
+    output.write_bytes(previous)
     calls = []
     def fail_second(pair, sequences, code):
         calls.append(pair)
@@ -978,8 +1036,8 @@ def test_failed_codon_alignment_preserves_existing_output(tmp_path, monkeypatch)
     monkeypatch.setattr(ds, "align_pair", fail_second)
     with pytest.raises(RuntimeError, match="alignment failed"):
         ds.prepare_pairs(analysis, sources, ("Target_species", "Query_species"), 1, output)
-    assert output.read_text() == "previous complete result\n"
-    assert list(tmp_path.glob(".pairs.tsv.*.tmp")) == []
+    assert output.read_bytes() == previous
+    assert set(tmp_path.iterdir()) == {analysis, *sources, output}
 
 
 @pytest.mark.parametrize("stdout,message", [
@@ -1076,7 +1134,7 @@ def test_length_source_change_redraws_dS_only_and_failed_filter_preserves_plots(
     assert (root / "ds/pair/ds.tsv").stat().st_mtime_ns == ds_mtime
 
 
-@pytest.mark.parametrize("defect", ["wrong_pair", "duplicate_pair", "wrong_code", "wrong_method", "missing_column",
+@pytest.mark.parametrize("defect", ["estimator_failure", "wrong_pair", "duplicate_pair", "wrong_code", "wrong_method", "missing_column",
                                     "wrong_schema", "wrong_semantics", "unknown_status"])
 def test_dS_stage_checks_report_identity_not_just_row_count(tmp_path, monkeypatch, defect):
     import cdskit.dnds
@@ -1092,9 +1150,11 @@ def test_dS_stage_checks_report_identity_not_just_row_count(tmp_path, monkeypatc
     plan = {"workspace": str(tmp_path), "ds_tools": {}, "pairs": [
         {"analysis_id": "pair", "target_species": "Target_species", "query_species": "Query_species", "ds": sources}]}
     def fake_prepare(analysis, paths, species, code, output, cpus):
-        output.write_text("audit\n")
+        output.write_bytes(gzip.compress(b"audit\n"))
         return 2
     def bad_report(args):
+        if defect == "estimator_failure":
+            raise ValueError("estimator failed")
         columns = list(cdskit.dnds.REPORT_COLUMNS)
         if defect == "missing_column":
             columns.remove("method")
@@ -1117,6 +1177,7 @@ def test_dS_stage_checks_report_identity_not_just_row_count(tmp_path, monkeypatc
     with pytest.raises(ValueError):
         ds.estimate_ds(plan, tmp_path / "ds", 1)
     assert not (tmp_path / "ds/pair/summary.json").exists()
+    assert not list((tmp_path / "ds/pair").glob("*aligned_pairs*"))
 
 
 def test_real_2x2_dotplots_filter_short_scaffolds_and_share_color_mode_order(tmp_path):

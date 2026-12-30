@@ -1,4 +1,5 @@
 """Real R worker isolation and equivalent PDF drawing commands."""
+import gzip
 import json
 import os
 import re
@@ -232,6 +233,7 @@ def test_batch_late_receipt_conflict_keeps_pdf_and_cleans_only_its_stage(tmp_pat
     ('last.tsv', None),
     ('panel.tsv', '--panel2=domain,{root}/linked.tsv'),
     ('panel.tsv', '--panel2=alignment,{root}/last.tsv,{root}/panel.tsv'),
+    ('family,1.fa.gz', '--panel11=alignment,{root}/family%2C1.fa.gz'),
     ('missing.tsv', '--convergence={root}/panel.tsv,{root}/missing.tsv'),
     ('plan.json', None),
     ('tree_plot_batch.r', None),
@@ -246,6 +248,8 @@ def test_batch_late_receipt_conflict_keeps_pdf_and_cleans_only_its_stage(tmp_pat
 def test_batch_path_conflict_precedes_all_rendering_and_publication(tmp_path, stub_batch, middle_output, last_arg):
     (tmp_path / 'alias').symlink_to(tmp_path, target_is_directory=True)
     (tmp_path / 'linked.tsv').symlink_to(tmp_path / 'panel.tsv')
+    (tmp_path / 'family,1.fa.gz').write_bytes(gzip.compress(b'>g1\nACGT\n'))
+    (tmp_path / 'family%2C1.fa.gz').symlink_to('family,1.fa.gz')
     for name in ('first.pdf', 'first.tsv', 'middle,stat.tsv', 'last.tsv', 'panel.tsv', 'plan.json.results.json'):
         (tmp_path / name).write_text('original ' + name)
     jobs = [
@@ -262,6 +266,7 @@ def test_batch_path_conflict_precedes_all_rendering_and_publication(tmp_path, st
     assert result.returncode != 0 and 'Conflicting plot batch paths' in result.stderr, result.stderr
     assert not (tmp_path / 'renders').exists()
     assert not (tmp_path / 'new').exists()
+    assert (tmp_path / 'family%2C1.fa.gz').is_symlink()
     assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
 
 
@@ -318,9 +323,7 @@ def test_batch_failed_publication_cleans_scratch_and_stage_in_bracketed_cwd(tmp_
     assert list(cwd.iterdir()) == [output]
 
 
-def test_batch_render_matches_cli_and_recovers_from_one_family_error(tmp_path):
-    (tmp_path/'identity').write_text('a file named like a scalar option')
-    (tmp_path/'tree').mkdir()
+def tree_plot_example(tmp_path):
     stat = tmp_path/'stat.tsv'
     stat.write_text('branch_id\tparent\tsister\tchild1\tchild2\tnode_name\tbl_rooted\tso_event\tso_event_parent\n'
         '4\t-999\t-999\t2\t3\troot\t0\tS\tS\n2\t4\t3\t0\t1\tn4\t1\tS\tS\n'
@@ -328,25 +331,120 @@ def test_batch_render_matches_cli_and_recovers_from_one_family_error(tmp_path):
     args = ['--stat_branch='+str(stat), '--max_delta_intron_present=-0.5', '--panel_widths_mm=tree:60',
             '--panel1=tree,bl_rooted,no,no,L', '--show_branch_id=no', '--event_method=species_overlap',
             '--species_color_table=PLACEHOLDER', '--pie_chart_value_transformation=identity', '--long_branch_display=no']
-    baseline = subprocess.run(['Rscript', str(SUPPORT/'stat_branch2tree_plot.r'), *args], cwd=tmp_path,
-        env={**os.environ, 'GG_TREE_PLOT_CHECK_GGIMAGE':'1'}, capture_output=True)
-    assert baseline.returncode == 0, baseline.stderr.decode()
-    expected = normalized(tmp_path/'stat_branch2tree_plot.pdf')
     domain = tmp_path/'domain.tsv'
     domain.write_text('qacc\tsacc\tstitle\tqlen\tslen\tqstart\tqend\n'
                       'g1\tPF0001\tPF0001,Domain_A\t30\t300\t1\t10\n')
     fasta = tmp_path/'alignment.fa'
     fasta.write_text(''.join(f'>g{i}\n' + 'ACGT'*21 + 'ACGTAA\n' for i in range(1,4)))
+    return args, domain, fasta
+
+
+@pytest.mark.parametrize('kind', ['alignment', 'domain'])
+def test_batch_rejects_direct_cli_escapes_before_reading_or_overwriting_panel(tmp_path, kind):
+    from workflow.support import csubst_site_wrapper as wrapper
+
+    args, domain, fasta = tree_plot_example(tmp_path)
+    folder = tmp_path / 'family,1'
+    folder.mkdir()
+    alias = tmp_path / 'alias'
+    alias.symlink_to(folder, target_is_directory=True)
+    alignment = folder / 'a.fa.gz'
+    alignment.write_bytes(gzip.compress(fasta.read_bytes()))
+    table = folder / 'domain.tsv'
+    table.write_bytes(domain.read_bytes())
+    panels = wrapper.build_tree_plot_panel_args(str(table), 'csubst.fasta', '5', str(alignment))
+    panel = next(arg for arg in panels if f'={kind}_urlencoded,' in arg)
+    # Neither the real path nor its directory alias is the literal %2C token
+    # checked by the worker. Decoding it here would let a PDF replace the input.
+    output = alignment if kind == 'alignment' else alias / table.name
+    before = {p: p.read_bytes() for p in folder.iterdir()}
+    plan = tmp_path / 'plan.json'
+    plan.write_text(json.dumps([dict(id='family', cwd=str(tmp_path), args=[*args, panel],
+                                     output=str(output), check_ggimage=False)]))
+    result = subprocess.run(['Rscript', str(SUPPORT / 'tree_plot_batch.r'), str(plan)],
+                            cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1, result.stderr
+    assert 'Loading infiles.' not in result.stdout and 'Starting tree plot.' not in result.stdout
+    receipt = json.loads((tmp_path / 'plan.json.results.json').read_text())
+    assert receipt['results'][0]['exit_code'] == 1
+    assert 'URL-encoded panel paths require direct Rscript invocation' in receipt['results'][0]['detail']
+    assert alias.is_symlink() and alias.resolve() == folder.resolve()
+    assert {p: p.read_bytes() for p in folder.iterdir()} == before
+
+
+@pytest.mark.parametrize('paired', [False, True], ids=['trimmed', 'trimmed-and-untrimmed'])
+def test_csubst_gzip_panels_under_comma_root_match_plain_render(tmp_path, paired):
+    from workflow.support import csubst_site_wrapper as wrapper
+
+    args, domain, fasta = tree_plot_example(tmp_path)
+    root = tmp_path / 'family,1 %2C'
+    output = tmp_path / 'output'
+    output.mkdir()
+    rpsblast = Path(wrapper.get_rpsblast_path(str(root), 'OG'))
+    rpsblast.parent.mkdir(parents=True)
+    rpsblast.write_bytes(domain.read_bytes())
+    target = root / 'data'
+    data = gzip.compress(fasta.read_bytes())
+    target.write_bytes(data)
+    trimmed = root / 'clipkit/OG_cds.clipkit.fa.gz'
+    trimmed.parent.mkdir()
+    trimmed.symlink_to(target)
+    if paired:
+        untrimmed = root / 'mafft/OG_cds.aln.fa.gz'
+        untrimmed.parent.mkdir()
+        untrimmed.write_bytes(data)
+
+    def render(cwd, panels):
+        result = subprocess.run(['Rscript', str(SUPPORT/'stat_branch2tree_plot.r'), *args, *panels],
+                                cwd=cwd, capture_output=True)
+        assert result.returncode == 0, result.stderr.decode()
+        assert b'Adding alignment column' in result.stdout and b'Input alignment is empty' not in result.stdout
+        assert (b'Untrimmed alignment was not provided' in result.stdout) == (not paired)
+        return normalized(cwd / 'stat_branch2tree_plot.pdf')
+
+    reference = render(tmp_path, [f'--panel9=domain,{domain}', f'--panel11=alignment,{fasta}' +
+                                  (f',{fasta}' if paired else '')])
+    panels = wrapper.build_tree_plot_panel_args(
+        str(rpsblast), 'csubst.fasta', '5',
+        wrapper.get_alignment_for_tree_plot(str(root), 'OG', str(output)),
+        wrapper.get_untrimmed_alignment_for_tree_plot(str(root), 'OG', str(output)),
+    )
+    assert render(output, [arg for arg in panels if arg.startswith(('--panel9=', '--panel11='))]) == reference
+    assert trimmed.is_symlink() and target.read_bytes() == data
+    if paired:
+        assert untrimmed.read_bytes() == data
+    assert not list(output.glob('*.plot.fasta'))
+
+
+def test_batch_render_matches_cli_and_recovers_from_one_family_error(tmp_path):
+    (tmp_path/'identity').write_text('a file named like a scalar option')
+    (tmp_path/'tree').mkdir()
+    args, domain, fasta = tree_plot_example(tmp_path)
+    baseline = subprocess.run(['Rscript', str(SUPPORT/'stat_branch2tree_plot.r'), *args], cwd=tmp_path,
+        env={**os.environ, 'GG_TREE_PLOT_CHECK_GGIMAGE':'1'}, capture_output=True)
+    assert baseline.returncode == 0, baseline.stderr.decode()
+    expected = normalized(tmp_path/'stat_branch2tree_plot.pdf')
     rich = [*args,'--panel2=domain,'+str(domain),'--panel3=alignment,'+str(fasta)+','+str(fasta)]
     rendered = subprocess.run(['Rscript',str(SUPPORT/'stat_branch2tree_plot.r'),*rich],cwd=tmp_path,capture_output=True)
     assert rendered.returncode == 0, rendered.stderr.decode()
     expected_rich = normalized(tmp_path/'stat_branch2tree_plot.pdf')
+    compressed = gzip.compress(fasta.read_bytes())
+    # Ordinary batch paths keep literal percent escapes, including on gzip links.
+    trimmed = tmp_path/'trimmed%2C.fa.gz'
+    target = tmp_path/'trimmed-data'
+    target.write_bytes(compressed)
+    trimmed.symlink_to(target.name)
+    untrimmed = tmp_path/'untrimmed.fa.gz'
+    untrimmed.write_bytes(compressed)
+    compressed_args = [*rich[:-1], f'--panel3=alignment,{trimmed},{untrimmed}']
     stale = tmp_path/'bad.pdf'
     stale.write_bytes(b'preserve existing failed output')
     jobs = [{'id':str(i), 'cwd':str(tmp_path), 'args':args, 'output':str(tmp_path/f'{i}.pdf')} for i in (0,2)]
     jobs[0]['args'] = rich
     jobs[0]['check_ggimage'] = False  # Focused replay preserves its direct CLI dependency policy.
     jobs[1]['check_ggimage'] = True   # A later standard job must retain its own policy.
+    jobs.append({'id':'gzip', 'cwd':str(tmp_path), 'args':compressed_args,
+                 'output':str(tmp_path/'gzip.pdf'), 'check_ggimage':False})
     jobs.insert(1, {'id':'bad', 'cwd':str(tmp_path), 'args':['--stat_branch='+str(tmp_path/'missing.tsv')],
                     'output':str(stale)})
     plan = tmp_path/'plan.json'
@@ -355,9 +453,11 @@ def test_batch_render_matches_cli_and_recovers_from_one_family_error(tmp_path):
     assert result.returncode == 1, result.stderr.decode()
     receipts = json.loads(Path(str(plan)+'.results.json').read_text())
     assert receipts['completion_evidence'] is False
-    assert [(row['id'],row['exit_code']) for row in receipts['results']] == [('0',0),('bad',1),('2',0)]
+    assert [(row['id'],row['exit_code']) for row in receipts['results']] == [('0',0),('bad',1),('2',0),('gzip',0)]
     assert stale.read_bytes() == b'preserve existing failed output'
     assert normalized(tmp_path/'0.pdf') == expected_rich
+    assert normalized(tmp_path/'gzip.pdf') == expected_rich
+    assert trimmed.is_symlink() and target.read_bytes() == untrimmed.read_bytes() == compressed
     assert normalized(tmp_path/'2.pdf') == expected
     assert not list(tmp_path.glob('gg-plot-*'))
 

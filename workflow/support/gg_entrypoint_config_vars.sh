@@ -367,6 +367,8 @@ EOF
     gg_genome_annotation_entrypoint.sh)
       cat <<'EOF'
 representative_inputs
+gene_model_min_cds_nt
+gene_model_short_cds_exceptions
 genome_annotation_backend
 expected_annotation_species
 oriongeno_model_profile
@@ -723,6 +725,8 @@ gene_model_refinement_accession_rna
 gene_model_refinement_split_model_merges
 gene_model_refinement_model_repairs
 gene_model_annevo_inputs
+gene_model_min_cds_nt
+gene_model_short_cds_exceptions
 gene_model_oriongeno_inputs
 gene_model_refinement_min_margin
 gene_model_refinement_min_support
@@ -731,6 +735,7 @@ gene_model_refinement_padding
 run_gene_model_rescue
 run_gene_model_rescue_swissprot
 gene_model_rescue_swissprot_dir
+gene_model_rescue_rrna_reference
 gene_model_rescue_donor_plan
 gene_model_refinement_target
 gene_model_rescue_tree

@@ -40,6 +40,8 @@ from Bio.Seq import Seq
 
 try:
     import busco_reference_quality as busco_reference_implementation
+    import rescue_rrna
+    import short_cds_policy as short_cds
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from fasta_sequence_store import exclusive_lock, fasta_records, open_text
@@ -103,6 +105,8 @@ try:
     from stage_output_hashes import hash_outputs, hash_paths
 except ImportError:
     from . import busco_reference_quality as busco_reference_implementation
+    from . import rescue_rrna
+    from . import short_cds_policy as short_cds
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from .cds_model_normalisation import CdsModelNormaliser, phase_conventions
     from .fasta_sequence_store import exclusive_lock, fasta_records, open_text
@@ -173,7 +177,7 @@ PARAMETERS = ("common_references", "nearest_references", "minimum_busco", "cscor
               "minimum_coverage", "minimum_identity", "max_intron", "genome_fallback",
               "minimum_broad_coverage", "minimum_lower_coverage_identity",
               "max_genome_queries", "unanchored_min_species", "terminal_max_extension",
-              "terminal_max_unaligned_c_overhang")
+              "terminal_max_unaligned_c_overhang", "min_cds_nt")
 
 
 try:
@@ -231,6 +235,8 @@ def identities():
     for package in ("locuskit", "kffractbias", "jcvi"):
         versions["source_hashes"].update(package_source_hashes(package))
     versions["implementation"] = digest(__file__)
+    versions["short_cds_implementation"] = {name: digest(Path(__file__).with_name(name))
+                                             for name in ("short_cds_policy.py", "short_cds_gff.py")}
     versions["source_verification_implementation"] = digest(Path(__file__).with_name("rescue_source_verification.py"))
     versions["annevo_candidate_implementation"] = digest(Path(__file__).with_name("annevo_gene_models.py"))
     versions["annevo_alignment_implementation"] = digest(Path(__file__).with_name("gene_model_selection.py"))
@@ -330,6 +336,7 @@ def guide_evidence(path, tree_path, expected_inputs=None, nearest_references=Non
 
 def build_plan(args):
     root = args.output.resolve()
+    screen = rescue_rrna.configure(root, args)
     root.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(root / ".plan.lock"):
         if (args.max_genome_queries < 0 or args.unanchored_min_species < 1
@@ -351,6 +358,8 @@ def build_plan(args):
             if root == donor_root or root.is_relative_to(donor_root) or donor_root.is_relative_to(root):
                 raise ValueError("Use separate output roots for the frozen donor pool and its targets")
             donor_plan = load(donor_root, inspect_only=True)
+            if donor_plan["request"].get("rrna") != screen:
+                raise ValueError("Use the same rRNA reference and software for the donor and target plans")
             donor_tools = donor_plan["request"]["tools"]
             current_tools = identities()
             if donor_tools != current_tools:
@@ -431,6 +440,7 @@ def build_plan(args):
         if args.genetic_codes:
             files.append(str(args.genetic_codes.resolve()))
         params = {key: getattr(args, key) for key in PARAMETERS}
+        params.update(short_cds.freeze(params["min_cds_nt"], getattr(args, "short_cds_exceptions", None)))
         profiles_path = getattr(args, "species_profiles", None)
         profiles = read_profiles(profiles_path, sources)
         if profiles_path:
@@ -442,6 +452,9 @@ def build_plan(args):
                    "tools": current_tools if donor_plan is not None else identities(), "tree_metric": "unit_edges" if topology_only else "patristic_distance",
                    "gemoma_jar": str(args.gemoma_jar.resolve()) if args.gemoma_jar else None,
                    "gemoma_java": None}
+        if exceptions := params.get("short_cds_exceptions"):
+            short_cds.verify(params)
+            request["files"][exceptions["path"]] = exceptions["sha256"]
         if donor_plan:
             prior = donor_plan["request"]
             names = donor_plan["species"]
@@ -464,6 +477,8 @@ def build_plan(args):
                     path = directory / "receipt.json"
                     if not verified_dependency(proof, directory, key):
                         raise ValueError("Frozen donor preparation is missing or corrupt: " + name)
+                    if screen:
+                        rescue_rrna.check_panel(directory, screen)
                     donor_receipts[name] = digest(path)
                     proof.check({path: donor_receipts[name]})
             request["fixed_donor_pool"]["prepared_receipts"] = donor_receipts
@@ -484,6 +499,11 @@ def build_plan(args):
         prediction_cache = getattr(args, "prediction_cache", None)
         if prediction_cache:
             request["prediction_cache"] = frozen_prediction_cache_key(prediction_cache, targets)
+            cache = request["prediction_cache"]
+            raw = (Path(cache["root"]) / "plan.json").read_bytes()
+            require_same_key(cache["plan_sha256"], hashlib.sha256(raw).hexdigest())
+            if json.loads(raw).get("request", {}).get("rrna"):
+                raise ValueError("Cannot use a screened prediction cache to plan unscreened rescue")
         prediction_sources = {name: sources[name] for name in targets}
         if getattr(args, "oriongeno_inputs", None):
             import annevo_gene_models
@@ -530,6 +550,11 @@ def build_plan(args):
             request["files"][request["gemoma_java"]] = digest(request["gemoma_java"])
             request["gemoma_java_version"] = subprocess.check_output(
                 [request["gemoma_java"], "-version"], stderr=subprocess.STDOUT, text=True).strip()
+        if screen:
+            request["rrna"] = screen
+            request["files"][screen["file"]] = screen["digest"]
+            rescue_rrna.separate(root, request["files"])
+            rescue_rrna.validate(request)
         path = root / "plan.json"
         if path.exists():
             old = json.loads(path.read_text())
@@ -594,9 +619,14 @@ def build_plan(args):
 
 def load(root, *, inspect_only=False):
     plan = json.loads((root / "plan.json").read_text())
+    rescue_rrna.validate(plan["request"])
+    if "rrna" in plan["request"]:
+        rescue_rrna.separate(root, plan["request"]["files"])
     if (plan["request"]["schema"] != SCHEMA
             or (not inspect_only and plan["request"]["tools"] != identities())):
         raise ValueError("Rescue schema/tools changed; use a new output directory")
+    if not inspect_only:
+        short_cds.verify(plan["request"].get("parameters", {}))
     plan_digest(root, plan)
     donor_pool = plan["request"].get("fixed_donor_pool")
     if donor_pool and digest(Path(donor_pool["root"]) / "plan.json") != donor_pool["plan_sha256"]:
@@ -623,6 +653,7 @@ def plan_digest(root, plan, *, verification=None):
 
 
 def verify_sources(plan, names, keys, *, verification=None):
+    rescue_rrna.validate(plan["request"])
     paths = [plan["request"]["sources"][n][k] for n in names for k in keys]
     current = (verification if verification is not None else RescueSourceBatch(plan)).read(paths)
     if any(plan["request"]["files"][p] != value for p, value in current.items()):
@@ -785,11 +816,15 @@ def prepared(root, plan, name, source_snapshot=None):
             copy_verified_comparison(prior, tmp, {"plan": pool["plan_sha256"], "species": name},
                                      receipt_sha256=pool.get("prepared_receipts", {}).get(name))
             return
-        genes, meta = prepare_rescue_genome(source, tmp, "genes", 1.0)
+        options = {"rrna": plan["request"]["rrna"]} if "rrna" in plan["request"] else {}
+        genes, meta = prepare_rescue_genome(source, tmp, "genes", 1.0, **options)
         atomic_json(tmp / "mapping.json", meta)
         atomic_json(tmp / "positions.json", [vars(g) for g in genes])
     publication = {'publication_guard': lambda: source_snapshot.check([name])} if source_snapshot else {}
-    return stage(root, Path("prepared") / name, key, build, guard, **publication)
+    result = stage(root, Path("prepared") / name, key, build, guard, **publication)
+    if "rrna" in plan["request"]:
+        rescue_rrna.check_panel(result, plan["request"]["rrna"])
+    return result
 
 
 def parse_anchors(path):
@@ -1768,8 +1803,18 @@ def write_rescue_models(directory, models, genetic_code, *, compact, publication
                     {"schema": 1, **counts, "unresolved_queries": unresolved_count})
 
 
-def rescue(root, plan, name, cpus, interval_workers=None, *, phase="all"):
+def rescue(root, plan, name, cpus, interval_workers=None, *, phase="all", protein_evidence=None):
     with ReceiptSnapshot(lambda directory, key: verified(directory, key, hash_workers=cpus)) as dependencies:
+        contract = (plan['request'].get('admission_cache') or {}).get('contract', {})
+        if contract.get('scope') == 'protein_evidence':
+            import rescue_oriongeno_admission
+            if protein_evidence is None or name not in plan['species'] or phase != 'all':
+                raise ValueError('Use protein_evidence.py rescue with the pinned evidence configuration')
+            require_same_key(contract['policy'], protein_evidence.contract)
+            return rescue_oriongeno_admission.extend_worker(root, plan, name, cpus, dependencies,
+                                                            protein_evidence=protein_evidence)
+        if protein_evidence is not None:
+            raise ValueError('Protein evidence requires a dedicated replay plan')
         return _rescue(root, plan, name, cpus, interval_workers, phase, dependencies)
 
 
@@ -1849,9 +1894,13 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
     def build(tmp):
         native = bool(request.get("annevo") or request.get("oriongeno"))
         with contextlib.closing(DeferredPredictions(tmp, native=native)) as deferred:
-            build_models(tmp, deferred)
+            short_audit = []
+            build_models(tmp, deferred, short_audit)
+            if phase != "predict":
+                short_cds.verify(params)
+                short_cds.write(tmp, short_audit)
 
-    def build_models(tmp, deferred):
+    def build_models(tmp, deferred, short_audit):
         from gene_model_catalog import indexed_genome
         expanded_genome_sha256 = None
         genomewide_audit = None
@@ -2022,11 +2071,16 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
                     else:
                         retain_predictions(candidate_audits.read_local_checkpoint(handle, compact=False))
                 (tmp / LOCAL_VALIDATED).unlink()
+
+            rrna_pair = (rescue_rrna.rna.ScreenPair() if request.get("rrna") and
+                         checkpoint is None and phase != "predict" else None)
+
             def unresolved_regions():
                 preview = [{**m, "problems": list(m["problems"])} for m in validated]
+                rescue_rrna.classify(request.get("rrna"), preview, tmp / "rrna_preview.tsv", pair=rrna_pair)
                 reassess_unanchored_models(preview, params["unanchored_min_species"], ownership=placement_ownership)
                 preview = consolidate(preview, existing, name, plan.get("nearest_references", {}).get(name, ()),
-                                      retained_paths=retained_paths)
+                                      retained_paths=retained_paths, params=params)
                 resolved = {m["query"] for m in preview if m["status"] in {"accepted", "duplicate_support", "accepted_alternative_path"}}
                 return [r for r in candidate_regions if r["id"] not in resolved]
             # A verified whole-genome cache already covers these queries,
@@ -2212,14 +2266,17 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             if validation_runs:
                 memo["parallel_validation"] = validation_runs
             atomic_json(tmp / "raw_validation_memo.json", memo)
+            rescue_rrna.classify(request.get("rrna"), validated, tmp / "rrna_candidates.tsv", pair=rrna_pair)
+            rrna_pair = None
             placement = reassess_unanchored_models(validated, params["unanchored_min_species"], ownership=placement_ownership)
             models = consolidate(validated, existing, name, plan.get("nearest_references", {}).get(name, ()),
-                                 retained_paths=retained_paths)
+                                 retained_paths=retained_paths, params=params, short_audit=short_audit)
             if request.get('oriongeno_without_donor'):
                 import rescue_oriongeno_admission
                 require_same_key(rescue_oriongeno_admission.contract(), request['oriongeno_without_donor'])
                 standalone = rescue_oriongeno_admission.admit(
-                    request['oriongeno'], name, genome, source['genetic_code'], params, placement_ownership, models)
+                    request['oriongeno'], name, genome, source['genetic_code'], params, placement_ownership, models,
+                    short_audit=short_audit, rrna=request.get("rrna"), workdir=tmp)
                 atomic_json(tmp / rescue_oriongeno_admission.AUDIT, standalone)
             if checkpoint is None:
                 targeted = search_model_repair_targets(tmp, repair_targets, existing, placement_ownership, proteins,
@@ -2228,6 +2285,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             else:
                 targeted = json.loads((tmp / TARGETED_VALIDATED).read_text())
                 (tmp / TARGETED_VALIDATED).unlink()
+            rescue_rrna.classify(request.get("rrna"), targeted, tmp / "rrna_targeted.tsv")
             publish_projections(tmp, models, targeted, placement_ownership, name, genome, source,
                                 params, proteins, architecture_counts)
             verify_model_repair_targets(plan)
@@ -2721,10 +2779,10 @@ def verify_model_repair_targets(plan):
 
 
 def automatic_model_repair_targets(root, plan, species, proteins, params, counts=None):
-    """Use existing syntenic correspondences to revisit clearly shorter CDSs."""
+    """Use existing anchors and protein comparisons to revisit clearly shorter CDSs."""
     counts = defaultdict(int) if counts is None else counts
     architecture = defaultdict(dict)
-    candidates, terminals = defaultdict(list), defaultdict(list)
+    candidates, terminals, unplaced = defaultdict(list), defaultdict(list), defaultdict(list)
     donors = plan['donors'][species]
     if len(donors) < 2:
         return []
@@ -2751,13 +2809,22 @@ def automatic_model_repair_targets(root, plan, species, proteins, params, counts
         anchored = {(target, query) for target, query in interior
                     if len(targets_by_query[query]) == len(queries_by_target[target]) == 1}
         left, right = (target_lengths, donor_lengths) if a == species else (donor_lengths, target_lengths)
-        coverage = (.90, .75) if a == species else (.75, .90)
+        # Keep the ordinary 75% donor floor. Also rank terminal deficits down
+        # to the terminal screen's 65% floor in the same reciprocal pass.
+        coverage = (.90, .65) if a == species else (.65, .90)
         terminal = []
         matches = reciprocal_matches(root / 'synteny' / job['id'] / 'target.query.last', left, right,
                                      min_identity=params['minimum_identity'],
                                      coverage_a=coverage[0], coverage_b=coverage[1],
                                      terminal_hits=terminal, target_is_a=a == species, anchors=queries_by_target)
-        reciprocal = {(x, y) if a == species else (y, x) for x, y, _ in matches}
+        reciprocal, strong = set(), {}
+        for x, y, metrics in matches:
+            pair = (x, y) if a == species else (y, x)
+            covered = min(metrics['coverage_a'], metrics['coverage_b'])
+            if covered >= .75:
+                reciprocal.add(pair)
+            if metrics['identity'] >= .50:
+                strong[pair] = covered
         for owners, source, query, ambiguous in rescue_architecture.complementary_targets(
                 root / 'synteny' / job['id'] / 'target.query.last', a == species, target_lengths, donor_lengths,
                 root / 'prepared' / species / 'genes.bed', root / 'prepared' / donor / 'genes.bed',
@@ -2766,7 +2833,10 @@ def automatic_model_repair_targets(root, plan, species, proteins, params, counts
         for target, query, side in terminal:
             locus = locus_ids.get(target)
             if locus:
-                terminals[locus, side].append((donor, query, query in queries_by_target.get(target, ())))
+                terminals[locus, side].append((donor, query, query in queries_by_target.get(target, ()),
+                                               (target, query) in strong))
+                if side == 'internal':
+                    strong.pop((target, query), None)
         for target, query in sorted(anchored | reciprocal):
             locus = locus_ids.get(target)
             target_length = target_lengths.get(target, 0)
@@ -2778,18 +2848,34 @@ def automatic_model_repair_targets(root, plan, species, proteins, params, counts
             elif targets_by_query.get(query, {target}) == {target} and queries_by_target.get(target, {query}) == {query}:
                 basis = 'reciprocal_locus'
             else:
+                if strong.get((target, query), 0) >= .90:
+                    unplaced[locus].append((donor, query))
                 continue
             candidates[locus].append({'species': species, 'gene_id': locus, 'donor': donor,
                                       'query': query, basis: locus})
     for (locus, side), rows in terminals.items():
-        if len({donor for donor, _, _ in rows}) < 2 or not any(anchored for _, _, anchored in rows):
+        sequence_only = not any(anchored for _, _, anchored, _ in rows)
+        if sequence_only:
+            if side == 'internal':
+                continue
+            rows = [row for row in rows if row[3]]
+        if len({row[0] for row in rows}) < 2:
             continue
         nominated = {(r['donor'], r['query']) for r in candidates[locus]}
-        for donor, query, _ in rows:
+        for donor, query, _, _ in rows:
             if (donor, query) not in nominated:
                 candidates[locus].append({'species': species, 'gene_id': locus, 'donor': donor, 'query': query,
+                                          **({'sequence_extension': True} if sequence_only else {}),
                                           **({'internal_gap_locus': locus} if side == 'internal' else
                                              {'terminal_locus': locus, 'terminal_side': side})})
+    # A different block assignment alone cannot veto a full reciprocal match.
+    # Preserve existing terminal nominations and their side-specific checks.
+    for locus, pairs in unplaced.items():
+        nominated = {(r['donor'], r['query']) for r in candidates[locus]}
+        for donor, query in pairs:
+            if (donor, query) not in nominated:
+                candidates[locus].append({'species': species, 'gene_id': locus, 'donor': donor, 'query': query,
+                                          'reciprocal_locus': locus, 'sequence_extension': True})
     targets = [row for locus in sorted(candidates) if len({r['donor'] for r in candidates[locus]}) >= 2
                for row in candidates[locus]]
     return rescue_architecture.add_targets(targets, species, architecture, counts)
@@ -2883,11 +2969,15 @@ def validate_model_repair_predictions(predictions, queries, ownership, genome, c
             for reason in candidate['problems'] or ['outside_projection_window']:
                 counts[reason] += 1
             continue
+        if target.get('sequence_extension') and (candidate['identity'] < .50 or candidate['coverage'] < .90):
+            counts['weak_terminal_projection'] += 1
+            continue
         candidate['start'] = min(b[0] for b in candidate['cds'])
         candidate['end'] = max(b[1] for b in candidate['cds'])
         existing = ownership.overlapping(candidate)
         identifiers = sorted(row['gene_id'] for row in existing)
         if (target['gene_id'] not in identifiers or any(row['strand'] != candidate['strand'] for row in existing)
+                or (target.get('sequence_extension') and len(identifiers) != 1)
                 or (target.get('architecture_owners') and sorted(target['architecture_owners']) != identifiers)):
             counts['projection_ownership_mismatch'] += 1
             continue
@@ -2913,7 +3003,7 @@ def replay_model_repair_search(directory, targets, ownership, proteins, genome, 
     queries = {key: {**row, **current[identity(row)]} for key, row in old.items() if identity(row) in current}
     for key, row in queries.items():
         for flag in ('syntenic_locus', 'reciprocal_locus', 'internal_gap_locus', 'terminal_locus', 'terminal_side',
-                     'architecture_owners', 'ambiguous_projection'):
+                     'architecture_owners', 'ambiguous_projection', 'sequence_extension'):
             if flag not in current[identity(old[key])]:
                 row.pop(flag, None)
     if not queries:
@@ -3056,7 +3146,8 @@ def model_repair_candidates(models, ownership, species, source_gff):
     return published
 
 
-def consolidate(validated, existing, species, nearest=(), *, retained_paths=None, ownership=None):
+def consolidate(validated, existing, species, nearest=(), *, retained_paths=None, ownership=None,
+                params=None, short_audit=None):
     if ownership is None:
         ownership = OwnershipIndex(existing)
     unique = {}
@@ -3078,6 +3169,11 @@ def consolidate(validated, existing, species, nearest=(), *, retained_paths=None
             previous_axis, previous_blocks = axis, blocks
         else:
             model["start"], model["end"] = start, end
+        # Length is admission policy, independent of the reusable raw validation.
+        # Gate before ranking so a withheld path cannot suppress a longer one.
+        if (species and model.get("sequence") and not set(model["problems"]) - placement_problems
+                and not short_cds.allows(params or {}, species, model.get("search") or "rescue", model, short_audit)):
+            model["problems"] = [*model["problems"], short_cds.PROBLEM]
         # Historical status cannot replace current QC. Only source-bound,
         # unchanged complete CDS can retain their existing annotation position.
         model.pop('retained_coding_path', None)
@@ -3227,6 +3323,24 @@ def refine_gemoma(tmp, root, plan, source, regions, genome, validated, cpus):
                 validated.append(check_interval(checked))
 
 
+def admitted_rescue_models(models, species, params, nearest, audit):
+    """Recheck frozen primary and alternative paths before deriving a new bundle."""
+    for model in models:
+        paths = [model, *model.get("alternative_coding_paths", ())]
+        kept = [p for p in paths if short_cds.allows(params, species, "frozen_rescue", p, audit)]
+        if len(kept) == len(paths):
+            yield model
+            continue
+        # The old path ranking and donor counts no longer describe this group.
+        for path in kept:
+            for key in ("alternative_coding_paths", "path_selection", "locus_support", "parent_model_id"):
+                path.pop(key, None)
+            path.update(status="accepted", start=min(a for a, _, _ in path["cds"]),
+                        end=max(b for _, b, _ in path["cds"]))
+        resolve_coding_paths(kept, nearest)
+        yield from (p for p in kept if p["status"] == "accepted")
+
+
 def rescue_selection_attributes(model, path=None):
     """Export locus corroboration without assigning it to every coding path."""
     selection = model.get("path_selection")
@@ -3264,17 +3378,38 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
         for subdir in ("species_cds", "species_gff", "anchor_admission"):
             (tmp / subdir).mkdir()
         rows = []
+        import short_cds_gff
+        short_audit = []
         admission_summaries = {}
         alternative_counts = {}
         for name in names:
             source = plan["request"]["sources"][name]
-            models = list(iter_accepted_models(root / "rescued" / name, verification=source_proof))
+            params = plan["request"].get("parameters", {})
+            worker = root / "rescued" / name
+            models = list(admitted_rescue_models(iter_accepted_models(worker, verification=source_proof),
+                          name, params, plan.get("nearest_references", {}).get(name, ()),
+                          None if (worker / short_cds.AUDIT).is_file() else short_audit))
+            if screen := plan["request"].get("rrna"):
+                folder = tmp / "rrna" / name
+                folder.mkdir(parents=True)
+                rescue_rrna.final_check(screen, models, folder)
+                for kind in ("input", "corrected", "anchors"):
+                    for suffix in ("json", "tsv"):
+                        filename = f"rrna_{kind}.{suffix}"
+                        shutil.copyfile(root / "prepared" / name / filename, folder / filename)
             alternative_counts[name] = sum(len(m.get("alternative_coding_paths", [])) for m in models)
             cds = final_path(tmp / "species_cds" / (name + ".rescue.cds.fa"))
             gff = final_path(tmp / "species_gff" / (name + ".rescue.gff3"))
+            mapping = json.loads((root / "prepared" / name / "mapping.json").read_text())
+            withheld = short_cds_gff.evaluate(source["gff"], source["genome"], name, source["genetic_code"],
+                                               params, short_audit, mapping=mapping)
+            excluded = {(alias, dna) for aliases, dna in withheld.values() for alias in aliases}
             existing_ids = set()
             with text_writer(cds) as out:
                 for identifier, header, sequence in fasta_records(Path(source["fasta"])):
+                    if excluded and any((key, sequence.upper()) in excluded
+                                        for key in (identifier, identifier.removeprefix(name + "_"))):
+                        continue
                     if identifier in existing_ids:
                         raise ValueError("Duplicate original CDS ID")
                     existing_ids.add(identifier)
@@ -3283,8 +3418,7 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
                     if model["model_id"] in existing_ids:
                         raise ValueError("Rescued ID collides with original")
                     out.write(f">{model['model_id']}\n{model['sequence']}\n")
-            mapping = json.loads((root / "prepared" / name / "mapping.json").read_text())
-            with open_text(Path(source["gff"])) as original, text_writer(gff) as out:
+            with contextlib.closing(short_cds_gff.filtered_lines(source["gff"], withheld)) as original, text_writer(gff) as out:
                 gff_ids = set()
                 embedded_directive, last_line = "", ""
                 for line in original:
@@ -3346,7 +3480,7 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
                                                 model["strand"], str(phase), f"ID={alt_id}.cds{i};Parent={alt_id}"]) + "\n")
                 if embedded_directive:
                     out.write(embedded_directive)
-                    shutil.copyfileobj(original, out)
+                    out.writelines(original)
             # Exercise the same full-ID annotation mapping used by downstream synteny.
             check = tmp / ("check_" + name)
             check.mkdir()
@@ -3362,6 +3496,8 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
             rows.append((name, len(existing_ids), len(models), len(existing_ids) + len(models),
                          source["quality"]["complete_pct"], str(root / destination / "species_cds" / cds.name),
                          str(root / destination / "species_gff" / gff.name), source["genome"]))
+        short_cds.verify(plan["request"].get("parameters", {}))
+        short_cds.write(tmp, short_audit, include=(root / "rescued" / name for name in names))
         write_tsv(tmp / "inputs.tsv", ("species", "original_cds", "rescued_models", "augmented_cds", "busco_before_pct",
                                         "cds", "gff", "genome"), rows)
         atomic_json(tmp / "summary.json", {"counting_unit": "new gene model", "species": len(rows),
@@ -3598,12 +3734,14 @@ def parser():
     plan = sub.add_parser("plan", help="Freeze sources, five common references, nearest donors and self jobs")
     for name in ("cds-dir", "gff-dir", "genome-dir", "busco-dir", "tree", "output"):
         plan.add_argument("--" + name, type=Path, required=True)
+    plan.add_argument("--rrna-reference", type=Path, help="Local rRNA FASTA to screen donor CDS and new rescue paths")
     plan.add_argument("--common-references", type=int, default=5)
     plan.add_argument("--donor-plan", type=Path,
                       help="Frozen ordinary rescue plan defining donor-only sources and common references")
     plan.add_argument("--guide-tree-receipt", type=Path, help="Optional frozen pre-rescue BUSCO k-mer guide receipt")
     plan.add_argument("--nearest-references", type=int, default=3)
     plan.add_argument("--minimum-busco", type=float, default=90)
+    short_cds.add_arguments(plan)
     plan.add_argument("--genetic-code", type=int, default=1)
     plan.add_argument('--transcriptome-assembly-dir', type=Path,
                       help='Known assembly-only species to omit from genomic rescue')

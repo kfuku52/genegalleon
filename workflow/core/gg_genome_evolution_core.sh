@@ -816,11 +816,15 @@ run_one_genome_species_busco() {
   local busco_lineage_name=${10}
   local busco_work_root=""
   busco_work_root=$(mktemp -d "${busco_tmp_root}/busco.${sp_ub}.XXXXXX")
-  seqkit seq --threads "${busco_threads}" "${seq_full}" --out-file "${busco_work_root}/input.fasta"
+  local busco_input_fasta
+  if ! busco_input_fasta=$(gg_stage_busco_fasta "${seq_full}" "${busco_work_root}/input.fasta" "${busco_threads}"); then
+    rm -rf -- "${busco_work_root}"
+    return 1
+  fi
   if ! (
     cd "${busco_work_root}"
     gg_run_busco_with_metaeuk_modified_fas_compat \
-      --in "input.fasta" \
+      --in "${busco_input_fasta##*/}" \
       --mode "${busco_mode}" \
       --out "busco_tmp" \
       --cpu "${busco_threads}" \
@@ -1956,6 +1960,13 @@ build_astral_input() {
   return 0
 }
 
+remove_iqtree_scratch() {
+  local prefix=$1
+  shift
+  # The shared scratch directory may also contain older alignments with this prefix.
+  rm -f -- "${prefix}."{bionj,ckp.gz,iqtree,log,mldist,model.gz,treefile,uniqueseq.phy} "$@"
+}
+
 optimize_astral_tree_branch_lengths() {
   local astral_support_tree=$1
   local concat_alignment=$2
@@ -1964,37 +1975,38 @@ optimize_astral_tree_branch_lengths() {
   local tag=$5
   local tmp_topology="tmp.astral.${tag}.topology.nwk"
   local iqtree_prefix="tmp.astral.${tag}.optimized"
-  local tmp_concat_alignment="tmp.astral.${tag}.concat.fasta"
   local tmp_rooted_optimized_tree="tmp.astral.${tag}.optimized.rooted.nwk"
   local tmp_optimized_tree_with_support="tmp.astral.${tag}.optimized.with_support.nwk"
+
+  local -a scratch_files=("${tmp_topology}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}")
 
   if [[ ! -s "${astral_support_tree}" ]]; then
     echo "Warning: Cannot optimize ASTRAL tree branch lengths. Missing tree: ${astral_support_tree}"
     return 1
+  fi
+  # IQ-TREE can accept trailing garbage. Status 2 forbids the q1 fallback
+  # for a damaged input, including an existing zero-byte gzip file.
+  if [[ "${concat_alignment}" == *.gz && -e "${concat_alignment}" ]] && ! gzip -t -- "${concat_alignment}"; then
+    echo "Error: Invalid gzip alignment for ASTRAL ${tag}: ${concat_alignment}" >&2
+    return 2
   fi
   if [[ ! -s "${concat_alignment}" ]]; then
     echo "Warning: Cannot optimize ASTRAL tree branch lengths. Missing alignment: ${concat_alignment}"
     return 1
   fi
 
-  rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
+  remove_iqtree_scratch "${iqtree_prefix}" "${scratch_files[@]}"
   if ! python -m nwkit.tool_trees topology \
     --input "${astral_support_tree}" \
     --output "${tmp_topology}" \
     --parser 0; then
     echo "Warning: Failed to sanitize ASTRAL topology for IQ-TREE branch-length optimization."
-    rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
-    return 1
-  fi
-  seqkit seq --threads 1 "${concat_alignment}" --out-file "${tmp_concat_alignment}"
-  if [[ ! -s "${tmp_concat_alignment}" ]]; then
-    echo "Warning: Failed to prepare alignment for IQ-TREE branch-length optimization: ${concat_alignment}"
-    rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
+    remove_iqtree_scratch "${iqtree_prefix}" "${scratch_files[@]}"
     return 1
   fi
 
-  iqtree \
-    -s "${tmp_concat_alignment}" \
+  if ! iqtree \
+    -s "${concat_alignment}" \
     -te "${tmp_topology}" \
     -m "${model}" \
     -n 0 \
@@ -2002,11 +2014,9 @@ optimize_astral_tree_branch_lengths() {
     "${iqtree_full_mem_args[@]}" \
     --prefix "${iqtree_prefix}" \
     --seed 12345 \
-    --redo
-
-  if [[ ! -s "${iqtree_prefix}.treefile" ]]; then
-    echo "Warning: IQ-TREE optimization did not produce a tree for ${tag}."
-    rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
+    --redo || [[ ! -s "${iqtree_prefix}.treefile" ]]; then
+    echo "Warning: IQ-TREE failed to optimize the tree for ${tag}."
+    remove_iqtree_scratch "${iqtree_prefix}" "${scratch_files[@]}"
     return 1
   fi
 
@@ -2021,7 +2031,7 @@ optimize_astral_tree_branch_lengths() {
   fi
   if [[ ${root_exit_code} -ne 0 || ! -s "${tmp_rooted_optimized_tree}" ]]; then
     echo "Warning: Failed to save optimized ASTRAL ${tag} tree."
-    rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
+    remove_iqtree_scratch "${iqtree_prefix}" "${scratch_files[@]}"
     return 1
   fi
 
@@ -2053,7 +2063,7 @@ optimize_astral_tree_branch_lengths() {
       copy_exit_code=$?
     fi
   fi
-  rm -f -- "${tmp_topology}" "${iqtree_prefix}".* "${tmp_concat_alignment}" "${tmp_rooted_optimized_tree}" "${tmp_optimized_tree_with_support}"
+  remove_iqtree_scratch "${iqtree_prefix}" "${scratch_files[@]}"
 
   if [[ ${copy_exit_code} -ne 0 || ! -s "${optimized_outfile}" ]]; then
     echo "Warning: Failed to write optimized ASTRAL ${tag} tree."
@@ -2611,6 +2621,8 @@ species_tree_clear_managed_directory() {
   rm -rf -- "${directory_path}" "${directory_path}.zip"
 }
 
+# A visible tree directory can be adopted without a manifest. Keep partial
+# results in scratch until publication. The exit trap removes failed attempts.
 tree_attempt=""
 species_tree_prepare_individual() {
   local kind=$1 model=$2 pattern=$3
@@ -3449,13 +3461,28 @@ else
   gg_step_skip "${task}"
 fi
 
-align_species_family() {
-  local source=$1 destination=$2 temporary="tmp.$3.aligned.fa.gz"
-  local -a options=(--seq_type aa)
+# Batch independent families per worker, as for CDSKIT trim. Each alignment
+# still gets its own MAFFT invocation, genetic code and codon mask.
+align_species_families() {
+  local source=$1 pattern=$2 destination=$3 suffix=$4 singleton=$5
+  local infile offset batch_size
+  local -a files=() pairs=() options=(--seq_type aa)
   if [[ "${input_sequence_mode}" == cds ]]; then options=(--seq_type codon --mask_codons); fi
-  cdskit align --strategy standard "${options[@]}" --codon_table "${genetic_code}" --threads 1 \
-    --seq_file "${source}" --out_file "${temporary}" || return $?
-  mv_out "${temporary}" "${destination}"
+  if [[ "${singleton}" == skip ]]; then options+=(--skip-singletons); fi
+  mapfile -t files < <(gg_find_file_basenames "${source}" "${pattern}")
+  echo "Number of input alignments: ${#files[@]}"
+  batch_size=$(( (${#files[@]} + GG_GENOME_PARALLEL_JOBS - 1) / GG_GENOME_PARALLEL_JOBS ))
+  if (( batch_size > 32 )); then batch_size=32; fi
+  for (( offset=0; offset<${#files[@]}; offset+=batch_size )); do
+    pairs=()
+    for infile in "${files[@]:offset:batch_size}"; do
+      pairs+=(--pair "${source}/${infile}" "${destination}/${infile%%.*}${suffix}")
+    done
+    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
+    cdskit align --strategy standard "${options[@]}" --codon_table "${genetic_code}" --threads 1 "${pairs[@]}" &
+    gg_background_register "$!"
+  done
+  wait_for_background_jobs
 }
 
 task="MAFFT alignment"
@@ -3479,30 +3506,7 @@ if [[ ${individual_mafft_needs_update} -eq 1 && ${run_individual_mafft} -eq 1 ]]
   ensure_dir "${dir_single_copy_fasta}"
   gg_step_start "${task}"
 
-  run_mafft() {
-    local infile=$1
-    local infile_base=${infile%%.*}
-    local outfile="${dir_single_copy_mafft}/${infile_base}${single_copy_aln_suffix}"
-    local infile_path="${dir_single_copy_fasta}/${infile}"
-    local num_seq
-    num_seq=$(gg_count_fasta_records "${infile_path}")
-    if [[ ${num_seq} -lt 2 ]]; then
-      echo "Skipped. At least 2 sequences are necessary for MAFFT: ${infile}"
-      return 0
-    fi
-    echo "$(date): start mafft: ${infile_base}"
-    align_species_family "${infile_path}" "${outfile}" "${infile_base}"
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_single_copy_fasta}" "${single_copy_fasta_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_mafft "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  align_species_families "${dir_single_copy_fasta}" "${single_copy_fasta_glob}" "${dir_single_copy_mafft}" "${single_copy_aln_suffix}" skip
   gg_artifact_record "${individual_mafft_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -3668,7 +3672,20 @@ if [[ ${concat_iqtree_pep_needs_update} -eq 1 && ${run_concat_iqtree_protein} -e
   gg_step_start "${task}"
   ensure_dir "${dir_concat_iqtree_pep}"
 
-  ntaxa=$(gg_count_fasta_records "${file_concat_pep}")
+  concat_pep_source="${file_concat_pep}"
+  [[ "${concat_pep_source}" == /* ]] || concat_pep_source="${PWD}/${concat_pep_source}"
+  cd "${dir_concat_iqtree_pep}" || exit 1
+  concat_pep_prefix="tmp.concat.pep.input.fasta"
+  concat_pep_input="${concat_pep_source}"
+  if [[ -n "${species_tree_topology_constraint}" || -n "${species_tree_iqtree_taxa}" ]]; then
+    concat_pep_input="${concat_pep_prefix}"
+    python "${gg_support_dir}/species_tree_constraint.py" \
+      --alignment "${concat_pep_source}" --taxa-list "${species_tree_iqtree_taxa}" \
+      --constraint "${species_tree_topology_constraint}" --scope "${species_tree_topology_constraint_scope}" \
+      --output "./${concat_pep_input}" > topology_constraint.json
+  fi
+
+  ntaxa=$(gg_count_fasta_records "${concat_pep_input}")
   bootstrap_params=(--ufboot 1000 --bnni)
   if [[ ${ntaxa} -lt 4 ]]; then
     bootstrap_params=()
@@ -3678,24 +3695,11 @@ if [[ ${concat_iqtree_pep_needs_update} -eq 1 && ${run_concat_iqtree_protein} -e
     iqtree_mem_args=(-mem "${GG_MEM_TOOL_GB}G")
   fi
 
-  cd "${dir_concat_iqtree_pep}" || exit 1
-  concat_pep_local="tmp.concat.pep.input.fasta"
-  if [[ -n "${species_tree_topology_constraint}" || -n "${species_tree_iqtree_taxa}" ]]; then
-    python "${gg_support_dir}/species_tree_constraint.py" \
-      --alignment "${file_concat_pep}" --taxa-list "${species_tree_iqtree_taxa}" \
-      --constraint "${species_tree_topology_constraint}" --scope "${species_tree_topology_constraint_scope}" \
-      --output "./${concat_pep_local}" > topology_constraint.json
-    ntaxa=$(gg_count_fasta_records "./${concat_pep_local}")
-    bootstrap_params=()
-    if [[ ${ntaxa} -ge 4 ]]; then bootstrap_params=(--ufboot 1000 --bnni); fi
-  else
-    seqkit seq --threads 1 "${file_concat_pep}" --out-file "./${concat_pep_local}"
-  fi
   if iqtree \
-    -s "${concat_pep_local}" \
+    -s "${concat_pep_input}" \
     -st AA \
     -m "${protein_model}" \
-    -pre "${concat_pep_local}" \
+    -pre "${concat_pep_prefix}" \
     -nt "${GG_TASK_CPUS}" \
     "${iqtree_mem_args[@]}" \
     -seed 12345 \
@@ -3712,15 +3716,15 @@ if [[ ${concat_iqtree_pep_needs_update} -eq 1 && ${run_concat_iqtree_protein} -e
     exit "${iqtree_exit_status}"
   else
     echo "IQ-TREE successfully exited with zero status: ${iqtree_exit_status}"
-    out_nwk="${concat_pep_local}.treefile"
+    out_nwk="${concat_pep_prefix}.treefile"
     if [[ -n "${species_tree_topology_constraint}" || -n "${species_tree_iqtree_taxa}" ]]; then
       python "${gg_support_dir}/species_tree_constraint.py" \
-        --alignment "${file_concat_pep}" --taxa-list "${species_tree_iqtree_taxa}" \
+        --alignment "${concat_pep_source}" --taxa-list "${species_tree_iqtree_taxa}" \
         --constraint "${species_tree_topology_constraint}" --scope "${species_tree_topology_constraint_scope}" \
         --tree "${out_nwk}" > topology_constraint.result.json
+      rm -f -- "./${concat_pep_input}"
     fi
     cp_out "${out_nwk}" "${file_concat_iqtree_pep}"
-    rm -f -- "./${concat_pep_local}"
   fi
   cd "${dir_tmp}" || exit 1
   gg_artifact_record "${concat_iqtree_pep_provenance_args[@]}"
@@ -3792,7 +3796,20 @@ if [[ ${concat_iqtree_dna_needs_update} -eq 1 && ${run_concat_iqtree_dna} -eq 1 
   gg_step_start "${task}"
   ensure_dir "${dir_concat_iqtree_dna}"
 
-  ntaxa=$(gg_count_fasta_records "${file_concat_cds}")
+  concat_cds_source="${file_concat_cds}"
+  [[ "${concat_cds_source}" == /* ]] || concat_cds_source="${PWD}/${concat_cds_source}"
+  cd "${dir_concat_iqtree_dna}" || exit 1
+  concat_cds_prefix="tmp.concat.cds.input.fasta"
+  concat_cds_input="${concat_cds_source}"
+  if [[ -n "${species_tree_topology_constraint}" || -n "${species_tree_iqtree_taxa}" ]]; then
+    concat_cds_input="${concat_cds_prefix}"
+    python "${gg_support_dir}/species_tree_constraint.py" \
+      --alignment "${concat_cds_source}" --taxa-list "${species_tree_iqtree_taxa}" \
+      --constraint "${species_tree_topology_constraint}" --scope "${species_tree_topology_constraint_scope}" \
+      --output "./${concat_cds_input}" > topology_constraint.json
+  fi
+
+  ntaxa=$(gg_count_fasta_records "${concat_cds_input}")
   bootstrap_params=(--ufboot 1000 --bnni)
   if [[ ${ntaxa} -lt 4 ]]; then
     bootstrap_params=()
@@ -3802,24 +3819,11 @@ if [[ ${concat_iqtree_dna_needs_update} -eq 1 && ${run_concat_iqtree_dna} -eq 1 
     iqtree_mem_args=(-mem "${GG_MEM_TOOL_GB}G")
   fi
 
-  cd "${dir_concat_iqtree_dna}" || exit 1
-  concat_cds_local="tmp.concat.cds.input.fasta"
-  if [[ -n "${species_tree_topology_constraint}" || -n "${species_tree_iqtree_taxa}" ]]; then
-    python "${gg_support_dir}/species_tree_constraint.py" \
-      --alignment "${file_concat_cds}" --taxa-list "${species_tree_iqtree_taxa}" \
-      --constraint "${species_tree_topology_constraint}" --scope "${species_tree_topology_constraint_scope}" \
-      --output "./${concat_cds_local}" > topology_constraint.json
-    ntaxa=$(gg_count_fasta_records "./${concat_cds_local}")
-    bootstrap_params=()
-    if [[ ${ntaxa} -ge 4 ]]; then bootstrap_params=(--ufboot 1000 --bnni); fi
-  else
-    seqkit seq --threads 1 "${file_concat_cds}" --out-file "./${concat_cds_local}"
-  fi
   if iqtree \
-    -s "${concat_cds_local}" \
+    -s "${concat_cds_input}" \
     -st DNA \
     -m "${nucleotide_model}" \
-    -pre "${concat_cds_local}" \
+    -pre "${concat_cds_prefix}" \
     -nt "${GG_TASK_CPUS}" \
     "${iqtree_mem_args[@]}" \
     -seed 12345 \
@@ -3836,15 +3840,15 @@ if [[ ${concat_iqtree_dna_needs_update} -eq 1 && ${run_concat_iqtree_dna} -eq 1 
     exit "${iqtree_exit_status}"
   else
     echo "IQ-TREE successfully exited with zero status: ${iqtree_exit_status}"
-    out_nwk="${concat_cds_local}.treefile"
+    out_nwk="${concat_cds_prefix}.treefile"
     if [[ -n "${species_tree_topology_constraint}" || -n "${species_tree_iqtree_taxa}" ]]; then
       python "${gg_support_dir}/species_tree_constraint.py" \
-        --alignment "${file_concat_cds}" --taxa-list "${species_tree_iqtree_taxa}" \
+        --alignment "${concat_cds_source}" --taxa-list "${species_tree_iqtree_taxa}" \
         --constraint "${species_tree_topology_constraint}" --scope "${species_tree_topology_constraint_scope}" \
         --tree "${out_nwk}" > topology_constraint.result.json
+      rm -f -- "./${concat_cds_input}"
     fi
     cp_out "${out_nwk}" "${file_concat_iqtree_dna}"
-    rm -f -- "./${concat_cds_local}"
   fi
   cd "${dir_tmp}" || exit 1
   gg_artifact_record "${concat_iqtree_dna_provenance_args[@]}"
@@ -3913,37 +3917,30 @@ if [[ ${individual_iqtree_pep_needs_update} -eq 1 && ${run_individual_iqtree_pep
     fi
     actual=$(sha256sum < "${snapshot}")
     [[ "${actual%% *}" == "${checksum}" ]] || { echo "Changed alignment: ${infile}" >&2; return 1; }
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      # Count the normalized output we already need, avoiding a second
-      # SeqKit process and another decompression of the same alignment.
-      seqkit seq --threads 1 "${snapshot}" > "tmp.${infile_base}.pep.fasta"
-      num_seq=$(awk '/^>/{n++} END{print n+0}' "tmp.${infile_base}.pep.fasta")
-    else
-      num_seq=$(gg_count_fasta_records "${snapshot}")
-    fi
+    [[ -s "${snapshot}" ]] || { echo "Empty alignment: ${infile}" >&2; return 1; }
+    num_seq=$(gg_count_fasta_records "${snapshot}") || return $?
     if [[ ${num_seq} -lt 3 ]]; then
       echo "Skipped. At least 3 sequences are necessary for IQ-TREE: ${infile}"
       : > "${tree_attempt}/${key}.skipped"
       rm -f -- "${snapshot}"
-      if [[ "${input_sequence_mode}" == "protein" ]]; then
-        rm -f -- "tmp.${infile_base}.pep.fasta"
-      fi
       return 0
     fi
+    local alignment="${snapshot}"
     if [[ "${input_sequence_mode}" != "protein" ]]; then
-      seqkit translate --transl-table "${genetic_code}" --threads 1 "${snapshot}" \
-        > "tmp.${infile_base}.pep.fasta"
+      alignment="${tree_attempt}/tmp.${infile_base}.pep.fasta"
+      seqkit translate --transl-table "${genetic_code}" --threads 1 "${snapshot}" > "${alignment}" || return $?
+      rm -f -- "${snapshot}"
     fi
     iqtree \
-      -s "tmp.${infile_base}.pep.fasta" \
+      -s "${alignment}" \
       -m "${protein_model}" \
       -T 1 \
       "${iqtree_parallel_mem_args[@]}" \
       --prefix "tmp.${infile_base}" \
       --seed 12345 \
-      --redo
-    species_tree_checkpoint_result "tmp.${infile_base}.treefile" "${key}"
-    rm -f -- "${snapshot}" "tmp.${infile_base}."*
+      --redo || return $?
+    species_tree_checkpoint_result "tmp.${infile_base}.treefile" "${key}" || return $?
+    remove_iqtree_scratch "tmp.${infile_base}" "${alignment}"
   }
 
   while IFS=$'\t' read -r input_alignment_file input_checksum tree_key; do
@@ -3985,12 +3982,9 @@ if [[ ${astral_pep_needs_update} -eq 1 && ${run_astral_pep} -eq 1 ]]; then
   species_tree_materialize_directory "${dir_single_copy_iqtree_pep}"
   ensure_dir "${dir_single_copy_iqtree_pep}"
   gg_step_start "${task}"
-  rm -rf -- "${dir_astral_pep}"
-  ensure_dir "${dir_astral_pep}"
+  tree_attempt=$(mktemp -d "${dir_tmp}/.astral-pep.XXXXXXXX")
 
-  if compgen -G "tmp.astral.*" > /dev/null; then
-    rm -f -- tmp.astral.*
-  fi
+  rm -f -- tmp.astral.merged.iqtree.nwk tmp.astral.out.tree tmp.astral.log.txt
 
   if ! build_astral_input "${dir_single_copy_iqtree_pep}" "tmp.astral.merged.iqtree.nwk" "${astral_min_tips}"; then
     echo "Skipped. No eligible protein gene trees for ASTRAL after filtering."
@@ -4012,42 +4006,42 @@ if [[ ${astral_pep_needs_update} -eq 1 && ${run_astral_pep} -eq 1 ]]; then
     python -m nwkit.tool_trees astral --input tmp.astral.out.tree "${astral_labels[@]}"
     for i in "${!labels[@]}"; do
       tmp_label_tree="tmp.astral.pep.${labels[i]}.tmp.nwk"
+      label_tree="${tree_attempt}/single_copy.astral.pep.${labels[i]}.nwk"
       save_astral_label_tree \
         "${tmp_label_tree}" \
-        "single_copy.astral.pep.${labels[i]}.nwk" \
+        "${label_tree}" \
         "ASTRAL protein tree (${labels[i]})"
-      if [[ -s "single_copy.astral.pep.${labels[i]}.nwk" ]] && ! astral_label_tree_rooting_is_deferred; then
-        astral_plots+=("single_copy.astral.pep.${labels[i]}.nwk")
+      if [[ -s "${label_tree}" ]] && ! astral_label_tree_rooting_is_deferred; then
+        astral_plots+=("${label_tree}")
       fi
       rm -f -- "${tmp_label_tree}"
     done
     render_astral_labels "${astral_plots[@]}" || exit $?
 
-    if [[ -s "single_copy.astral.pep.q1.nwk" ]]; then
-      shopt -s nullglob
-      astral_pep_outputs=(single_copy.astral.pep.*)
-      shopt -u nullglob
-      if [[ ${#astral_pep_outputs[@]} -eq 0 ]]; then
-        echo "ASTRAL protein outputs were expected but not found."
-        exit 1
-      fi
-      mv_out "${astral_pep_outputs[@]}" "${dir_astral_pep}"
-      mv_out "tmp.astral.log.txt" "${file_astral_log_pep}"
-      echo "For more information on support values (e.g., f1, f2, pp1, q1, ...), please refer to: https://github.com/smirarab/ASTRAL/blob/master/astral-tutorial.md" > "${dir_astral_pep}/README.txt"
+    astral_q1="${tree_attempt}/${file_astral_tree_pep_q1##*/}"
+    astral_optimized="${tree_attempt}/${file_astral_tree_pep##*/}"
+    astral_log="${tree_attempt}/${file_astral_log_pep##*/}"
+    if [[ -s "${astral_q1}" ]]; then
+      mv_out "tmp.astral.log.txt" "${astral_log}"
+      echo "For more information on support values (e.g., f1, f2, pp1, q1, ...), please refer to: https://github.com/smirarab/ASTRAL/blob/master/astral-tutorial.md" > "${tree_attempt}/README.txt"
     fi
 
-    if [[ -s "${file_astral_tree_pep_q1}" ]]; then
-      if optimize_astral_tree_branch_lengths "${file_astral_tree_pep_q1}" "${file_concat_pep}" "${protein_model}" "${file_astral_tree_pep}" "pep"; then
-        transfer_deferred_astral_label_tree_roots "${file_astral_tree_pep}" "${dir_astral_pep}" "single_copy.astral.pep" "ASTRAL protein support trees"
-        Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="${file_astral_tree_pep}"
+    rm -f -- tmp.astral.merged.iqtree.nwk tmp.astral.out.tree tmp.astral.log.txt
+    if [[ -s "${astral_q1}" ]]; then
+      if optimize_astral_tree_branch_lengths "${astral_q1}" "${file_concat_pep}" "${protein_model}" "${astral_optimized}" "pep"; then
+        transfer_deferred_astral_label_tree_roots "${astral_optimized}" "${tree_attempt}" "single_copy.astral.pep" "ASTRAL protein support trees"
+        Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="${astral_optimized}"
       else
+        astral_optimization_status=$?
+        [[ ${astral_optimization_status} -eq 1 ]] || exit "${astral_optimization_status}"
         echo "Warning: Falling back to unoptimized ASTRAL protein tree."
-        cp_out "${file_astral_tree_pep_q1}" "${file_astral_tree_pep}"
+        cp_out "${astral_q1}" "${astral_optimized}"
       fi
     fi
   fi
-  rm -f -- tmp.astral.*
 
+  mv_out_bundle "${tree_attempt}" "${dir_astral_pep}" || exit $?
+  tree_attempt=""
   gg_artifact_record "${astral_pep_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -4082,24 +4076,24 @@ if [[ ${individual_iqtree_dna_needs_update} -eq 1 && ${run_individual_iqtree_dna
     fi
     actual=$(sha256sum < "${snapshot}")
     [[ "${actual%% *}" == "${checksum}" ]] || { echo "Changed alignment: ${infile}" >&2; return 1; }
-    num_seq=$(gg_count_fasta_records "${snapshot}")
+    [[ -s "${snapshot}" ]] || { echo "Empty alignment: ${infile}" >&2; return 1; }
+    num_seq=$(gg_count_fasta_records "${snapshot}") || return $?
     if [[ ${num_seq} -lt 3 ]]; then
       echo "Skipped. At least 3 sequences are necessary for IQ-TREE: ${infile}"
       : > "${tree_attempt}/${key}.skipped"
       rm -f -- "${snapshot}"
       return 0
     fi
-    mv -- "${snapshot}" "./tmp.${infile_base}.input.fasta"
     iqtree \
-      -s "./tmp.${infile_base}.input.fasta" \
+      -s "${snapshot}" \
       -m "${nucleotide_model}" \
       -T 1 \
       "${iqtree_parallel_mem_args[@]}" \
       --prefix "tmp.${infile_base}" \
       --seed 12345 \
-      --redo
-    species_tree_checkpoint_result "tmp.${infile_base}.treefile" "${key}"
-    rm -f -- "${snapshot}" "tmp.${infile_base}."*
+      --redo || return $?
+    species_tree_checkpoint_result "tmp.${infile_base}.treefile" "${key}" || return $?
+    remove_iqtree_scratch "tmp.${infile_base}" "${snapshot}"
   }
 
   while IFS=$'\t' read -r input_alignment_file input_checksum tree_key; do
@@ -4141,12 +4135,9 @@ if [[ ${astral_dna_needs_update} -eq 1 && ${run_astral_dna} -eq 1 ]]; then
   species_tree_materialize_directory "${dir_single_copy_iqtree_dna}"
   ensure_dir "${dir_single_copy_iqtree_dna}"
   gg_step_start "${task}"
-  rm -rf -- "${dir_astral_dna}"
-  ensure_dir "${dir_astral_dna}"
+  tree_attempt=$(mktemp -d "${dir_tmp}/.astral-dna.XXXXXXXX")
 
-  if compgen -G "tmp.astral.*" > /dev/null; then
-    rm -f -- tmp.astral.*
-  fi
+  rm -f -- tmp.astral.merged.iqtree.nwk tmp.astral.out.tree tmp.astral.log.txt
 
   if ! build_astral_input "${dir_single_copy_iqtree_dna}" "tmp.astral.merged.iqtree.nwk" "${astral_min_tips}"; then
     echo "Skipped. No eligible DNA gene trees for ASTRAL after filtering."
@@ -4168,42 +4159,42 @@ if [[ ${astral_dna_needs_update} -eq 1 && ${run_astral_dna} -eq 1 ]]; then
     python -m nwkit.tool_trees astral --input tmp.astral.out.tree "${astral_labels[@]}"
     for i in "${!labels[@]}"; do
       tmp_label_tree="tmp.astral.dna.${labels[i]}.tmp.nwk"
+      label_tree="${tree_attempt}/single_copy.astral.dna.${labels[i]}.nwk"
       save_astral_label_tree \
         "${tmp_label_tree}" \
-        "single_copy.astral.dna.${labels[i]}.nwk" \
+        "${label_tree}" \
         "ASTRAL DNA tree (${labels[i]})"
-      if [[ -s "single_copy.astral.dna.${labels[i]}.nwk" ]] && ! astral_label_tree_rooting_is_deferred; then
-        astral_plots+=("single_copy.astral.dna.${labels[i]}.nwk")
+      if [[ -s "${label_tree}" ]] && ! astral_label_tree_rooting_is_deferred; then
+        astral_plots+=("${label_tree}")
       fi
       rm -f -- "${tmp_label_tree}"
     done
     render_astral_labels "${astral_plots[@]}" || exit $?
 
-    if [[ -s "single_copy.astral.dna.q1.nwk" ]]; then
-      shopt -s nullglob
-      astral_dna_outputs=(single_copy.astral.dna.*)
-      shopt -u nullglob
-      if [[ ${#astral_dna_outputs[@]} -eq 0 ]]; then
-        echo "ASTRAL DNA outputs were expected but not found."
-        exit 1
-      fi
-      mv_out "${astral_dna_outputs[@]}" "${dir_astral_dna}"
-      mv_out "tmp.astral.log.txt" "${file_astral_log_dna}"
-      echo "For more information on support values (e.g., f1, f2, pp1, q1, ...), please refer to: https://github.com/smirarab/ASTRAL/blob/master/astral-tutorial.md" > "${dir_astral_dna}/README.txt"
+    astral_q1="${tree_attempt}/${file_astral_tree_dna_q1##*/}"
+    astral_optimized="${tree_attempt}/${file_astral_tree_dna##*/}"
+    astral_log="${tree_attempt}/${file_astral_log_dna##*/}"
+    if [[ -s "${astral_q1}" ]]; then
+      mv_out "tmp.astral.log.txt" "${astral_log}"
+      echo "For more information on support values (e.g., f1, f2, pp1, q1, ...), please refer to: https://github.com/smirarab/ASTRAL/blob/master/astral-tutorial.md" > "${tree_attempt}/README.txt"
     fi
 
-    if [[ -s "${file_astral_tree_dna_q1}" ]]; then
-      if optimize_astral_tree_branch_lengths "${file_astral_tree_dna_q1}" "${file_concat_cds}" "${nucleotide_model}" "${file_astral_tree_dna}" "dna"; then
-        transfer_deferred_astral_label_tree_roots "${file_astral_tree_dna}" "${dir_astral_dna}" "single_copy.astral.dna" "ASTRAL DNA support trees"
-        Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="${file_astral_tree_dna}"
+    rm -f -- tmp.astral.merged.iqtree.nwk tmp.astral.out.tree tmp.astral.log.txt
+    if [[ -s "${astral_q1}" ]]; then
+      if optimize_astral_tree_branch_lengths "${astral_q1}" "${file_concat_cds}" "${nucleotide_model}" "${astral_optimized}" "dna"; then
+        transfer_deferred_astral_label_tree_roots "${astral_optimized}" "${tree_attempt}" "single_copy.astral.dna" "ASTRAL DNA support trees"
+        Rscript "${gg_support_dir}/nwk2pdf.r" --underbar2space=yes --italic=yes --infile="${astral_optimized}"
       else
+        astral_optimization_status=$?
+        [[ ${astral_optimization_status} -eq 1 ]] || exit "${astral_optimization_status}"
         echo "Warning: Falling back to unoptimized ASTRAL DNA tree."
-        cp_out "${file_astral_tree_dna_q1}" "${file_astral_tree_dna}"
+        cp_out "${astral_q1}" "${astral_optimized}"
       fi
     fi
   fi
-  rm -f -- tmp.astral.*
 
+  mv_out_bundle "${tree_attempt}" "${dir_astral_dna}" || exit $?
+  tree_attempt=""
   gg_artifact_record "${astral_dna_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -4436,7 +4427,11 @@ else
 fi
 
 task="IQ2MC step 2 (IQ-TREE Hessian/control generation)"
-disable_if_no_input_file "run_mcmctree1" "${file_constrained_tree}" "${file_concat_cds}"
+disable_if_no_input_file "run_mcmctree1" "${file_constrained_tree}"
+# An existing empty gzip is corrupt. Let gzip -t reject it in the active stage.
+if [[ "${file_concat_cds}" != *.gz || ! -e "${file_concat_cds}" ]]; then
+  disable_if_no_input_file "run_mcmctree1" "${file_concat_cds}"
+fi
 iq2mc_needs_update=0
 gg_artifact_contract_init iq2mc_provenance_args "species_tree_iq2mc_parameters" "all_buscos" "${genome_evolution_provenance_dir}/species_tree.iq2mc.json"
 iq2mc_provenance_args+=(
@@ -4461,10 +4456,8 @@ if [[ ${iq2mc_needs_update} -eq 1 && ${run_mcmctree1} -eq 1 ]]; then
     echo "Error: Failed to normalize the constrained tree for IQ2MC."
     exit 1
   fi
-  if ! clear_directory_contents_safe "$(dirname "${file_iq2mc_ctl}")"; then
-    echo "Error: Failed to clear IQ2MC working directory safely."
-    exit 1
-  fi
+  iq2mc_outputs=("${file_iq2mc_ctl}" "${file_iq2mc_hessian}" "${file_iq2mc_rooted_tree}" "${file_iq2mc_dummy_phy}")
+  rm -f -- "${iq2mc_outputs[@]}"
   mcmctree_time_scale_factor=$(resolve_mcmctree_time_scale_factor)
   if [[ "${mcmctree_time_scale_factor}" != "1" ]]; then
     echo "MCMCTree calibration ages will be divided by ${mcmctree_time_scale_factor} for internal IQ2MC/MCMCTree execution."
@@ -4475,11 +4468,14 @@ if [[ ${iq2mc_needs_update} -eq 1 && ${run_mcmctree1} -eq 1 ]]; then
   iq2mc_scaled_constraint_tree="${iq2mc_work_dir}/iq2mc.scaled.constraint.nwk"
   scale_mcmctree_calibrations_file "${file_constrained_tree}" "${iq2mc_scaled_constraint_tree}" "${mcmctree_time_scale_factor}" "down"
 
+  iq2mc_alignment="${file_concat_cds}"
+  [[ "${iq2mc_alignment}" == /* ]] || iq2mc_alignment="${PWD}/${iq2mc_alignment}"
   cd "${iq2mc_work_dir}" || exit 1
-  seqkit seq --threads 1 "${file_concat_cds}" --out-file "./tmp.iq2mc.concat.cds.fasta"
-
-  if ! "${iq2mc_binary}" \
-    -s "./tmp.iq2mc.concat.cds.fasta" \
+  iq2mc_complete=0
+  if [[ "${iq2mc_alignment}" == *.gz ]] && ! gzip -t -- "${iq2mc_alignment}"; then
+    echo "Error: Invalid gzip alignment for IQ2MC step 2: ${iq2mc_alignment}" >&2
+  elif ! "${iq2mc_binary}" \
+    -s "${iq2mc_alignment}" \
     -m "${nucleotide_model}" \
     -te "${iq2mc_scaled_constraint_tree}" \
     --dating mcmctree \
@@ -4488,8 +4484,7 @@ if [[ ${iq2mc_needs_update} -eq 1 && ${run_mcmctree1} -eq 1 ]]; then
     --mcmc-iter "${mcmc_burnin},${mcmc_sampfreq},${mcmc_nsample}" \
     -T "${GG_TASK_CPUS}" \
     --prefix iq2mc; then
-    echo "Error: IQ2MC step 2 failed. Deleting generated files."
-    rm -f -- "${file_iq2mc_prefix}".*
+    echo "Error: IQ2MC step 2 failed."
   elif [[ ! -s "${iq2mc_work_dir}/iq2mc.mcmctree.ctl" || ! -s "${iq2mc_work_dir}/iq2mc.mcmctree.hessian" || ! -s "${iq2mc_work_dir}/iq2mc.rooted.nwk" || ! -s "${iq2mc_work_dir}/iq2mc.dummy.phy" ]]; then
     echo "Error: IQ2MC step 2 did not generate all expected files."
   else
@@ -4497,17 +4492,18 @@ if [[ ${iq2mc_needs_update} -eq 1 && ${run_mcmctree1} -eq 1 ]]; then
     cp_out "${iq2mc_work_dir}/iq2mc.mcmctree.hessian" "${file_iq2mc_hessian}"
     cp_out "${iq2mc_work_dir}/iq2mc.dummy.phy" "${file_iq2mc_dummy_phy}"
     scale_mcmctree_calibrations_file "${iq2mc_work_dir}/iq2mc.rooted.nwk" "${file_iq2mc_rooted_tree}" "${mcmctree_time_scale_factor}" "up"
+    iq2mc_complete=1
   fi
-  if [[ ! -s "${file_iq2mc_ctl}" || ! -s "${file_iq2mc_hessian}" || ! -s "${file_iq2mc_rooted_tree}" || ! -s "${file_iq2mc_dummy_phy}" ]]; then
-    rm -f -- "${file_iq2mc_prefix}".*
-  fi
-  rm -f -- "./tmp.iq2mc.concat.cds.fasta"
   cd "${dir_tmp}" || exit 1
   if [[ "${GG_KEEP_MCMCTREE_RAW_DEBUG:-0}" == "1" ]]; then
     echo "Keeping internal scaled IQ2MC debug directory until tmp cleanup: ${iq2mc_work_dir}"
     echo "Set delete_tmp_dir=0 to preserve it after the workflow."
   else
     rm -rf -- "${iq2mc_work_dir}"
+  fi
+  if [[ ${iq2mc_complete} -ne 1 || ! -s "${file_iq2mc_ctl}" || ! -s "${file_iq2mc_hessian}" || ! -s "${file_iq2mc_rooted_tree}" || ! -s "${file_iq2mc_dummy_phy}" ]]; then
+    rm -f -- "${iq2mc_outputs[@]}"
+    exit 1
   fi
   gg_artifact_record "${iq2mc_provenance_args[@]}"
 else
@@ -5889,23 +5885,7 @@ if [[ ${busco_mafft_needs_update} -eq 1 && ${run_busco_dupaware_mafft} -eq 1 ]];
   rm -rf -- "${dir_busco_mafft}"
   ensure_dir "${dir_busco_mafft}"
 
-  run_mafft() {
-    infile=$1
-    infile_base=${infile%%.*}
-    outfile=${dir_busco_mafft}/${infile_base}${genome_busco_aln_suffix}
-    echo "$(date): start mafft: ${infile_base}"
-    align_species_family "${dir_busco_fasta}/${infile}" "${outfile}" "${infile_base}"
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_busco_fasta}" "${genome_busco_fasta_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_mafft "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  align_species_families "${dir_busco_fasta}" "${genome_busco_fasta_glob}" "${dir_busco_mafft}" "${genome_busco_aln_suffix}" keep
   gg_artifact_record "${busco_mafft_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -5950,34 +5930,30 @@ gg_artifact_prepare_stage busco_iqtree_dna_needs_update run_busco_dupaware_iqtre
 if [[ ${busco_iqtree_dna_needs_update} -eq 1 && ${run_busco_dupaware_iqtree_dna} -eq 1 ]]; then
   genome_evolution_storage_require_native_paths || exit $?
   gg_step_start "${task}"
-  rm -rf -- "${dir_busco_iqtree_dna}"
-  ensure_dir "${dir_busco_iqtree_dna}"
+  tree_attempt=$(mktemp -d "${dir_tmp}/.busco-iqtree-dna.XXXXXXXX")
 
   busco_iqtree_dna() {
-    infile=$1
-    indir=$2
-    outdir=$3
-    infile_base=${infile%%.*}
-    outfile="${outdir}/${infile_base}.busco.nwk"
-    num_seq=$(gg_count_fasta_records "${dir_busco_trimal}/${infile}")
+    local infile=$1 indir=$2 outdir=$3
+    local infile_base=${infile%%.*} alignment="${indir}/${infile}" num_seq
+    local outfile="${outdir}/${infile_base}.busco.nwk"
+    [[ -s "${alignment}" ]] || { echo "Empty alignment: ${infile}" >&2; return 1; }
+    num_seq=$(gg_count_fasta_records "${alignment}") || return $?
     if [[ ${num_seq} -lt 3 ]]; then
       echo "Skipped. At least 3 sequences are necessary for IQ-TREE: ${infile}"
       return 0
     fi
 
-    seqkit seq --threads 1 "${indir}/${infile}" --out-file "./tmp.${infile_base}.input.fasta"
-
     iqtree \
-      -s "./tmp.${infile_base}.input.fasta" \
+      -s "${alignment}" \
       -m "${nucleotide_model}" \
       -T 1 \
       "${iqtree_parallel_mem_args[@]}" \
       --prefix "tmp.${infile_base}" \
       --seed 12345 \
-      --redo
+      --redo || return $?
 
-    mv_out tmp."${infile_base}".treefile "${outfile}"
-    rm -f -- "tmp.${infile_base}."*
+    mv_out "tmp.${infile_base}.treefile" "${outfile}" || return $?
+    remove_iqtree_scratch "tmp.${infile_base}"
   }
 
   input_alignment_files=()
@@ -5985,10 +5961,12 @@ if [[ ${busco_iqtree_dna_needs_update} -eq 1 && ${run_busco_dupaware_iqtree_dna}
   echo "Number of input alignments: ${#input_alignment_files[@]}"
   for input_alignment_file in "${input_alignment_files[@]}"; do
     wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    busco_iqtree_dna "${input_alignment_file}" "${dir_busco_trimal}" "${dir_busco_iqtree_dna}" &
+    busco_iqtree_dna "${input_alignment_file}" "${dir_busco_trimal}" "${tree_attempt}" &
     gg_background_register "$!"
   done
-  wait_for_background_jobs
+  wait_for_background_jobs || exit $?
+  mv_out_bundle "${tree_attempt}" "${dir_busco_iqtree_dna}" || exit $?
+  tree_attempt=""
   gg_artifact_record "${busco_iqtree_dna_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -6010,39 +5988,43 @@ gg_artifact_prepare_stage busco_iqtree_pep_needs_update run_busco_dupaware_iqtre
 if [[ ${busco_iqtree_pep_needs_update} -eq 1 && ${run_busco_dupaware_iqtree_pep} -eq 1 ]]; then
   genome_evolution_storage_require_native_paths || exit $?
   gg_step_start "${task}"
-  rm -rf -- "${dir_busco_iqtree_pep}"
-  ensure_dir "${dir_busco_iqtree_pep}"
+  tree_attempt=$(mktemp -d "${dir_tmp}/.busco-iqtree-pep.XXXXXXXX")
 
   busco_iqtree_pep() {
-    infile=$1
-    indir=$2
-    outdir=$3
-    infile_base=${infile%%.*}
-    outfile="${outdir}/${infile_base}.busco.nwk"
-    num_seq=$(gg_count_fasta_records "${dir_busco_trimal}/${infile}")
+    local infile=$1 indir=$2 outdir=$3
+    local infile_base=${infile%%.*} alignment="${indir}/${infile}" num_seq
+    local translated="" status=0
+    local outfile="${outdir}/${infile_base}.busco.nwk"
+    [[ -s "${alignment}" ]] || { echo "Empty alignment: ${infile}" >&2; return 1; }
+    num_seq=$(gg_count_fasta_records "${alignment}") || return $?
     if [[ ${num_seq} -lt 3 ]]; then
       echo "Skipped. At least 3 sequences are necessary for IQ-TREE: ${infile}"
       return 0
     fi
 
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
-      seqkit seq --threads 1 "${indir}/${infile}" > "./tmp.${infile_base}.input.fasta"
-    else
-      seqkit translate --transl-table "${genetic_code}" --threads 1 "${indir}/${infile}" > "./tmp.${infile_base}.input.fasta"
+    if [[ "${input_sequence_mode}" != "protein" ]]; then
+      translated=$(mktemp "./tmp.${infile_base}.input.XXXXXX") || return 1
+      seqkit translate --transl-table "${genetic_code}" --threads 1 "${alignment}" > "${translated}" || {
+        status=$?
+        rm -f -- "${translated}"
+        return "${status}"
+      }
     fi
 
     iqtree \
-      -s "./tmp.${infile_base}.input.fasta" \
+      -s "${translated:-${alignment}}" \
       -m "${protein_model}" \
       -st AA \
       -T 1 \
       "${iqtree_parallel_mem_args[@]}" \
       --prefix "tmp.${infile_base}" \
       --seed 12345 \
-      --redo
+      --redo || status=$?
 
-    mv_out tmp."${infile_base}".treefile "${outfile}"
-    rm -f -- "tmp.${infile_base}."*
+    if [[ -n "${translated}" ]]; then rm -f -- "${translated}"; fi
+    [[ ${status} -eq 0 ]] || return "${status}"
+    mv_out "tmp.${infile_base}.treefile" "${outfile}" || return $?
+    remove_iqtree_scratch "tmp.${infile_base}"
   }
 
   input_alignment_files=()
@@ -6050,10 +6032,12 @@ if [[ ${busco_iqtree_pep_needs_update} -eq 1 && ${run_busco_dupaware_iqtree_pep}
   echo "Number of input alignments: ${#input_alignment_files[@]}"
   for input_alignment_file in "${input_alignment_files[@]}"; do
     wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    busco_iqtree_pep "${input_alignment_file}" "${dir_busco_trimal}" "${dir_busco_iqtree_pep}" &
+    busco_iqtree_pep "${input_alignment_file}" "${dir_busco_trimal}" "${tree_attempt}" &
     gg_background_register "$!"
   done
-  wait_for_background_jobs
+  wait_for_background_jobs || exit $?
+  mv_out_bundle "${tree_attempt}" "${dir_busco_iqtree_pep}" || exit $?
+  tree_attempt=""
   gg_artifact_record "${busco_iqtree_pep_provenance_args[@]}"
 else
   gg_step_skip "${task}"
