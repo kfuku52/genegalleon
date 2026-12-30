@@ -1009,6 +1009,11 @@ amalgkit_matrix_path() {
 publish_amalgkit_matrix() {
   local src=$1 dest=$2 staged
   [[ -s "${src}" ]] || { echo "Missing or empty merge matrix: ${src}" >&2; return 1; }
+  if [[ "${src}" == *.gz ]]; then
+    [[ "${dest}" == *.gz ]] && gzip -t -- "${src}" || return 1
+    mv_out "${src}" "${dest}"
+    return $?
+  fi
   if [[ "${dest}" != *.gz ]]; then
     mv_out "${src}" "${dest}"
     return $?
@@ -1027,7 +1032,7 @@ resolve_amalgkit_merge_output_prefix() {
   local canonical_prefix=$3
   local support_dir=${4:-${gg_support_dir:-}}
 
-  python - "${metadata_file}" "${merge_dir}" "${canonical_prefix}" "${support_dir}" <<'PY'
+  python - "${metadata_file}" "${merge_dir}" "${canonical_prefix}" "${support_dir}" "${5:-}" <<'PY'
 import csv
 import sys
 from pathlib import Path
@@ -1061,7 +1066,8 @@ if len(metadata_prefixes) > 1:
     )
 
 prefix = metadata_prefixes[0] if metadata_prefixes else canonical_prefix_normalized
-candidate = merge_dir / prefix / f"{prefix}_eff_length.tsv"
+suffix = sys.argv[5] if len(sys.argv) > 5 else ""
+candidate = merge_dir / prefix / f"{prefix}_eff_length.tsv{suffix}"
 if candidate.is_file() and candidate.stat().st_size > 0:
     print(prefix)
     raise SystemExit(0)
@@ -5408,6 +5414,7 @@ if [[ ${longestcds_contamination_needs_update} -eq 1 && ${run_longestcds_contami
   fi
 
   python "${gg_support_dir}/remove_contaminated_sequences.py" \
+    --out_file "tmp.longestcds.clean.fa.gz" --require-nonempty \
     --fasta_file "${file_longestcds}" \
     --mmseqs2taxonomy_tsv "${file_longestcds_mmseqs2taxonomy}" \
     --fx2tab_tsv "${file_longestcds_fx2tab}" \
@@ -5417,11 +5424,9 @@ if [[ ${longestcds_contamination_needs_update} -eq 1 && ${run_longestcds_contami
     --rename_seq "no" \
     --verbose "no"
 
-  if [[ -s "clean_sequences.fa" && -s "lineage_compatibility.tsv" ]]; then
+  if [[ -s "tmp.longestcds.clean.fa.gz" && -s "lineage_compatibility.tsv" ]]; then
     echo "Output file detected for the task: ${task}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "clean_sequences.fa" --out-file "tmp.longestcds.clean.fa.gz"
     mv_out "tmp.longestcds.clean.fa.gz" "${file_longestcds_contamination_removal_fasta}"
-    rm -f -- "clean_sequences.fa"
     mv_out "lineage_compatibility.tsv" "${file_longestcds_contamination_removal_tsv}"
   fi
   gg_artifact_record "${longestcds_contamination_provenance_args[@]}"
@@ -5866,23 +5871,32 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
     "${gg_support_dir}" \
     "${GG_TAXONOMY_DBFILE}"
 
-  amalgkit merge \
+  # Resumed workspaces can contain a mix of existing plain and gzip matrices.
+  merge_root="./merge"
+  merge_suffix=""
+  merge_options=()
+  if [[ "${file_amalgkit_merge_efflen}" == *.gz && "${file_amalgkit_merge_count}" == *.gz && "${file_amalgkit_merge_tpm}" == *.gz ]]; then
+    merge_root="./merge_gzip_matrices"
+    merge_suffix=".gz"
+    merge_options+=(--gzip-matrices)
+  fi
+  amalgkit merge "${merge_options[@]}" \
     --out_dir "./" \
     --threads "${GG_TASK_CPUS}" \
     --metadata "${merge_metadata_file}"
 
   if merge_output_prefix=$(resolve_amalgkit_merge_output_prefix \
     "${merge_metadata_file}" \
-    "./merge" \
+    "${merge_root}" \
     "${sp_ub}" \
-    "${gg_support_dir}"); then
-    merge_output_dir="./merge/${merge_output_prefix}"
+    "${gg_support_dir}" "${merge_suffix}"); then
+    merge_output_dir="${merge_root}/${merge_output_prefix}"
     echo "Copying amalgkit merge outputs from: ${merge_output_dir}"
-    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_eff_length.tsv" "${file_amalgkit_merge_efflen}" || exit $?
-    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_est_counts.tsv" "${file_amalgkit_merge_count}" || exit $?
-    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_tpm.tsv" "${file_amalgkit_merge_tpm}" || exit $?
-    mv_out "./merge/metadata.tsv" "${file_amalgkit_merge_metadata}"
-    rm -rf -- "./merge"
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_eff_length.tsv${merge_suffix}" "${file_amalgkit_merge_efflen}" || exit $?
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_est_counts.tsv${merge_suffix}" "${file_amalgkit_merge_count}" || exit $?
+    publish_amalgkit_matrix "${merge_output_dir}/${merge_output_prefix}_tpm.tsv${merge_suffix}" "${file_amalgkit_merge_tpm}" || exit $?
+    mv_out "${merge_root}/metadata.tsv" "${file_amalgkit_merge_metadata}"
+    rm -rf -- "${merge_root}"
     if [[ -L ./quant ]]; then
       rm -f -- ./quant
     elif [[ ${quant_merge_scratch_ready} -eq 0 ]]; then
@@ -5893,7 +5907,7 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
     fi
     rm -f -- "${merge_metadata_file}"
   else
-    echo "amalgkit merge outputs were not found for the metadata scientific_name prefix under: ./merge"
+    echo "amalgkit merge outputs were not found for the metadata scientific_name prefix under: ${merge_root}"
   fi
   gg_artifact_record "${merge_provenance_args[@]}"
   echo "$(date): End: ${task}"

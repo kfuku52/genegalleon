@@ -1032,6 +1032,7 @@ if [[ ${cds_contamination_needs_update} -eq 1 && ${run_cds_contamination_removal
   fi
 
   python "${gg_support_dir}/remove_contaminated_sequences.py" \
+    --out_file "tmp.cds.clean.fa.gz" --require-nonempty \
     --fasta_file "${file_sp_cds}" \
     --mmseqs2taxonomy_tsv "${file_sp_cds_mmseqs2taxonomy}" \
     --fx2tab_tsv "${file_sp_cds_fx2tab}" \
@@ -1041,12 +1042,10 @@ if [[ ${cds_contamination_needs_update} -eq 1 && ${run_cds_contamination_removal
     --rename_seq "no" \
     --verbose "no"
 
-  if [[ -s "clean_sequences.fa" && -s "lineage_compatibility.tsv" ]]; then
+  if [[ -s "tmp.cds.clean.fa.gz" && -s "lineage_compatibility.tsv" ]]; then
     echo "Output file detected for the task: ${task}"
     ensure_parent_dir "${file_sp_cds_contamination_removal_fasta}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "clean_sequences.fa" --out-file "tmp.cds.clean.fa.gz"
     mv_out "tmp.cds.clean.fa.gz" "${file_sp_cds_contamination_removal_fasta}"
-    rm -f -- "clean_sequences.fa"
     mv_out "lineage_compatibility.tsv" "${file_sp_cds_contamination_removal_tsv}"
   fi
   gg_artifact_record "${cds_contamination_provenance_args[@]}"
@@ -1327,6 +1326,7 @@ if [[ ${genome_contamination_needs_update} -eq 1 && ${run_genome_contamination_r
   fi
 
   python "${gg_support_dir}/remove_contaminated_sequences.py" \
+    --out_file "tmp.genome.clean.fa.gz" --require-nonempty \
     --fasta_file "${file_sp_genome}" \
     --mmseqs2taxonomy_tsv "${file_sp_genome_mmseqs2taxonomy}" \
     --fx2tab_tsv "${file_sp_genome_fx2tab}" \
@@ -1337,12 +1337,10 @@ if [[ ${genome_contamination_needs_update} -eq 1 && ${run_genome_contamination_r
     --rename_prefix "scaffold" \
     --verbose "no"
 
-  if [[ -s "clean_sequences.fa" && -s "lineage_compatibility.tsv" ]]; then
+  if [[ -s "tmp.genome.clean.fa.gz" && -s "lineage_compatibility.tsv" ]]; then
     echo "Output file detected for the task: ${task}"
     ensure_parent_dir "${file_sp_genome_contamination_removal_fasta}"
-    seqkit seq --threads "${GG_TASK_CPUS}" "clean_sequences.fa" --out-file "tmp.genome.clean.fa.gz"
     mv_out "tmp.genome.clean.fa.gz" "${file_sp_genome_contamination_removal_fasta}"
-    rm -f -- "clean_sequences.fa"
     mv_out "lineage_compatibility.tsv" "${file_sp_genome_contamination_removal_tsv}"
   fi
   gg_artifact_record "${genome_contamination_provenance_args[@]}"

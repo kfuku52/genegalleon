@@ -1127,3 +1127,18 @@ def test_matrix_publication_rejects_ambiguous_paths_and_preserves_old_data_on_fa
     assert "Ambiguous merge outputs" in result.stderr
     assert compressed.read_bytes() == previous
     assert not list(tmp_path.glob("*.tmp.*"))
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_native_merge_matrix_is_checked_and_moved_verbatim(tmp_path, corrupt):
+    src, dest = tmp_path / "new.tsv.gz", tmp_path / "old.tsv.gz"
+    payload = gzip.compress(b"target_id\tSRR1\n", mtime=42) + gzip.compress(b"gene\t1.0\n", mtime=42)
+    old = gzip.compress(b"old")
+    dest.write_bytes(old)
+    src.write_bytes(payload[:-6] if corrupt else payload)
+    script = "\n".join(['set -eu', 'source "$1/gg_util.sh"', _function_script("publish_amalgkit_matrix"),
+                        'publish_amalgkit_matrix "$2" "$3"'])
+    result = subprocess.run(["bash", "-c", script, "_", str(SUPPORT_DIR), str(src), str(dest)])
+    assert (result.returncode != 0) == corrupt
+    assert dest.read_bytes() == (old if corrupt else payload)
+    assert src.exists() == corrupt

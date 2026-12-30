@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 
 import numpy
 import pandas
@@ -27,6 +28,22 @@ if str(SUPPORT_DIR) not in sys.path:
     sys.path.insert(0, str(SUPPORT_DIR))
 
 from boolean_values import strtobool as strtobool
+from filesystem_io import text_writer
+
+
+@contextmanager
+def clean_fasta_writer(destination):
+    if destination is None:
+        # Legacy callers expect the original plain file even after a partial write.
+        with open("clean_sequences.fa", "w") as handle:
+            yield handle
+        return
+    # Keep the suffix for deterministic gzip and the directory for atomic rename.
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        staged = Path(tmp) / destination.name
+        with text_writer(staged) as handle:
+            yield handle
+        os.replace(staged, destination)
 
 
 def rank_aliases(rank):
@@ -123,8 +140,16 @@ def main():
     parser.add_argument(
         "--verbose", metavar="yes|no", default="no", type=strtobool, help="Accepted values for --verbose: yes|no."
     )
+    parser.add_argument("--out_file", type=Path,
+                        help="Write clean FASTA here. A .gz suffix selects gzip.")
+    parser.add_argument("--require-nonempty", action="store_true",
+                        help="Fail without publishing a FASTA if no records remain.")
     parser.add_argument("--ncpu", metavar="INT", default=1, type=int, help="Number of CPU processes.")
     args = parser.parse_args()
+    sources = [args.fasta_file, args.mmseqs2taxonomy_tsv, args.fx2tab_tsv, "lineage_compatibility.tsv"]
+    if args.out_file is not None and any(args.out_file.resolve() == Path(src).resolve() or
+           (args.out_file.exists() and Path(src).exists() and args.out_file.samefile(src)) for src in sources):
+        parser.error("--out_file must be distinct from the inputs and lineage_compatibility.tsv.")
     args.ncpu = max(1, int(args.ncpu))
     print("{} started: {}".format(sys.argv[0], datetime.datetime.now()))
 
@@ -286,7 +311,9 @@ def main():
         )
         # Finish parsing before opening the output, preserving errors from
         # truncated compressed inputs without replacing an existing FASTA.
-        with open("clean_sequences.fa", "w") as output_handle:
+        if args.require_nonempty and not sorted_compatible_seqnames:
+            raise ValueError("No compatible sequences remain after contamination removal.")
+        with clean_fasta_writer(args.out_file) as output_handle:
             for scs in sorted_compatible_seqnames:
                 record_store.seek(record_offsets[scs])
                 record = pickle.load(record_store)

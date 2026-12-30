@@ -3615,28 +3615,17 @@ PY
   )
   echo "Seed genes for orthogroup extraction: ${comma_separated_genes}"
 
-  nwkit subtree --infile "${subtree_input}" --smallest yes --leaves "${comma_separated_genes}" \
-    --orthogroup yes --dup-conf-score-threshold 0 --outfile "${og_id}.orthogroup_seed.tmp.nwk" || exit $?
-
-  nwkit intersection \
-    --infile "${og_id}.orthogroup_seed.tmp.nwk" \
-    --outfile "${og_id}.orthogroup_extraction.rooted.tmp.nwk" \
-    --seqin "${file_og_trimmed_aln_analysis}" \
-    --seqout "${og_id}.orthogroup_extraction.seed.tmp.fasta" \
-    --match "complete"
-
   intersection_output="${og_id}.orthogroup_extraction.out.fa.gz"
   if [[ "${input_sequence_mode}" == cds ]]; then
     intersection_output="${og_id}.orthogroup_extraction.intersected.tmp.fasta"
   fi
-  # Preserve IQ-TREE support values in the extracted unrooted tree.
-  nwkit intersection \
-    --infile "${file_og_iqtree_tree}" \
-    --outfile "${og_id}.orthogroup_extraction.tmp.nwk" \
-    --seqin "${og_id}.orthogroup_extraction.seed.tmp.fasta" \
-    --seqout "${intersection_output}" \
-    --match "complete"
-  rm -f -- "${og_id}.orthogroup_seed.tmp.nwk" "${og_id}.orthogroup_extraction.seed.tmp.fasta"
+  # Select once and preserve the original IQ-TREE support on the companion tree.
+  nwkit subtree --infile "${subtree_input}" --smallest yes --leaves "${comma_separated_genes}" \
+    --orthogroup yes --dup-conf-score-threshold 0 \
+    --outfile "${og_id}.orthogroup_extraction.rooted.tmp.nwk" \
+    --infile2 "${file_og_iqtree_tree}" \
+    --tree-out "${og_id}.orthogroup_extraction.tmp.nwk" \
+    --seqin "${file_og_trimmed_aln_analysis}" --seqout "${intersection_output}" || exit $?
 
   if [[ "${input_sequence_mode}" == cds ]]; then
     cdskit hammer --nail 4 --codon_table "${genetic_code}" --seq_file "${intersection_output}" \

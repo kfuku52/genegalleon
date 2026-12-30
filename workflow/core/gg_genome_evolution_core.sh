@@ -3461,13 +3461,28 @@ else
   gg_step_skip "${task}"
 fi
 
-align_species_family() {
-  local source=$1 destination=$2 temporary="tmp.$3.aligned.fa.gz"
-  local -a options=(--seq_type aa)
+# Batch independent families per worker, as for CDSKIT trim. Each alignment
+# still gets its own MAFFT invocation, genetic code and codon mask.
+align_species_families() {
+  local source=$1 pattern=$2 destination=$3 suffix=$4 singleton=$5
+  local infile offset batch_size
+  local -a files=() pairs=() options=(--seq_type aa)
   if [[ "${input_sequence_mode}" == cds ]]; then options=(--seq_type codon --mask_codons); fi
-  cdskit align --strategy standard "${options[@]}" --codon_table "${genetic_code}" --threads 1 \
-    --seq_file "${source}" --out_file "${temporary}" || return $?
-  mv_out "${temporary}" "${destination}"
+  if [[ "${singleton}" == skip ]]; then options+=(--skip-singletons); fi
+  mapfile -t files < <(gg_find_file_basenames "${source}" "${pattern}")
+  echo "Number of input alignments: ${#files[@]}"
+  batch_size=$(( (${#files[@]} + GG_GENOME_PARALLEL_JOBS - 1) / GG_GENOME_PARALLEL_JOBS ))
+  if (( batch_size > 32 )); then batch_size=32; fi
+  for (( offset=0; offset<${#files[@]}; offset+=batch_size )); do
+    pairs=()
+    for infile in "${files[@]:offset:batch_size}"; do
+      pairs+=(--pair "${source}/${infile}" "${destination}/${infile%%.*}${suffix}")
+    done
+    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
+    cdskit align --strategy standard "${options[@]}" --codon_table "${genetic_code}" --threads 1 "${pairs[@]}" &
+    gg_background_register "$!"
+  done
+  wait_for_background_jobs
 }
 
 task="MAFFT alignment"
@@ -3491,30 +3506,7 @@ if [[ ${individual_mafft_needs_update} -eq 1 && ${run_individual_mafft} -eq 1 ]]
   ensure_dir "${dir_single_copy_fasta}"
   gg_step_start "${task}"
 
-  run_mafft() {
-    local infile=$1
-    local infile_base=${infile%%.*}
-    local outfile="${dir_single_copy_mafft}/${infile_base}${single_copy_aln_suffix}"
-    local infile_path="${dir_single_copy_fasta}/${infile}"
-    local num_seq
-    num_seq=$(gg_count_fasta_records "${infile_path}")
-    if [[ ${num_seq} -lt 2 ]]; then
-      echo "Skipped. At least 2 sequences are necessary for MAFFT: ${infile}"
-      return 0
-    fi
-    echo "$(date): start mafft: ${infile_base}"
-    align_species_family "${infile_path}" "${outfile}" "${infile_base}"
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_single_copy_fasta}" "${single_copy_fasta_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_mafft "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  align_species_families "${dir_single_copy_fasta}" "${single_copy_fasta_glob}" "${dir_single_copy_mafft}" "${single_copy_aln_suffix}" skip
   gg_artifact_record "${individual_mafft_provenance_args[@]}"
 else
   gg_step_skip "${task}"
@@ -5893,23 +5885,7 @@ if [[ ${busco_mafft_needs_update} -eq 1 && ${run_busco_dupaware_mafft} -eq 1 ]];
   rm -rf -- "${dir_busco_mafft}"
   ensure_dir "${dir_busco_mafft}"
 
-  run_mafft() {
-    infile=$1
-    infile_base=${infile%%.*}
-    outfile=${dir_busco_mafft}/${infile_base}${genome_busco_aln_suffix}
-    echo "$(date): start mafft: ${infile_base}"
-    align_species_family "${dir_busco_fasta}/${infile}" "${outfile}" "${infile_base}"
-  }
-
-  input_alignment_files=()
-  mapfile -t input_alignment_files < <(gg_find_file_basenames "${dir_busco_fasta}" "${genome_busco_fasta_glob}")
-  echo "Number of input alignments: ${#input_alignment_files[@]}"
-  for input_alignment_file in "${input_alignment_files[@]}"; do
-    wait_until_jobn_le "${GG_GENOME_PARALLEL_JOBS}"
-    run_mafft "${input_alignment_file}" &
-    gg_background_register "$!"
-  done
-  wait_for_background_jobs
+  align_species_families "${dir_busco_fasta}" "${genome_busco_fasta_glob}" "${dir_busco_mafft}" "${genome_busco_aln_suffix}" keep
   gg_artifact_record "${busco_mafft_provenance_args[@]}"
 else
   gg_step_skip "${task}"

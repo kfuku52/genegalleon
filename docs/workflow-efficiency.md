@@ -280,13 +280,33 @@ tree. Forced internal labels replace old names directly. Outgroup rooting
 checks exact tip names in the parsed tree. CDSKIT translation does
 not add SeqKit reading-frame suffixes, so no suffix cleanup is required.
 
-Species-tree alignments use CDSKIT `automated1` with protein scoring and
+Species-tree alignment uses `cdskit align --pair` for batches of up to
+32 independent families per worker. MAFFT still runs separately for each
+family. Single-copy inputs with fewer than two records are skipped during
+the alignment read. Duplicate-aware BUSCO inputs retain singletons.
+Each invocation stages its outputs together and leaves earlier outputs in
+place if an alignment fails.
+
+For orthogroup extraction, `nwkit subtree` selects the rooted subtree and
+matches its leaves against the alignment. The rooted output keeps those
+matches. The second tree and the final FASTA keep the subset also present
+in the original IQ-TREE tree, preserving support values and sequence order.
+The two intersections run in memory. CDS mode still runs CDSKIT hammer.
+
+For gzip destinations, `amalgkit merge --gzip-matrices` writes the three
+compressed species matrices directly. The workflow tests each gzip stream
+before moving it and keeps metadata plain. A resumed run with any plain
+matrix uses the standard merge and preserves each existing format.
+Contamination removal writes the filtered CDS, genome and longest CDS
+FASTA directly to gzip. An empty selection stops publication.
+
+Species-tree alignment trimming uses CDSKIT `automated1` with protein scoring and
 projection onto the original triplets in CDS mode. Each worker processes
 up to 32 files per CDSKIT process with one scoring thread. This amortizes
 Python startup for short alignments. Each batch stages all output files
 before publication. The workflow records the stage after every worker succeeds.
 
-Rebuild the runtime with the current NWKIT and CDSKIT APIs before use.
+Rebuild the runtime with the current NWKIT, CDSKIT and AMALGKIT APIs before use.
 See [configuration](configuration-and-common-parameters.md) for how to
 migrate previous trimming settings and rebuild tracked outputs.
 
