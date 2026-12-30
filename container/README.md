@@ -68,6 +68,59 @@ remove APT development packages for `BUILD_TARGET=runtime` before validation.
 See [container development](../docs/container-development.md) for cache behavior,
 resource controls, and measured image sizes and rebuild times.
 
+## Private MinTx and aioi image
+
+Use a local GeneGalleon runtime or development image on native Linux amd64 or
+arm64 with Docker BuildKit. The wrapper runs the usual base freshness check.
+Rebuild the base from this checkout if it predates the new entries in
+`source_branches.env`, which is part of the base input hash.
+
+```bash
+export BASE_IMAGE=local/genegalleon:dev
+export IMAGE=local/genegalleon:optional-engines
+GG_BUILD_JOBS=2 bash container/build_optional_engines.sh
+bash container/build_optional_engines.sh --check
+docker run --rm "$IMAGE" mintx workflow coassemble --help
+docker run --rm "$IMAGE" mintx workflow products --help
+docker run --rm "$IMAGE" mintx workflow postprocess --help
+docker run --rm "$IMAGE" mintx workflow annotate --help
+docker run --rm "$IMAGE" aioi support --help
+docker run --rm "$IMAGE" aioi resources
+```
+
+`BASE_IMAGE` is required. The example shows the default output tag and jobs
+per builder. Choose an explicit `IMAGE` tag. The wrapper rejects aliases of
+the base tag, including implicit `:latest`, and replaces only previous
+optional builds. It fetches public sources in isolated stages, loads the
+result locally and leaves workflow selection unchanged.
+
+The build runs the CLI probes above, checks for `--plan` under `coassemble`
+and `--complete-fallback` under `products`, and verifies the installed aioi
+data. MinTx can load the base VDB library for archives without a global
+override for FASTQ.
+
+`--check` compares the base image ID, recipe and current upstream commits
+with the optional labels. It verifies the inherited layers and startup
+settings, revision records, binaries, resources and licenses. For a trusted
+one-off build, supply `MINTX_REPO_SHA` and/or `AIOI_REPO_SHA` as full
+40-digit hex commits to both commands. See `io.genegalleon.mintx-revision`,
+`io.genegalleon.aioi-revision` and `/opt/pg/logs/optional_engines.tsv`.
+
+To convert locally without a registry, save the checked image and use the
+archive on a matching Linux host with Apptainer. Choose a fresh output directory.
+
+```bash
+out=$(mktemp -d)
+docker image save -o "$out/engines.tar" "$IMAGE"
+apptainer build "$out/engines.sif" "docker-archive://$out/engines.tar"
+bash container/scripts/check_runtime_freshness.sh --sif "$out/engines.sif" --engine apptainer
+apptainer exec "$out/engines.sif" bash /opt/pg/scripts/check_optional_engines.sh
+```
+
+With a shared daemon, `SOURCE=docker-daemon IMAGE=local/genegalleon TAG=optional-engines OUT="$out/engines.sif" bash container/apptainer_from_docker.sh`
+is the equivalent conversion. Select the resulting SIF with `GENEGALLEON_SIF`
+for the [existing validation runner](../docs/development-and-tests.md#container-first-validation-policy).
+
 ## Build multi-arch image with Docker Buildx
 
 ```bash

@@ -67,16 +67,16 @@ def test_program_source_defaults_are_moving_branches_not_commit_pins():
     assert 'source "${script_dir}/source_branches.env"' in apptainer
     assert "GG_PIN_" not in branches
     assert "_REPO_SHA=" not in branches
-    branch_assignments = re.findall(r"^GG_SOURCE_[A-Z0-9_]+_REPO_REF=(\S+)$", branches, re.MULTILINE)
-    # OrionGeno is acquired lazily in an isolated optional runtime rather than
-    # compiled into the base image's PROGRAM_SHA_VARS inventory.
-    assert len(branch_assignments) == len(PROGRAM_SHA_VARS) + 1
-    assert "GG_SOURCE_ORIONGENO_REPO_REF=main" in branches
+    branch_assignments = re.findall(r"^GG_SOURCE_([A-Z0-9_]+)_REPO_REF=(\S+)$", branches, re.MULTILINE)
+    # Keep the optional sources separate from the ordinary image inventory.
+    base_sources = {var.removeprefix("KFU52_").removesuffix("_REPO_SHA") for var in PROGRAM_SHA_VARS}
+    optional_sources = {"ORIONGENO", "MINTX", "AIOI"}
+    assert base_sources.isdisjoint(optional_sources)
+    expected = {name: "master" for name in base_sources}
+    expected.update(dict.fromkeys(optional_sources | {"LOCUSKIT"}, "main"))
+    assert sorted(branch_assignments) == sorted(expected.items())
     optional_runtime = (REPO_ROOT / 'workflow/support/oriongeno_runtime.py').read_text()
     assert "['GG_SOURCE_ORIONGENO_REPO_REF']" in optional_runtime
-    assert "GG_SOURCE_PAML_REPO_REF=master" in branches
-    assert "GG_SOURCE_IQTREE_REPO_REF=master" in branches
-    assert set(branch_assignments) <= {"main", "master"}
 
     build_common = (REPO_ROOT / "container/build_common.sh").read_text()
     assert 'source "${script_dir}/build_common.sh"' in buildx
@@ -87,6 +87,8 @@ def test_program_source_defaults_are_moving_branches_not_commit_pins():
 
     policy_files = [
         REPO_ROOT / "container" / "Dockerfile",
+        REPO_ROOT / "container" / "Dockerfile.optional_engines",
+        REPO_ROOT / "container" / "build_optional_engines.sh",
         REPO_ROOT / "container" / "buildx.sh",
         REPO_ROOT / "container" / "build_common.sh",
         REPO_ROOT / "container" / "apptainer_local_build.sh",
