@@ -521,13 +521,15 @@ def test_benchmark_separates_nonexact_hidden_locus_from_off_reference_addition(t
     benchmark = importlib.import_module('benchmark_annevo_masked_models')
     fixture = importlib.import_module('test_rescue_coding_paths')
     models = []
-    for blocks in ([[0, 63, 0]], [[100, 160, 0]]):
-        row = fixture.model('toy', blocks, ('Donor_one', 'Donor_two'))
+    # Use complete coding paths above the short-CDS review threshold.
+    for i, blocks in enumerate(([[0, 363, 0]], [[500, 860, 0]])):
+        row = fixture.model(f'toy{i}', blocks, ('Donor_one', 'Donor_two'))
+        row['sequence'] = 'ATG' + 'GAA' * ((blocks[0][1] - blocks[0][0]) // 3 - 2) + 'TAA'
         row['evidence']['target'] = 'Target_species'
         models.append(row)
     gff = tmp_path / 'masked.gff3'
     gff.write_text('##gff-version 3\n')
-    truth = {'reference_gene': {'seqid': 'chr1', 'strand': '+', 'blocks': [[0, 60, 0]]}}
+    truth = {'reference_gene': {'seqid': 'chr1', 'strand': '+', 'blocks': [[0, 360, 0]]}}
     result = benchmark.evaluate_rescue(models, gff, truth, {'reference_gene'}, 'Target_species')
     assert result['accepted_additions'] == 2
     assert result['nonexact_additions_at_hidden_loci'] == result['off_reference_additions_unknown'] == 1
@@ -671,3 +673,22 @@ def test_unspecified_phase_does_not_erase_observed_source_initiation(strand, pha
     for partial in [{**source, 'quality': {'annotated_partial': True}},
                     {**source, 'blocks': [[*source['blocks'][0][:2], 1], source['blocks'][-1]]}]:
         assert source_structure_retention(extended, [partial], 1)['preserved']
+
+
+def test_bounded_alignment_keeps_donor_and_pair_direction(monkeypatch):
+    cases = [('G' * 28, 'G' * 23), ('*,', ''), ('M' * 37, 'M' * 37),
+             ('M' * 5001, 'Y' * 5001), ('mbjzt' * 12 + '*', 'MXZBT' * 13 + '*'),
+             ('A' * 33 + 'P' * 10 + 'L' * 41, 'A' * 33 + 'L' * 41)]
+    cases += [(b, a) for a, b in cases]
+    records = [(i, {'donor': str(i % 11)}, *ab) for i, ab in enumerate(cases * 50)]
+    expected = [(i, donor, annevo.pair_score({'protein': a}, {'protein': b})) for i, donor, a, b in records]
+    for cpus in (1, 2, 4):
+        assert list(annevo._scored_pairs(iter(records), cpus)) == expected
+    monkeypatch.setattr(annevo.alignment_kernel, 'compiled_kernel', lambda: None)
+    assert list(annevo._scored_pairs(iter(records), 2)) == expected
+
+
+def test_bounded_alignment_propagates_native_errors(monkeypatch):
+    monkeypatch.setattr(annevo.alignment_kernel, 'compiled_kernel', lambda: lambda *args: 2)
+    with pytest.raises(ValueError, match='status 2'):
+        list(annevo._scored_pairs([(1, {}, 'A' * 31, 'B' * 30)] * 512, 2))

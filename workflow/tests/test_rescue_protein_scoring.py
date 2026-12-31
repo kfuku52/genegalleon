@@ -90,7 +90,7 @@ def test_simd_kernel_matches_biopython_ties_and_gap_flags():
              ('CMWQV', 'P' * 9 + 'CMWQV'), ('Q' * 81, 'Q' * 31),
              ('AC' * 120, 'CAC' * 80), ('TEFGHA', 'EFGHAT')]
     library = ctypes.CDLL(str(alignment._LIBRARY))
-    assert library.gg_rescue_protein_alignment_lanes() in (4, 8)
+    assert library.gg_rescue_protein_alignment_lanes() in (8, 16)
     baseline = library.gg_rescue_protein_alignment_baseline
     baseline.argtypes, baseline.restype = kernel.argtypes, kernel.restype
     probe = alignment.buffer()
@@ -102,3 +102,20 @@ def test_simd_kernel_matches_biopython_ties_and_gap_flags():
         assert list(probe) == list(stats)
         assert alignment.score_counts(n, m, *stats) == selection.pair_score(
             {'protein': first}, {'protein': second}), (first, second)
+
+
+def test_kernel_safe_score_width_and_vector_tail():
+    kernel = alignment.compiled_kernel()
+    if kernel is None:
+        pytest.skip('GeneGalleon SIMD alignment library is unavailable')
+    counts = alignment.buffer()
+    # Maximal positive score and both sides of the 16/32-bit cutoff.
+    for n, m in ((5000, 5000), (23967, 33), (23968, 33), (37, 51100)):
+        assert kernel(b'A' * n, n, b'A' * m, m, counts) == 0
+        assert tuple(counts) == (min(n, m), min(n, m), 0, 0)
+    for n in (7, 8, 9, 15, 16, 17, 31, 32, 33):
+        a, b = ('AC' * n)[:n], 'ZYX' + 'AC' * 25 + 'BC'
+        for x, y in ((a, b), (b, a)):
+            assert kernel(x.encode(), len(x), y.encode(), len(y), counts) == 0
+            assert alignment.score_counts(len(x), len(y), *counts) == selection.pair_score(
+                {'protein': x}, {'protein': y})

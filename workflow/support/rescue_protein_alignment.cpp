@@ -12,10 +12,12 @@ namespace {
 
 constexpr int gap_open = 10;
 constexpr int gap_extend = 1;
-constexpr int impossible = -100'000'000;
+template<class Cell>
+constexpr int impossible = sizeof(Cell) == 2 ? -30'000 : -100'000'000;
 
+template<class Cell>
 struct Workspace {
-    std::vector<int> waves;
+    std::vector<Cell> waves;
     std::vector<unsigned char> reversed_donor;
     std::vector<std::size_t> offsets;
     std::unique_ptr<unsigned char[]> trace;
@@ -49,21 +51,22 @@ __attribute__((always_inline)) inline void best(
     result.state = ~prefer_m & (2 + prefer_x);
 }
 
-inline void boundary(int* m, int* x, int* y, int i, int up, int left) {
-    m[i] = impossible;
+template<class Cell>
+inline void boundary(Cell* m, Cell* x, Cell* y, int i, int up, int left) {
+    m[i] = impossible<Cell>;
     x[i] = up;
     y[i] = left;
 }
 
-template<class Scores, class Residues>
+template<class Scores, class Residues, class Cell>
 __attribute__((always_inline)) inline int align(
     const unsigned char* native, int n, const unsigned char* donor, int m, int* stats) {
-    constexpr int lanes = sizeof(Scores) / sizeof(int);
+    constexpr int lanes = sizeof(Scores) / sizeof(Cell);
     if (n <= 0 || m <= 0 || static_cast<std::int64_t>(n) * m > 25'000'000) {
         return 1;
     }
     try {
-        thread_local Workspace workspace;
+        thread_local Workspace<Cell> workspace;
         const std::size_t stride = static_cast<std::size_t>(n) + 1;
         workspace.waves.resize(9 * stride);
         workspace.reversed_donor.resize(m);
@@ -77,28 +80,28 @@ __attribute__((always_inline)) inline int align(
 
         // DP on antidiagonals. Adjacent cells in this loop have no dependency
         // on one another and the compiler can issue SIMD loads/stores.
-        int* older_m = workspace.waves.data();
-        int* older_x = older_m + stride;
-        int* older_y = older_x + stride;
-        int* prev_m = older_y + stride;
-        int* prev_x = prev_m + stride;
-        int* prev_y = prev_x + stride;
-        int* next_m = prev_y + stride;
-        int* next_x = next_m + stride;
-        int* next_y = next_x + stride;
+        Cell* older_m = workspace.waves.data();
+        Cell* older_x = older_m + stride;
+        Cell* older_y = older_x + stride;
+        Cell* prev_m = older_y + stride;
+        Cell* prev_x = prev_m + stride;
+        Cell* prev_y = prev_x + stride;
+        Cell* next_m = prev_y + stride;
+        Cell* next_x = next_m + stride;
+        Cell* next_y = next_x + stride;
         older_m[0] = 0;
-        older_x[0] = older_y[0] = impossible;
-        boundary(prev_m, prev_x, prev_y, 0, impossible, -gap_open);
-        boundary(prev_m, prev_x, prev_y, 1, -gap_open, impossible);
+        older_x[0] = older_y[0] = impossible<Cell>;
+        boundary(prev_m, prev_x, prev_y, 0, impossible<Cell>, -gap_open);
+        boundary(prev_m, prev_x, prev_y, 1, -gap_open, impossible<Cell>);
         std::size_t offset = 0;
         for (int d = 2; d <= n + m; ++d) {
             const int first = std::max(1, d - m);
             const int last = std::min(n, d - 1);
             if (d <= m) {
-                boundary(next_m, next_x, next_y, 0, impossible, -gap_open - (d - 1) * gap_extend);
+                boundary(next_m, next_x, next_y, 0, impossible<Cell>, -gap_open - (d - 1) * gap_extend);
             }
             if (d <= n) {
-                boundary(next_m, next_x, next_y, d, -gap_open - (d - 1) * gap_extend, impossible);
+                boundary(next_m, next_x, next_y, d, -gap_open - (d - 1) * gap_extend, impossible<Cell>);
             }
             workspace.offsets[d] = offset;
             auto* trace = workspace.trace.get() + offset;
@@ -106,7 +109,11 @@ __attribute__((always_inline)) inline int align(
             const auto* b = workspace.reversed_donor.data() + (m - d + first);
             // Score independent cells in this antidiagonal together.
             int k = 0;
-            for (; k + lanes - 1 <= last - first; k += lanes) {
+            const int width = last - first + 1;
+            for (; width >= lanes && k < width; k += lanes) {
+                // An overlapping final vector recomputes only independent
+                // cells and never touches a byte past the antidiagonal.
+                k = std::min(k, width - lanes);
                 const int i = first + k;
                 Scores from_m, from_x, from_y;
                 Best<Scores> diag, up, left;
@@ -206,19 +213,35 @@ __attribute__((always_inline)) inline int align(
 
 using Scorer = int (*)(const unsigned char*, int, const unsigned char*, int, int*);
 
-// GCC vector types map to SSE2 and NEON at the supported baseline ISAs.
+// At most 25M cells means min(n,m) <= 5000: the upper bound is
+// 4 * 5000. A path using mismatches plus gaps costs at most n + m
+// plus two opens, also for a specified final state. Every reachable
+// score and the sentinel minus one penalty fit in signed 16 bits.
+// The public ABI also accepts very skinny rectangles beyond this bound.
+inline bool compact(int n, int m) {
+    return static_cast<std::int64_t>(n) + m <= 24'000;
+}
+
 int baseline(const unsigned char* native, int n, const unsigned char* donor, int m, int* stats) {
+    if (compact(n, m)) {
+        using Scores = std::int16_t __attribute__((vector_size(16)));
+        using Residues = unsigned char __attribute__((vector_size(8)));
+        return align<Scores, Residues, std::int16_t>(native, n, donor, m, stats);
+    }
     using Scores = int __attribute__((vector_size(16)));
     using Residues = unsigned char __attribute__((vector_size(4)));
-    return align<Scores, Residues>(native, n, donor, m, stats);
+    return align<Scores, Residues, int>(native, n, donor, m, stats);
 }
 
 #if defined(__x86_64__) || defined(__i386__)
 __attribute__((target("avx2")))
 int avx2(const unsigned char* native, int n, const unsigned char* donor, int m, int* stats) {
-    using Scores = int __attribute__((vector_size(32)));
-    using Residues = unsigned char __attribute__((vector_size(8)));
-    return align<Scores, Residues>(native, n, donor, m, stats);
+    if (!compact(n, m)) {
+        return baseline(native, n, donor, m, stats);
+    }
+    using Scores = std::int16_t __attribute__((vector_size(32)));
+    using Residues = unsigned char __attribute__((vector_size(16)));
+    return align<Scores, Residues, std::int16_t>(native, n, donor, m, stats);
 }
 #endif
 
@@ -231,10 +254,10 @@ const Backend& selected_backend() {
     static const Backend backend = [] {
 #if defined(__x86_64__) || defined(__i386__)
         if (__builtin_cpu_supports("avx2")) {
-            return Backend{&avx2, 8};
+            return Backend{&avx2, 16};
         }
 #endif
-        return Backend{&baseline, 4};
+        return Backend{&baseline, 8};
     }();
     return backend;
 }

@@ -13,7 +13,8 @@ import os
 import re
 import tempfile
 from collections import defaultdict, deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from functools import lru_cache
 from hashlib import sha256
 from itertools import chain, islice
 from multiprocessing import get_context
@@ -31,12 +32,14 @@ except ImportError:
 try:
     from annevo_model_selection import PROFILES
     from format_species_annotation.common import parse_gff_attributes
+    import rescue_alignment_kernel as alignment_kernel
     from gene_model_selection import pair_score
     from genome_sequence_identity import genome_contig_fingerprints, genome_sequence_digest
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
 except ImportError:
     from .annevo_model_selection import PROFILES
     from .format_species_annotation.common import parse_gff_attributes
+    from . import rescue_alignment_kernel as alignment_kernel
     from .gene_model_selection import pair_score
     from .genome_sequence_identity import genome_contig_fingerprints, genome_sequence_digest
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
@@ -308,29 +311,53 @@ def read_paths(path, genome, *, engine="annevo"):
 
 
 def _score_protein_batch(pairs):
-    """Only strings cross the process boundary; genome handles stay in caller."""
+    """Only strings cross the process boundary when the native library is absent."""
     return [pair_score({'protein': a}, {'protein': b}) for a, b in pairs]
 
 
+def _native_scorer(kernel):
+    """Reuse immutable exact scores only within this nomination, never evidence."""
+    @lru_cache(maxsize=4096)
+    def score(a, b):
+        # Match gene_model_selection._protein, including exactly one terminal stop.
+        x, y = a.upper().removesuffix('*'), b.upper().removesuffix('*')
+        n, m = len(x), len(y)
+        if (x != y and x.isascii() and y.isascii()
+                and min(n, m) >= alignment_kernel.MIN_FAST_LENGTH
+                and max(n, m) <= alignment_kernel.MAX_FAST_LENGTH and n * m <= 25_000_000):
+            counts = alignment_kernel.buffer()
+            status = kernel(x.encode('ascii'), n, y.encode('ascii'), m, counts)
+            if status:
+                raise ValueError(f'Native protein alignment failed for lengths {n} and {m} (status {status})')
+            return alignment_kernel.score_counts(n, m, *counts)
+        return pair_score({'protein': a}, {'protein': b})
+
+    def batch(pairs):
+        return [(score if len(a) + len(b) <= 4096 else score.__wrapped__)(a, b) for a, b in pairs]
+    return batch
+
+
 def _scored_pairs(pairs, cpus):
-    """Preserve pair order with at most two small pending batches per CPU."""
-    if cpus == 1:
-        for path, region, native, donor in pairs:
-            yield path, region, pair_score({'protein': native}, {'protein': donor})
-        return
+    """Bound work in flight and emit each donor and placement in input order."""
+    kernel = alignment_kernel.compiled_kernel()
+    score_batch = _native_scorer(kernel) if kernel is not None else _score_protein_batch
     batch_size = 64
-    initial = list(islice(pairs, max(512, cpus * batch_size)))
-    if len(initial) < 512:
-        for path, region, native, donor in initial:
-            yield path, region, pair_score({'protein': native}, {'protein': donor})
-        return
-    workers = min(cpus, (len(initial) + batch_size - 1) // batch_size)
-    pending = deque()
+    pairs = iter(pairs)
+    initial = list(islice(pairs, max(512, cpus * batch_size))) if cpus > 1 else []
     remaining = chain(initial, pairs)
-    # Spawn prevents inheriting the caller's indexed genome or SQLite handles.
-    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn')) as executor:
+    if len(initial) < 512:
+        for path, region, native, donor in remaining:
+            yield path, region, score_batch([(native, donor)])[0]
+        return
+    # ctypes releases the GIL. Threads share the memo and never touch a genome
+    # handle. The portable fallback still spawns processes to avoid the GIL.
+    workers = min(cpus, (len(initial) + batch_size - 1) // batch_size)
+    pool = (ThreadPoolExecutor(max_workers=workers) if kernel is not None else
+            ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn')))
+    pending = deque()
+    with pool:
         while batch := list(islice(remaining, batch_size)):
-            future = executor.submit(_score_protein_batch, [(a, b) for _, _, a, b in batch])
+            future = pool.submit(score_batch, [(a, b) for _, _, a, b in batch])
             pending.append((batch, future))
             if len(pending) >= workers * 2:
                 ready, result = pending.popleft()
