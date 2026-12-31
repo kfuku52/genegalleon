@@ -38,6 +38,8 @@ _NATIVE_SEARCH_EQUIVALENT_SOURCES = (
     '68f397f738404ca1092528f778f46f09a1d8242fd9006f1e04a7cc2526c2473c',
     # Only block raw native extension of a screened plan. Search and scoring are unchanged.
     '06b4c8534a4abf1b367344956efe6c89444b2515a0e191dedc51ea4e4dbcebda',
+    # Only build_plan's rejection of extensions with frozen protein evidence was added.
+    'c2d61ac86e61fdee344c9e30c0eb40e476ab7557615a178fa62a4ec06d5b6635',
 )
 _PRIOR_PROTEIN_SCORERS = {
     (None, None, None),

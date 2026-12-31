@@ -187,10 +187,13 @@ def execute(module, root, inputs, monkeypatch, *, cache, gemoma, fallback,
         # Its independent genomic terminal validation is exercised by the
         # unchanged public test_rescue_gemoma_completion.py suite.
 
+    def prepared_spy(_root, _plan, _name, *, cpus):
+        assert cpus == 1
+
     key = {"toy_immutable_source_sha": inputs["files"], "species": name}
     with monkeypatch.context() as patch:
         patch.delenv("GG_GENOME_INDEX_CACHE", raising=False)
-        patch.setattr(module, "prepared", lambda *_: None)
+        patch.setattr(module, "prepared", prepared_spy)
         patch.setattr(module, "rescue_key", lambda *_, **_kwargs: copy.deepcopy(key))
         patch.setattr(module, "candidates", lambda *_: copy.deepcopy(regions))
         patch.setattr(module, "nominate_genome_only_candidates", lambda *_: ([], {"nominated": 0}))
