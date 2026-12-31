@@ -86,6 +86,70 @@ def share_validated_sequences(models):
         yield model
 
 
+def _partition(models, workers):
+    """Prefer one worker per genomic structure without stranding a worker on a repeat."""
+    groups = [[] for _ in range(workers)]
+    for i, model in enumerate(models):
+        # A routing hint, never a validation key. The receiving worker still
+        # verifies every typed block and recomputes donor-specific checks.
+        try:
+            cds = model['cds']
+            lane = hash((cds[0][0], cds[0][1], cds[-1][0], cds[-1][1], len(cds))) % workers
+        except (KeyError, IndexError, TypeError):
+            lane = i % workers
+        if len(groups[lane]) >= 64:
+            lane = min(range(workers), key=lambda n: len(groups[n]))
+        groups[lane].append(i)
+    return groups
+
+
+def _affine_validation(models, genome, code, params, proteins, workers, audit, snapshots):
+    """Limit outstanding records to two 64-record batches per worker."""
+    fields = _r().RAW_FIELDS
+    pending = deque()
+
+    def consume(item):
+        batch, pieces = item
+        ordered = [None] * len(batch)
+        for indexes, future in pieces:
+            results, pid, stats = future.result()
+            if len(results) != len(indexes):
+                raise ValueError('Cached prediction validation batch changed record count')
+            snapshots[pid] = stats
+            for i, result in zip(indexes, results, strict=True):
+                ordered[i] = result
+        for result, model in zip(ordered, batch, strict=True):
+            if 'evidence' not in result:
+                result['evidence'] = model['evidence']
+            if result.get('paf') is Ellipsis and type(model.get('paf')) is str:
+                result['paf'] = model['paf']
+            result['raw_prediction'] = _raw_prediction(model, fields)
+            yield result
+            audit['records'] += 1
+
+    with ExitStack() as stack:
+        pools = [stack.enter_context(supervised_pool(
+            max_workers=1, initializer=_initialise, initargs=(os.fsdecode(genome.filename), code, params),
+        )) for _ in range(workers)]
+        while batch := list(islice(models, workers * 64)):
+            pieces = []
+            for pool, indexes in zip(pools, _partition(batch, workers), strict=True):
+                if not indexes:
+                    continue
+                rows = []
+                for i in indexes:
+                    model = batch[i]
+                    evidence = model['evidence']
+                    rows.append((model, proteins[evidence['donor']][evidence['query']]))
+                pieces.append((indexes, pool.submit(_batch, rows)))
+            pending.append((batch, pieces))
+            audit['max_pending_batches'] = max(audit['max_pending_batches'], sum(len(job) for _, job in pending))
+            if len(pending) >= 2:
+                yield from consume(pending.popleft())
+        while pending:
+            yield from consume(pending.popleft())
+
+
 def validate_cached(models, genome, code, params, proteins, cpus, serial, audit):
     """Yield in source order with at most two small pending batches per CPU.
 
@@ -108,39 +172,9 @@ def validate_cached(models, genome, code, params, proteins, cpus, serial, audit)
         audit['wall_seconds'] = time.perf_counter() - started
         return
     workers = min(cpus, (len(initial) + 63) // 64)
-    pending, snapshots = deque(), {}
+    snapshots = {}
     audit['workers'] = workers
-    with supervised_pool(max_workers=workers,
-            initializer=_initialise, initargs=(os.fsdecode(genome.filename), code, params)) as pool:
-        fields = _r().RAW_FIELDS
-
-        def consume(item):
-            inputs, future = item
-            results, pid, snapshot = future.result()
-            if len(results) != len(inputs):
-                raise ValueError('Cached prediction validation batch changed record count')
-            snapshots[pid] = snapshot
-            for result, model in zip(results, inputs, strict=True):
-                evidence = model['evidence']
-                if 'evidence' not in result:
-                    result['evidence'] = evidence
-                if result.get('paf') is Ellipsis and type(model.get('paf')) is str:
-                    result['paf'] = model['paf']
-                result['raw_prediction'] = _raw_prediction(model, fields)
-                yield result
-        remaining = chain(initial, models)
-        while batch := list(islice(remaining, 64)):
-            rows = [(model, proteins[model['evidence']['donor']][model['evidence']['query']]) for model in batch]
-            pending.append((batch, pool.submit(_batch, rows)))
-            audit['max_pending_batches'] = max(audit['max_pending_batches'], len(pending))
-            if len(pending) >= workers * 2:
-                for result in consume(pending.popleft()):
-                    yield result
-                    audit['records'] += 1
-        while pending:
-            for result in consume(pending.popleft()):
-                yield result
-                audit['records'] += 1
+    yield from _affine_validation(chain(initial, models), genome, code, params, proteins, workers, audit, snapshots)
     fields = ('calls', 'hits', 'misses', 'bypasses', 'evictions', 'oversized', 'exceptions')
     audit['worker_memo_counts'] = {field: sum(value[field] for value in snapshots.values()) for field in fields}
     audit['worker_memo_peak_accounted_bytes_total'] = sum(value['peak_accounted_bytes'] for value in snapshots.values())

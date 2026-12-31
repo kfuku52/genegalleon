@@ -1137,10 +1137,12 @@ tails remain failures. The original predictor coordinates and PAF are retained;
 Prediction-cache replay rechecks raw predictions with the current implementation.
 For at least 512 reusable raw records, `--cpus` also bounds spawned validation
 workers. They open the staged genome independently and apply the same genomic,
-terminal, boundary and homology checks in batches of 64, retaining source order
-with at most two pending batches per worker. Smaller replays use the ordinary
-serial caller. Each worker's DNA memo is limited to 32 MiB; candidate metrics and
-donor-specific completion remain independent. `cached_prediction_validation.json`
+terminal, boundary and homology checks in batches of up to 64, retaining source
+order with at most two pending batches per worker. The first and last CDS blocks
+and the block count route related records to the same worker until its batch
+fills. Every cache hit still requires the complete validated key. Smaller replays
+use the ordinary serial caller. Each worker's DNA memo is limited to 32 MiB.
+Candidate metrics and donor-specific completion remain independent. `cached_prediction_validation.json`
 records the replay count, worker budget and memo totals separately from the
 submitting process's `raw_validation_memo.json`. Worker failures abort publication.
 The dispatcher implementation is frozen in new plans; changing it does not

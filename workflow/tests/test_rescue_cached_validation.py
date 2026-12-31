@@ -279,3 +279,15 @@ def test_parallel_rebuilds_raw_paf_and_independent_blocks_from_current_record(tm
         assert data["raw_prediction"]["paf"] == data["paf"] == source["paf"]
         assert data["raw_prediction"]["cds"][0] is not data["cds"][0]
         assert data["raw_prediction"]["cds"][0] is not source["cds"][0]
+
+
+def test_genomic_routing_keeps_matching_loci_together_and_caps_repeats():
+    models = [dict(cds=[[i, i + 3, 0]], query=str(i), seqid='s') for i in range(40)]
+    others = [dict(model, query='other', coverage=.4) for model in models]
+    lanes = parallel._partition(models + others, 4)
+    assigned = {i: lane for lane, batch in enumerate(lanes) for i in batch}
+    assert sorted(assigned) == list(range(80))
+    assert all(assigned[i] == assigned[i + 40] for i in range(40))
+    hot = parallel._partition([models[0]] * 256, 4)
+    assert [len(group) for group in hot] == [64] * 4
+    assert sorted(i for batch in hot for i in batch) == list(range(256))
