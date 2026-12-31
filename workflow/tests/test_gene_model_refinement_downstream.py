@@ -535,7 +535,13 @@ diamond() {
       [[ "${previous}" != --db ]] || database="${value}"
       previous="${value}"
     done
-    cp -- "${reference}" "${database}.reference.fa"
+    # DIAMOND reads the admitted .fa.gz directly. Keep the test's
+    # .reference.fa snapshot plain, just like the streamed TBLASTN input.
+    if [[ "${reference}" == *.gz ]]; then
+      gzip -dc -- "${reference}" > "${database}.reference.fa"
+    else
+      cp -- "${reference}" "${database}.reference.fa"
+    fi
   fi
   command diamond "$@"
 }
