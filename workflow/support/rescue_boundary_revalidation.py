@@ -5,10 +5,11 @@ Original predictor records and failed or ambiguous alternatives remain auditable
 """
 from __future__ import annotations
 
-import copy
 import hashlib
 import itertools
 import math
+from functools import lru_cache
+from operator import eq
 
 from Bio.Align import PairwiseAligner
 from Bio.Data import CodonTable
@@ -16,9 +17,11 @@ from Bio.Seq import Seq
 
 try:
     from gene_model_species_profiles import DEFAULT_MIN_INTRON
+    from rescue_raw_validation import copy_validation_data
     from rescue_homology_policy import homology_supported
 except ImportError:
     from .gene_model_species_profiles import DEFAULT_MIN_INTRON
+    from .rescue_raw_validation import copy_validation_data
     from .rescue_homology_policy import homology_supported
 
 _CANONICAL = {("GT", "AG"), ("GC", "AG"), ("AT", "AC")}
@@ -147,7 +150,7 @@ def _starts(model, genome, maximum, allowed, needed):
                         break
             codon += tail[:3 - len(codon)]
         if codon in allowed:
-            blocks = copy.deepcopy(model["cds"])
+            blocks = copy_validation_data(model["cds"])
             blocks[0][0 if forward else 1] += -offset if forward else offset
             result.append(blocks)
     return result
@@ -157,7 +160,7 @@ def _stop(model, genome, maximum, stop_codons):
     sequence = _dna(model, genome)
     if len(sequence) % 3 == 0 and sequence[-3:] in stop_codons:
         return model
-    blocks = copy.deepcopy(model["cds"])
+    blocks = copy_validation_data(model["cds"])
     last = blocks[-1]
     length = genome.get_reference_length(model["seqid"])
     room = length - last[1] if model["strand"] == "+" else last[0]
@@ -176,40 +179,49 @@ def _stop(model, genome, maximum, stop_codons):
     return None
 
 
-def _alignment(protein, donor, params, overhang):
-    if len(protein) * len(donor) > params.get("terminal_max_alignment_cells", 25_000_000):
-        return None, "alignment_cell_budget_exceeded"
+@lru_cache(maxsize=512)
+def _tracebacks(protein, donor, limit):
+    """Keep only immutable per-traceback counts, without retaining alignment matrices."""
     aligner = PairwiseAligner(mode="global", match_score=2, mismatch_score=-1,
                               open_gap_score=-5, extend_gap_score=-.5)
     alignments = aligner.align(protein, donor)
+    counts = []
+    # Optimal paths may be combinatorial. Only ask for one extra traceback.
+    for alignment in itertools.islice(alignments, limit + 1):
+        if len(counts) == limit:
+            return tuple(counts), True
+        xs, ys = alignment.coordinates.tolist()
+        aligned = matches = begin = end = 0
+        first = last = -1
+        for i in range(1, len(xs)):
+            a, b, c, d = xs[i - 1], xs[i], ys[i - 1], ys[i]
+            if a == b or c == d:
+                continue
+            if not aligned:
+                first, begin = a, c
+            aligned += b - a
+            matches += sum(map(eq, protein[a:b], donor[c:d]))
+            last, end = b - 1, d
+        counts.append((matches, aligned, begin, end, first, last))
+    return tuple(counts), False
+
+
+def _alignment(protein, donor, params, overhang):
+    if len(protein) * len(donor) > params.get("terminal_max_alignment_cells", 25_000_000):
+        return None, "alignment_cell_budget_exceeded"
     limit = params.get("terminal_max_optimal_alignments", 8)
     if type(limit) is not int or not 0 < limit <= 32:
         raise ValueError("Invalid donor alignment traceback budget")
+    trace = _tracebacks if len(protein) + len(donor) <= 4096 else _tracebacks.__wrapped__
+    paths, truncated = trace(protein, donor, limit)
     evidence = []
-    for index in range(limit):
-        try:
-            alignment = alignments[index]
-        except IndexError:
-            break
-        pairs = {}
-        for (a, b), (c, d) in zip(*alignment.aligned, strict=True):
-            pairs.update((int(a + k), int(c + k)) for k in range(int(b - a)))
-        aligned = len(pairs)
-        identity = sum(protein[a] == donor[b] for a, b in pairs.items()) / max(1, aligned)
+    for matches, aligned, begin, end, first, last in paths:
+        identity = matches / max(1, aligned)
         coverage, recipient = aligned / len(donor), aligned / len(protein)
-        terminal = (pairs.get(0) == 0 and any(b == len(donor) - 1 and a >= len(protein) - 1 - overhang
-                                           for a, b in pairs.items()))
+        terminal = first == begin == 0 and end == len(donor) and last >= len(protein) - 1 - overhang
         evidence.append({"coverage": coverage, "identity": identity, "recipient_coverage": recipient,
                          "score": identity * min(coverage, recipient), "donor_termini_supported": terminal,
-                         "query_start": min(pairs.values(), default=0),
-                         "query_end": max(pairs.values(), default=-1) + 1})
-    truncated = False
-    try:
-        alignments[limit]
-    except IndexError:
-        pass
-    else:
-        truncated = True
+                         "query_start": begin, "query_end": end})
     valid = [e for e in evidence if e["donor_termini_supported"]
              and homology_supported(min(e["coverage"], e["recipient_coverage"]), e["identity"], params)]
     if not valid:
@@ -229,7 +241,7 @@ def revalidate_boundaries(model, genome, genetic_code, params, donor_protein, va
         return model
     if model.get("frameshift") or not homology_supported(model["coverage"], model["identity"], params):
         return model
-    copier = copy.deepcopy if copy_model is None else copy_model
+    copier = copy_validation_data if copy_model is None else copy_model
     result = copier(model)
     maximum = params.get("terminal_max_extension", 300)
     overhang = params.get("terminal_max_unaligned_c_overhang", 2)
@@ -240,7 +252,7 @@ def revalidate_boundaries(model, genome, genetic_code, params, donor_protein, va
         raise ValueError("Invalid coding-boundary score margin")
     donor = str(donor_protein or "").upper().removesuffix("*")
     audit = {"schema": 1, "status": "proposal", "splice_radius_nt": _SPLICE_RADIUS,
-             "maximum_candidate_paths": _PATH_BUDGET, "original_cds": copy.deepcopy(model["cds"]),
+             "maximum_candidate_paths": _PATH_BUDGET, "original_cds": copy_validation_data(model["cds"]),
              "original_sequence_sha256": _sha(model.get("sequence", "")), "original_problems": sorted(problems),
              "original_alignment": {k: model.get(k) for k in ("coverage", "identity", "query_start", "query_end", "query_length", "paf")},
              "attempts": [], "reasons": []}
@@ -266,7 +278,7 @@ def revalidate_boundaries(model, genome, genetic_code, params, donor_protein, va
     audit["genomic_rejection_counts"], audit["genomic_rejection_samples"] = {}, []
     left_field, right_field = (1, 0) if model["strand"] == "+" else (0, 1)
     for shifts in itertools.product(*choices):
-        blocks = copy.deepcopy(model["cds"])
+        blocks = copy_validation_data(model["cds"])
         for i, shift in enumerate(shifts):
             if shift is not None:
                 x, y = shift
@@ -312,7 +324,7 @@ def revalidate_boundaries(model, genome, genetic_code, params, donor_protein, va
     valid, uncertain = [], []
     for candidate in candidates.values():
         checked = validate_model(copier(candidate), genome, genetic_code, params)
-        attempt = {"cds": copy.deepcopy(checked["cds"]), "problems": checked["problems"]}
+        attempt = {"cds": copy_validation_data(checked["cds"]), "problems": checked["problems"]}
         audit["attempts"].append(attempt)
         if checked["problems"]:
             continue
@@ -383,8 +395,8 @@ def validated_boundary_candidates(model, genome, genetic_code, params, donor_pro
         if (attempt.get('problems') or attempt.get('reasons') or not alignment.get('donor_termini_supported')
                 or alignment.get('optimal_alignments_truncated') is not False):
             continue
-        candidate = copy.deepcopy(model)
-        candidate.update(cds=copy.deepcopy(attempt['cds']), coverage=alignment['coverage'], identity=alignment['identity'])
+        candidate = copy_validation_data(model)
+        candidate.update(cds=copy_validation_data(attempt['cds']), coverage=alignment['coverage'], identity=alignment['identity'])
         checked = validate_model(candidate, genome, genetic_code, params)
         if checked['problems'] or _sha(checked['sequence']) != attempt.get('sequence_sha256'):
             continue
@@ -400,7 +412,7 @@ def validated_boundary_candidates(model, genome, genetic_code, params, donor_pro
                        query_span_coverage=(fresh['query_end'] - fresh['query_start']) / len(donor),
                        alignment_source='boundary_revalidation_global',
                        boundary_candidate={'basis': 'strict_genomic_cds_and_complete_donor_alignment',
-                                           'source_cds': copy.deepcopy(model['cds']),
+                                           'source_cds': copy_validation_data(model['cds']),
                                            'representative_status': 'ambiguous'},
                        partial_evidence={'partial': False, 'completed_from_partial': bool(set(model['problems']) & {'missing_start', 'missing_stop'}),
                                          'original_missing_termini': sorted(set(model['problems']) & {'missing_start', 'missing_stop'})})

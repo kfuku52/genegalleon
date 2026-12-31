@@ -25,11 +25,16 @@ def _r():
     return rescue_gene_models
 
 
-def checked_prediction(model, memo, genome, code, params, protein, *, engine=None):
-    r = engine or _r()
-    raw = {key: model[key] for key in r.RAW_FIELDS if key in model}
+def _raw_prediction(model, fields):
+    raw = {key: model[key] for key in fields if key in model}
     raw['cds'] = [list(block) for block in model['cds']]
     raw['evidence'] = dict(model['evidence'])
+    return raw
+
+
+def checked_prediction(model, memo, genome, code, params, protein, *, engine=None, defer_raw=False):
+    r = engine or _r()
+    raw = None if defer_raw else _raw_prediction(model, r.RAW_FIELDS)
     checked = memo.validate(model)
     checked = r.complete_terminals(checked, genome, code, params, protein, r.validate_model)
     checked = r.revalidate_boundaries(checked, genome, code, params, protein, r.validate_model)
@@ -56,15 +61,16 @@ def _batch(rows):
     genome, code, params, memo = _CONTEXT
     results = []
     for model, protein in rows:
-        result = checked_prediction(model, memo, genome, code, params, protein)
+        result = checked_prediction(model, memo, genome, code, params, protein, defer_raw=True)
         # The caller already owns this evidence. Returning it over IPC would
         # create a separate copy for each batch, held until rescue publication.
         evidence = model['evidence']
         if result['evidence'] == evidence:
             del result['evidence']
-        raw = result['raw_prediction']
-        if raw['evidence'] == evidence:
-            del raw['evidence']
+        # The frozen input stays alive in the parent. Avoid pickling a second
+        # exon chain and the original (often long) PAF text back to it.
+        if type(model.get('paf')) is str and result.get('paf') is model['paf']:
+            result['paf'] = Ellipsis
         results.append(result)
     return results, os.getpid(), memo.diagnostics()
 
@@ -106,6 +112,8 @@ def validate_cached(models, genome, code, params, proteins, cpus, serial, audit)
     audit['workers'] = workers
     with supervised_pool(max_workers=workers,
             initializer=_initialise, initargs=(os.fsdecode(genome.filename), code, params)) as pool:
+        fields = _r().RAW_FIELDS
+
         def consume(item):
             inputs, future = item
             results, pid, snapshot = future.result()
@@ -116,8 +124,9 @@ def validate_cached(models, genome, code, params, proteins, cpus, serial, audit)
                 evidence = model['evidence']
                 if 'evidence' not in result:
                     result['evidence'] = evidence
-                if 'evidence' not in result['raw_prediction']:
-                    result['raw_prediction']['evidence'] = dict(evidence)
+                if result.get('paf') is Ellipsis and type(model.get('paf')) is str:
+                    result['paf'] = model['paf']
+                result['raw_prediction'] = _raw_prediction(model, fields)
                 yield result
         remaining = chain(initial, models)
         while batch := list(islice(remaining, 64)):

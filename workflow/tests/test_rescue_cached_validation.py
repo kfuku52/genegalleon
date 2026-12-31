@@ -266,3 +266,16 @@ def test_deferred_predictions_match_in_memory_order_owners_and_payload(tmp_path,
             result = [audits.restore_model(row.copy()) for row in spool.merge(iter(retained), ownership)]
             assert json.dumps(result) == json.dumps(expected)
     assert not list(tmp_path.iterdir())
+
+
+def test_parallel_rebuilds_raw_paf_and_independent_blocks_from_current_record(tmp_path):
+    path, rows = fixture(tmp_path, 525)
+    for i, row in enumerate(rows):
+        row.update(paf=f"native_{i}\t" + "AT" * 1024, query_start=i, query_end=i + 2)
+    expected, _ = evaluate(path, rows, 1)
+    observed, _ = evaluate(path, rows, 2)
+    assert observed == expected
+    for data, source in zip(observed, rows, strict=True):
+        assert data["raw_prediction"]["paf"] == data["paf"] == source["paf"]
+        assert data["raw_prediction"]["cds"][0] is not data["cds"][0]
+        assert data["raw_prediction"]["cds"][0] is not source["cds"][0]

@@ -7,7 +7,6 @@ and ambiguous extensions remain evidence, never intact representative models.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import math
 
@@ -16,8 +15,10 @@ from Bio.Data import CodonTable
 from Bio.Seq import Seq
 
 try:
+    from rescue_raw_validation import copy_validation_data
     from rescue_homology_policy import homology_problems
 except ImportError:
+    from .rescue_raw_validation import copy_validation_data
     from .rescue_homology_policy import homology_problems
 
 _TERMINAL_PROBLEMS = {"missing_start", "missing_stop"}
@@ -138,7 +139,7 @@ def complete_terminals(model, genome, genetic_code, params, donor_protein, valid
             unchanged["partial_evidence"] = {"partial": True, "missing_termini": [],
                                               "partial_reasons": sorted(problems), "representative_eligible": False}
         return unchanged
-    result = copy.deepcopy(model)
+    result = copy_validation_data(model)
     maximum = params.get("terminal_max_extension", 300)
     candidate_limit = params.get("terminal_max_candidates", 32)
     cell_limit = params.get("terminal_max_alignment_cells", 25_000_000)
@@ -158,7 +159,7 @@ def complete_terminals(model, genome, genetic_code, params, donor_protein, valid
     audit = {"schema": 1, "status": "proposal", "maximum_extension_nt": maximum,
              "maximum_unaligned_c_overhang_residues": max_overhang,
              "maximum_optimal_alignments_reviewed": alignment_limit,
-             "original_cds": copy.deepcopy(result["cds"]),
+             "original_cds": copy_validation_data(result["cds"]),
              "original_sequence_sha256": _sha(result.get("sequence", "")),
              "original_problems": sorted(problems),
              "original_alignment": {key: result.get(key) for key in
@@ -180,7 +181,7 @@ def complete_terminals(model, genome, genetic_code, params, donor_protein, valid
     # Recompute from the actual genome before considering any extension.
     if _chain_sequence(result, genome) != result.get("sequence", ""):
         return reject("source_sequence_mismatch")
-    baseline = validate_model(copy.deepcopy(result), genome, genetic_code, params)
+    baseline = validate_model(copy_validation_data(result), genome, genetic_code, params)
     if set(baseline.get("problems", [])) - _RECHECKABLE:
         return reject("strict_source_validation_failed")
     if baseline["cds"] != result["cds"] or baseline["sequence"] != result["sequence"]:
@@ -233,7 +234,7 @@ def complete_terminals(model, genome, genetic_code, params, donor_protein, valid
     aligner.open_gap_score, aligner.extend_gap_score = -5., -.5
     eligible, uncertain = [], []
     for n_sequence in n_choices:
-        candidate = copy.deepcopy(model)
+        candidate = copy_validation_data(model)
         blocks = candidate["cds"] = [list(block) for block in candidate["cds"]]
         if candidate["strand"] == "+":
             blocks[0][0] -= len(n_sequence)
@@ -242,7 +243,7 @@ def complete_terminals(model, genome, genetic_code, params, donor_protein, valid
             blocks[0][1] += len(n_sequence)
             blocks[-1][0] -= len(c_sequence)
         dna = n_sequence + model["sequence"] + c_sequence
-        attempt = {"cds": copy.deepcopy(blocks), "n_extension_dna": n_sequence, "c_extension_dna": c_sequence,
+        attempt = {"cds": copy_validation_data(blocks), "n_extension_dna": n_sequence, "c_extension_dna": c_sequence,
                    "sequence_sha256": _sha(dna), "reasons": []}
         audit["attempts"].append(attempt)
         protein = str(Seq(dna).translate(table=genetic_code)).removesuffix("*")

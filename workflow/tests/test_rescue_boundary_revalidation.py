@@ -309,3 +309,26 @@ def test_default_coding_intron_gate_holds_predictions_shorter_than_fifteen(stran
     assert model["problems"] == expected
     with_override = validate_model(model, genome, 1, {**PARAMS, "min_intron": length})
     assert with_override["problems"] == []
+
+
+@pytest.mark.parametrize("limit", [1, 3, 8])
+def test_traceback_counts_match_column_mapping_and_do_not_share_admission(limit):
+    aligner = boundaries.PairwiseAligner(mode="global", match_score=2, mismatch_score=-1,
+                                          open_gap_score=-5, extend_gap_score=-.5)
+    for query, donor in (("MAGTAGTLL", "MAGTLL"), ("PG" * 12, "PG" * 7), ("AQAFT", "YQAFT"),
+                         ("MPHHL" * 4, "QMPHHLMPLLMPHHL"), ("T", "ATT"), ("ABBC", "ABC")):
+        expected = []
+        for index, alignment in enumerate(aligner.align(query, donor)):
+            truncated = index == limit
+            if truncated:
+                break
+            pairs = [(x, y) for x, y in alignment.indices.T if min(x, y) >= 0]
+            expected.append((sum(query[x] == donor[y] for x, y in pairs), len(pairs),
+                             pairs[0][1], pairs[-1][1] + 1, pairs[0][0], pairs[-1][0]))
+        assert boundaries._tracebacks(query, donor, limit) == (tuple(expected), truncated)
+    params = dict(PARAMS, terminal_max_optimal_alignments=limit)
+    good, error = boundaries._alignment("MALQQ", "MALQQ", params, 0)
+    assert not error
+    good["identity"] = 0
+    assert boundaries._alignment("MALQQ", "MALQQ", params, 0)[0]["identity"] == 1
+    assert boundaries._alignment("MALQQ", "MALQQ", dict(params, terminal_max_alignment_cells=5), 0)[1]
