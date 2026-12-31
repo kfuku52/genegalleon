@@ -25,6 +25,7 @@ species_label_map_tsv="${species_label_map_tsv:-${GG_COMMON_SPECIES_LABEL_MAP_TS
 reconciliation_duplication_cost="${reconciliation_duplication_cost:-1.5}"
 reconciliation_loss_cost="${reconciliation_loss_cost:-1}"
 run_reconciliation="${run_reconciliation:-0}"
+reconciliation_backend="${reconciliation_backend-generax}"
 run_wgd_ssd_classification="${run_wgd_ssd_classification:-0}"
 wgd_evidence_dir="${wgd_evidence_dir:-}"
 wgd_proximal_distance="${wgd_proximal_distance:-10}"
@@ -478,6 +479,9 @@ resolve_gene_tree_model() {
 
 apply_gene_evolution_input_sequence_mode() {
   resolve_gene_tree_model
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    assert_gene_evolution_aa_model_for_protein_mode aioi
+  fi
   if [[ "${input_sequence_mode}" != "protein" ]]; then
     return 0
   fi
@@ -498,14 +502,126 @@ apply_gene_evolution_input_sequence_mode() {
   disable_flag_with_reason "run_csubst_scan" "input_sequence_mode=protein: CSUBST scan currently depends on codon-mode ancestral reconstruction."
 }
 
+# gg_artifact_prepare_stage can request regeneration of an untracked
+# output without enabling its producer. Check the final flag before the
+# first consumer can bind an old file to a new aioi analysis.
+require_aioi_producer() {
+  local needs_update=$1 producer=$2
+  if [[ "${needs_update}" == 1 && "${!producer}" != 1 ]]; then
+    echo "aioi cannot use unverified results for ${task:-${producer}}. Enable ${producer}=1." >&2
+    exit 1
+  fi
+}
+
+# Connect each selected producer (including a cache hit) to the next
+# alignment stage. For a new result, check the bytes before and after mv_out.
+accept_aioi_alignment() {
+  local label=$1 path=$2 publish=$3 input=$4
+  shift 4
+  local -a checks=()
+  if [[ ${publish} == 1 ]]; then checks+=(--expect "${label}=${aioi_new_alignment}"); fi
+  if [[ -n "${aioi_previous_sequence:-}" ]]; then checks+=(--expect "${input}=${aioi_previous_sequence}"); fi
+  aioi_previous_sequence=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${publish}" \
+    "${checks[@]}" --take "${label}" --contract "$@") || return $?
+  if [[ "$(gg_runtime_file_sha256 "${path}")" != "${aioi_previous_sequence}" ]]; then
+    echo "Changed ${label} alignment at producer handoff. Retry the family." >&2
+    return 1
+  fi
+}
+
+validate_reconciliation_backend() {
+  case "${reconciliation_backend}" in
+    generax) return 0 ;;
+    aioi) ;;
+    *) echo "reconciliation_backend must be generax or aioi." >&2; return 1 ;;
+  esac
+  if [[ "${gene_evolution_profile}" != default || "${run_generax}" != 0 ||
+        "${generax_rec_model}" != UndatedDL || -n "${generax_model:-}" ||
+        "${gene_evolution_plot_only:-0}" != 0 || "${gene_evolution_statistics_only:-0}" != 0 ||
+        "${gg_debug_mode:-0}" != 0 ]]; then
+    echo "aioi requires the default profile, run_generax=0 and a normal analysis. Remove GeneRax overrides." >&2
+    return 1
+  fi
+  if [[ ! "${treevis_event_method}" =~ ^(auto|species_overlap)$ || "${treevis_support_value}" == support_generax_ufboot ||
+        "${radte_initial_model:-auto}" == generax || "${rsc_event_source}" == nhx ]]; then
+    echo "GeneRax events, NHX, UFBoot and starting models are unavailable with aioi." >&2
+    return 1
+  fi
+  # G has neither IQ-TREE bootstrap labels nor GeneRax NHX events.
+  # Resolve automatic choices once, before building any recipes.
+  case "${treevis_support_value}" in
+    auto) treevis_support_value=no ;;
+    no|dup_conf_score) ;;
+    *) echo "aioi does not compute UFBoot on G. Use treevis_support_value=auto, no or dup_conf_score." >&2; return 1 ;;
+  esac
+  if [[ "${treevis_event_method}" == auto ]]; then treevis_event_method=species_overlap; fi
+  if [[ "${rsc_event_source}" == auto ]]; then rsc_event_source=lca; fi
+  if [[ "${run_tree_dating}" == 1 && "${run_reconciliation}" != 1 ]]; then
+    echo "RADTE with aioi requires run_reconciliation=1 for independent NWKIT LCA reconciliation." >&2
+    return 1
+  fi
+  if [[ "${artifact_stale_policy:-stop}" == reuse || "${gg_skip_disabled_artifact_checks:-0}" != 0 ]]; then
+    echo "aioi requires verified upstream and downstream artifacts. Use stop or rebuild." >&2
+    return 1
+  fi
+  # Untracked trees or event tables could belong to a different backend.
+  if [[ "${artifact_legacy_policy:-adopt}" == adopt ]]; then artifact_legacy_policy=stop; fi
+  case "${aioi_rooting:-auto}" in
+    auto)
+      aioi_rooting=fixed
+      if [[ "${tree_rooting_method}" == mad ]]; then aioi_rooting=all; fi
+      ;;
+    fixed|all) ;;
+    mad) echo "aioi MAD is incompatible with the task memory limit. Choose all or fixed." >&2; return 1 ;;
+    *) echo "aioi_rooting must be auto, fixed or all." >&2; return 1 ;;
+  esac
+  if [[ ! "${aioi_support_draws-256}" =~ ^(0|[1-9][0-9]*)$ || ! "${aioi_support_seed-19}" =~ ^[0-9]+$ ||
+        ! "${aioi_gzip-1}" =~ ^[01]$ ]]; then
+    echo "Invalid aioi support or compression settings." >&2
+    return 1
+  fi
+}
+
 # One scratch file per active alignment. Extraction can change the input between
 # the initial search and reconciliation. Only reuse within this family invocation.
 gene_tree_alignment_source=""
+aioi_alignment_source_path=""
+aioi_alignment_source_sha256=""
+aioi_alignment_sha256=""
+aioi_ml_sha256=""
+aioi_rooted_sha256=""
+aioi_root_map_sha256=""
+aioi_query_sha256=""
+aioi_query_fasta_sha256=""
+aioi_blast_sha256=""
+shared_species_tree_pruned=""
+aioi_species_snapshot=""
+capture_aioi_alignment_source() {
+  # A cached IQ-TREE search may not need a conversion until dispatch.
+  # Keep its input digest even then. Only extraction switches the source.
+  if [[ "${aioi_alignment_source_path}" == "$1" ]]; then return 0; fi
+  if [[ -n "${aioi_alignment_source_path}" &&
+        "$(gg_runtime_file_sha256 "${aioi_alignment_source_path}")" != "${aioi_alignment_source_sha256}" ]]; then
+    echo "IQ-TREE alignment changed during extraction. Retry the family." >&2
+    return 1
+  fi
+  aioi_alignment_source_sha256=$(gg_runtime_file_sha256 "$1") || return $?
+  aioi_alignment_source_path=$1
+}
+
 prepare_gene_tree_alignment() {
   local source="${file_og_trimmed_aln_analysis}"
   local key="${source}|${input_sequence_mode}|${gene_tree_model}|${genetic_code}"
-  if [[ "${gene_tree_alignment_source}" == "${key}" && -s generax_input_alignment.fas ]]; then
-    return 0
+  if [[ "${gene_tree_alignment_source}" == "${key}" ]]; then
+    if [[ -s generax_input_alignment.fas ]]; then return 0; fi
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      echo "Prepared IQ-TREE alignment disappeared. Retry the family." >&2
+      return 1
+    fi
+  fi
+  # On a cache hit keep the original pair for the aioi producer to verify.
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    capture_aioi_alignment_source "${source}" || return $?
   fi
   if [[ "${input_sequence_mode}" == protein ]]; then
     assert_gene_evolution_aa_model_for_protein_mode "${task}" || return $?
@@ -516,7 +632,131 @@ prepare_gene_tree_alignment() {
   else
     seqkit seq --threads "${GG_TASK_CPUS}" "${source}" --out-file generax_input_alignment.fas || return $?
   fi
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    aioi_alignment_sha256=$(gg_runtime_file_sha256 generax_input_alignment.fas) || return $?
+  fi
   gene_tree_alignment_source="${key}"
+}
+
+run_aioi_family() {
+  local initial="${file_og_unrooted_tree_analysis}" initial_digest="${aioi_ml_sha256}" datatype=dna
+  local native="${gg_workspace_output_dir}/aioi/${mode_gene_evolution}/${og_id}"
+  local observed="${native}/fit/fit.gene_tree.nwk"
+  if [[ "${aioi_gzip:-1}" == 1 ]]; then observed="${native}/fit/observed.nwk"; fi
+  if [[ "${aioi_rooting}" == fixed ]]; then
+    initial="${file_og_rooted_tree_analysis}"
+    initial_digest="${aioi_rooted_sha256}"
+  fi
+  if [[ -z "${initial_digest}" || ! -s "${initial}" || ! -s "${file_og_trimmed_aln_analysis}" || ! -s "${species_tree_pruned}" ]]; then
+    echo "aioi requires the initial gene tree, trimmed alignment and rooted binary species tree." >&2
+    return 1
+  fi
+  if gene_evolution_model_is_aa "${gene_tree_model}"; then datatype=aa; fi
+  prepare_gene_tree_alignment || return $?
+  local -a args=(
+    --species-tree "${aioi_species_snapshot:-${species_tree_pruned}}" --gene-tree "${initial}"
+    --alignment generax_input_alignment.fas --source-alignment "${file_og_trimmed_aln_analysis}" --output "${native}"
+    --initial-tree-digest "${initial_digest}"
+    --alignment-digests "${aioi_alignment_source_sha256}" "${aioi_alignment_sha256}"
+    --datatype "${datatype}" --model "${gene_tree_model}" --rooting "${aioi_rooting}"
+    --threads "${GG_TASK_CPUS}" --memory-gb "${GG_MEM_TOOL_GB}"
+    --support-draws "${aioi_support_draws:-256}" --support-seed "${aioi_support_seed:-19}"
+    --gzip "${aioi_gzip:-1}" --species-parser "${species_label_parser}"
+    --nwkit-identity "${gene_nwkit_identity}"
+    --stale-policy "${artifact_stale_policy:-stop}"
+  )
+  local -a provenance=(
+    --manifest "${dir_output_active}/artifact_provenance/${og_id}.aioi.json"
+    --step aioi --family-id "${og_id}" --logical-root "${dir_output_active}" --workspace-root "${gg_workspace_dir}"
+    --input "species_tree=${species_tree_pruned}" --input "initial_tree=${initial}"
+    --input "alignment=${file_og_trimmed_aln_analysis}"
+    --input "implementation=${gg_support_dir}/gg_aioi.py"
+    --parameter "model=${gene_tree_model}" --parameter "datatype=${datatype}" --parameter "genetic_code=${genetic_code}"
+    --parameter "rooting=${aioi_rooting}" --parameter "reconciliation=DTLX" --parameter "nwkit_identity=${gene_nwkit_identity}"
+    --parameter "species_parser=${species_label_parser}" --parameter "species_regex=${species_label_regex}"
+    --parameter "gzip=${aioi_gzip:-1}"
+    --output "fit=${native}/fit" --output "history=${native}/history"
+  )
+  if [[ -n "${species_label_regex}" ]]; then args+=(--species-regex "${species_label_regex}"); fi
+  if [[ -n "${species_label_map_tsv}" ]]; then
+    args+=(--species-map-tsv "${species_label_map_tsv}")
+    if [[ -n "${aioi_root_map_sha256}" ]]; then args+=(--species-map-digest "${aioi_root_map_sha256}"); fi
+    provenance+=(--input "species_map=${species_label_map_tsv}")
+  fi
+  if [[ -n "${aioi_query_sha256}" ]]; then
+    provenance+=(--input "query=${file_query_gene}")
+    args+=(--query-digest "${aioi_query_sha256}")
+    if [[ -n "${aioi_query_fasta_sha256}" ]]; then
+      provenance+=(--input "query_fasta=${file_og_query_aa_fasta}")
+      args+=(--query-fasta-digest "${aioi_query_fasta_sha256}")
+    fi
+    if [[ -n "${aioi_blast_sha256}" ]]; then
+      provenance+=(--input "query_blast=${file_og_query_blast}")
+      args+=(--blast-digest "${aioi_blast_sha256}")
+    elif [[ -n "${file_og_query_blast}" ]]; then
+      args+=(--absent-blast "${file_og_query_blast}")
+    fi
+  fi
+  # Support has an independent receipt. Check the fit and history before any
+  # producer can replace them, even when support is also being changed.
+  local needs_update
+  if [[ -e "${dir_output_active}/artifact_provenance/${og_id}.aioi.json" ]]; then
+    gg_artifact_set_needs_update needs_update "${provenance[@]}" || return $?
+    if [[ "${needs_update}" == 1 ]]; then args+=(--force-fit); fi
+  fi
+  # Publish only verified fit/history provenance under the producer lock.
+  # A support failure must still stop the family before any downstream work.
+  aioi_generation_sha256=$(python "${gg_support_dir}/gg_aioi.py" "${args[@]}" --record-fit "${provenance[@]}") || return $?
+  python "${gg_support_dir}/gg_aioi.py" verify "${observed}" "${aioi_support_draws:-256}" \
+    "${aioi_support_seed:-19}" "${aioi_generation_sha256}" >/dev/null || return $?
+  aioi_observed_tree=${observed}
+  # Another family may replace the shared pruned tree after verification.
+  # Pair G with its exact S, keeping shared caches outside the immutable fit.
+  shared_species_tree_pruned="${species_tree_pruned}"
+  species_tree_pruned="${native}/fit/species.nwk"
+  local alignment="${native}/fit/alignment.fa" map="${native}/fit/species_map.tsv"
+  if [[ "${aioi_alignment_source_sha256}" != "${aioi_alignment_sha256}" ]]; then
+    alignment="${native}/fit/source.fa"
+    if [[ "${aioi_alignment_source_path}" == *.gz ]]; then alignment+=.gz; fi
+  fi
+  # Retain aliases used to choose the trimming log and gene structure panel.
+  if [[ "${file_og_cdskit_trim:-}" == "${aioi_alignment_source_path}" ]]; then file_og_cdskit_trim=${alignment}; fi
+  if [[ "${file_og_mafft:-}" == "${aioi_alignment_source_path}" ]]; then file_og_mafft=${alignment}; fi
+  if [[ "${file_og_untrimmed_aln_analysis:-}" == "${aioi_alignment_source_path}" ]]; then
+    set_analysis_file untrimmed_aln "${alignment}"
+  fi
+  set_analysis_file trimmed_aln "${alignment}"
+  if [[ -n "${species_label_map_tsv}" ]]; then
+    if [[ "${species_label_map_tsv}" == *.gz ]]; then map+=.gz; fi
+    export species_label_map_tsv="${map}" GG_COMMON_SPECIES_LABEL_MAP_TSV="${map}"
+  fi
+  set_analysis_file rooted_tree "${observed}"
+  set_analysis_file unrooted_tree "${observed}"
+}
+
+# Genome evolution consumes rooted_tree directly, even for failed families.
+# Commit that copy with the family state after all downstream steps succeed.
+publish_aioi_tree() {
+  local needs_update outcome status=0
+  local tree="${dir_output_active}/rooted_tree/${og_id}_root.nwk"
+  local manifest="${dir_output_active}/artifact_provenance/${og_id}.aioi_tree.json"
+  local -a tree_provenance=(
+    --manifest "${manifest}"
+    --step aioi_tree --family-id "${og_id}" --logical-root "${dir_output_active}" --workspace-root "${gg_workspace_dir}"
+    --input "observed_tree=${aioi_observed_tree}"
+    --output "rooted_tree=${tree}"
+  )
+  gg_artifact_set_needs_update needs_update "${tree_provenance[@]}" || return $?
+  python "${gg_support_dir}/gg_aioi.py" publish-tree --expected "${aioi_generation_sha256}" \
+    --draws "${aioi_support_draws:-256}" --seed "${aioi_support_seed:-19}" \
+    --update "${needs_update}" --run-token "${gene_family_run_token}" \
+    --contract "${tree_provenance[@]}" || status=$?
+  if [[ -d "${dir_output_active}/.aioi-${og_id}.pending" ]]; then
+    outcome=$(python "${gg_support_dir}/gg_aioi.py" recover-tree "${dir_output_active}" "${og_id}") || return 1
+    if [[ "${outcome}" == complete ]]; then return 0; fi
+    return 1
+  fi
+  return "${status}"
 }
 
 write_species_trait_foreground_regex_table() {
@@ -783,7 +1023,7 @@ prepare_species_tree_pruned() (
   # artifacts even when the caller's write-path policy is reuse.
   case "${artifact_stale_policy:-stop}" in
     stop|rebuild|reuse)
-      if [[ -s "${species_tree_pruned}" && -s "${species_tree_pruned}.provenance.json" ]] &&
+      if [[ -z "${aioi_species_snapshot:-}" && -s "${species_tree_pruned}" && -s "${species_tree_pruned}.provenance.json" ]] &&
         keep_pattern=$(selected_tip_pattern) &&
         artifact_stale_policy=rebuild gg_artifact_set_needs_update pruned_needs_update \
           --dry-run "${pruned_provenance_args[@]}" \
@@ -802,33 +1042,57 @@ prepare_species_tree_pruned() (
   # A writer may have refreshed the cache while this process waited.
   keep_pattern=$(selected_tip_pattern) || return $?
   pruned_provenance_args+=(--parameter "keep_pattern=${keep_pattern}")
-  gg_artifact_set_needs_update pruned_needs_update "${pruned_provenance_args[@]}" || return $?
-  if [[ ${pruned_needs_update} -eq 0 ]]; then
-    return 0
+  local source_digest pruned_digest
+  local -a prune_checks=()
+  if [[ -n "${aioi_species_snapshot:-}" ]]; then
+    source_digest=$(gg_runtime_file_sha256 "${species_tree}") || return 1
+    prune_checks+=(--expect "source_tree=${source_digest}")
   fi
-
-  local tmp_pruned="${species_tree_pruned}.tmp.$$"
-  if [[ -z "${keep_pattern}" ]]; then
-    echo "$(date): ${task_local}: no species sequence labels detected in ${species_sequence_dir}. Copying source species tree as-is."
-    cp_out "${species_tree}" "${tmp_pruned}" || return $?
-  else
-    if ! nwkit prune \
-      --infile "${species_tree}" \
-      --pattern "^(${keep_pattern})$" \
-      --invert-match yes \
-      --outfile "${tmp_pruned}"; then
-      echo "${task_local}: pruning failed; refusing to reuse or publish an unverified tree." >&2
+  gg_artifact_set_needs_update pruned_needs_update "${pruned_provenance_args[@]}" || return $?
+  if [[ ${pruned_needs_update} -eq 1 ]]; then
+    local tmp_pruned="${species_tree_pruned}.tmp.$$"
+    if [[ -z "${keep_pattern}" ]]; then
+      echo "$(date): ${task_local}: no species sequence labels detected in ${species_sequence_dir}. Copying source species tree as-is."
+      cp_out "${species_tree}" "${tmp_pruned}" || return $?
+    else
+      if ! nwkit prune \
+        --infile "${species_tree}" \
+        --pattern "^(${keep_pattern})$" \
+        --invert-match yes \
+        --outfile "${tmp_pruned}"; then
+        echo "${task_local}: pruning failed; refusing to reuse or publish an unverified tree." >&2
+        rm -f -- "${tmp_pruned}"
+        return 2
+      fi
+    fi
+    if [[ ! -s "${tmp_pruned}" ]]; then
+      echo "${task_local}: pruned tree is empty." >&2
       rm -f -- "${tmp_pruned}"
       return 2
     fi
+    if [[ -n "${aioi_species_snapshot:-}" ]]; then
+      if [[ "$(gg_runtime_file_sha256 "${species_tree}")" != "${source_digest}" ]]; then
+        echo "Species tree changed during pruning. Retry the family." >&2
+        rm -f -- "${tmp_pruned}"
+        return 1
+      fi
+      pruned_digest=$(gg_runtime_file_sha256 "${tmp_pruned}") || return 1
+      prune_checks+=(--expect "pruned_tree=${pruned_digest}")
+    fi
+    mv_out "${tmp_pruned}" "${species_tree_pruned}" || return $?
+    if [[ -z "${aioi_species_snapshot:-}" ]]; then
+      gg_artifact_record "${pruned_provenance_args[@]}" || return $?
+    fi
   fi
-  if [[ ! -s "${tmp_pruned}" ]]; then
-    echo "${task_local}: pruned tree is empty." >&2
-    rm -f -- "${tmp_pruned}"
-    return 2
+  if [[ -n "${aioi_species_snapshot:-}" ]]; then
+    pruned_digest=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${pruned_needs_update}" \
+      "${prune_checks[@]}" --take pruned_tree --contract "${pruned_provenance_args[@]}") || return $?
+    cp -- "${species_tree_pruned}" "${aioi_species_snapshot}" || return $?
+    if [[ "$(gg_runtime_file_sha256 "${aioi_species_snapshot}")" != "${pruned_digest}" ]]; then
+      echo "Pruned species tree changed during snapshot. Retry the family." >&2
+      return 1
+    fi
   fi
-  mv_out "${tmp_pruned}" "${species_tree_pruned}" || return $?
-  gg_artifact_record "${pruned_provenance_args[@]}" || return $?
 )
 
 # The producer waits for its child and keeps the family protected from archival.
@@ -843,6 +1107,22 @@ delete_family_output() {
 
 cleanup_tmp_dir_on_normal_exit() {
   local exit_code=$?
+  # The entrypoint accepts 0 and 8. Neither an early exit (including
+  # insufficient genes after pruning) nor a tool's own 8 completes aioi.
+  local incomplete_aioi=0
+  if [[ "${reconciliation_backend:-generax}" == aioi && ${gene_family_run_succeeded:-0} != 1 &&
+        ( ${exit_code} == 0 || ${exit_code} == 8 ) ]]; then
+    echo "Incomplete aioi family ${og_id}. No successful family commit." >&2
+    incomplete_aioi=1
+    exit_code=1
+  fi
+  # A failed recovery leaves a durable request and a running token. Keep
+  # both intact so collection skips the physical candidate until rollback.
+  if [[ "${reconciliation_backend:-generax}" == aioi && -d "${dir_output_active}/.aioi-${og_id}.pending" ]]; then
+    gene_family_state_finalized=1
+    gene_family_run_token=""
+    gene_family_materialization_receipt=""
+  fi
   if [[ -n "${gene_family_run_token:-}" && ${gene_family_state_finalized:-1} -eq 0 ]]; then
     if ! python "${gene_family_store_script}" mark-failed \
       --root "${dir_output_active}" \
@@ -898,6 +1178,7 @@ cleanup_tmp_dir_on_normal_exit() {
   fi
   if [[
     "${gene_family_output_storage}" == "zip"
+    && "${reconciliation_backend:-generax}" != aioi
     && (
       ${gene_family_tmp_retention_days} -gt 0
       || ${gene_family_tmp_max_dirs} -gt 0
@@ -921,12 +1202,16 @@ cleanup_tmp_dir_on_normal_exit() {
     gg_shared_lock_release "${gene_family_run_lock_path}" 2>/dev/null || true
     gene_family_run_lock_path=""
   fi
+  # Returning from an EXIT trap preserves the original status.
+  if [[ ${incomplete_aioi} == 1 ]]; then exit 1; fi
   return ${exit_code}
 }
 
 finalize_gene_family_run_success() {
   if [[ -n "${gene_family_run_token:-}" && ${gene_family_state_finalized:-1} -eq 0 ]]; then
-    if ! python "${gene_family_store_script}" mark-complete \
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      publish_aioi_tree || return $?
+    elif ! python "${gene_family_store_script}" mark-complete \
       --root "${dir_output_active}" \
       --family-id "${og_id}" \
       --run-token "${gene_family_run_token}"
@@ -1078,6 +1363,7 @@ rsc_categorical_origin_diagnostics=$(printf '%s' "${rsc_categorical_origin_diagn
 rsc_origin_leave_one_out=$(printf '%s' "${rsc_origin_leave_one_out}" | tr '[:upper:]' '[:lower:]')
 rsc_allow_large_dense=$(printf '%s' "${rsc_allow_large_dense}" | tr '[:upper:]' '[:lower:]')
 apply_gene_evolution_profile
+validate_reconciliation_backend || exit $?
 gene_evolution_plot_only=${gene_evolution_plot_only:-0}
 gene_evolution_plot_frozen_summary=${gene_evolution_plot_frozen_summary:-0}
 gene_evolution_plot_producer_support=${gene_evolution_plot_producer_support:-}
@@ -1468,6 +1754,12 @@ if [[ -z "$og_id" ]]; then
 fi
 
 gene_family_store_script="${gg_support_dir}/gene_family_output_store.py"
+# A backend mismatch must stop before locks, recovery, scratch cleanup,
+# parameter copies, ZIP materialization or any other family writes.
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  python "${gg_support_dir}/gg_aioi.py" prepare-workspace "${dir_output_active}" "${og_id}" \
+    "${file_query_gene:-}" "${species_label_map_tsv:-}" "${representative_inputs:-}" || exit 1
+fi
 gene_family_store_context_args=(
   --root "${dir_output_active}"
   --mode "${mode_gene_evolution}"
@@ -1490,8 +1782,9 @@ done
 if [[
   "${gene_family_output_storage}" == "files"
   && (
-    -d "${dir_output_active}/.gg_store"
-    || -d "${dir_output_active}/.gg_archives"
+    -d "${dir_output_active}/.gg_store/index"
+    || -f "${dir_output_active}/.gg_store/index.json"
+    || ( -d "${dir_output_active}/.gg_archives" && ! -d "${dir_output_active}/.gg_archives/.aioi-publication" )
   )
 ]]; then
   echo "Warning: ZIP-backed artifacts exist below ${dir_output_active}, but gene_family_output_storage=${gene_family_output_storage}." >&2
@@ -1499,6 +1792,9 @@ if [[
 fi
 gene_family_lock_path=$(python "${gene_family_store_script}" lock-path \
   --root "${dir_output_active}" --family-id "${og_id}") || exit 1
+if [[ "${reconciliation_backend:-generax}" == generax ]]; then
+  python "${gg_support_dir}/gg_aioi.py" reserve-legacy "${dir_output_active}" "${og_id}" || exit 1
+fi
 gene_family_run_lock_path="${dir_output_active}/.gg_run_locks/family.$(basename "${gene_family_lock_path}")"
 if ! gg_shared_lock_acquire \
   "${gene_family_run_lock_path}" \
@@ -1510,8 +1806,17 @@ fi
 trap cleanup_tmp_dir_on_normal_exit EXIT
 gg_shared_lock_start_heartbeat "${gene_family_run_lock_path}"
 gene_family_run_lock_heartbeat_pid=${GG_SHARED_LOCK_HEARTBEAT_PID:-}
+# A whole-job interruption can leave a prepared tree and materialized ZIP
+# inputs. Restore the last committed pair before inspecting either backend.
+if [[ -d "${dir_output_active}/.aioi-${og_id}.pending" ]]; then
+  python "${gg_support_dir}/gg_aioi.py" recover-tree "${dir_output_active}" "${og_id}" || exit 1
+fi
 gene_family_task_tmp_dir="${dir_output_active}/tmp/${GG_ARRAY_TASK_ID}_${og_id}"
-if [[ -e "${gene_family_task_tmp_dir}" && ${delete_preexisting_tmp_dir} -eq 1 ]]; then
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  # Never process a stale materialization receipt or delete another task's files.
+  mkdir -p -- "${dir_output_active}/.aioi-tmp" || exit 1
+  gene_family_task_tmp_dir=$(mktemp -d "${dir_output_active}/.aioi-tmp/${GG_ARRAY_TASK_ID}.XXXXXXXX") || exit 1
+elif [[ -e "${gene_family_task_tmp_dir}" && ${delete_preexisting_tmp_dir} -eq 1 ]]; then
   echo "$(date): Deleting preexisting ${gene_family_task_tmp_dir}"
   stale_receipt="${gene_family_task_tmp_dir}/.gg_materialized.jsonl"
   if [[ -s "${stale_receipt}" ]]; then
@@ -1530,6 +1835,7 @@ if [[ -e "${gene_family_task_tmp_dir}" && ${delete_preexisting_tmp_dir} -eq 1 ]]
 fi
 if [[
   "${gene_family_output_storage}" == "zip"
+  || "${reconciliation_backend:-generax}" == aioi
   || -d "${dir_output_active}/.gg_store"
   || -d "${dir_output_active}/.gg_archives"
 ]]; then
@@ -1544,7 +1850,8 @@ if [[
 fi
 # The run lock and shared family lock prevent collection while cancelling an
 # earlier ZIP request. Files/debug runs must preserve their live outputs.
-if [[ "${gene_family_output_storage}" != "zip" || ${gg_debug_mode:-0} -ne 0 ]]; then
+if [[ "${reconciliation_backend:-generax}" == generax &&
+      ( "${gene_family_output_storage}" != "zip" || ${gg_debug_mode:-0} -ne 0 ) ]]; then
   python "${gene_family_store_script}" cancel-family-archive \
     --root "${dir_output_active}" --family-id "${og_id}" || exit 1
 fi
@@ -1555,7 +1862,12 @@ if [[ "${gene_family_output_storage}" == "zip" ]]; then
   export GG_FAMILY_OUTPUT_INVENTORY GG_FAMILY_OUTPUT_ROOT="${dir_output_active}"
   GG_FAMILY_OUTPUT_CANONICAL_ROOT=$(cd "${dir_output_active}" && pwd -P) || exit 1
   export GG_FAMILY_OUTPUT_CANONICAL_ROOT
-  gene_family_run_token="${GG_JOB_ID:-local}_${GG_ARRAY_TASK_ID:-1}_$$_$(date +%s)"
+fi
+# Materialization needs a receipt ID, but it must not claim the family
+# or replace the pending archive request until backend preflight succeeds.
+gene_family_attempt="${GG_JOB_ID:-local}_${GG_ARRAY_TASK_ID:-1}_$$_$(date +%s)"
+begin_gene_family_run() {
+  gene_family_run_token="${gene_family_attempt}"
   gene_family_state_finalized=0
   if ! python "${gene_family_store_script}" mark-running \
     --root "${dir_output_active}" \
@@ -1567,12 +1879,28 @@ if [[ "${gene_family_output_storage}" == "zip" ]]; then
   fi
   # Publish a durable request before computation, so a scheduler kill cannot
   # leave a completed family absent from the collection queue.
-  if [[ ${gg_debug_mode:-0} -eq 0 ]]; then
+  if [[ "${gene_family_output_storage}" == zip && ${gg_debug_mode:-0} -eq 0 ]]; then
     python "${gene_family_store_script}" enqueue-family \
       --root "${dir_output_active}" --mode "${mode_gene_evolution}" \
       "${gene_family_archive_write_args[@]}" \
       --family-id "${og_id}" --run-token "${gene_family_run_token}" || exit 1
   fi
+}
+if [[ "${reconciliation_backend:-generax}" == generax && "${gene_family_output_storage}" == zip ]]; then
+  begin_gene_family_run
+elif [[ "${reconciliation_backend:-generax}" == generax && ${gg_debug_mode:-0} -eq 0 &&
+        ( -d "${dir_output_active}/.gg_store" || -d "${dir_output_active}/.gg_archives" ) ]]; then
+  # Earlier attempts can leave a failed state over valid files. Continue
+  # tracking failed retries only. Preserve a prior complete token on failure.
+  tracked_family=$(PYTHONPATH="${gg_support_dir}${PYTHONPATH:+:${PYTHONPATH}}" python - "${dir_output_active}" "${og_id}" <<'PY'
+import sys
+from gene_family_output_store import GeneFamilyOutputStore
+
+root, family = sys.argv[1:]
+print(int(GeneFamilyOutputStore(root, family_filter=family).family_state(family) == "failed"))
+PY
+  ) || exit 1
+  if [[ ${tracked_family} -eq 1 ]]; then begin_gene_family_run; fi
 fi
 
 dir_sp_genome="${gg_workspace_input_dir}/species_genome"
@@ -1701,6 +2029,9 @@ file_og_generax_nhx="${dir_output_active}/generax_tree/${og_id}_generax.nhx"
 file_og_generax_nwk="${dir_output_active}/generax_nwk/${og_id}_generax.nwk"
 file_og_generax_xml="${dir_output_active}/generax_xml/${og_id}_generax.xml"
 file_og_rooted_tree="${dir_output_active}/rooted_tree/${og_id}_root.nwk"
+if [[ "${reconciliation_backend}" == aioi ]]; then
+  file_og_rooted_tree="${dir_output_active}/aioi_initial_tree/${og_id}_root.nwk"
+fi
 file_og_rooted_log="${dir_output_active}/rooted_tree_log/${og_id}_root.txt"
 file_og_reconciliation="${dir_output_active}/reconciliation/${og_id}_reconciliation.tsv"
 file_og_reconciliation_events="${dir_output_active}/reconciliation_events/${og_id}_reconciliation.json"
@@ -1806,12 +2137,12 @@ fi
 
 # Define intermediate files for downstream analysis.
 # These variables are updated via helper functions to keep routing logic explicit.
-
-
-
-
-
-
+if [[ "${reconciliation_backend}" == aioi ]]; then
+  # Capture the verified tip selection under the shared pruning lock. Another
+  # family can legitimately replace the cache while alignment and IQ-TREE run.
+  ensure_dir "${dir_tmp}"
+  aioi_species_snapshot=$(mktemp "${dir_tmp}/aioi.species.XXXXXXXX") || exit 1
+fi
 prepare_species_tree_pruned || exit $?
 set_default_analysis_files
 
@@ -1855,10 +2186,10 @@ if [[ -d "${dir_output_active}/.gg_store" || -d "${dir_output_active}/.gg_archiv
     "${gene_family_store_context_args[@]}"
     --family-id "${og_id}"
   )
-  if [[ "${gene_family_output_storage}" == "zip" ]]; then
+  if [[ "${gene_family_output_storage}" == "zip" || "${reconciliation_backend}" == aioi ]]; then
     materialize_args+=(
       --receipt "${gene_family_materialization_receipt}"
-      --run-token "${gene_family_run_token}"
+      --run-token "${gene_family_attempt}"
     )
   fi
   if ! python "${gene_family_store_script}" "${materialize_args[@]}"; then
@@ -1867,6 +2198,77 @@ if [[ -d "${dir_output_active}/.gg_store" || -d "${dir_output_active}/.gg_archiv
   fi
 fi
 adopt_historical_gene_family_outputs
+if [[ "${reconciliation_backend}" == aioi ]]; then
+  if [[ ! -s "${species_tree_pruned}" ]]; then
+    echo "aioi requires a rooted binary species tree: ${species_tree_pruned}" >&2
+    exit 1
+  fi
+  # Check materialized ZIP members and historical names before any disabled
+  # GeneRax producer can be re-enabled by the artifact rebuild policy.
+  for legacy_result in "${file_og_generax_nhx}" "${file_og_generax_nhx}.model" "${file_og_generax_nwk}" \
+    "${file_og_generax_xml}" "${file_og_iqtree_generax_ufboot}" \
+    "${dir_output_active}/artifact_provenance/${og_id}".{generax,generax_ufboot}.json; do
+    if [[ -e "${legacy_result}" || -L "${legacy_result}" ]]; then
+      echo "Use a separate workspace for aioi. Found GeneRax evidence: ${legacy_result}" >&2
+      exit 1
+    fi
+  done
+  # Rebuild can enable any disabled stage whose outputs or manifest exist.
+  # Reject incompatible inputs before that decision or any downstream reads.
+  if [[ "${input_sequence_mode}" == protein ]]; then
+    for codon_variable in file_og_maxalign file_og_codeml_two_ratio "${!file_og_mapdnds_@}" \
+      "${!file_og_iqtree_anc@}" "${!file_og_csubst_@}"; do
+      codon_path=${!codon_variable}
+      if [[ -e "${codon_path}" || -L "${codon_path}" ]]; then
+        echo "Use a separate workspace for protein aioi. Found codon output: ${codon_path}" >&2
+        exit 1
+      fi
+    done
+  fi
+  # Adoption records current bytes but cannot establish how they were made.
+  # The shared checker deliberately ignores these diagnostics for legacy runs.
+  PYTHONPATH="${gg_support_dir}${PYTHONPATH:+:${PYTHONPATH}}" python - "${dir_output_active}/artifact_provenance" "${og_id}" "${input_sequence_mode}" <<'PY' || exit $?
+import json
+import os
+import sys
+from pathlib import Path
+
+from gg_aioi import check_tree_owner
+
+directory, family, mode = sys.argv[1:]
+try:
+    check_tree_owner(Path(directory).parent, family)
+except (ValueError, OSError) as error:
+    raise SystemExit(str(error)) from error
+if Path(directory).is_dir():
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.name.startswith(family + ".") or not entry.name.endswith(".json"):
+                continue
+            stage = entry.name[len(family) + 1:-5]
+            if "." in stage:  # Argument snapshots and other families with a shared prefix.
+                continue
+            if mode == "protein" and stage in {"maxalign", "mapdnds_parameter", "mapdnds", "codeml_two_ratio",
+                                               "iqtree_anc", "csubst", "csubst_scan"}:
+                raise SystemExit(f"Use a separate workspace for protein aioi. Found codon manifest: {entry.path}")
+            with open(entry.path) as stream:
+                manifest = json.load(stream)
+            # The legacy checker also backfills new optional outputs even under stop.
+            if "optional_outputs" not in manifest and stage in {
+                "expression_matrix", "tree_pruning", "csubst", "csubst_scan", "synteny", "summary_statistics"
+            }:
+                raise SystemExit(f"aioi cannot adopt untracked optional outputs. Regenerate in a clean workspace: {entry.path}")
+            diagnostics = manifest.get("diagnostics", {})
+            if any(diagnostics.get(key, "").startswith("adopted_legacy_")
+                   for key in ("provenance_state", "optional_output_provenance_state")):
+                raise SystemExit(f"aioi cannot verify adopted outputs. Regenerate in a clean workspace: {entry.path}")
+PY
+  if [[ "${gene_family_output_storage}" == files ]]; then
+    python "${gene_family_store_script}" cancel-family-archive \
+      --root "${dir_output_active}" --family-id "${og_id}" || exit 1
+  fi
+  begin_gene_family_run
+fi
 cd "${dir_tmp}"
 echo "Working at: $(pwd)"
 
@@ -1948,6 +2350,25 @@ query_fasta_provenance_args=(
   --output "query_fasta=${file_og_query_aa_fasta}"
   --parameter "genetic_code=${genetic_code}"
 )
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  # Capture the source before even choosing between IDs and FASTA. Earlier
+  # receipts could pair a replacement query with a previous translation.
+  aioi_query_sha256=$(gg_runtime_file_sha256 "${file_query_gene}") || exit 1
+  query_fasta_provenance_args+=(--parameter "reconciliation_backend=aioi")
+  aioi_query_checks=(--expect "query=${aioi_query_sha256}")
+fi
+publish_query_fasta() {
+  local prepared="${og_id}.query.aa.out.fa.gz" checksum
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    if [[ "$(gg_runtime_file_sha256 "${file_query_gene}")" != "${aioi_query_sha256}" ]]; then
+      echo "Query changed during conversion. Retry the family." >&2
+      exit 1
+    fi
+    checksum=$(gg_runtime_file_sha256 "${prepared}") || exit 1
+    aioi_query_checks+=(--expect "query_fasta=${checksum}")
+  fi
+  mv_out "${prepared}" "${file_og_query_aa_fasta}"
+}
 if [[ "$(head -c 1 "${file_query_gene}")" != ">" ]]; then
   query_fasta_sequence_kind=cds
   if [[ -n "${representative_inputs:-}" || "${input_sequence_mode:-cds}" == "protein" ]]; then
@@ -1963,6 +2384,7 @@ if [[ "$(head -c 1 "${file_query_gene}")" != ">" ]]; then
   query_fasta_provenance_args+=(--parameter "fasta_sequence_store_schema=2")
 fi
 gg_artifact_prepare_stage query_fasta_needs_update run_extract_query_fasta "${query_fasta_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${query_fasta_needs_update}" run_extract_query_fasta
 if [[ ${query_fasta_needs_update} -eq 1 && ${run_extract_query_fasta} -eq 1 ]]; then
   gg_step_start "${task}"
   if [[ "$(head -c 1 "${file_query_gene}")" == ">" ]]; then
@@ -1970,11 +2392,11 @@ if [[ ${query_fasta_needs_update} -eq 1 && ${run_extract_query_fasta} -eq 1 ]]; 
     if [[ ${seqtype} == "DNA" ]]; then
       echo "DNA sequences were detected. The file will be treated as in-frame CDS sequences, translated into amino acids, and used as a ${query_blast_method} query: ${file_query_gene}"
       seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${file_query_gene}" --out-file "${og_id}.query.aa.out.fa.gz"
-      mv_out "${og_id}.query.aa.out.fa.gz" "${file_og_query_aa_fasta}"
+      publish_query_fasta
     elif [[ ${seqtype} == "Protein" ]]; then
       echo "Amino acid sequences were detected. The file will be used as a ${query_blast_method} query: ${file_query_gene}"
       seqkit seq --threads "${GG_TASK_CPUS}" "${file_query_gene}" --out-file "${og_id}.query.aa.out.fa.gz"
-      mv_out "${og_id}.query.aa.out.fa.gz" "${file_og_query_aa_fasta}"
+      publish_query_fasta
     else
       echo "Unsupported sequence type '${seqtype}' in '${file_query_gene}'. Only \"DNA\" or \"Protein\" are allowed. Exiting."
       exit 1
@@ -2046,13 +2468,20 @@ if [[ ${query_fasta_needs_update} -eq 1 && ${run_extract_query_fasta} -eq 1 ]]; 
         echo "Translating in-frame CDS sequences to amino acid sequences: ${og_id}.query.cds.2.fasta"
         seqkit translate --allow-unknown-codon --transl-table "${genetic_code}" --threads "${GG_TASK_CPUS}" "${og_id}.query.cds.2.fasta" --out-file "${og_id}.query.aa.out.fa.gz"
       fi
-      mv_out "${og_id}.query.aa.out.fa.gz" "${file_og_query_aa_fasta}"
+      publish_query_fasta
       rm -f -- "${og_id}.query.cds.2.fasta"
     fi
   fi
-  gg_artifact_record "${query_fasta_provenance_args[@]}"
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${query_fasta_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
+fi
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  query_digests=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${query_fasta_needs_update}" \
+    "${aioi_query_checks[@]}" --take query_fasta query --contract "${query_fasta_provenance_args[@]}") || exit $?
+  read -r aioi_query_fasta_sha256 aioi_query_sha256 <<< "${query_digests}"
 fi
 else
   gg_step_skip "${task}"
@@ -2124,7 +2553,12 @@ if [[ "${mode_gene_evolution}" == "query2family" ]]; then
   query_blast_provenance_args+=(--input "species_${query_reference_kind}_index=${query_reference_manifest}")
   query_blast_provenance_args+=(--parameter "reference_sequence_kind=${query_reference_kind}")
   query_blast_provenance_args+=(--parameter "fasta_sequence_store_schema=2")
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    query_blast_provenance_args+=(--input "query=${file_query_gene}" --parameter "reconciliation_backend=aioi")
+    aioi_blast_checks=(--expect "query=${aioi_query_sha256}" --expect "query_fasta=${aioi_query_fasta_sha256}")
+  fi
   gg_artifact_prepare_stage query_blast_needs_update run_query_blast "${query_blast_provenance_args[@]}" || exit $?
+  [[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${query_blast_needs_update}" run_query_blast
 fi
 if [[ ${query_blast_needs_update} -eq 1 && ${run_query_blast} -eq 1 && "${mode_gene_evolution}" == "query2family" ]]; then
   gg_step_start "${task}"
@@ -2491,16 +2925,32 @@ PY
     --out blast_out_inframe.tmp3.tsv
 
   if [[ -s blast_out_inframe.tmp3.tsv ]]; then
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      if [[ "$(gg_runtime_file_sha256 "${file_og_query_aa_fasta}")" != "${aioi_query_fasta_sha256}" ||
+            "$(gg_runtime_file_sha256 "${file_query_gene}")" != "${aioi_query_sha256}" ]]; then
+        echo "Query changed during BLAST. Retry the family." >&2
+        exit 1
+      fi
+      hits_digest=$(gg_runtime_file_sha256 blast_out_inframe.tmp3.tsv) || exit 1
+      aioi_blast_checks+=(--expect "query_blast=${hits_digest}")
+    fi
     mv_out blast_out_inframe.tmp3.tsv "${file_og_query_blast}"
   else
     echo "No query BLAST hits were detected after in-frame filtering. Exiting."
     exit 1
   fi
-  gg_artifact_record "${query_blast_provenance_args[@]}" \
-    --diagnostic "effective_evalue=${effective_query_blast_evalue}" \
-    --diagnostic "max_query_aa_length=${query_blast_query_max_aa_len}"
+  query_blast_provenance_args+=(--diagnostic "effective_evalue=${effective_query_blast_evalue}"
+    --diagnostic "max_query_aa_length=${query_blast_query_max_aa_len}")
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${query_blast_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
+fi
+if [[ "${reconciliation_backend:-generax}" == aioi && "${mode_gene_evolution}" == query2family ]]; then
+  blast_digests=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${query_blast_needs_update}" \
+    "${aioi_blast_checks[@]}" --take query_blast query_fasta query --contract "${query_blast_provenance_args[@]}") || exit $?
+  read -r aioi_blast_sha256 aioi_query_fasta_sha256 aioi_query_sha256 <<< "${blast_digests}"
 fi
 
 task="Fasta generation"
@@ -2584,10 +3034,20 @@ primary_fasta_provenance_args+=(--parameter "fasta_sequence_store_schema=2")
 # Invalidate those manifests once, then reuse only the corrected producer contract.
 primary_fasta_provenance_args+=(--parameter "primary_fasta_generation_schema=2")
 gg_artifact_prepare_stage primary_fasta_needs_update run_extract_primary_fasta "${primary_fasta_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${primary_fasta_needs_update}" run_extract_primary_fasta
+aioi_primary_checks=()
+bind_aioi_primary_file() {
+  local checksum
+  checksum=$(gg_runtime_file_sha256 "$2") || return $?
+  aioi_primary_checks+=(--expect "$1=${checksum}")
+}
 if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 ]]; then
   gg_step_start "${task}"
 
   if [[ "${mode_gene_evolution}" == "orthogroup" ]]; then
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      bind_aioi_primary_file orthogroups "${file_og}" || exit $?
+    fi
     genes=()
     # The membership table may be in a different order from GeneCount.
     # Only interpolate plain IDs in a regex. Compare all others literally,
@@ -2645,7 +3105,10 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
     python "${gg_support_dir}/fasta_sequence_store.py" extract \
       --database "${file_species_protein_store_db}" --pattern-file pattern.txt \
       --family-ids --require-all --expected-count "${num_gene}" --output "${og_id}.pep.out.fa.gz" || exit $?
-    mv_out "${og_id}.pep.out.fa.gz" "${file_og_pep_fasta}"
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      bind_aioi_primary_file primary_fasta "${og_id}.pep.out.fa.gz" || exit $?
+    fi
+    mv_out "${og_id}.pep.out.fa.gz" "${file_og_pep_fasta}" || exit $?
   else
     python "${gg_support_dir}/fasta_sequence_store.py" extract \
       --database "${file_species_cds_store_db}" --pattern-file pattern.txt \
@@ -2653,8 +3116,20 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
     cdskit pad --seq_file "${og_id}.cds.fasta" --normalize_unknown \
       --codon_table "${genetic_code}" --out_file "${og_id}.cds.out.fa.gz" || exit $?
     rm -f -- "${og_id}.cds.fasta"
-    mv_out "${og_id}.cds.out.fa.gz" "${file_og_cds_fasta}"
-    if [[ "${input_sequence_mode}" == "protein" ]]; then
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      # Translate while the padded sequence is still private. Bind the output
+      # before its public path could be replaced by another producer.
+      if [[ "${input_sequence_mode}" == protein ]]; then
+        gg_prepare_species_genetic_code_table "${dir_sp_cds}" "${genetic_code}" "${file_species_genetic_code_resolved}" "${file_species_genetic_code}"
+        translate_orthogroup_cds_to_protein_fasta "${og_id}.cds.out.fa.gz" "${og_id}.pep.out.fa.gz" "${file_species_genetic_code_resolved}" || exit $?
+        bind_aioi_primary_file primary_fasta "${og_id}.pep.out.fa.gz" || exit $?
+        mv_out "${og_id}.pep.out.fa.gz" "${file_og_pep_fasta}" || exit $?
+      else
+        bind_aioi_primary_file primary_fasta "${og_id}.cds.out.fa.gz" || exit $?
+      fi
+    fi
+    mv_out "${og_id}.cds.out.fa.gz" "${file_og_cds_fasta}" || exit $?
+    if [[ "${input_sequence_mode}" == "protein" && "${reconciliation_backend:-generax}" != aioi ]]; then
       gg_prepare_species_genetic_code_table "${dir_sp_cds}" "${genetic_code}" "${file_species_genetic_code_resolved}" "${file_species_genetic_code}"
       translate_orthogroup_cds_to_protein_fasta "${file_og_cds_fasta}" "${file_og_pep_fasta}" "${file_species_genetic_code_resolved}"
     fi
@@ -2662,9 +3137,18 @@ if [[ ${primary_fasta_needs_update} -eq 1 && ${run_extract_primary_fasta} -eq 1 
   if [[ "${query_family_filter}" == swissprot_interpro ]]; then
     cp_out query_family_filter.tsv "${query_family_filter_report}"
   fi
-  gg_artifact_record "${primary_fasta_provenance_args[@]}"
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${primary_fasta_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
+fi
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  if [[ "${mode_gene_evolution}" == query2family ]]; then
+    aioi_primary_checks+=(--expect "query_blast=${aioi_blast_sha256}")
+  fi
+  aioi_previous_sequence=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${primary_fasta_needs_update}" \
+    "${aioi_primary_checks[@]}" --take primary_fasta --contract "${primary_fasta_provenance_args[@]}") || exit $?
 fi
 # shellcheck shell=bash
 # Sourced by gg_gene_evolution_core.sh.
@@ -2695,6 +3179,7 @@ rpsblast_provenance_args=(
   --parameter "evalue=0.01"
 )
 gg_artifact_prepare_stage rpsblast_needs_update run_rps_blast "${rpsblast_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${rpsblast_needs_update}" run_rps_blast
 if [[ ${rpsblast_needs_update} -eq 1 && ${run_rps_blast} -eq 1 ]]; then
   gg_step_start "${task}"
   prepare_gene_family_rpsblast_options || exit $?
@@ -2739,6 +3224,7 @@ fi
 gff_info_provenance_args+=(--input "sequence_source_index=${gff_info_sequence_manifest}")
 [[ -z "${representative_inputs}" ]] || gff_info_provenance_args+=(--input "representative_inputs=${representative_inputs}" --input "representative_map=${representative_map}")
 gg_artifact_prepare_stage gff_info_needs_update run_collect_gff_info "${gff_info_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${gff_info_needs_update}" run_collect_gff_info
 if [[ ${gff_info_needs_update} -eq 1 && ${run_collect_gff_info} -eq 1 ]]; then
   gg_step_start "${task}"
   if [[ -e gff2genestat.tsv ]]; then
@@ -2788,6 +3274,7 @@ uniprot_annotation_provenance_args=(
   --parameter "evalue=1e-2"
 )
 gg_artifact_prepare_stage uniprot_annotation_needs_update run_uniprot_annotation "${uniprot_annotation_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${uniprot_annotation_needs_update}" run_uniprot_annotation
 if [[ ${uniprot_annotation_needs_update} -eq 1 && ${run_uniprot_annotation} -eq 1 ]]; then
   gg_step_start "${task}"
 
@@ -2830,6 +3317,7 @@ if [[ "${input_sequence_mode}" == "cds" ]]; then
   cdskit_localize_provenance_args+=(--parameter "cds_mask_policy=internal-stop-only")
 fi
 gg_artifact_prepare_stage cdskit_localize_needs_update run_cdskit_localize "${cdskit_localize_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${cdskit_localize_needs_update}" run_cdskit_localize
 if [[ ${cdskit_localize_needs_update} -eq 1 && ${run_cdskit_localize} -eq 1 ]]; then
   gg_step_start "${task}"
 
@@ -2951,6 +3439,7 @@ if [[ "${input_sequence_mode}" == "protein" ]]; then
 fi
 mafft_provenance_args+=(--output-fasta-type "mafft=${mafft_output_fasta_type}")
 artifact_legacy_policy="${mafft_legacy_policy}" gg_artifact_prepare_stage mafft_needs_update run_mafft "${mafft_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${mafft_needs_update}" run_mafft
 if [[ ${mafft_needs_update} -eq 1 && ${run_mafft} -eq 1 ]]; then
   gg_step_start "${task}"
 
@@ -2980,10 +3469,19 @@ if [[ ${mafft_needs_update} -eq 1 && ${run_mafft} -eq 1 ]]; then
     mv_out tmp.mafft_backbone_columns.tsv "${backbone_columns}"
     rm -f -- tmp.backbone_metadata.tsv tmp.cdskit_backbone.tsv
   fi
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    aioi_new_alignment=$(gg_runtime_file_sha256 "${mafft_output_gzip}") || exit $?
+  fi
   mv_out "${mafft_output_gzip}" "${file_og_mafft}"
-  gg_artifact_record "${mafft_provenance_args[@]}"
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${mafft_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
+fi
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  accept_aioi_alignment mafft "${file_og_mafft}" "${mafft_needs_update}" primary_fasta \
+    "${mafft_provenance_args[@]}" || exit $?
 fi
 
 task="cdskit stats for original alignment"
@@ -3001,6 +3499,7 @@ alignment_stats_original_provenance_args=(
   --parameter "statistics_engine=cdskit-stats-alignment"
 )
 gg_artifact_prepare_stage alignment_stats_original_needs_update run_alignment_stats_original "${alignment_stats_original_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${alignment_stats_original_needs_update}" run_alignment_stats_original
 if [[ ${alignment_stats_original_needs_update} -eq 1 && ${run_alignment_stats_original} -eq 1 ]]; then
   gg_step_start "${task}"
 
@@ -3098,12 +3597,21 @@ PY
   echo "Number of sequences before MaxAlign: $(gg_count_fasta_records "${file_og_untrimmed_aln_analysis}")"
   echo "Number of sequences after MaxAlign: $(gg_count_fasta_records "${og_id}.maxalign.out.fa.gz")"
 
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    aioi_new_alignment=$(gg_runtime_file_sha256 "${og_id}.maxalign.out.fa.gz") || exit $?
+  fi
   mv_out "${og_id}.maxalign.out.fa.gz" "${file_og_maxalign}"
-  gg_artifact_record "${maxalign_provenance_args[@]}"
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${maxalign_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
 fi
 if [[ ${run_maxalign} -eq 1 ]]; then
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    accept_aioi_alignment maxalign "${file_og_maxalign}" "${maxalign_needs_update}" untrimmed_alignment \
+      "${maxalign_provenance_args[@]}" || exit $?
+  fi
   switch_alignment_analysis_source "${file_og_maxalign}"
 fi
 
@@ -3168,12 +3676,21 @@ if [[ ${trim_needs_update} -eq 1 && ${run_cdskit_trim} -eq 1 ]]; then
   if [[ -n "${trim_excluded_rows}" ]]; then
     trim_outputs+=("${og_id}.empty_rows.tsv" "${trim_excluded_rows}")
   fi
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    aioi_new_alignment=$(gg_runtime_file_sha256 "${og_id}.trimmed.fa.gz") || exit $?
+  fi
   mv_out_bundle "${trim_outputs[@]}" || exit $?
-  gg_artifact_record "${trim_provenance_args[@]}"
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${trim_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
 fi
 if [[ ${run_cdskit_trim} -eq 1 ]]; then
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    accept_aioi_alignment clipkit "${file_og_cdskit_trim}" "${trim_needs_update}" untrimmed_alignment \
+      "${trim_provenance_args[@]}" || exit $?
+  fi
   set_analysis_file trimmed_aln "${file_og_cdskit_trim}"
 fi
 
@@ -3192,6 +3709,7 @@ alignment_stats_cleaned_provenance_args=(
   --parameter "statistics_engine=cdskit-stats-alignment"
 )
 gg_artifact_prepare_stage alignment_stats_cleaned_needs_update run_alignment_stats_cleaned "${alignment_stats_cleaned_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${alignment_stats_cleaned_needs_update}" run_alignment_stats_cleaned
 if [[ ${alignment_stats_cleaned_needs_update} -eq 1 && ${run_alignment_stats_cleaned} -eq 1 ]]; then
   gg_step_start "${task}"
 
@@ -3240,6 +3758,15 @@ iqtree_provenance_args=(
   --parameter "fast_mode_threshold=${iqtree_fast_mode_gt}"
   --parameter "tree_output=treefile"
 )
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  capture_aioi_alignment_source "${file_og_trimmed_aln_analysis}" || exit $?
+  if [[ -n "${aioi_previous_sequence:-}" && "${aioi_alignment_source_sha256}" != "${aioi_previous_sequence}" ]]; then
+    echo "Selected alignment changed after its producer verified it. Retry the family." >&2
+    exit 1
+  fi
+  iqtree_provenance_args+=(--parameter "reconciliation_backend=aioi")
+  aioi_iqtree_checks=(--expect "trimmed_alignment=${aioi_alignment_source_sha256}")
+fi
 if [[ ${run_iqtree} -eq 1 && "${iqtree_search_threads:-auto}" != auto ]]; then
   if [[ ! "${iqtree_search_threads}" =~ ^[1-9][0-9]*$ || ${iqtree_search_threads} -gt ${GG_TASK_CPUS} ]]; then
     echo "iqtree_search_threads must be auto or a positive integer up to GG_TASK_CPUS (${GG_TASK_CPUS})." >&2
@@ -3269,6 +3796,7 @@ iqtree_legacy_policy=${artifact_legacy_policy:-adopt}
 # Untracked trees may have come from the bootstrap consensus, not the ML tree.
 if [[ "${iqtree_legacy_policy}" == "adopt" ]]; then iqtree_legacy_policy=rebuild; fi
 artifact_legacy_policy="${iqtree_legacy_policy}" gg_artifact_prepare_stage iqtree_needs_update run_iqtree "${iqtree_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${iqtree_needs_update}" run_iqtree
 if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
   if [[ -n "${iqtree_model_file}" ]]; then
     python "${gg_support_dir}/sequence_model_start.py" --check-runtime || exit $?
@@ -3282,7 +3810,10 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
   # UFBoot annotates the ML tree too; do not substitute its consensus topology.
   file_tree="${og_id}.treefile"
   if [[ ${num_seq} -ge 4 ]]; then
-    if [[ ${run_generax} -eq 1 ]]; then
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      other_iqtree_params=()
+      use_ufboot=0
+    elif [[ ${run_generax} -eq 1 ]]; then
       other_iqtree_params=()
       use_ufboot=0
       echo "run_generax=1: disabling UFBOOT in the initial IQ-TREE run. Support will be computed on the GeneRax topology."
@@ -3306,7 +3837,7 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
   iqtree_alignment="${file_og_trimmed_aln_analysis}"
   if [[ "${input_sequence_mode}" == protein ]]; then
     assert_gene_evolution_aa_model_for_protein_mode "${task}"
-  elif [[ ${run_generax} -eq 1 ]] && gene_evolution_model_is_aa "${gene_tree_model}"; then
+  elif [[ ${run_generax} -eq 1 || "${reconciliation_backend:-generax}" == aioi ]] && gene_evolution_model_is_aa "${gene_tree_model}"; then
     prepare_gene_tree_alignment || exit $?
     iqtree_alignment=generax_input_alignment.fas
   fi
@@ -3339,18 +3870,33 @@ if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 ]]; then
     iqtree -s "${iqtree_alignment}" --prefix "${og_id}" --redo "${iqtree_search_args[@]}" || exit $?
   fi
 
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    if [[ "$(gg_runtime_file_sha256 "${file_og_trimmed_aln_analysis}")" != "${aioi_alignment_source_sha256}" ||
+          ( -n "${aioi_alignment_sha256}" && "$(gg_runtime_file_sha256 "${iqtree_alignment}")" != "${aioi_alignment_sha256}" ) ]]; then
+      echo "Source or prepared alignment changed during IQ-TREE. Retry the family." >&2
+      exit 1
+    fi
+    searched_tree_digest=$(gg_runtime_file_sha256 "${file_tree}") || exit 1
+    aioi_iqtree_checks+=(--expect "iqtree=${searched_tree_digest}")
+  fi
   if [[ -n "${iqtree_model_file}" ]]; then
     python "${gg_support_dir}/sequence_model_start.py" --model "${tree_fit_model}" iqtree "${file_tree%.treefile}.iqtree" > iqtree-start.model || exit $?
     cp_out iqtree-start.model "${iqtree_model_file}" || exit $?
   fi
   cp_out "${file_tree}" "${file_og_iqtree_tree}" || exit $?
-  gg_artifact_record "${iqtree_provenance_args[@]}" || exit $?
-  if [[ -n "${iqtree_checkpoint_dir}" ]]; then
-    rm -rf -- "${iqtree_checkpoint_dir}"
-    rmdir -- "${iqtree_checkpoint_dir%/*}" 2>/dev/null || true
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${iqtree_provenance_args[@]}" || exit $?
   fi
 else
   gg_step_skip "${task}"
+fi
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  aioi_ml_sha256=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${iqtree_needs_update}" \
+    "${aioi_iqtree_checks[@]}" --take iqtree --contract "${iqtree_provenance_args[@]}") || exit $?
+fi
+if [[ ${iqtree_needs_update} -eq 1 && ${run_iqtree} -eq 1 && -n "${iqtree_checkpoint_dir:-}" ]]; then
+  rm -rf -- "${iqtree_checkpoint_dir}"
+  rmdir -- "${iqtree_checkpoint_dir%/*}" 2>/dev/null || true
 fi
 
 if [[ ${run_iqtree} -eq 1 && -n "${iqtree_model_file}" && -s "${iqtree_model_file}" ]]; then
@@ -3384,17 +3930,34 @@ tree_root_provenance_args=(
   --parameter "species_map_present=$([[ -n "${species_label_map_tsv}" ]] && echo 1 || echo 0)"
 )
 if [[ "${tree_rooting_method}" == "reconciliation" ]]; then
+  if [[ -n "${aioi_species_snapshot:-}" ]]; then
+    # The private path changes between tasks. Bind rooting to its contents.
+    root_species_digest=$(gg_runtime_file_sha256 "${aioi_species_snapshot}") || exit 1
+    tree_root_provenance_args+=(--parameter "species_tree_sha256=${root_species_digest}")
+  else
+    tree_root_provenance_args+=(--input "species_tree=${species_tree_pruned}")
+  fi
   tree_root_provenance_args+=(
-    --input "species_tree=${species_tree_pruned}"
     --output "root_candidates=${file_og_root_candidates}"
     --parameter "duplication_cost=${reconciliation_duplication_cost}"
     --parameter "loss_cost=${reconciliation_loss_cost}"
   )
 fi
+aioi_root_checks=()
 if [[ -n "${species_label_map_tsv}" ]]; then
   tree_root_provenance_args+=(--input "species_map=${species_label_map_tsv}")
+  if [[ "${reconciliation_backend:-generax}" == aioi && ( "${tree_rooting_method}" == reconciliation || "${tree_rooting_method}" == taxonomy ) ]]; then
+    aioi_root_map_sha256=$(gg_runtime_file_sha256 "${species_label_map_tsv}") || exit 1
+    aioi_root_checks+=(--expect "species_map=${aioi_root_map_sha256}")
+  fi
 fi
 gg_artifact_prepare_stage tree_root_needs_update run_tree_root "${tree_root_provenance_args[@]}" || exit $?
+# Query extraction chooses the seed clade before aioi searches any roots.
+if [[ "${reconciliation_backend:-generax}" == aioi && ${tree_root_needs_update} == 1 && ${run_tree_root} != 1 &&
+      ( "${aioi_rooting}" == fixed || ( "${mode_gene_evolution}" == query2family && ${run_orthogroup_extraction} == 1 ) ) ]]; then
+  echo "Fixed aioi rooting and query extraction require a verified initial root. Enable run_tree_root." >&2
+  exit 1
+fi
 if [[ ${tree_root_needs_update} -eq 1 && ${run_tree_root} -eq 1 ]]; then
   gg_step_start "${task}"
 
@@ -3404,7 +3967,7 @@ if [[ ${tree_root_needs_update} -eq 1 && ${run_tree_root} -eq 1 ]]; then
   fi
   nwkit_root_args=(root --method "${nwkit_root_method}" --infile "${file_og_unrooted_tree_analysis}")
   if [[ "${nwkit_root_method}" == "reconciliation" ]]; then
-    nwkit_root_args+=(--species-tree "${species_tree_pruned}"
+    nwkit_root_args+=(--species-tree "${aioi_species_snapshot:-${species_tree_pruned}}"
       --duplication-cost "${reconciliation_duplication_cost}" --loss-cost "${reconciliation_loss_cost}"
       --candidates-out "${og_id}.root_candidates.nwk")
   fi
@@ -3418,6 +3981,18 @@ if [[ ${tree_root_needs_update} -eq 1 && ${run_tree_root} -eq 1 ]]; then
     fi
   fi
   nwkit "${nwkit_root_args[@]}" --label-internal yes --outfile "${og_id}.root.tmp.nwk" || exit $?
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    if [[ -n "${aioi_root_map_sha256:-}" && "$(gg_runtime_file_sha256 "${species_label_map_tsv}")" != "${aioi_root_map_sha256}" ]]; then
+      echo "Species map changed during NWKIT rooting. Retry the family." >&2
+      exit 1
+    fi
+    rooted_digest=$(gg_runtime_file_sha256 "${og_id}.root.tmp.nwk") || exit 1
+    aioi_root_checks+=(--expect "rooted_tree=${rooted_digest}")
+    if [[ "${tree_rooting_method}" == reconciliation ]]; then
+      candidates_digest=$(gg_runtime_file_sha256 "${og_id}.root_candidates.nwk") || exit 1
+      aioi_root_checks+=(--expect "root_candidates=${candidates_digest}")
+    fi
+  fi
   if [[ "${tree_rooting_method}" == "reconciliation" ]]; then
     mv_out_bundle "${og_id}.root.tmp.nwk" "${file_og_rooted_tree}" \
       "${og_id}.root_candidates.nwk" "${file_og_root_candidates}" || exit $?
@@ -3429,12 +4004,30 @@ if [[ ${tree_root_needs_update} -eq 1 && ${run_tree_root} -eq 1 ]]; then
     echo "nwkit_method=${nwkit_root_method}"
   } > "${og_id}.root.txt"
   mv_out "${og_id}.root.txt" "${file_og_rooted_log}"
-  gg_artifact_record "${tree_root_provenance_args[@]}"
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${tree_root_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
 fi
+if [[ "${reconciliation_backend:-generax}" == aioi &&
+      ( ${run_tree_root} == 1 || "${aioi_rooting}" == fixed ||
+        ( "${mode_gene_evolution}" == query2family && ${run_orthogroup_extraction} == 1 ) ) ]]; then
+  root_outputs=(rooted_tree)
+  if [[ "${tree_rooting_method}" == reconciliation ]]; then root_outputs+=(root_candidates); fi
+  root_digests=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${tree_root_needs_update}" \
+    --expect "unrooted_tree=${aioi_ml_sha256}" "${aioi_root_checks[@]}" \
+    --take "${root_outputs[@]}" --contract "${tree_root_provenance_args[@]}") || exit $?
+  read -r aioi_rooted_sha256 aioi_candidates_sha256 <<< "${root_digests}"
+fi
 
 task="Orthogroup extraction with NWKIT"
+verify_aioi_root_candidates() {
+  if [[ "$(gg_runtime_file_sha256 "${file_og_root_candidates}")" != "${aioi_candidates_sha256}" ]]; then
+    echo "root_candidates changed during query extraction. Retry the family." >&2
+    return 1
+  fi
+}
 run_orthogroup_extraction_original="${run_orthogroup_extraction}" # This variable may be disabled by disable_if_no_input_file but the original value is necessary to properly update file_og_*_analysis
 orthogroup_extraction_input_rooted_tree="${file_og_rooted_tree}"
 disable_if_no_input_file "run_orthogroup_extraction" "${file_query_gene:-}" "${file_og_trimmed_aln_analysis}" "${file_og_iqtree_tree}" "${orthogroup_extraction_input_rooted_tree}"
@@ -3443,6 +4036,7 @@ if [[ "${mode_gene_evolution}" == "query2family" && ${run_orthogroup_extraction_
   exit 1
 fi
 orthogroup_extraction_needs_update=0
+aioi_extraction_checks=()
 orthogroup_extraction_provenance_args=(
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.orthogroup_extraction.json"
   --step "orthogroup_extraction"
@@ -3460,15 +4054,48 @@ orthogroup_extraction_provenance_args=(
   --parameter "genetic_code=${genetic_code}"
   --parameter "rooting_method=${tree_rooting_method}"
 )
-if [[ -s "${file_og_query_blast}" ]]; then
+if [[ "${reconciliation_backend:-generax}" == aioi && "${mode_gene_evolution}" == query2family &&
+      ${run_orthogroup_extraction_original} == 1 ]]; then
+  # Older extraction receipts did not bind the seed resolution to the query.
+  orthogroup_extraction_provenance_args+=(--parameter "reconciliation_backend=aioi")
+  aioi_seed_inputs=(query)
+  if [[ -n "${aioi_query_sha256:-}" ]]; then
+    # Fresh extraction and cache reuse must agree with the upstream search.
+    if [[ "$(gg_runtime_file_sha256 "${file_query_gene}")" != "${aioi_query_sha256}" ||
+          "$(gg_runtime_file_sha256 "${file_og_query_aa_fasta}")" != "${aioi_query_fasta_sha256}" ||
+          "$(gg_runtime_file_sha256 "${file_og_query_blast}")" != "${aioi_blast_sha256}" ]]; then
+      echo "Query or BLAST changed after homolog selection. Retry the family." >&2
+      exit 1
+    fi
+    aioi_extraction_checks+=(--expect "query=${aioi_query_sha256}" --expect "query_blast=${aioi_blast_sha256}")
+  fi
+  if [[ -e "${file_og_query_blast}" ]]; then
+    orthogroup_extraction_provenance_args+=(--input "query_blast=${file_og_query_blast}")
+    aioi_seed_inputs+=(query_blast)
+  elif [[ -n "${file_og_query_blast}" ]]; then
+    aioi_extraction_checks+=(--absent "${file_og_query_blast}")
+  fi
+elif [[ -s "${file_og_query_blast}" ]]; then
   orthogroup_extraction_provenance_args+=(--input "query_blast=${file_og_query_blast}")
 fi
 if [[ "${tree_rooting_method}" == "reconciliation" ]]; then
   orthogroup_extraction_provenance_args+=(--input "root_candidates=${file_og_root_candidates}")
+  if [[ "${reconciliation_backend:-generax}" == aioi && "${mode_gene_evolution}" == query2family &&
+        ${run_orthogroup_extraction_original} == 1 ]]; then
+    verify_aioi_root_candidates || exit 1
+    aioi_extraction_checks+=(--expect "root_candidates=${aioi_candidates_sha256}")
+  fi
 fi
-gg_artifact_prepare_stage orthogroup_extraction_needs_update run_orthogroup_extraction "${orthogroup_extraction_provenance_args[@]}" || exit $?
-if [[ ${run_orthogroup_extraction} -eq 1 ]]; then
-  run_orthogroup_extraction_original=1
+# Only an explicitly requested query extraction may narrow the aioi family.
+# A rebuild of an unrelated old subset must not enable extraction.
+if [[ "${reconciliation_backend:-generax}" != aioi ||
+      ( "${mode_gene_evolution}" == query2family && ${run_orthogroup_extraction_original} -eq 1 ) ]]; then
+  gg_artifact_prepare_stage orthogroup_extraction_needs_update run_orthogroup_extraction "${orthogroup_extraction_provenance_args[@]}" || exit $?
+  if [[ ${run_orthogroup_extraction} -eq 1 ]]; then
+    run_orthogroup_extraction_original=1
+  fi
+else
+  run_orthogroup_extraction_original=0
 fi
 if [[ "${mode_gene_evolution}" == "query2family" && ${orthogroup_extraction_needs_update} -eq 1 && ${run_orthogroup_extraction} -eq 1 ]]; then
   gg_step_start "${task}"
@@ -3492,15 +4119,35 @@ if [[ "${mode_gene_evolution}" == "query2family" && ${orthogroup_extraction_need
     exit 1
   fi
   comma_separated_genes=$(
-    python - "${file_query_gene}" "${file_og_query_blast:-}" "${subtree_input}" << 'PY'
+    python - "${file_query_gene}" "${file_og_query_blast:-}" "${subtree_input}" "${reconciliation_backend:-generax}" << 'PY'
 import csv
+import hashlib
 import math
 import os
 import sys
+from contextlib import contextmanager
 
 query_gene_path = sys.argv[1]
 query_blast_path = sys.argv[2]
 tree_path = sys.argv[3]
+verify_seeds = sys.argv[4] == "aioi"
+digests = {}
+
+
+@contextmanager
+def seed_input(path, *, newline=None):
+    # Hash the same descriptor used by the parser, even if the pathname
+    # is replaced and restored before subtree selection finishes.
+    with open(path, encoding="utf-8", errors="replace", newline=newline) as handle:
+        if verify_seeds:
+            before = os.fstat(handle.fileno())
+            digests[path] = hashlib.file_digest(handle.buffer, "sha256").hexdigest()
+            handle.seek(0)
+        yield handle
+        if verify_seeds:
+            after = os.fstat(handle.fileno())
+            if (before.st_size, before.st_ctime_ns) != (after.st_size, after.st_ctime_ns):
+                raise ValueError(f"Seed input changed while resolving genes: {path}")
 
 
 def normalize_id(value):
@@ -3509,7 +4156,7 @@ def normalize_id(value):
 
 def parse_query_ids(path):
     query_ids = []
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+    with seed_input(path) as handle:
         first_char = handle.read(1)
         handle.seek(0)
         if first_char == ">":
@@ -3547,7 +4194,7 @@ def best_tree_backed_hits(path, leaves):
     best = {}
     if not path or not os.path.exists(path):
         return best
-    with open(path, "r", encoding="utf-8", errors="replace", newline="") as handle:
+    with seed_input(path, newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         for row_index, row in enumerate(reader):
             qacc = normalize_id(row.get("qacc", ""))
@@ -3610,9 +4257,18 @@ if not resolved:
     )
     sys.exit(1)
 
+if verify_seeds:
+    print(digests[query_gene_path], digests.get(query_blast_path, "-"), end=" ")
 print(",".join(resolved))
 PY
-  )
+  ) || exit $?
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    read -r seed_query_sha256 seed_blast_sha256 comma_separated_genes <<< "${comma_separated_genes}"
+    aioi_extraction_checks+=(--expect "query=${seed_query_sha256}")
+    if [[ "${seed_blast_sha256}" != - ]]; then
+      aioi_extraction_checks+=(--expect "query_blast=${seed_blast_sha256}")
+    fi
+  fi
   echo "Seed genes for orthogroup extraction: ${comma_separated_genes}"
 
   intersection_output="${og_id}.orthogroup_extraction.out.fa.gz"
@@ -3632,12 +4288,45 @@ PY
       --out_file "${og_id}.orthogroup_extraction.out.fa.gz" || exit $?
     rm -f -- "${intersection_output}"
   fi
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    # Leave the previous extraction intact if NWKIT read a changed seed set.
+    current_blast_sha256=-
+    if [[ -e "${file_og_query_blast}" ]]; then
+      current_blast_sha256=$(gg_runtime_file_sha256 "${file_og_query_blast}") || exit 1
+    fi
+    if [[ "$(gg_runtime_file_sha256 "${file_query_gene}")" != "${seed_query_sha256}" ||
+          "${current_blast_sha256}" != "${seed_blast_sha256}" ]]; then
+      echo "Query or BLAST input changed during orthogroup extraction. Retry the family." >&2
+      exit 1
+    fi
+    if [[ "${tree_rooting_method}" == reconciliation ]]; then verify_aioi_root_candidates || exit 1; fi
+    extracted_ml=$(gg_runtime_file_sha256 "${og_id}.orthogroup_extraction.tmp.nwk") || exit 1
+    extracted_root=$(gg_runtime_file_sha256 "${og_id}.orthogroup_extraction.rooted.tmp.nwk") || exit 1
+    extracted_aln=$(gg_runtime_file_sha256 "${og_id}.orthogroup_extraction.out.fa.gz") || exit 1
+    aioi_extraction_checks+=(--expect "extracted_unrooted_tree=${extracted_ml}" --expect "extracted_rooted_tree=${extracted_root}"
+      --expect "extracted_fasta=${extracted_aln}")
+  fi
   mv_out_bundle "${og_id}.orthogroup_extraction.out.fa.gz" "${file_og_orthogroup_extraction_fasta}" \
     "${og_id}.orthogroup_extraction.tmp.nwk" "${file_og_orthogroup_extraction_nwk}" \
     "${og_id}.orthogroup_extraction.rooted.tmp.nwk" "${file_og_orthogroup_extraction_rooted_nwk}" || exit $?
-  gg_artifact_record "${orthogroup_extraction_provenance_args[@]}"
+  if [[ "${reconciliation_backend:-generax}" != aioi ]]; then
+    gg_artifact_record "${orthogroup_extraction_provenance_args[@]}"
+  fi
 else
   gg_step_skip "${task}"
+fi
+if [[ "${reconciliation_backend:-generax}" == aioi && ${run_orthogroup_extraction_original} == 1 ]]; then
+  extracted_digests=$(python "${gg_support_dir}/gg_aioi.py" tree-stage --publish "${orthogroup_extraction_needs_update}" \
+    --expect "trimmed_alignment=${aioi_alignment_source_sha256}" --expect "unrooted_tree=${aioi_ml_sha256}" \
+    --expect "rooted_tree=${aioi_rooted_sha256}" "${aioi_extraction_checks[@]}" \
+    --take extracted_unrooted_tree extracted_rooted_tree extracted_fasta "${aioi_seed_inputs[@]}" \
+    --contract "${orthogroup_extraction_provenance_args[@]}") || exit $?
+  read -r aioi_ml_sha256 aioi_rooted_sha256 extracted_aln aioi_query_sha256 aioi_blast_sha256 <<< "${extracted_digests}"
+  capture_aioi_alignment_source "${file_og_orthogroup_extraction_fasta}" || exit $?
+  if [[ "${extracted_aln}" != "${aioi_alignment_source_sha256}" ]]; then
+    echo "Extracted alignment changed before aioi." >&2
+    exit 1
+  fi
 fi
 if [[ ${run_orthogroup_extraction_original} -eq 1 && -s "${file_og_orthogroup_extraction_nwk}" && -s "${file_og_orthogroup_extraction_rooted_nwk}" && -s "${file_og_orthogroup_extraction_fasta}" ]]; then
   set_analysis_file unrooted_tree "${file_og_orthogroup_extraction_nwk}"
@@ -3646,6 +4335,27 @@ if [[ ${run_orthogroup_extraction_original} -eq 1 && -s "${file_og_orthogroup_ex
 fi
 
 task="GeneRax"
+# RADTE and ancestral reconstruction also use these IQ-TREE settings.
+# Orthogroup extraction can replace both the tree and its alignment.
+if [[ "${iqtree_start_alignment:-}" != "${file_og_trimmed_aln_analysis}" ]]; then
+  iqtree_start_model=""
+fi
+iqtree_followup_args=(-T AUTO --threads-max "${GG_TASK_CPUS}")
+iqtree_followup_contract=()
+if [[ "${iqtree_followup_threads:-auto}" != auto ]]; then
+  if [[ ! "${iqtree_followup_threads}" =~ ^[1-9][0-9]*$ || ${iqtree_followup_threads} -gt ${GG_TASK_CPUS} ]]; then
+    echo "iqtree_followup_threads must be auto or a positive integer up to GG_TASK_CPUS (${GG_TASK_CPUS})." >&2
+    exit 1
+  fi
+  iqtree_followup_args=(-T "${iqtree_followup_threads}")
+  iqtree_followup_contract=(--parameter "followup_threads=${iqtree_followup_threads}")
+fi
+generax_ufboot_needs_update=0
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  task="aioi DTLX"
+  gg_step_start "${task}"
+  run_aioi_family || exit $?
+else
 generax_starting_tree="${file_og_unrooted_tree_analysis}"
 generax_rooting_mode="mad"
 generax_rooting_args=(--mad-rooting)
@@ -3820,21 +4530,6 @@ else
 fi
 
 task="Unconstrained IQ-TREE UFBOOT mapped onto GeneRax topology"
-# Orthogroup extraction can replace both the tree and its alignment.
-if [[ "${iqtree_start_alignment:-}" != "${file_og_trimmed_aln_analysis}" ]]; then
-  iqtree_start_model=""
-fi
-iqtree_followup_args=(-T AUTO --threads-max "${GG_TASK_CPUS}")
-iqtree_followup_contract=()
-if [[ "${iqtree_followup_threads:-auto}" != auto ]]; then
-  if [[ ! "${iqtree_followup_threads}" =~ ^[1-9][0-9]*$ || ${iqtree_followup_threads} -gt ${GG_TASK_CPUS} ]]; then
-    echo "iqtree_followup_threads must be auto or a positive integer up to GG_TASK_CPUS (${GG_TASK_CPUS})." >&2
-    exit 1
-  fi
-  iqtree_followup_args=(-T "${iqtree_followup_threads}")
-  iqtree_followup_contract=(--parameter "followup_threads=${iqtree_followup_threads}")
-fi
-generax_ufboot_needs_update=0
 generax_ufboot_provenance_args=(
   "${iqtree_followup_contract[@]}"
   --manifest "${dir_output_active}/artifact_provenance/${og_id}.generax_ufboot.json"
@@ -3945,6 +4640,7 @@ fi
 if { [[ ${run_generax} -eq 1 ]] || [[ ${statistics_reuse_generax} -eq 1 ]]; } && [[ -s "${file_og_iqtree_generax_ufboot}" ]]; then
   set_analysis_file unrooted_tree "${file_og_iqtree_generax_ufboot}"
 fi
+fi
 
 # LCA event IDs and the producer digest refer to this exact tree. Later
 # expression pruning may change the analysis tree even when all tips remain.
@@ -3970,6 +4666,7 @@ if [[ -n "${species_label_map_tsv}" ]]; then
   reconciliation_provenance_args+=(--input "species_map=${species_label_map_tsv}")
 fi
 gg_artifact_prepare_stage reconciliation_needs_update run_reconciliation "${reconciliation_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${reconciliation_needs_update}" run_reconciliation
 if [[ ${reconciliation_needs_update} -eq 1 && ${run_reconciliation} -eq 1 ]]; then
   gg_step_start "${task}"
   reconciliation_args=(--infile "${lca_input_rooted_tree}" --species-tree "${species_tree_pruned}"
@@ -4258,12 +4955,13 @@ case "${radte_species_intervals_tsv}" in
   auto)
     radte_species_intervals_tsv=""
     # Use the same source order as gene-summary presence/absence plots.
-    radte_interval_tree="${species_tree_pruned%/*}/mcmctree_95CI.nhx"
+    radte_shared_tree="${shared_species_tree_pruned:-${species_tree_pruned}}"
+    radte_interval_tree="${radte_shared_tree%/*}/mcmctree_95CI.nhx"
     if [[ ! -s "${radte_interval_tree}" ]]; then
       radte_interval_tree="${dir_species_tree}/mcmctree_main/mcmctree_95CI.nhx"
     fi
     if [[ "${species_tree_basename}" == dated_species_tree && -s "${radte_interval_tree}" ]]; then
-      radte_species_intervals_tsv="${species_tree_pruned%.nwk}.intervals.tsv"
+      radte_species_intervals_tsv="${radte_shared_tree%.nwk}.intervals.tsv"
       if [[ ${run_tree_dating} -eq 1 ]]; then
         prepare_radte_species_intervals "${radte_interval_tree}" "${radte_species_intervals_tsv}" || exit $?
       fi
@@ -4277,6 +4975,11 @@ if [[ -s "${file_species_genetic_code}" ]]; then
   tree_dating_provenance_args+=(--input "species_genetic_code=${file_species_genetic_code}")
 fi
 gg_artifact_prepare_stage tree_dating_needs_update run_tree_dating "${tree_dating_provenance_args[@]}" || exit $?
+if [[ "${reconciliation_backend:-generax}" == aioi && ${tree_dating_needs_update} == 1 &&
+      ( ${run_tree_dating} != 1 || ! -s "${file_og_reconciliation}" ) ]]; then
+  echo "Unverified dating cannot be used with aioi. Enable run_tree_dating and run_reconciliation." >&2
+  exit 1
+fi
 if [[ ${tree_dating_needs_update} -eq 1 && ${run_tree_dating} -eq 1 ]]; then
   gg_step_start "${task}"
   if [[ "${species_tree_basename}" != "dated_species_tree" ]]; then
@@ -4415,6 +5118,7 @@ expression_provenance_args=(
   --parameter "expression_value_type=${exp_value_type}"
 )
 gg_artifact_prepare_stage expression_needs_update run_generate_expression_matrix "${expression_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${expression_needs_update}" run_generate_expression_matrix
 if [[ ${expression_needs_update} -eq 1 && ${run_generate_expression_matrix} -eq 1 ]]; then
   gg_step_start "${task}"
   rm -f -- "${file_og_expression}" expression_matrix.tsv
@@ -4448,20 +5152,30 @@ promoter_fasta_provenance_args=(
   --parameter "promoter_bp=${promoter_bp}"
 )
 gg_artifact_prepare_stage promoter_fasta_needs_update run_extract_promoter_fasta "${promoter_fasta_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${promoter_fasta_needs_update}" run_extract_promoter_fasta
 if [[ ${promoter_fasta_needs_update} -eq 1 && ${run_extract_promoter_fasta} -eq 1 ]]; then
   gg_step_start "${task}"
 
+  promoter_prefix="${og_id}.promoter"
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    promoter_prefix=$(mktemp -d ./aioi.promoter.XXXXXXXX) || exit 1
+    promoter_prefix="${promoter_prefix}/promoter"
+  fi
   python "${gg_support_dir}/get_promoter_fasta.py" \
     --dir_genome "${dir_sp_genome}" \
     --geneinfo_tsv "${file_og_gff_info}" \
     --seqkit_exe "seqkit" \
-    --outfile "${og_id}.promoter.tmp.fasta" \
+    --outfile "${promoter_prefix}.tmp.fasta" \
     --promoter_bp "${promoter_bp}" \
     --ncpu "${GG_TASK_CPUS}"
-  if [[ -s "${og_id}.promoter.tmp.fasta" ]]; then
-    seqkit seq --threads "${GG_TASK_CPUS}" "${og_id}.promoter.tmp.fasta" --out-file "${og_id}.promoter.out.fa.gz"
-    mv_out "${og_id}.promoter.out.fa.gz" "${file_og_promoter_fasta}"
-    rm -f -- "${og_id}.promoter.tmp.fasta"
+  if [[ -s "${promoter_prefix}.tmp.fasta" ]]; then
+    seqkit seq --threads "${GG_TASK_CPUS}" "${promoter_prefix}.tmp.fasta" --out-file "${promoter_prefix}.out.fa.gz"
+    mv_out "${promoter_prefix}.out.fa.gz" "${file_og_promoter_fasta}" || exit $?
+    rm -f -- "${promoter_prefix}.tmp.fasta"
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then rmdir -- "${promoter_prefix%/*}"; fi
+  elif [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    echo "No promoters extracted for aioi family ${og_id}. Check genome labels and upstream sequence availability." >&2
+    exit 1
   fi
   gg_artifact_record "${promoter_fasta_provenance_args[@]}"
 else
@@ -4491,26 +5205,34 @@ fimo_provenance_args=(
   --parameter "jaspar_selector=${jaspar_file}"
 )
 gg_artifact_prepare_stage fimo_needs_update run_fimo "${fimo_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${fimo_needs_update}" run_fimo
 if [[ ${fimo_needs_update} -eq 1 && ${run_fimo} -eq 1 ]]; then
   gg_step_start "${task}"
   seqkit seq --threads "${GG_TASK_CPUS}" "${file_og_promoter_fasta}" --out-file "${og_id}.fimo.input.fasta"
 
+  fimo_dir=fimo_out
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    fimo_dir=$(mktemp -d ./aioi.fimo.XXXXXXXX) || exit 1
+  fi
   fimo \
-    --oc "fimo_out" \
+    --oc "${fimo_dir}" \
     "${jaspar_path}" \
     "${og_id}.fimo.input.fasta"
   rm -f -- "${og_id}.fimo.input.fasta"
 
   fimo_result_table=""
-  if [[ -s "./fimo_out/fimo.tsv" ]]; then
-    fimo_result_table="./fimo_out/fimo.tsv"
-  elif [[ -s "./fimo_out/fimo.txt" ]]; then
-    fimo_result_table="./fimo_out/fimo.txt"
+  if [[ -s "${fimo_dir}/fimo.tsv" ]]; then
+    fimo_result_table="${fimo_dir}/fimo.tsv"
+  elif [[ -s "${fimo_dir}/fimo.txt" ]]; then
+    fimo_result_table="${fimo_dir}/fimo.txt"
   fi
 
   if [[ -n "${fimo_result_table}" ]]; then
     mv_out "${fimo_result_table}" "${file_og_fimo}"
-    rm -rf -- "./fimo_out"
+    rm -rf -- "${fimo_dir}"
+  elif [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    echo "Missing FIMO results for aioi family ${og_id}. See ${fimo_dir}." >&2
+    exit 1
   else
     echo "FIMO result table was not detected (expected fimo.tsv or fimo.txt). Keeping fimo_out for inspection."
   fi
@@ -4757,6 +5479,7 @@ fi
 mapdnds_mapped_with_fit=0
 artifact_legacy_policy="${mapdnds_legacy_policy}" artifact_stale_policy="${mapdnds_stale_policy}" \
   gg_artifact_prepare_stage mapdnds_parameter_needs_update run_mapdnds_parameter_estimation "${mapdnds_parameter_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${mapdnds_parameter_needs_update}" run_mapdnds_parameter_estimation
 if [[ ${mapdnds_parameter_needs_update} -eq 1 && ${run_mapdnds_parameter_estimation} -eq 1 ]]; then
   gg_step_start "${task}"
   mapdnds_work=$(mktemp -d "${dir_tmp}/mapdnds.XXXXXXXX")
@@ -4800,6 +5523,7 @@ mapdnds_provenance_args=(
 )
 artifact_legacy_policy="${mapdnds_legacy_policy}" artifact_stale_policy="${mapdnds_stale_policy}" \
   gg_artifact_prepare_stage mapdnds_needs_update run_mapdnds "${mapdnds_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${mapdnds_needs_update}" run_mapdnds
 if [[ ${mapdnds_needs_update} -eq 1 && ${run_mapdnds} -eq 1 ]]; then
   gg_step_start "${task}"
   if [[ ${mapdnds_mapped_with_fit} -eq 0 ]]; then
@@ -4838,8 +5562,10 @@ codeml_two_ratio_provenance_args=(
 gg_artifact_add_input_if_present codeml_two_ratio_provenance_args "species_trait_metadata" "${file_sp_trait}.metadata.json"
 codeml_two_ratio_provenance_args+=(--input "species_trait_contract=${gg_support_dir}/species_trait_contract.py" --input "gbif_contract=${gg_support_dir}/gbif_observations.py")
 gg_artifact_prepare_stage codeml_two_ratio_needs_update run_codeml_two_ratio "${codeml_two_ratio_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${codeml_two_ratio_needs_update}" run_codeml_two_ratio
 if [[ ${codeml_two_ratio_needs_update} -eq 1 && ${run_codeml_two_ratio} -eq 1 ]]; then
   gg_step_start "${task}"
+  codeml_two_ratio_written=0
 
   binarize_species_trait "${file_sp_trait}" species_trait_binary.tsv
   write_species_trait_foreground_regex_table species_trait_binary.tsv foreground.tsv
@@ -4953,8 +5679,13 @@ if [[ ${codeml_two_ratio_needs_update} -eq 1 && ${run_codeml_two_ratio} -eq 1 ]]
       paste -d$'\t' "${data_files[@]}" > combined_data.tsv
       cat combined_header.tsv combined_data.tsv > "${og_id}.codeml.two_ratio.tmp.tsv"
       mv_out "${og_id}.codeml.two_ratio.tmp.tsv" "${file_og_codeml_two_ratio}"
+      codeml_two_ratio_written=1
       echo "The task has completed successfully: ${task}"
     fi
+  fi
+  if [[ "${reconciliation_backend:-generax}" == aioi && ${codeml_two_ratio_written} != 1 ]]; then
+    echo "CodeML did not produce a new two-ratio table for aioi." >&2
+    exit 1
   fi
   gg_artifact_record "${codeml_two_ratio_provenance_args[@]}"
 else
@@ -4994,6 +5725,7 @@ asr_intron_provenance_args=(
   --parameter "nwkit_identity=${asr_intron_nwkit_identity}"
 )
 gg_artifact_prepare_stage asr_intron_needs_update run_asr_intron "${asr_intron_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${asr_intron_needs_update}" run_asr_intron
 if [[ ${asr_intron_needs_update} -eq 1 && ${run_asr_intron} -eq 1 ]]; then
   gg_step_start "${task}"
   python "${gg_support_dir}/asr_intron_evolution.py" \
@@ -5271,6 +6003,7 @@ else
   rsc_check_args=("${rsc_provenance_args[@]}" --output "${rsc_audit_output}")
 fi
 gg_artifact_prepare_stage rsc_needs_update run_expression_trait_pgls "${rsc_check_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${rsc_needs_update}" run_expression_trait_pgls
 if [[ ${rsc_needs_update} -eq 1 && ${run_expression_trait_pgls} -eq 1 ]]; then
   gg_step_start "${task}"
   rsc_workers=1
@@ -5801,8 +6534,18 @@ else
   gg_step_skip "${task}"
 fi
 
-if [[ ${iqtree_anc_needs_update} -eq 1 ]] && { [[ ${run_csubst} -eq 1 ]] || [[ ${run_csubst_scan} -eq 1 ]]; }; then
-  echo "Refusing to consume stale or unverified IQ-TREE ancestral output: ${file_og_iqtree_anc}" >&2
+# A current CSUBST table only attests to its archive. The archive must
+# independently match G, even when both CSUBST producers are disabled.
+if [[ "${reconciliation_backend:-generax}" == aioi &&
+      ( ${run_csubst} -eq 1 || ${run_csubst_scan} -eq 1 || -s "${file_og_csubst_b}" || -s "${file_og_csubst_scan}" ) ]]; then
+  if [[ ! -f "${file_og_iqtree_anc}" || ! -s "${file_og_iqtree_anc}" ]]; then
+    echo "CSUBST requires an ancestral archive for G. Enable run_iqtree_anc=1." >&2
+    exit 1
+  fi
+fi
+if [[ ${iqtree_anc_needs_update} -eq 1 &&
+      ( "${reconciliation_backend:-generax}" == aioi || ${run_csubst} -eq 1 || ${run_csubst_scan} -eq 1 ) ]]; then
+  echo "Refusing to consume stale or unverified IQ-TREE ancestral output for CSUBST: ${file_og_iqtree_anc}" >&2
   echo "Set run_iqtree_anc=1 so it can be regenerated from the declared alignment and rooted tree." >&2
   exit 1
 fi
@@ -5982,7 +6725,8 @@ else
   gg_step_skip "${task}"
 fi
 
-if [[ ${csubst_needs_update} -eq 1 && ${run_csubst} -ne 1 && ${run_summary} -eq 1 && -s "${file_og_csubst_b}" ]]; then
+if [[ ${csubst_needs_update} -eq 1 && ( "${reconciliation_backend:-generax}" == aioi ||
+      ( ${run_csubst} -ne 1 && ${run_summary} -eq 1 && -s "${file_og_csubst_b}" ) ) ]]; then
   echo "Refusing to include stale or unverified CSUBST output in stat_branch: ${file_og_csubst_b}" >&2
   echo "Set run_csubst=1 so it can be regenerated from the declared IQ-TREE archive and parameters." >&2
   exit 1
@@ -6023,6 +6767,7 @@ fi
 gg_artifact_add_input_if_present csubst_scan_provenance_args "species_trait_metadata" "${file_sp_trait}.metadata.json"
 csubst_scan_provenance_args+=(--input "species_trait_contract=${gg_support_dir}/species_trait_contract.py" --input "gbif_contract=${gg_support_dir}/gbif_observations.py")
 gg_artifact_prepare_stage csubst_scan_needs_update run_csubst_scan "${csubst_scan_provenance_args[@]}" || exit $?
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${csubst_scan_needs_update}" run_csubst_scan
 if [[ ${csubst_scan_needs_update} -eq 1 && ${run_csubst_scan} -eq 1 ]]; then
   gg_step_start "${task}"
 
@@ -6138,6 +6883,10 @@ if [[ ${csubst_scan_needs_update} -eq 1 && ${run_csubst_scan} -eq 1 ]]; then
     csubst_scan_needs_update=0
   else
     echo "CSUBST scan failed."
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      echo "CSUBST scan did not produce the required tables for G." >&2
+      exit 1
+    fi
   fi
   rm -rf -- "${og_id}.iqtree.anc" "${csubst_scan_dir}"
 else
@@ -6160,14 +6909,32 @@ if [[ ${gene_evolution_plot_only} -eq 1 ]]; then
 fi
 
 task="summary statistics"
+# NWKIT logged the initial tree. The legacy gene-tree PGLS table also
+# has no producer that binds it to the optimized G.
+summary_rooting_log="${file_og_rooted_log}"
+summary_gene_pgls="${file_og_gene_pgls}"
+summary_native_ou_model="${file_og_native_ou_prefix}.model.json"
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  summary_rooting_log=""
+  summary_gene_pgls=""
+  # Only the enabled OU stage verifies the expression data and fit settings.
+  if [[ ${run_native_ou} != 1 ]]; then summary_native_ou_model=""; fi
+  # Either consumer may be re-enabled by its provenance check after the synteny stage.
+  if [[ -s "${file_og_synteny}" &&
+        ( ( ${treevis_synteny} != 1 && ${treevis_synteny_similarity} != 1 ) ||
+          ( ${run_summary:-0} != 1 && ${run_tree_plot:-0} != 1 ) ) ]]; then
+    echo "Enable treevis_synteny=1 and either run_summary=1 or run_tree_plot=1 to verify the existing synteny table before use with aioi." >&2
+    exit 1
+  fi
+fi
 summary_input_files=(
-  "${file_og_native_ou_prefix}.model.json"
+  "${summary_native_ou_model}"
   "${species_tree_pruned}"
   "${file_og_untrimmed_aln_analysis}"
   "${file_og_trimmed_aln_analysis}"
   "${file_og_unrooted_tree_analysis}"
   "${file_og_rooted_tree_analysis}"
-  "${file_og_rooted_log}"
+  "${summary_rooting_log}"
   "${file_og_reconciliation}"
   "${dir_output_active}/artifact_provenance/${og_id}.reconciliation.json"
   "${file_og_generax_xml}"
@@ -6184,7 +6951,7 @@ summary_input_files=(
   "${file_og_promoter_fasta}"
   "${file_og_asr_intron_summary}"
   "${file_og_csubst_b}"
-  "${file_og_gene_pgls}"
+  "${summary_gene_pgls}"
   "${file_og_pgls_comparison}"
   "${file_og_pgls_method_status}"
   "${file_og_rsc_status}"
@@ -6361,10 +7128,11 @@ else
   artifact_legacy_policy="${summary_legacy_policy}" gg_artifact_prepare_stage summary_needs_update run_summary "${summary_provenance_args[@]}" || exit $?
 fi
 disable_if_no_input_file "run_summary" "${file_og_rooted_tree_analysis}"
+[[ "${reconciliation_backend:-generax}" != aioi ]] || require_aioi_producer "${summary_needs_update}" run_summary
 if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
   gg_step_start "${task}"
 
-  if [[ ${run_tree_pruning} -eq 1 ]]; then
+  if [[ ${run_tree_pruning} -eq 1 || "${reconciliation_backend}" == aioi ]]; then
     generax2orthogroup_statistics="PLACEHOLDER" # generax nhx should be pruned to get used here.
   else
     generax2orthogroup_statistics=${file_og_generax_nhx}
@@ -6391,13 +7159,17 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
 
   species_branch_for_summary="PLACEHOLDER"
   if [[ -s "${species_tree_pruned}" ]]; then
+    summary_generax_args=()
+    if [[ "${reconciliation_backend}" == generax ]]; then
+      summary_generax_args=(--generax-tree "${file_og_generax_nhx}"
+        --generax-xml "${file_og_generax_xml}" --generax-model "${generax_rec_model}"
+        --generax-manifest "${dir_output_active}/artifact_provenance/${og_id}.generax.json")
+    fi
     python "${gg_support_dir}/species_branch_statistics.py" \
       --family-id "${og_id}" --species-tree "${species_tree_pruned}" \
       --gene-tree "${lca_input_rooted_tree}" --lca "${file_og_reconciliation}" \
       --lca-manifest "${dir_output_active}/artifact_provenance/${og_id}.reconciliation.json" \
-      --generax-tree "${file_og_generax_nhx}" \
-      --generax-xml "${file_og_generax_xml}" --generax-model "${generax_rec_model}" \
-      --generax-manifest "${dir_output_active}/artifact_provenance/${og_id}.generax.json" \
+      "${summary_generax_args[@]}" \
       --bundle-out orthogroup.reconciliation.json --stats-out orthogroup.species_branch.tsv
     species_branch_for_summary=orthogroup.species_branch.tsv
   fi
@@ -6409,13 +7181,13 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     --unrooted_tree "${file_og_unrooted_tree_analysis}" \
     --generax_ufboot_tree "${generax_ufboot_for_summary}" \
     --rooted_tree "${file_og_rooted_tree_analysis}" \
-    --rooting_log "${file_og_rooted_log}" \
+    --rooting_log "${summary_rooting_log}" \
     --reconciliation "${file_og_reconciliation}" \
     --species_branch_stats "${species_branch_for_summary}" \
     --dated_tree "${file_og_dated_tree_analysis}" \
     --dated_log "${file_og_dated_tree_log}" \
     --generax_nhx "${generax2orthogroup_statistics}" \
-    --native_ou_model "${file_og_native_ou_prefix}.model.json" \
+    --native_ou_model "${summary_native_ou_model}" \
     --expression "${file_og_expression}" \
     --mapdnds_table "${file_og_mapdnds_table}" \
     --codeml_tsv "${file_og_codeml_two_ratio}" \
@@ -6424,7 +7196,7 @@ if [[ ${summary_needs_update} -eq 1 && ${run_summary} -eq 1 ]]; then
     --promoter_fasta "${summary_promoter_fasta}" \
     --asr_intron "${file_og_asr_intron_summary}" \
     --csubst_b "${file_og_csubst_b}" \
-    --gene_pgls_stats "${file_og_gene_pgls}" \
+    --gene_pgls_stats "${summary_gene_pgls}" \
     --pgls_comparison "${file_og_pgls_comparison}" \
     --pgls_method_status "${file_og_pgls_method_status}" \
     --rsc_status "${file_og_rsc_status}" \
@@ -6601,25 +7373,40 @@ if [[ -n "${frozen_plot_runtime}" ]]; then
   tree_plot_r_library="${frozen_plot_runtime}/library"
   tree_plot_provenance_args+=(--parameter "prepared_plot_runtime=${frozen_plot_runtime##*/}")
 fi
+plot_alignment_candidates=(
+  "${file_og_cdskit_trim}"
+  "${file_og_orthogroup_extraction_fasta}"
+  "${file_og_maxalign}"
+  "${file_og_mafft}"
+  "${file_og_primary_fasta}"
+)
+plot_meme="${file_og_meme}"
+if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+  # Only the active alignments describe G. A tip count cannot verify a
+  # historical subset. The gene structure panel also reads full MAFFT.
+  plot_alignment_candidates=()
+  # No producer binds historical MEME measurements to the tips of G.
+  plot_meme=""
+  tree_plot_provenance_args+=(--parameter "meme_panel=disabled")
+  gg_artifact_add_input_if_present tree_plot_provenance_args "gene_structure_alignment" "${file_og_mafft}"
+fi
 tree_plot_input_files=(
   "${file_og_stat_branch}"
   "${file_og_stat_tree}"
   "${file_og_synteny}"
   "${file_og_trimmed_aln_analysis}"
   "${file_og_untrimmed_aln_analysis}"
-  "${file_og_cdskit_trim}"
-  "${file_og_orthogroup_extraction_fasta}"
-  "${file_og_maxalign}"
-  "${file_og_mafft}"
-  "${file_og_primary_fasta}"
+  "${plot_alignment_candidates[@]}"
   "${file_og_rpsblast}"
-  "${file_og_meme}"
+  "${plot_meme}"
   "${file_og_dated_tree}"
   "${file_og_fimo}"
   "${file_og_promoter_fasta}"
 )
-gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_trim_columns" "${file_og_cdskit_trim_map}"
-gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_clipkit_log" "${file_og_cdskit_trim_log}"
+if [[ "${reconciliation_backend:-generax}" != aioi || "${file_og_trimmed_aln_analysis}" == "${file_og_cdskit_trim}" ]]; then
+  gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_trim_columns" "${file_og_cdskit_trim_map}"
+  gg_artifact_add_input_if_present tree_plot_provenance_args "alignment_clipkit_log" "${file_og_cdskit_trim_log}"
+fi
 for ((i = 2; i <= csubst_max_arity; i++)); do
   csubst_cb_varname="file_og_csubst_cb_${i}"
   if [[ -n "${!csubst_cb_varname:-}" ]]; then
@@ -6655,12 +7442,7 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   panel11_trimmed_aln="${file_og_trimmed_aln_analysis}"
   panel11_trimmed_n=$(gg_count_fasta_records "${panel11_trimmed_aln}")
   if [[ ${panel11_trimmed_n} -lt ${num_tip_treeplot} ]]; then
-    for candidate in \
-      "${file_og_cdskit_trim}" \
-      "${file_og_orthogroup_extraction_fasta}" \
-      "${file_og_maxalign}" \
-      "${file_og_mafft}" \
-      "${file_og_primary_fasta}"; do
+    for candidate in "${plot_alignment_candidates[@]}"; do
       candidate_n=$(gg_count_fasta_records "${candidate}")
       if [[ ${candidate_n} -ge ${num_tip_treeplot} ]]; then
         panel11_trimmed_aln="${candidate}"
@@ -6671,7 +7453,7 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
   fi
   panel11_untrimmed_aln="${file_og_untrimmed_aln_analysis}"
   panel11_untrimmed_n=$(gg_count_fasta_records "${panel11_untrimmed_aln}")
-  if [[ ${panel11_untrimmed_n} -lt ${num_tip_treeplot} ]]; then
+  if [[ "${reconciliation_backend:-generax}" != aioi && ${panel11_untrimmed_n} -lt ${num_tip_treeplot} ]]; then
     for candidate in \
       "${file_og_orthogroup_extraction_fasta}" \
       "${file_og_mafft}" \
@@ -6751,10 +7533,10 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
     "--panel${panel_index}=fimo,${promoter_bp},${fimo_qvalue}"
   )
   panel_index=$((panel_index + 1))
-  tree_plot_panel_args+=(
-    "--panel${panel_index}=meme,${file_og_meme}"
-  )
-  panel_index=$((panel_index + 1))
+  if [[ -n "${plot_meme}" ]]; then
+    tree_plot_panel_args+=("--panel${panel_index}=meme,${plot_meme}")
+    panel_index=$((panel_index + 1))
+  fi
   tree_plot_panel_args+=(
     "--panel${panel_index}=ortholog,${ortholog_prefix},${file_og_dated_tree}"
   )
@@ -6788,8 +7570,17 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
     --long_branch_max_fraction="${treevis_long_branch_max_fraction}" \
     --protein_convergence="100,100,yes,3-${csubst_max_arity},${cb_path},${csubst_cutoff_stat}"
   )
+  plot_args_output="${file_og_tree_plot_args}"
+  if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+    # Keep the prior PDF and its argument snapshot together if rendering fails.
+    if [[ -e stat_branch2tree_plot.pdf || -L stat_branch2tree_plot.pdf ]]; then
+      echo "run_tree_plot requires clean scratch. Found an existing stat_branch2tree_plot.pdf." >&2
+      exit 1
+    fi
+    plot_args_output=$(mktemp "stat_branch2tree_plot.args.XXXXXXXX") || exit 1
+  fi
   python "${gg_support_dir}/gene_tree_plot_config.py" \
-    --output "${file_og_tree_plot_args}" --family-root "${dir_output_active}" \
+    --output "${plot_args_output}" --family-root "${dir_output_active}" \
     --species-parser "${species_label_parser}" -- "${tree_plot_render_args[@]}"
   if GG_TREEVIS_LIBRARY="${tree_plot_r_library}" GG_TREE_PLOT_CHECK_GGIMAGE=1 TREEVIS_SPECIES_PARSER="${species_label_parser}" \
   Rscript "${gg_support_dir}/stat_branch2tree_plot.r" "${tree_plot_render_args[@]}"; then
@@ -6797,11 +7588,21 @@ if [[ ${tree_plot_needs_update} -eq 1 && ${run_tree_plot} -eq 1 ]]; then
     if [[ -e "df_fimo.tsv" ]]; then
       mv_out "df_fimo.tsv" "${file_og_fimo_collapsed}"
     fi
-    mv_out stat_branch2tree_plot.pdf "${file_og_tree_plot}"
+    if [[ "${reconciliation_backend:-generax}" == aioi ]]; then
+      if [[ ! -s stat_branch2tree_plot.pdf ]]; then
+        echo "aioi tree renderer produced no PDF." >&2
+        exit 1
+      fi
+      mv_out_bundle stat_branch2tree_plot.pdf "${file_og_tree_plot}" \
+        "${plot_args_output}" "${file_og_tree_plot_args}" || exit $?
+    else
+      mv_out stat_branch2tree_plot.pdf "${file_og_tree_plot}"
+    fi
     gg_artifact_record \
       "${tree_plot_provenance_args[@]}" \
       --diagnostic "genegalleon_version=${GG_VERSION:-${SINGULARITYENV_GG_VERSION:-${APPTAINERENV_GG_VERSION:-unknown}}}" \
-      --diagnostic "container_image=${gg_container_image_path:-unknown}"
+      --diagnostic "container_image=${gg_container_image_path:-unknown}" || exit $?
+    tree_plot_needs_update=0
   else
     tree_plot_status=$?
     if [[ ${tree_plot_status} -eq 42 ]]; then
@@ -6815,11 +7616,18 @@ else
   gg_step_skip "${task}"
 fi
 
+# Only a current contract or a successful publication clears the update.
+# Check after the renderer, since exit 42 also disables the producer.
+if [[ "${reconciliation_backend:-generax}" == aioi && ${tree_plot_needs_update} == 1 ]]; then
+  echo "aioi tree plot still needs regeneration. Check the renderer and retry with run_tree_plot=1." >&2
+  exit 1
+fi
+
 # Copy parameter files and codes to ${file_og_parameters_dir} for record
 mkdir -p "${file_og_parameters_dir}"
 file_params=("${file_sp_trait}")
 if [[ -z "${frozen_plot_runtime:-}" ]]; then
-  file_params+=("${species_tree}" "${species_tree_pruned}")
+  file_params+=("${species_tree}" "${shared_species_tree_pruned:-${species_tree_pruned}}")
 fi
 for file_from in "${file_params[@]}"; do
   file_to="${file_og_parameters_dir}/${file_from##*/}"
@@ -6862,7 +7670,14 @@ gene_family_outputs_complete=0
 if [[ -s "${file_og_stat_branch}" && -s "${file_og_stat_tree}" && -s "${file_og_tree_plot}" ]]; then
   gene_family_outputs_complete=1
 fi
-if [[ "${gene_family_output_storage}" == "zip" && ${gg_debug_mode:-0} -eq 0 ]]; then
+# An entirely absent, disabled stage has no contract to check. The ZIP
+# store trusts an explicit completion token even when those files are missing.
+if [[ "${reconciliation_backend:-generax}" == aioi && ${gene_family_outputs_complete} != 1 ]]; then
+  echo "Incomplete aioi family ${og_id}. Verify the statistics and plot with run_summary=1 and run_tree_plot=1." >&2
+  exit 1
+fi
+if [[ -n "${gene_family_run_token:-}" && ${gg_debug_mode:-0} -eq 0 &&
+      ( "${gene_family_output_storage}" == "zip" || ${gene_family_outputs_complete} -eq 1 ) ]]; then
   if ! finalize_gene_family_run_success; then
     echo "Failed to record completed gene-family state for ${og_id}." >&2
     exit 1

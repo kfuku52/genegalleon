@@ -1,5 +1,10 @@
 # Reconciliation database and downstream evidence
 
+This database import requires GeneRax XML. For
+[aioi DTLX](optional-backends.md#aioi-reconciliation), read the native
+events, branch correspondence and support under `workspace/output/aioi/`.
+X1 and unobserved boundaries have no GeneRax event counts in these tables.
+
 `gg_gene_summary` can import existing GeneRax recPhyloXML into the selected
 gene-family database, then analyse that database without changing it. It does
 not rerun GeneRax, CAFE, RNA quantification, expression fitting or MS searches.

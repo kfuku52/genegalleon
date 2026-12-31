@@ -15,8 +15,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from species_labeling import extract_species_label
-
 AMALGKIT_SAFELY_REMOVED_SUFFIX = ".safely_removed"
 LEGACY_SAFELY_REMOVED_SUFFIX = "_safely_removed.txt"
 SAFELY_REMOVED_SUMMARY_COLUMN = "safely_removed"
@@ -47,7 +45,7 @@ def build_arg_parser():
         "--mode",
         metavar="MODE",
         type=str,
-        choices=["auto", "sraid", "fastq", "metadata"],
+        choices=["auto", "sraid", "fastq", "metadata", "mintx"],
         required=True,
         help="Value used by this argument.",
     )
@@ -116,6 +114,8 @@ def collect_input_species(input_root, mode):
 
 
 def collect_species_ids_for_subdir(base_dir, subdir):
+    from species_labeling import extract_species_label
+
     subdir_path = os.path.realpath(os.path.join(base_dir, subdir))
     files = sorted_entries(subdir_path)
     if subdir == "amalgkit_getfastq":
@@ -135,6 +135,8 @@ def collect_species_ids_for_subdir(base_dir, subdir):
 
 
 def collect_safely_removed_species_ids(base_dir):
+    from species_labeling import extract_species_label
+
     flagdir_path = os.path.realpath(os.path.join(base_dir, "amalgkit_getfastq"))
     if not os.path.isdir(flagdir_path):
         return set()
@@ -170,10 +172,25 @@ def run(args):
     input_root = (
         args.gg_workspace_input_dir if args.gg_workspace_input_dir else infer_input_root_from_output_dir(base_dir)
     )
-    input_species_list = collect_input_species(input_root, args.mode)
+    mintx_input = Path(input_root) / "mintx"
+    mintx_output = Path(base_dir) / "mintx"
+    input_species_list = [] if args.mode == "mintx" else collect_input_species(input_root, args.mode)
+    if args.mode == "mintx" or (args.mode == "auto" and not input_species_list
+                                 and mintx_input.is_dir() and mintx_output.is_dir()):
+        from gg_mintx import complete, plan_files
+
+        plans = plan_files(mintx_input)
+        df = pandas.DataFrame(index=[p.stem for p in plans])
+        df.index.name = "species"
+        df["GG_ARRAY_TASK_ID"] = range(1, len(plans) + 1)
+        df["mintx"] = [int(complete(mintx_output / p.stem, p)) for p in plans]
+        incomplete = df.loc[df["mintx"] == 0, "GG_ARRAY_TASK_ID"]
+        print("Incomplete MinTx job IDs:", ",".join(map(str, incomplete)))
+        df.to_csv(args.out, index=True, sep="\t")
+        return
 
     subdirs = sorted_entries(base_dir)
-    subdirs = [sd for sd in subdirs if os.path.isdir(os.path.join(base_dir, sd))]
+    subdirs = [sd for sd in subdirs if sd != "mintx" and os.path.isdir(os.path.join(base_dir, sd))]
     candidate_subdirs = [sd for sd in subdirs if sd not in ["annotation_summary", "tmp"]]
 
     species_ids_per_subdir = {}

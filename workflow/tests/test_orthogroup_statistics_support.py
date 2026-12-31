@@ -287,6 +287,23 @@ def test_rejects_partially_labelled_support_tree():
         mod.map_internal_support_by_split(rooted, partially_labelled, support_max=100)
 
 
+def test_branch_statistics_keep_unlabelled_internal_nodes(tmp_path, monkeypatch):
+    import pandas as pd
+
+    mod = load_module()
+    monkeypatch.chdir(tmp_path)
+    tree = tmp_path / "G.nwk"
+    tree.write_text("((Alpha_one_a:0,Alpha_one_b:1):0,Beta_two_c:2);")
+    monkeypatch.setattr(sys, "argv", [str(MODULE_PATH), "--rooted_tree", str(tree), "--unrooted_tree", str(tree)])
+    mod.main()
+    branches = pd.read_csv("orthogroup.branch.tsv", sep="\t", keep_default_na=False)
+    assert branches["branch_id"].nunique() == 5
+    assert branches["node_name"].nunique() == 5
+    assert {"Alpha_one_a", "Alpha_one_b", "Beta_two_c"} <= set(branches["node_name"])
+    assert (branches["node_name"].str.startswith("gg_internal_")).sum() == 2
+    assert tree.read_text() == "((Alpha_one_a:0,Alpha_one_b:1):0,Beta_two_c:2);"
+
+
 def test_branch_statistics_keep_available_iqtree_support(tmp_path, monkeypatch):
     import pandas as pd
 

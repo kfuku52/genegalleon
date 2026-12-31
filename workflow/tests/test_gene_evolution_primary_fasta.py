@@ -78,12 +78,22 @@ def run(family, *, policy="rebuild"):
     stop = core.index('task="Protein RPS-BLAST"', start)
     script = r'''set -euo pipefail
 source "${gg_support_dir}/gg_util.sh"
+if [[ ${reconciliation_backend:-} == aioi ]]; then
+  eval "$(declare -f mv_out | sed '1s/mv_out/publish_file/')"
+  mv_out() {
+    publish_file "$@"
+    case "${substitute:-}" in
+      primary_fasta) printf 'changed' > "$2" ;;
+      orthogroups) printf 'changed' >> "$file_og" ;;
+    esac
+  }
+fi
 # The fixture prebuilds the real store; use the real provenance CLI per request.
 ensure_species_fasta_sequence_store() { :; }
 gg_artifact_server_request() { local program=$1; shift; python "${program}" "$@"; }
 gg_step_start() { printf 'started=%s\n' "$1"; }
 gg_step_skip() { printf 'skipped=%s\n' "$1"; }
-''' + core[start:stop]
+''' + core[core.index('require_aioi_producer() {'):core.index('validate_reconciliation_backend() {')] + core[start:stop]
     return subprocess.run(["bash", "-c", script], env=dict(family.env, artifact_stale_policy=policy),
                           cwd=family.work, text=True, capture_output=True, timeout=45)
 
@@ -144,3 +154,15 @@ def test_failed_rebuild_preserves_previous_fasta_and_provenance(family, failure)
     result = run(family, policy="stop" if failure == "strict-stale-policy" else "rebuild")
     assert result.returncode != 0
     assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in before} == before
+
+
+@pytest.mark.parametrize("substitute", ["orthogroups", "primary_fasta", ""])
+def test_aioi_fresh_fasta_is_bound_before_publication(family, substitute):
+    catalog(family, ["Species_a_keep"])
+    family.env.update(reconciliation_backend="aioi", substitute=substitute)
+    result = run(family)
+    if substitute:
+        assert result.returncode != 0 and substitute + " changed" in result.stderr, result.stdout + result.stderr
+        assert not family.manifest.exists()
+    else:
+        assert result.returncode == 0 and family.manifest.exists(), result.stdout + result.stderr

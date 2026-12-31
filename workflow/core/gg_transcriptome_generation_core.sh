@@ -3834,8 +3834,47 @@ require_rnaspades_memory_budget() {
   fi
 }
 
+run_mintx_species() {
+  local scratch cpus memory value
+  local cpu_offset=${assembly_cpu_offset-0} ram_offset=${assembly_ram_offset-0}
+  local reserve=${GG_MEM_TOOL_RESERVE_GB:-0} total=${GG_MEM_TOTAL_GB:-${GG_MEM_TOOL_GB}}
+  for value in "${cpu_offset}" "${ram_offset}" "${reserve}" "${total}" "${GG_MEM_TOOL_GB}" "${GG_TASK_CPUS}"; do
+    if [[ ! "${value}" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+      echo "Invalid MinTx CPU or memory allocation or assembly offset: ${value}" >&2
+      return 1
+    fi
+  done
+  if (( ram_offset > reserve )); then reserve=${ram_offset}; fi
+  cpus=$((GG_TASK_CPUS - cpu_offset))
+  memory=$((total - reserve))
+  if (( memory > GG_MEM_TOOL_GB )); then memory=${GG_MEM_TOOL_GB}; fi
+  if (( cpus < 1 || memory < 1 )); then
+    echo "No CPUs or RAM left for MinTx after assembly reservations." >&2
+    return 1
+  fi
+  scratch=$(gg_task_tmp_path "${gg_workspace_output_dir}/transcriptome_assembly/.mintx_tmp/${GG_ARRAY_TASK_ID}") || return 1
+  OMP_NUM_THREADS="${cpus}" OPENBLAS_NUM_THREADS="${cpus}" python "${gg_support_dir}/gg_mintx.py" \
+    --plans "${gg_workspace_input_dir}/mintx" --index "${GG_ARRAY_TASK_ID}" \
+    --output "${gg_workspace_output_dir}/transcriptome_assembly/mintx" \
+    --scratch "${scratch}" --sra-cache "${gg_workspace_downloads_dir}/mintx" \
+    --threads "${cpus}" --memory-gb "${memory}" \
+    --genetic-code "${genetic_code}" --gzip "${gzip_final_outputs:-1}" \
+    --mode "${mintx_mode:-full}" --download "${mintx_download:-0}" \
+    --vdb-library "${mintx_vdb_library:-}" --db-dir "${mintx_db_dir:-}" --lineage "${mintx_lineage:-}" \
+    --swissprot-fasta "${mintx_swissprot_fasta:-}" --mapping "${mintx_mapping:-}" --source "${mintx_source-Swiss-Prot}"
+}
+
 if [[ "${GG_CORE_SOURCE_ONLY:-0}" == "1" ]]; then
   return 0 2>/dev/null || exit 0
+fi
+
+if [[ "${requested_assembly_method}" == mintx ]]; then
+  if [[ "${quantification_only:-0}" == 1 ]]; then
+    requested_assembly_method=auto
+  else
+    run_mintx_species
+    exit $?
+  fi
 fi
 
 # Setting modes

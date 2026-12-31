@@ -279,6 +279,8 @@ def _archive_state_root(root: Path | str) -> Path:
     legacy = resolved / LEGACY_ARCHIVE_DIR_NAME
     if current.exists() or current.is_symlink() or not (legacy.exists() or legacy.is_symlink()):
         return current
+    if (legacy / ".aioi-publication").exists():
+        raise ArchiveStoreError("Missing family run token store during aioi tree publication")
     return legacy
 
 
@@ -2153,15 +2155,89 @@ class GeneFamilyOutputStore:
         with self._read_lock():
             return sorted({LEGACY_SUBDIR_ALIASES.get(subdir, subdir) for subdir in self._logical_subdirs_unlocked()})
 
+    @staticmethod
+    def _tree_publication_family(subdir: str, name: str) -> Optional[str]:
+        if subdir == "rooted_tree" and name.endswith("_root.nwk"):
+            return name.removesuffix("_root.nwk")
+        if subdir == "artifact_provenance" and name.endswith(".aioi_tree.json"):
+            return name.removesuffix(".aioi_tree.json")
+        return None
+
+    def _tree_source(self, subdir: str, name: str) -> Tuple[Path, Optional[str]]:
+        """Resolve a journaled generation only after validating its owner and inventory."""
+        live = self.root / subdir / name
+        family = self._tree_publication_family(subdir, name)
+        if family is None:
+            return live, None
+        pending = self.root / f".aioi-{family}.pending"
+        if not os.path.lexists(pending):
+            return live, None
+
+        from gg_aioi import tree_publication
+
+        try:
+            store = GeneFamilyOutputStore(self.root, family_filter=family)
+            committed, previous, candidate = tree_publication(store, family)
+        except (ValueError, KeyError, OSError) as error:
+            if not os.path.lexists(pending):
+                # The writer retired the journal during lookup.
+                return live, None
+            raise ArchiveStoreError(f"Invalid tree publication {pending}: {error}") from error
+        if committed:
+            return live, candidate[name]
+        # A missing previous generation resolves to an absent backup, never G.
+        return pending / name, previous[name]
+
+    @contextlib.contextmanager
+    def _open_published_tree(self, subdir: str, name: str, path: Path) -> Iterator[BinaryIO]:
+        # A family writer can replace the live path while archive readers hold
+        # their shared lock. Pin the descriptor first, then resolve the journal
+        # again. Check the inode too in case rollback already retired the journal.
+        live = self.root / subdir / name
+        for _ in range(3):
+            observe_path(path)
+            try:
+                handle = path.open("rb")
+            except FileNotFoundError:
+                path, _ = self._tree_source(subdir, name)
+                continue
+            with handle:
+                path, expected = self._tree_source(subdir, name)
+                try:
+                    current = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if not path.parent.is_symlink() and os.path.samestat(os.fstat(handle.fileno()), current):
+                    if expected is not None:
+                        if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
+                            raise ArchiveStoreError(f"Tree changed during publication: {path}")
+                        handle.seek(0)
+                    elif path != live:
+                        raise ArchiveStoreError(f"Unexpected previous tree: {path}")
+                    yield handle
+                    return
+        raise ArchiveStoreError(f"Tree publication changed while opening {live}. Retry the read.")
+
     def _live_artifact(self, subdir: str, name: str, *, include_digest: bool = True) -> Optional[Artifact]:
         logical_path = _safe_logical_path(subdir, name)
-        live_path = self.root / subdir / name
+        live_path, _ = self._tree_source(subdir, name)
         try:
             metadata = live_path.lstat()
         except (FileNotFoundError, NotADirectoryError):
             return None
         if not stat.S_ISREG(metadata.st_mode) or live_path.parent.is_symlink() or live_path.name.startswith("."):
             return None
+        checksum = None
+        if include_digest:
+            if self._tree_publication_family(subdir, name) is None:
+                checksum = _sha256_path(live_path)
+            else:
+                # The journal may have appeared since the first lookup.
+                # Return size, path and digest from one committed descriptor.
+                with self._open_published_tree(subdir, name, live_path) as handle:
+                    metadata = os.fstat(handle.fileno())
+                    live_path = Path(handle.name)
+                    checksum = hashlib.file_digest(handle, "sha256").hexdigest()
         return Artifact(
             logical_path=logical_path,
             subdir=subdir,
@@ -2170,7 +2246,7 @@ class GeneFamilyOutputStore:
             live_path=live_path,
             size=metadata.st_size,
             mtime_ns=metadata.st_mtime_ns,
-            sha256=_sha256_path(live_path) if include_digest else None,
+            sha256=checksum,
         )
 
     def _latest_tombstone(self, subdir: str, name: str) -> Optional[Tuple[int, str]]:
@@ -2216,6 +2292,37 @@ class GeneFamilyOutputStore:
         live_artifact = self._live_artifact(subdir, name, include_digest=include_digest)
         if live_artifact is not None:
             return live_artifact
+        archived = self._stored_artifact(subdir, name)
+        if self._tree_publication_family(subdir, name) is not None:
+            path, expected = self._tree_source(subdir, name)
+            if path != self.root / subdir / name:
+                if expected is None:
+                    return None
+                raise ArchiveStoreError(f"Previous tree unavailable during publication: {path}")
+            if expected is not None:
+                # A completed token can outlive collection. A stale ZIP or
+                # packed manifest must not stand in for the accepted bytes.
+                if archived is None or archived.sha256 != expected:
+                    raise ArchiveStoreError(f"Missing committed tree generation: {path}")
+                if include_digest:
+                    with self._open_archive(archived) as handle:
+                        if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
+                            raise ArchiveStoreError(f"Archived tree changed during publication: {path}")
+        return archived
+
+    def _verify_tree_stream(self, artifact: Artifact, handle: BinaryIO) -> None:
+        """Validate the descriptor actually delivered by ZIP and metadata reads."""
+        if self._tree_publication_family(artifact.subdir, artifact.name) is None:
+            return
+        path, expected = self._tree_source(artifact.subdir, artifact.name)
+        if path != self.root / artifact.subdir / artifact.name:
+            raise ArchiveStoreError(f"Tree publication changed during archive read: {path}")
+        if expected is not None:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
+                raise ArchiveStoreError(f"Archived tree differs from committed generation: {path}")
+            handle.seek(0)
+
+    def _stored_artifact(self, subdir: str, name: str) -> Optional[Artifact]:
         archived = self._archived_artifact_unchecked(subdir, name)
         if subdir != "artifact_provenance":
             return archived
@@ -2261,14 +2368,13 @@ class GeneFamilyOutputStore:
             return self._artifact_unchecked(subdir, name)
 
     def source_artifact(self, subdir: str, name: str) -> Optional[Artifact]:
-        """Resolve current raw/ZIP source metadata without hashing live content.
-
-        Content consumers still read/verify bytes themselves. All index, pending
-        update, live-override, tombstone and legacy-path guards remain shared.
-        """
+        """Resolve raw/ZIP metadata. Pin live tree digests for provenance readers."""
         with self._read_lock():
             self._refresh_if_index_changed()
-            return self._artifact_unchecked(subdir, name, include_digest=False)
+            # Without a digest the collection reader reopens the pathname,
+            # bypassing open_binary and the tree publication journal.
+            protected = self._tree_publication_family(subdir, name) is not None
+            return self._artifact_unchecked(subdir, name, include_digest=protected)
 
     def _verified_legacy_version(self, version: MemberVersion) -> Optional[Artifact]:
         artifact = self.source_artifact(*version.logical_path.split("/", 1))
@@ -2397,6 +2503,8 @@ class GeneFamilyOutputStore:
                     if not entry.name.startswith(".")
                     and selected_name(entry.name)
                     and entry.is_file(follow_symlinks=False)
+                    and (self._tree_publication_family(subdir, entry.name) is None
+                         or self._tree_source(subdir, entry.name)[0].is_file())
                 )
         if self.family_filter is None:
             archived_values = self._load_subdir_artifacts(subdir).values()
@@ -2499,30 +2607,40 @@ class GeneFamilyOutputStore:
             if artifact is None:
                 raise FileNotFoundError(self.root / subdir / name)
             if artifact.live_path is not None:
+                if self._tree_publication_family(subdir, name) is not None:
+                    with self._open_published_tree(subdir, name, artifact.live_path) as handle:
+                        yield handle
+                    return
                 observe_path(artifact.live_path)
                 with artifact.live_path.open("rb") as handle:
                     yield handle
                 return
-            if artifact.metadata_path is not None:
-                raw = archived_bytes(self.root / subdir / name, observe=observe_path)
-                if raw is None:
-                    raise ArchiveStoreError("Archived metadata disappeared")
-                with io.BytesIO(raw) as handle:
-                    yield handle
-                return
-            assert artifact.zip_path is not None
-            observe_path(artifact.zip_path)
-            assert artifact.member_name is not None
-            if artifact.zip_path.is_symlink() or artifact.zip_path.parent.is_symlink():
-                raise ArchiveStoreError(f"Symlinked ZIP shards are not supported: {artifact.zip_path}")
-            if self._read_snapshot_epoch is not None:
-                with self._snapshot_zip_reader(artifact.zip_path) as archive:
-                    with archive.open(artifact.member_name, "r") as handle:
-                        yield handle
-                return
-            with self._cached_zip_reader(artifact.zip_path) as archive:
+            with self._open_archive(artifact) as handle:
+                self._verify_tree_stream(artifact, handle)
+                yield handle
+
+    @contextlib.contextmanager
+    def _open_archive(self, artifact: Artifact) -> Iterator[BinaryIO]:
+        if artifact.metadata_path is not None:
+            raw = archived_bytes(self.root / artifact.subdir / artifact.name, observe=observe_path)
+            if raw is None:
+                raise ArchiveStoreError("Archived metadata disappeared")
+            with io.BytesIO(raw) as handle:
+                yield handle
+            return
+        assert artifact.zip_path is not None
+        observe_path(artifact.zip_path)
+        assert artifact.member_name is not None
+        if artifact.zip_path.is_symlink() or artifact.zip_path.parent.is_symlink():
+            raise ArchiveStoreError(f"Symlinked ZIP shards are not supported: {artifact.zip_path}")
+        if self._read_snapshot_epoch is not None:
+            with self._snapshot_zip_reader(artifact.zip_path) as archive:
                 with archive.open(artifact.member_name, "r") as handle:
                     yield handle
+            return
+        with self._cached_zip_reader(artifact.zip_path) as archive:
+            with archive.open(artifact.member_name, "r") as handle:
+                yield handle
 
     @staticmethod
     def _restore_materialized_mtime(path: Path, mtime_ns: Optional[int]) -> None:
@@ -2705,6 +2823,7 @@ class GeneFamilyOutputStore:
                         if artifact.member_name is None:
                             raise ArchiveStoreError(f"Archive member is missing a member name: {artifact.logical_path}")
                         with archive.open(artifact.member_name, "r") as source:
+                            self._verify_tree_stream(artifact, source)
                             restored.append(write_artifact(artifact, source))
             for directory in sorted(touched_directories):
                 _fsync_directory(directory)
@@ -3090,7 +3209,9 @@ class GeneFamilyOutputStore:
         self._family_states.clear()
         self._states_loaded = False
 
-    def mark_family_state(self, family_id: str, status: str, run_token: str = "") -> bool:
+    def mark_family_state(
+        self, family_id: str, status: str, run_token: str = "", *, require_running: bool = False,
+    ) -> bool:
         self._ensure_state_index()
         with (
             family_bucket_lock(
@@ -3102,8 +3223,10 @@ class GeneFamilyOutputStore:
         ):
             state_path = self._state_bucket_path(family_id)
             states = self._read_state_bucket(state_path)
+            current = states.get(family_id)
+            if require_running and (not run_token or current is None or current[1:] != ("running", run_token)):
+                return False
             if status != "running" and run_token:
-                current = states.get(family_id)
                 if current is not None and current[2] != run_token:
                     return False
             self._store_family_state(family_id, status, run_token)
@@ -3612,6 +3735,10 @@ def _completion_outputs_present_unchecked(
     store: GeneFamilyOutputStore,
     family_id: str,
 ) -> bool:
+    # An uncommitted tree can coexist with legacy completion files after
+    # a crash. Lost state is not evidence that publication succeeded.
+    if os.path.lexists(store.root / f".aioi-{family_id}.pending"):
+        return False
     for logical_path in default_completion_paths(family_id):
         subdir, name = logical_path.split("/", 1)
         artifact = store._artifact_unchecked(subdir, name)
@@ -4612,6 +4739,21 @@ def archive_completed_outputs(
                     store, live_family_ids, _completion_locked=True,
                 )
             )
+            # Even explicit archive-family and offline conversion must leave
+            # both live targets available to the rollback journal. A committed
+            # journal may outlive its writer until the next recovery pass.
+            for pending in root.glob(".aioi-*.pending"):
+                family_id = pending.name[len(".aioi-"):-len(".pending")]
+                if family_id not in eligible_family_ids:
+                    continue
+                from gg_aioi import tree_publication
+
+                try:
+                    committed, _, _ = tree_publication(store, family_id)
+                except (OSError, KeyError, TypeError, ValueError):
+                    committed = False
+                if not committed:
+                    eligible_family_ids.discard(family_id)
             if not eligible_family_ids:
                 return []
 

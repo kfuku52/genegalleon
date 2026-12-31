@@ -725,6 +725,11 @@ same detected or declared factor levels and reference coding.
 
 ### Transcriptome assembly input modes
 
+With `assembly_method=mintx`, supply one approved plan per species under
+`workspace/input/mintx/`. See the [flower, leaf and root example](optional-backends.md#mintx-coassembly)
+for local reads, accessions and technical runs. The following discovery
+modes apply to the other assembly methods.
+
 `gg_transcriptome_generation_core.sh` defaults to `mode_transcriptome_assembly="auto"` and supports three explicit modes:
 
 - `mode_transcriptome_assembly="sraid"`

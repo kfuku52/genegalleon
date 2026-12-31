@@ -289,6 +289,11 @@ run_csubst
 run_csubst_scan
 run_fimo
 run_generax
+reconciliation_backend
+aioi_rooting
+aioi_support_draws
+aioi_support_seed
+aioi_gzip
 run_generate_expression_matrix
 run_extract_primary_fasta
 run_collect_gff_info
@@ -894,6 +899,14 @@ amalgkit_allow_read_format_fallback
 amalgkit_use_prefetched_reads
 assembly_cpu_offset
 assembly_method
+mintx_mode
+mintx_download
+mintx_vdb_library
+mintx_db_dir
+mintx_lineage
+mintx_swissprot_fasta
+mintx_mapping
+mintx_source
 assembly_ram_offset
 contamination_removal_rank
 contamination_removal_target_taxon

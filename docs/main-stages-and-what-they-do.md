@@ -154,11 +154,13 @@ Standard output and special files such as named pipes are written directly.
 
 ### `gg_transcriptome_generation_entrypoint.sh`
 
-Purpose:
+[MinTx](optional-backends.md#mintx-coassembly) runs an approved coassembly
+plan and exports all complete coding isoforms for refinement. The standard
+route below uses automatic assembler selection by default.
 
 - metadata retrieval (amalgkit),
 - FASTQ retrieval/preprocessing,
-- transcriptome assembly (`Trinity` or `rnaSPAdes`),
+- transcriptome assembly (`Trinity`, `rnaSPAdes` or `RNA-Bloom2`),
 - longest CDS extraction with CDSKIT `--selection longest`, including partial ORFs,
 - optional contamination filtering,
 - BUSCO and expression quantification summaries.
@@ -764,6 +766,10 @@ Notable defaults:
   plain `.fasta` files in species-tree intermediate directories are auto-migrated.
 
 ### `gg_gene_evolution_entrypoint.sh`
+
+The optional [aioi backend](optional-backends.md#aioi-reconciliation)
+passes its optimized observed tree to downstream analyses and saves native
+DTLX histories and support separately under `workspace/output/aioi/`.
 
 Purpose:
 

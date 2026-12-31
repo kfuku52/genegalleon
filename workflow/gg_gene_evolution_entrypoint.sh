@@ -96,6 +96,13 @@ if ! gg_entrypoint_initialize "${BASH_SOURCE[0]}" 1 "gg_gene_evolution"; then
 fi
 gg_entrypoint_name="gg_gene_evolution_entrypoint.sh"
 
+# Reset inherited settings even when a retained editable block predates this backend.
+reconciliation_backend="generax" # {generax,aioi} Selecting aioi enables DTLX independently of run_generax.
+aioi_rooting="auto" # {auto,all,fixed} auto searches all roots with the default tree_rooting_method and fixes other NWKIT roots.
+aioi_support_draws=256 # Event support samples, 0 for inference and history only.
+aioi_support_seed=19 # Random seed for independent DTX support replay.
+aioi_gzip="${GG_COMMON_GZIP_FINAL_OUTPUTS:-1}" # {0,1} Compress native aioi files.
+
 ### Start: Modify this block to tailor your analysis ###
 
 # Mode
@@ -139,6 +146,11 @@ run_tree_root=1 # Root gene tree using tree_rooting_method.
 # Reconciliation and dating workflow flags
 run_orthogroup_extraction=0 # Optional query2family refinement; extract from the pre-GeneRax rooted homolog tree, then run GeneRax on the extracted tree and FASTA when enabled.
 run_generax=0 # GeneRax off by default for local/smoke environments without MPI setup.
+reconciliation_backend="generax" # {generax,aioi} Selecting aioi enables DTLX independently of run_generax.
+aioi_rooting="auto" # {auto,all,fixed} auto searches all roots with the default tree_rooting_method and fixes other NWKIT roots.
+aioi_support_draws=256 # Event support samples, 0 for inference and history only.
+aioi_support_seed=19 # Random seed for independent DTX support replay.
+aioi_gzip="${GG_COMMON_GZIP_FINAL_OUTPUTS:-1}" # {0,1} Compress native aioi files.
 reconciliation_duplication_cost=1.5 # Duplication weight for species-tree-assisted rooting.
 reconciliation_loss_cost=1 # Implied-loss weight for species-tree-assisted rooting.
 run_reconciliation=0 # Run NWKIT LCA reconciliation for RADTE and event statistics.

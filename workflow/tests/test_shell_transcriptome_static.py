@@ -115,7 +115,7 @@ def test_transcriptome_entrypoint_exposes_auto_assembly_and_metadata_detection()
     )
     assert "amalgkit_sra_strategy_query" in config_vars
     assert (
-        'assembly_method="auto" # {auto,Trinity,rnaSPAdes,RNA-Bloom2}; auto picks rnaSPAdes for short-read metadata and RNA-Bloom2 for detected PacBio/ONT metadata.'
+        'assembly_method="auto" # {auto,Trinity,rnaSPAdes,RNA-Bloom2,mintx} auto picks rnaSPAdes for short reads and RNA-Bloom2 for long reads. mintx uses approved plans only.'
         in entrypoint
     )
     assert (

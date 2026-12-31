@@ -595,6 +595,16 @@ range. Keep the generated metadata and quality sidecars. See
 explicit analysis selection, sensitivity replay and migration from older columns.
 
 
+### Optional coassembly and reconciliation
+
+Set `GG_TRANSCRIPTOME_ASSEMBLY_METHOD=mintx` for
+[plan-based coassembly](optional-backends.md#mintx-coassembly).
+For [DTLX inference and event support](optional-backends.md#aioi-reconciliation),
+start with a clean family output directory and set
+`GG_GENE_EVOLUTION_RECONCILIATION_BACKEND=aioi` with `run_generax=0`.
+The defaults remain automatic assembler selection and the existing
+`generax` backend controlled by `run_generax`.
+
 ### Transcriptome getfastq I/O admission
 
 For fresh assembly and quantification-only jobs, set these overrides on the

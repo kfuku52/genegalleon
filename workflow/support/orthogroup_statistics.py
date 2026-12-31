@@ -961,6 +961,20 @@ def main():
         rooted_tree, gene_labels = annotate_clade_signatures(rooted_tree, collect_leaf_labels=True)
         df_tmp_name = nwk2table(tree=rooted_tree, attr="name")
         df_tmp_name.columns = ["branch_id", "node_name"]
+        # aioi emits G with unnamed internal nodes. The plot reader requires
+        # nonempty unique labels. Assign them in the branch table only, before
+        # joining other outputs so that unmatched IDs still fail validation.
+        unnamed = {_get_node_label(node) for node in rooted_tree.traverse() if not node_is_leaf(node) and not node.name}
+        if unnamed:
+            occupied = set(df_tmp_name["node_name"].dropna())
+            labels = {}
+            for branch in sorted(unnamed):
+                label = f"gg_internal_{branch}"
+                while label in occupied:
+                    label = "_" + label
+                labels[branch] = label
+            mask = df_tmp_name["branch_id"].isin(unnamed)
+            df_tmp_name.loc[mask, "node_name"] = df_tmp_name.loc[mask, "branch_id"].map(labels)
         df_tmp_dist = nwk2table(tree=rooted_tree, attr="dist")
         df_tmp_dist.columns = ["branch_id", "bl_rooted"]
         df_tmp_dist.loc[:, "gene_labels"] = df_tmp_dist["branch_id"].map(gene_labels).fillna("")

@@ -48,6 +48,7 @@
 # N = Number of directories in workspace/input/species_rnaseq for mode_transcriptome_assembly=fastq
 # N = Number of files in workspace/input/query_sra_id for mode_transcriptome_assembly=sraid
 # N = Number of files in workspace/input/amalgkit_metadata for mode_transcriptome_assembly=metadata
+# N = Number of approved JSON plans in workspace/input/mintx for assembly_method=mintx
 # In many cases, 4 cores and s_vmem=16G (=64G) worked well in per-SRA Trinity assembly.
 # Increase per-core RAM to 32G if Trinity fails.
 
@@ -106,6 +107,16 @@ if ! gg_entrypoint_initialize "${BASH_SOURCE[0]}" 1 "${transcriptome_launch_work
   exit 1
 fi
 gg_entrypoint_name="gg_transcriptome_generation_entrypoint.sh"
+
+# Reset inherited settings even when a retained editable block predates this backend.
+mintx_mode="full" # {full,postprocess} Reuse a verified catalog or require it and regenerate derived products.
+mintx_download=0 # {0,1} Allow MinTx to download accessions in the selected plan.
+mintx_vdb_library="" # Trusted absolute container path to libncbi-vdb.so.3 for SRA decoding.
+mintx_db_dir="" # Local marker database directory for native completeness.
+mintx_lineage="" # Explicit marker lineage paired with mintx_db_dir.
+mintx_swissprot_fasta="" # Local Swiss-Prot FASTA for native annotation.
+mintx_mapping="" # Swiss-Prot term table paired with mintx_swissprot_fasta.
+mintx_source="Swiss-Prot" # Source label for native functional annotation.
 
 ### Start: Modify this block to tailor your analysis ###
 
@@ -172,7 +183,15 @@ transcriptome_tmp_max_files="${transcriptome_tmp_max_files:-200000}" # Maximum f
 
 # Assembly and quantification parameters
 max_assembly_input_fastq_size="30,000,000,000" # Maximum total FASTQ length in bp used for transcriptome assembly.
-assembly_method="auto" # {auto,Trinity,rnaSPAdes,RNA-Bloom2}; auto picks rnaSPAdes for short-read metadata and RNA-Bloom2 for detected PacBio/ONT metadata.
+assembly_method="auto" # {auto,Trinity,rnaSPAdes,RNA-Bloom2,mintx} auto picks rnaSPAdes for short reads and RNA-Bloom2 for long reads. mintx uses approved plans only.
+mintx_mode="full" # {full,postprocess} Reuse a verified catalog or require it and regenerate derived products.
+mintx_download=0 # {0,1} Allow MinTx to download accessions in the selected plan.
+mintx_vdb_library="" # Trusted absolute container path to libncbi-vdb.so.3 for SRA decoding.
+mintx_db_dir="" # Local marker database directory for native completeness.
+mintx_lineage="" # Explicit marker lineage paired with mintx_db_dir.
+mintx_swissprot_fasta="" # Local Swiss-Prot FASTA for native annotation.
+mintx_mapping="" # Swiss-Prot term table paired with mintx_swissprot_fasta.
+mintx_source="Swiss-Prot" # Source label for native functional annotation.
 protocol_rna_seq="mixed" # {same,mixed}; mixed preserves distinct libraries using a SPAdes dataset. Set same only when all reads use the same library protocol.
 amalgkit_quant_backend="${amalgkit_quant_backend:-auto}" # {auto,kallisto,oarfish}; auto selects kallisto for short-read runs and oarfish for long-read runs.
 amalgkit_oarfish_seq_tech="${amalgkit_oarfish_seq_tech:-auto}" # {auto,ont-cdna,ont-drna,pac-bio,pac-bio-hifi}; auto infers long-read subtype from metadata for oarfish.
@@ -241,6 +260,7 @@ if [[ "${quantification_only:-0}" == 1 ]]; then
     exit 1
   fi
   mode_transcriptome_assembly=metadata
+  if [[ "${assembly_method:-auto}" == [Mm][Ii][Nn][Tt][Xx] ]]; then assembly_method=auto; fi
   kallisto_reference=species_transcript
   run_amalgkit_getfastq=1
   run_amalgkit_quant=1
@@ -261,6 +281,11 @@ if [[ "${quantification_only:-0}" == 1 ]]; then
 elif [[ "${quantification_only:-0}" != 0 ]]; then
   echo "quantification_only must be 0 or 1." >&2
   exit 1
+elif [[ "${assembly_method:-auto}" == [Mm][Ii][Nn][Tt][Xx] ]]; then
+  # No AMALGKIT cache, admission pool or site-specific prefetch mounts.
+  transcriptome_getfastq_cache_dir=""
+  getfastq_io_slots=0
+  run_amalgkit_getfastq=0
 fi
 
 # Keep a reviewed metadata cohort under workspace/input while writing all

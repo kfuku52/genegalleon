@@ -6,6 +6,8 @@
     "PYTHONDONTWRITEBYTECODE": "1"
   },
   "runtime_python_files": [
+    "test_gg_mintx_runtime.py",
+    "test_gg_aioi_runtime.py",
     "test_genomescope_runtime.py",
     "test_orthogroup_statistics_relations.py",
     "test_iqtree_ml_outputs.py",
@@ -120,6 +122,9 @@
     ["Rscript", "workflow/tests/test_treevis_legends.R"]
   ],
   "allowed_skips": {
+    "workflow/tests/test_gg_mintx_runtime.py::test_coassemble_refine_and_reexport_without_reads": "requires optional mintx build",
+    "workflow/tests/test_gg_aioi_runtime.py::test_observed_tree_and_support_replay[cds]": "requires optional aioi build",
+    "workflow/tests/test_gg_aioi_runtime.py::test_observed_tree_and_support_replay[protein]": "requires optional aioi build",
     "workflow/tests/test_annevo_models_gpu.py::test_cold_model_warm_offline_gff_and_cds[Mammalia]": "requires an allocated CUDA GPU and a sealed GG_ANNEVO_GPU_FIXTURES manifest",
     "workflow/tests/test_annevo_models_gpu.py::test_cold_model_warm_offline_gff_and_cds[Aves]": "requires an allocated CUDA GPU and a sealed GG_ANNEVO_GPU_FIXTURES manifest",
     "workflow/tests/test_annevo_models_gpu.py::test_cold_model_warm_offline_gff_and_cds[Actinopteri]": "requires an allocated CUDA GPU and a sealed GG_ANNEVO_GPU_FIXTURES manifest",
