@@ -17,12 +17,12 @@ from Bio.Seq import Seq
 
 try:
     from gene_model_species_profiles import DEFAULT_MIN_INTRON
-    from rescue_raw_validation import copy_validation_data
     from rescue_homology_policy import homology_supported
+    from rescue_raw_validation import copy_validation_data
 except ImportError:
     from .gene_model_species_profiles import DEFAULT_MIN_INTRON
-    from .rescue_raw_validation import copy_validation_data
     from .rescue_homology_policy import homology_supported
+    from .rescue_raw_validation import copy_validation_data
 
 _CANONICAL = {("GT", "AG"), ("GC", "AG"), ("AT", "AC")}
 _REVERSE_CANONICAL = {(str(Seq(donor).reverse_complement()), str(Seq(acceptor).reverse_complement()))

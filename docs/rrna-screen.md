@@ -21,6 +21,14 @@ bit score, E-value, query span, identity, reference ID and coordinates. A
 partial match alone is insufficient. A hit warrants review and does not
 establish noncoding status. Missing reference diversity can limit sensitivity.
 
+Within each batch, identical sequences share one query. With multiple
+CPUs, large query sets are interleaved across at most four BLASTN
+processes. Each searches the complete reference. The writer restores
+every identifier and emits hits and retained records in input order.
+Use `--cpus` for the standalone audit (default 1). A declared
+`GG_MEM_TOOL_GB` budget limits screening to one process per 2 GiB,
+with a minimum of one.
+
 For large batches with a small, unambiguous reference and NumPy available,
 the screen first counts shared 9-mers on each strand. It skips a query only
 when too few matching positions remain possible for a qualifying alignment.

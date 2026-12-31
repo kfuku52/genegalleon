@@ -810,7 +810,7 @@ def stage(root, relative, key, builder, guard=None, hash_workers=1, publication_
     return dest
 
 
-def prepared(root, plan, name, source_snapshot=None):
+def prepared(root, plan, name, source_snapshot=None, *, cpus=1):
     source = plan["request"]["sources"][name]
     if source_snapshot is not None:
         source_snapshot.assert_context(root, plan)
@@ -828,14 +828,14 @@ def prepared(root, plan, name, source_snapshot=None):
         if pool and name in pool["species"]:
             prior = Path(pool["root"]) / "prepared" / name
             copy_verified_comparison(prior, tmp, {"plan": pool["plan_sha256"], "species": name},
-                                     receipt_sha256=pool.get("prepared_receipts", {}).get(name))
+                                     receipt_sha256=pool.get("prepared_receipts", {}).get(name), hash_workers=cpus)
             return
-        options = {"rrna": plan["request"]["rrna"]} if "rrna" in plan["request"] else {}
+        options = {"rrna": plan["request"]["rrna"], "cpus": cpus} if "rrna" in plan["request"] else {}
         genes, meta = prepare_rescue_genome(source, tmp, "genes", 1.0, **options)
         atomic_json(tmp / "mapping.json", meta)
         atomic_json(tmp / "positions.json", [vars(g) for g in genes])
     publication = {'publication_guard': lambda: source_snapshot.check([name])} if source_snapshot else {}
-    result = stage(root, Path("prepared") / name, key, build, guard, **publication)
+    result = stage(root, Path("prepared") / name, key, build, guard, hash_workers=cpus, **publication)
     if "rrna" in plan["request"]:
         rescue_rrna.check_panel(result, plan["request"]["rrna"])
     return result
@@ -996,7 +996,7 @@ def synteny(root, plan, index, cpus, comparison_cache=None, prepared_snapshot=No
     if prepared_snapshot is not None:
         prepared_snapshot.assert_context(root, plan)
         prepared_snapshot.check_job(job)
-    dirs = {n: prepared_snapshot.prepared(n) if prepared_snapshot else prepared(root, plan, n)
+    dirs = {n: prepared_snapshot.prepared(n) if prepared_snapshot else prepared(root, plan, n, cpus=cpus)
             for n in {job["a"], job["b"]}}
     params = plan["request"]["parameters"]
     key = comparison_key(root, job, prepared_snapshot)
@@ -1882,7 +1882,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
     donors = [name, *plan["donors"][name]]
     if phase != "postprocess":
         for donor in donors:
-            prepared(root, plan, donor)
+            prepared(root, plan, donor, cpus=cpus)
 
     def current_key():
         return rescue_key(root, plan, name, dependency_snapshot=dependencies)
@@ -3911,7 +3911,7 @@ def main():
     if args.command == "prepare":
         names = [plan["species"][args.task_index - 1]] if args.task_index else plan["species"]
         for name in names:
-            prepared(root, plan, name)
+            prepared(root, plan, name, cpus=args.cpus)
         return
     if args.command == "export-search-inputs":
         print(export_worker_inputs(root, plan, plan["species"][args.task_index - 1], args.destination,

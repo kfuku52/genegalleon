@@ -30,16 +30,16 @@ except ImportError:
     from .fasta_sequence_store import exclusive_lock
 
 try:
+    import rescue_alignment_kernel as alignment_kernel
     from annevo_model_selection import PROFILES
     from format_species_annotation.common import parse_gff_attributes
-    import rescue_alignment_kernel as alignment_kernel
     from gene_model_selection import pair_score
     from genome_sequence_identity import genome_contig_fingerprints, genome_sequence_digest
     from input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths
 except ImportError:
+    from . import rescue_alignment_kernel as alignment_kernel
     from .annevo_model_selection import PROFILES
     from .format_species_annotation.common import parse_gff_attributes
-    from . import rescue_alignment_kernel as alignment_kernel
     from .gene_model_selection import pair_score
     from .genome_sequence_identity import genome_contig_fingerprints, genome_sequence_digest
     from .input_generation_array_state import FreshDigestBatch, atomic_json, digest, digest_paths

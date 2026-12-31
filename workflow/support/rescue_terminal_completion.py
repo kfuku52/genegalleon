@@ -15,11 +15,11 @@ from Bio.Data import CodonTable
 from Bio.Seq import Seq
 
 try:
-    from rescue_raw_validation import copy_validation_data
     from rescue_homology_policy import homology_problems
+    from rescue_raw_validation import copy_validation_data
 except ImportError:
-    from .rescue_raw_validation import copy_validation_data
     from .rescue_homology_policy import homology_problems
+    from .rescue_raw_validation import copy_validation_data
 
 _TERMINAL_PROBLEMS = {"missing_start", "missing_stop"}
 _RECHECKABLE = _TERMINAL_PROBLEMS | {"low_coverage", "low_identity"}

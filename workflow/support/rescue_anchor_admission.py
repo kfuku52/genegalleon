@@ -120,7 +120,7 @@ class AnchorAdmission(CdsModelNormaliser):
         return self.normalise(identifier, sequence, keys)
 
 
-def prepare_rescue_genome(source, directory, side, minimum_mapping_fraction, *, required_ids=(), rrna=None):
+def prepare_rescue_genome(source, directory, side, minimum_mapping_fraction, *, required_ids=(), rrna=None, cpus=1):
     admission = AnchorAdmission(source, directory, side)
     try:
         options = {}
@@ -131,7 +131,7 @@ def prepare_rescue_genome(source, directory, side, minimum_mapping_fraction, *, 
                 import rescue_rrna
 
             def filter_anchors(sequences, proteins):
-                return rescue_rrna.anchors(rrna, directory, sequences, admission.corrected, proteins)
+                return rescue_rrna.anchors(rrna, directory, sequences, admission.corrected, proteins, cpus=cpus)
 
             options['evidence_filter'] = filter_anchors
         genes, metadata = prepare_genome(source, directory, side, minimum_mapping_fraction,

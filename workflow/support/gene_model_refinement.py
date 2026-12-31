@@ -949,7 +949,7 @@ def stage(root, relative, key, builder, names=None, prepared_snapshot=None, *, c
 
 
 @invocation_cached
-def catalog_species(root, value, name):
+def catalog_species(root, value, name, *, cpus=1):
     request = value['request']
     if name in request.get('fixed_donors', ()):
         source = request['sources'][name]
@@ -957,7 +957,7 @@ def catalog_species(root, value, name):
         def build_donor(tmp):
             catalog = build_catalog(name, source['fasta'], source['gff'], source['genome'], source['genetic_code'])
             if request.get('rrna'):
-                rescue.rescue_rrna.donor_catalog(request, name, catalog, tmp)
+                rescue.rescue_rrna.donor_catalog(request, name, catalog, tmp, cpus=cpus)
             for locus in catalog['loci']:
                 locus['fixed_representative'] = True
             write_catalog(catalog, tmp)
@@ -976,7 +976,7 @@ def catalog_species(root, value, name):
             # models. A gene-level edge cannot disambiguate its source isoform.
             entries = ((c['candidate_id'], c['cds']) for gene in catalog['loci']
                        for c in gene['candidates'] if c['cds'])
-            hits = rescue.rescue_rrna.rna.screen(request['rrna'], entries, tmp / 'rrna_isoforms.tsv')
+            hits = rescue.rescue_rrna.rna.screen(request['rrna'], entries, tmp / 'rrna_isoforms.tsv', cpus=cpus)
             catalog['rrna_excluded_edges'] = [gene['gene_id'] for gene in catalog['loci']
                                                if any(c['candidate_id'] in hits for c in gene['candidates'])]
         write_catalog(catalog, tmp)
@@ -1030,14 +1030,19 @@ def _build_catalog_worker(root, expected_plan, name):
 
 def _build_catalogs(root, value, names, cpus):
     """Build independent cold catalogs within the command's resources."""
+    # Serial catalog builds can use the full CPU budget for each BLAST
+    # screen. Concurrent catalog workers each run one BLAST at a time.
+    def serial():
+        return [catalog_species(root, value, name, cpus=cpus) for name in names]
+
     budget = os.environ.get('GG_MEM_TOOL_GB', '')
     if cpus < 2 or len(names) < 2 or not budget.isdecimal() or int(budget) < 8:
-        return [catalog_species(root, value, name) for name in names]
+        return serial()
 
     directories = {name: catalog_directory(root, value, name) for name in names}
     missing = [name for name, directory in directories.items() if not (directory / 'receipt.json').is_file()]
     if len(missing) < 2:
-        return [catalog_species(root, value, name) for name in names]
+        return serial()
 
     # Estimate Python object storage from the annotation inputs, leaving space
     # for the parent and decompression. RNA read evidence has a separate working set.
@@ -1047,7 +1052,7 @@ def _build_catalogs(root, value, names, cpus):
     annotation_sizes = {}
     for name in missing:
         if request.get('rna') or rna_bams.get(name):
-            return [catalog_species(root, value, name) for name in names]
+            return serial()
         if name in assemblies:
             source, fields = assemblies[name], ('fasta', 'transcript_gene_map')
         else:
@@ -1060,7 +1065,7 @@ def _build_catalogs(root, value, names, cpus):
     while workers > 1 and sum(annotation_sizes[name] for name in build_order[:workers]) * 64 > available:
         workers -= 1
     if workers < 2:
-        return [catalog_species(root, value, name) for name in names]
+        return serial()
 
     cold = set(missing)
     for name in names:

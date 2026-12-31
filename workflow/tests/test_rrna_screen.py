@@ -153,10 +153,10 @@ def test_word_filter_and_paired_passes_preserve_query_order(monkeypatch, tmp_pat
     hit = 'A' * 300
     first = [('x', hit), ('n', clean), ('y', hit), ('m', clean)]
     assert list(screen.screen(spec, first, tmp_path / 'a.tsv', pair=pair)) == ['x', 'y']
-    assert calls == [['x', 'y']]
+    assert calls == [['x']]  # Both records are emitted, only one is aligned.
     new = [('copy', hit), ('x', 'A' * 299 + 'C'), ('other', clean), ('last', hit)]
     matches = screen.screen(spec, new, tmp_path / 'b.tsv', pair=pair)
-    assert calls == [['x', 'y'], ['x']]
+    assert calls == [['x'], ['x']]
     assert list(matches) == ['copy', 'x', 'last']
     assert [v[0] for v in matches.values()] == list(matches)
     assert screen.screen(spec, new, tmp_path / 'c.tsv') == matches
@@ -184,7 +184,7 @@ def test_parallel_batch_slots_keep_serial_evidence_order_and_cleanup(monkeypatch
         assert command[command.index('-query') + 1] == str(path)
         path.write_text(selected[0][0])
         slots.add(path)
-        if path.name != 'q.fa' and selected[0][0] in {'query0', 'query2'}:
+        if path.name != 'q.fa' and selected[0][0] in {'query0', 'query1'}:
             barrier.wait()
         assert path.read_text() == selected[0][0]
         return {k: (k, 'r', screen.HOLD) for k, _, seq in selected if seq[0] == 'A'}
@@ -213,3 +213,29 @@ def test_parallel_batch_slots_keep_serial_evidence_order_and_cleanup(monkeypatch
         screen.screen(spec, records, tmp_path / 'bad.tsv', pair=pair, cpus=2)
     assert pair.results is None and not (tmp_path / 'bad.json').exists()
     assert not any(p.parent.exists() for p in slots)
+
+
+def test_interleaved_batches_collapse_exact_queries_and_restore_each_record(monkeypatch, tmp_path):
+    from collections import Counter
+
+    monkeypatch.setattr(screen, 'executable', lambda: Path(sys.executable))
+    monkeypatch.setenv('GG_MEM_TOOL_GB', '8')
+    ref = tmp_path / 'ref.fa'
+    ref.write_text('>r\n' + 'A' * 100 + 'C' * 100 + '\n')
+    spec = screen.reference(ref)
+    sequences = [('A' if i % 2 else 'C') * (100 + i) for i in range(300)]
+    rows = [(f'k{i} desc', seq) for i, seq in enumerate(sequences + sequences[-2:] * 600)]
+    calls = []
+
+    def search(command, path, refs, selected):
+        calls.append([seq for _, _, seq in selected])
+        return {key: (key, 'r', screen.HOLD) for key, _, seq in selected if seq.startswith('A')}
+
+    monkeypatch.setattr(screen, '_blast', search)
+    retained = io.StringIO()
+    result = screen.screen(spec, rows, tmp_path / 'report.tsv', retained=retained, cpus=4)
+    assert len(calls) == 4
+    assert Counter(seq for group in calls for seq in group) == Counter(sequences)
+    expected = [title.split()[0] for title, seq in rows if seq.startswith('A')]
+    assert list(result) == [row[0] for row in result.values()] == expected
+    assert retained.getvalue() == ''.join(f'>{title}\n{seq}\n' for title, seq in rows if seq.startswith('C'))

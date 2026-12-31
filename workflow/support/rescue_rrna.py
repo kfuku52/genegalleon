@@ -56,12 +56,12 @@ def check_panel(directory, spec):
         raise ValueError('Incompatible donor rRNA audit for ' + directory.name)
 
 
-def anchors(spec, directory, supplied, normalised, proteins):
+def anchors(spec, directory, supplied, normalised, proteins, *, cpus=1):
     """Only remove entries from the evidence view, never rewrite the input annotation."""
     pair = rna.ScreenPair()
-    hits = rna.screen(spec, supplied.items(), directory / 'rrna_input.tsv', pair=pair)
+    hits = rna.screen(spec, supplied.items(), directory / 'rrna_input.tsv', pair=pair, cpus=cpus)
     repaired = ((key, record['sequence']) for key, record in normalised.items())
-    hits.update(rna.screen(spec, repaired, directory / 'rrna_corrected.tsv', pair=pair))
+    hits.update(rna.screen(spec, repaired, directory / 'rrna_corrected.tsv', pair=pair, cpus=cpus))
     blocked = proteins.keys() & hits.keys()
     with (directory / 'rrna_anchors.tsv').open('x', newline='') as handle:
         writer = csv.writer(handle, delimiter='\t', lineterminator='\n')
@@ -98,7 +98,7 @@ def classify(spec, models, report, *, pair=None, cpus=1):
                                  json.dumps(model.get('cds', []), separators=(',', ':'))))
 
 
-def donor_catalog(request, name, catalog, directory):
+def donor_catalog(request, name, catalog, directory, *, cpus=1):
     """Reconstructed isoforms can differ from the screened anchor FASTA."""
     blocked = set()
     for path in request['rrna_reports'][name]:
@@ -106,7 +106,7 @@ def donor_catalog(request, name, catalog, directory):
             blocked.update(row['query_id'] for row in csv.DictReader(f, delimiter='\t'))
     entries = ((c['candidate_id'], c['cds']) for locus in catalog['loci']
                for c in locus['candidates'] if c['cds'])
-    hits = rna.screen(request['rrna'], entries, directory / 'rrna_isoforms.tsv')
+    hits = rna.screen(request['rrna'], entries, directory / 'rrna_isoforms.tsv', cpus=cpus)
     withheld, kept = [], []
     for locus in catalog['loci']:
         eligible = []

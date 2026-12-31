@@ -10,7 +10,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from itertools import compress
@@ -266,7 +265,8 @@ def screen(spec, entries, report, *, retained=None, pair=None, cpus=1):
           ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool):
         writer = csv.writer(audit, delimiter='\t', lineterminator='\n')
         writer.writerow(COLUMNS)
-        subject, query = Path(scratch) / 'r.fa', Path(scratch) / 'q.fa'
+        subject = Path(scratch) / 'r.fa'
+        query = Path(scratch) / ('q0.fa' if pool else 'q.fa')
         refs = {}
         subject_bases = bytearray()
         with subject.open('w') as f:
@@ -287,9 +287,36 @@ def screen(spec, entries, report, *, retained=None, pair=None, cpus=1):
         for key in ('word_size', 'dust', 'strand', 'evalue'):
             command.extend(['-' + key, str(POLICY[key])])
 
-        def emit(rows, hits):
+        def flush(rows, selected):
+            # BLAST compares each query to the *entire* unmodified subject.
+            # Repeated rRNA copies can otherwise dominate a single batch.
+            by_sequence = {}
+            for row in selected:
+                if row[2] not in previous:
+                    by_sequence.setdefault(row[2], row)
+            unique = list(by_sequence.values())
+            lanes = min(workers, len(unique))
+            if lanes < 2 or (len(unique) < min(256, BATCH_RECORDS)
+                             and sum(len(r[2]) for r in unique) < 250_000):
+                hits = _blast(command, query, refs, unique) if unique else {}
+            else:
+                # Interleave neighboring loci so a cluster of strong BLAST
+                # matches doesn't strand the other workers. Only one input
+                # batch and at most one query file per lane are ever live.
+                futures = []
+                for i in range(lanes):
+                    slot = Path(scratch) / f'q{i}.fa'
+                    argv = command.copy()
+                    argv[argv.index('-query') + 1] = str(slot)
+                    futures.append(pool.submit(_blast, argv, slot, refs, unique[i::lanes]))
+                hits = {}
+                for future in futures:
+                    hits.update(future.result())
+            # Restore all identifiers in original order, including duplicates
+            # and positives reused from a paired screen.
             for key, title, seq in rows:
-                hit = hits.get(key) or previous.get(seq)
+                query_row = by_sequence.get(seq)
+                hit = hits.get(query_row[0]) if query_row else previous.get(seq)
                 if hit:
                     if key != hit[0]:
                         hit = (key, *hit[1:])
@@ -299,29 +326,6 @@ def screen(spec, entries, report, *, retained=None, pair=None, cpus=1):
                         remember[seq] = hit
                 elif retained is not None:
                     retained.write(f'>{title}\n{seq}\n')
-
-        # A slot is reused only after its subprocess exits. The parent alone
-        # emits ordered results, updates ScreenPair, and writes retained records.
-        jobs = deque()
-        slots = deque(Path(scratch) / f'q{i}.fa' for i in range(workers))
-
-        def collect():
-            rows, slot, result = jobs.popleft()
-            emit(rows, result.result())
-            slots.append(slot)
-
-        def flush(rows, selected, *, last=False):
-            if previous:
-                selected = [r for r in selected if r[2] not in previous]
-            if pool is None or (last and not jobs):
-                emit(rows, _blast(command, query, refs, selected))
-                return
-            if not slots:
-                collect()
-            slot = slots.popleft()
-            argv = command.copy()
-            argv[argv.index('-query') + 1] = str(slot)
-            jobs.append((rows, slot, pool.submit(_blast, argv, slot, refs, selected)))
 
         table = None
         pending = []
@@ -354,9 +358,7 @@ def screen(spec, entries, report, *, retained=None, pair=None, cpus=1):
                     pending = []
                     size = 0
         if pending:
-            flush(pending, pending, last=True)
-        while jobs:
-            collect()
+            flush(pending, pending)
     verify(spec)
     with Path(report).with_suffix('.json').open('x') as f:
         json.dump(dict(reference=spec, checked=count, flagged=len(positive)), f, indent=2)
@@ -370,6 +372,7 @@ def main():
     parser.add_argument('--cds', type=Path, required=True)
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--cpus', type=int, default=1)
     args = parser.parse_args()
     dest = args.output.absolute()
     if dest.exists() or dest.is_symlink():
@@ -380,7 +383,7 @@ def main():
         stage = Path(tmp) / 'out'
         stage.mkdir()
         with (stage / 'retained.fa').open('w', encoding='utf-8') as kept:
-            screen(spec, records(args.cds), stage / 'hits.tsv', retained=kept)
+            screen(spec, records(args.cds), stage / 'hits.tsv', retained=kept, cpus=args.cpus)
         stage.rename(dest)
 
 
