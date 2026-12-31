@@ -5464,3 +5464,50 @@ def test_split_busco_effective_receipt_and_cli(tmp_path, monkeypatch, capsys):
     for command in ('run', 'finalize', 'status', 'qc'):
         with pytest.raises(ValueError, match='hash mismatch'):
             invoke(command, protein + paired)
+
+
+def test_analysis_gff_prunes_orphan_descendants_and_retains_other_owners():
+    # The first block is removed entirely by the admission offset. Its
+    # descendant precedes its parent, requiring transitive loss propagation.
+    selected = ("##gff-version 3\n"
+                "chr1\ts\tgene\t1\t20\t.\t+\t.\tID=g\n"
+                "chr1\ts\tmRNA\t1\t20\t.\t+\t.\tID=t;Parent=g\n"
+                "chr1\ts\tCDS\t1\t1\t.\t+\t1\tID=lost;Parent=t\n"
+                "chr1\ts\tCDS\t12\t20\t.\t+\t0\tID=live;Parent=t\n"
+                "chr1\ts\tmatch_part\t1\t1\t.\t+\t.\tID=grand;Parent=child\n"
+                "chr1\ts\tmatch\t1\t1\t.\t+\t.\tID=child;Parent=lost\n"
+                "chr1\ts\tmatch\t12\t15\t.\t+\t.\tID=kept;Parent=live,grand\n")
+    candidate = dict(source_transcript_id='t', quality={'usable': True}, protein='MKK',
+                     seqid='chr1', strand='+', blocks=[[11, 20, 0]])
+    actual = refinement.analysis_gff_rows(selected, iter([candidate]))
+    assert actual == ''.join(line.replace('live,grand', 'live') for line in selected.splitlines(True)
+                             if not any('ID=' + lost in line for lost in ('lost', 'child', 'grand')))
+
+
+@pytest.mark.parametrize('failed_role', ['species_genome', 'species_gff'])
+def test_parallel_final_output_waits_for_writers_and_propagates_errors(tmp_path, monkeypatch, failed_role):
+    inputs, edges, _ = tiny_inputs(tmp_path)
+    root = tmp_path / 'run'
+    plan = refinement.plan(root, inputs=inputs, edges=edges, mode='off')
+    copy_file = refinement.copy_final_file
+    write = refinement._write_gff
+
+    def fail_copy(source, dest):
+        if dest.parent.name == failed_role:
+            raise OSError('failed genome writer')
+        copy_file(source, dest)
+
+    def fail_gff(path, text):
+        if path.parent.name == failed_role:
+            raise OSError('failed GFF writer')
+        write(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(refinement, 'copy_final_file', fail_copy)
+        patch.setattr(refinement, '_write_gff', fail_gff)
+        with pytest.raises(OSError, match='failed .* writer'):
+            refinement.finalize(root, plan, cpus=3)
+    assert not (root / 'effective' / 'receipt.json').exists()
+    result = refinement.finalize(root, plan, cpus=3)
+    files = json.loads((result / 'receipt.json').read_bytes())['files']
+    assert all(hashlib.sha256((result / k).read_bytes()).hexdigest() == digest for k, digest in files.items())

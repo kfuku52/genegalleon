@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain, islice, pairwise
 from pathlib import Path
 from urllib.parse import quote
@@ -2656,7 +2657,15 @@ def analysis_coding_candidate(candidate, genetic_code=None, *, projection=False)
 
 def analysis_gff_rows(selected_gff_text, analysis_candidates):
     """Keep the selected source graph and clip CDS rows per admitted owner."""
-    candidates = list(analysis_candidates.values()) if isinstance(analysis_candidates, dict) else list(analysis_candidates)
+    out = io.StringIO()
+    _write_analysis_gff(out, selected_gff_text, analysis_candidates)
+    return out.getvalue()
+
+
+def _write_analysis_gff(stream, selected_gff_text, analysis_candidates):
+    # Keep only raw rows, graph ownership and CDS clipping information.
+    # Materializing all split fields and output lines together is expensive.
+    candidates = analysis_candidates.values() if isinstance(analysis_candidates, dict) else analysis_candidates
     by_owner = {}
     indexes = {}
     for candidate in candidates:
@@ -2672,15 +2681,17 @@ def analysis_gff_rows(selected_gff_text, analysis_candidates):
     records, used_ids, owner_shapes, exported = [], set(), defaultdict(lambda: defaultdict(list)), defaultdict(list)
     for line in source.splitlines(keepends=True):
         if line.startswith('#') or not line.strip():
-            records.append((line, None, {}, {}))
+            records.append((line, None, None, None))
             continue
-        fields = line.rstrip('\r\n').split('\t')
+        line = line.rstrip('\r\n')
+        fields = line.split('\t')
         attributes = parse_gff_attributes(fields[8], keys=OWNERSHIP_ATTRIBUTES)
         identifier = next(iter(attributes.get('ID', ())), None)
         if identifier:
             used_ids.add(identifier)
-        shapes = {}
+        shapes = None
         if fields[2] == 'CDS':
+            shapes = {}
             owners = attributes.get('Parent', ()) or attributes.get('transcript_id', ()) or attributes.get('ID', ())
             start, end = int(fields[3]) - 1, int(fields[4])
             for owner in sorted(set(owners) & by_owner.keys()):
@@ -2700,16 +2711,20 @@ def analysis_gff_rows(selected_gff_text, analysis_candidates):
                 exported[owner].extend(matching)
                 if identifier:
                     owner_shapes[identifier][owner].extend(matching)
-        records.append((line, fields, attributes, shapes))
+        records.append((line, identifier, attributes.get('Parent', ()), shapes))
+    del source
     for owner, candidate in by_owner.items():
         if sorted(exported[owner]) != sorted(tuple(b) for b in candidate['blocks']):
             raise ValueError('Analysis GFF does not contain the exact admitted CDS path')
+    del exported, indexes, by_owner
     feature_ids = {}
     replacements = defaultdict(set)
     for identifier, paths in sorted(owner_shapes.items()):
         groups = defaultdict(list)
         for owner, shape in sorted(paths.items()):
             groups[tuple(sorted(shape))].append(owner)
+        if len(groups) == 1 and next(iter(groups)):
+            continue  # A single nonempty shape keeps the original ID for every owner.
         for shape, owners in sorted(groups.items()):
             assigned = identifier
             if len(groups) > 1 and shape:
@@ -2725,64 +2740,56 @@ def analysis_gff_rows(selected_gff_text, analysis_candidates):
             if shape:
                 replacements[identifier].add(assigned)
         replacements.setdefault(identifier, set())
+    del owner_shapes, used_ids
+
     def replace_attribute(text, key, values):
         replacement = key + '=' + ','.join(quote(str(value), safe='._-:') for value in values)
         parts = text.split(';')
         if any(part.startswith(key + '=') for part in parts):
             return ';'.join(replacement if part.startswith(key + '=') else part for part in parts)
         return text.rstrip(';') + ';' + replacement
-    output, noncoding = [], []
-    for line, fields, attributes, shapes in records:
-        if fields is None:
-            output.append(line)
-        elif fields[2] != 'CDS':
-            noncoding.append((fields, attributes))
-            output.append((fields, attributes))
-        else:
-            identifier = next(iter(attributes.get('ID', ())), None)
-            groups = defaultdict(list)
-            for owner, blocks in shapes.items():
-                assigned = feature_ids.get((identifier, owner), identifier)
-                for block in blocks:
-                    groups[block, assigned].append(owner)
-            for (block, assigned), owners in sorted(groups.items()):
-                revised = list(fields)
-                revised[3], revised[4], revised[7] = str(block[0] + 1), str(block[1]), str(block[2])
-                if attributes.get('Parent'):
-                    revised[8] = replace_attribute(revised[8], 'Parent', sorted(owners))
-                if identifier and assigned != identifier:
-                    revised[8] = replace_attribute(revised[8], 'ID', [assigned])
-                output.append('\t'.join(revised) + '\n')
-    changed = True
-    while changed:
-        changed = False
-        retained = []
-        for fields, attributes in noncoding:
-            parents = attributes.get('Parent', ())
-            mapped = sorted({replacement for parent in parents for replacement in replacements.get(parent, {parent})})
-            if parents and not mapped:
-                identifier = next(iter(attributes.get('ID', ())), None)
-                if identifier and replacements.get(identifier) != set():
-                    replacements[identifier] = set()
+    # Only features clipped away entirely can orphan non-CDS descendants.
+    # Propagate those losses to a fixed point without allocating a second
+    # copy of the graph, and retain multiply-parented rows with a live owner.
+    removed = {identifier for identifier, values in replacements.items() if not values}
+    if removed:
+        changed = True
+        while changed:
+            changed = False
+            for _, identifier, parents, shapes in records:
+                if (shapes is None and identifier and identifier not in removed and parents
+                        and all(parent in removed for parent in parents)):
+                    removed.add(identifier)
                     changed = True
-                continue
-            retained.append((fields, attributes))
-        noncoding = retained
-    retained = {id(fields) for fields, _ in noncoding}
-    lines = []
-    for item in output:
-        if isinstance(item, str):
-            lines.append(item)
-        else:
-            fields, attributes = item
-            if id(fields) not in retained:
-                continue
-            parents = attributes.get('Parent', ())
-            mapped = sorted({replacement for parent in parents for replacement in replacements.get(parent, {parent})})
-            if parents and list(parents) != mapped:
-                fields[8] = replace_attribute(fields[8], 'Parent', mapped)
-            lines.append('\t'.join(fields) + '\n')
-    return ''.join(lines)
+
+    for line, identifier, parents, shapes in records:
+        if parents is None:
+            stream.write(line)
+            continue
+        if shapes is None:
+            if parents:
+                mapped = sorted({value for parent in parents if parent not in removed
+                                 for value in replacements.get(parent, (parent,))})
+                if not mapped:
+                    continue
+                if list(parents) != mapped:
+                    prefix, attrs = line.rsplit('\t', 1)
+                    line = prefix + '\t' + replace_attribute(attrs, 'Parent', mapped)
+            stream.write(line + '\n')
+            continue
+        groups = defaultdict(list)
+        for owner, blocks in shapes.items():
+            assigned = feature_ids.get((identifier, owner), identifier)
+            for block in blocks:
+                groups[block, assigned].append(owner)
+        for (block, assigned), owners in sorted(groups.items()):
+            revised = line.split('\t')
+            revised[3], revised[4], revised[7] = str(block[0] + 1), str(block[1]), str(block[2])
+            if parents:
+                revised[8] = replace_attribute(revised[8], 'Parent', sorted(owners))
+            if identifier and assigned != identifier:
+                revised[8] = replace_attribute(revised[8], 'ID', [assigned])
+            stream.write('\t'.join(revised) + '\n')
 
 
 def source_phase_repair(candidate, species):
@@ -4802,6 +4809,21 @@ def effective_policy_key(request, mode, evidence, split_busco=None):
     return {**key, **audit}
 
 
+def _write_gff(path, text):
+    """Bound the extra UTF-8 and compression buffers for genome-size GFFs."""
+    chunk = 1024 * 1024
+    with text_writer(path) as stream:
+        for start in range(0, len(text), chunk):
+            stream.write(text[start:start + chunk])
+
+
+def _write_representatives(paths, augmented, transcripts):
+    _write_gff(paths['gff'], augmented)
+    with text_writer(paths['transcript']) as stream:
+        for tid, sequence in sorted(transcripts.items()):
+            stream.write('>' + quote(tid, safe='._-:') + ' utr_policy=projected_longest_per_side\n' + sequence + '\n')
+
+
 def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_evidence=None, split_busco=None):
     protein_evidence = protein_policy.from_plan(value['request'].get('protein_decision'), root, cpus, protein_evidence)
     pilot_key = effective_policy_key(value['request'], protein_boundary_mode, protein_evidence, split_busco)
@@ -4817,6 +4839,14 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
     flanking_blocks = None
 
     def build(tmp):
+        # Model review precedes all publication. Join every writer before
+        # hashing, before a new species, and before stage cleanup on error.
+        if cpus < 2 or not request.get('sources'):
+            return publish(tmp, None)
+        with ThreadPoolExecutor(max_workers=min(cpus - 1, 2)) as writers:
+            return publish(tmp, writers)
+
+    def publish(tmp, writers):
         targets = set(target_species(value))
         selections = [row for row in json.loads((final / 'selection.json').read_text())['selections']
                       if row['species'] in targets]
@@ -4891,7 +4921,10 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
             cds_suffix = '.fa.gz' if Path(source['fasta']).name.lower().endswith('.gz') else '.fa'
             shutil.copyfile(source['fasta'], tmp / 'source_cds' / (name + cds_suffix))
             # Keep the effective view self-contained without expanding compressed inputs.
-            copy_final_file(source['genome'], paths['genome'])
+            if writers:
+                genome_copy = writers.submit(copy_final_file, source['genome'], paths['genome'])
+            else:
+                copy_final_file(source['genome'], paths['genome'])
             full_path = final_path(tmp / 'full_annotation' / (name + '.gff3'))
             source_annotation = final_path(tmp / 'source_annotation' / (name + '.gff3'))
             copy_final_file(source['gff'], source_annotation)
@@ -5012,11 +5045,10 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
                 augmented, utr_audit, transcripts = transcript_utrs.complete(
                     _normalized_gff_text(selected_gff), original, genome, name, native_models)
             del original, native_models, selected_gff
-            with text_writer(paths['gff']) as stream:
-                stream.write(augmented)
-            with text_writer(paths['transcript']) as stream:
-                for tid, sequence in sorted(transcripts.items()):
-                    stream.write('>' + quote(tid, safe='._-:') + ' utr_policy=projected_longest_per_side\n' + sequence + '\n')
+            if writers:
+                representatives = writers.submit(_write_representatives, paths, augmented, transcripts)
+            else:
+                _write_representatives(paths, augmented, transcripts)
             audited_transcripts = {r['transcript_id'] for r in utr_audit}
             for gene_id, chosen in selected.items():
                 if chosen['source_transcript_id'] not in audited_transcripts:
@@ -5027,9 +5059,11 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
                                   sum(bool(r.get('utr5', {}).get('length')) for r in utr_audit),
                                   sum(bool(r.get('utr3', {}).get('length')) for r in utr_audit),
                                   sum(bool(r.get('utr5', {}).get('length')) and bool(r.get('utr3', {}).get('length')) for r in utr_audit)))
+            if writers:
+                representatives.result()
             del transcripts
             with text_writer(paths['analysis_gff']) as stream:
-                stream.write(analysis_gff_rows(augmented, analysis_candidates))
+                _write_analysis_gff(stream, augmented, analysis_candidates)
             del analysis_candidates
             gene_bounds_audit.extend(dict(species=name, **row) for row in bound_changes)
             updates = {}
@@ -5044,15 +5078,17 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
             del selected_models, utr_audit
             full_text = attach_refined_transcripts(derived_original, additions) + (sep + embedded if sep else '')
             del derived_original, additions, embedded
-            with text_writer(full_path) as stream:
-                stream.write(transcript_utrs.render(_normalized_gff_text(full_text), updates))
+            _write_gff(full_path, transcript_utrs.render(_normalized_gff_text(full_text), updates))
+            if writers:
+                genome_copy.result()
             del updates, full_text
             map_hashes = representative_map_proof.read([map_path])
             row = {'species': name, **{k: str((root / 'effective' / p.relative_to(tmp)).resolve()) for k, p in paths.items()},
                    'representative_map': str((root / 'effective' / map_path.name).resolve()),
                    'genetic_code': source['genetic_code'], 'representative_map_sha256': map_hashes[str(map_path)]}
+            hashes = rescue.hash_paths(tmp, paths.values(), workers=min(cpus, 4), hash_function=digest)
             for k, path in paths.items():
-                row[k + '_sha256'] = digest(path)
+                row[k + '_sha256'] = hashes[str(path.relative_to(tmp))]
             rows.append(row)
         rescue.write_tsv(tmp / 'effective_exclusions.tsv', ('species', 'gene_id', 'candidate_id', 'reason'), exclusions)
         atomic_json(tmp / 'gene_bounds_changes.json', gene_bounds_audit)
