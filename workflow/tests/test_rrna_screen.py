@@ -167,3 +167,49 @@ def test_word_filter_and_paired_passes_preserve_query_order(monkeypatch, tmp_pat
         screen.screen(spec, first, tmp_path / 'old.tsv', pair=pair)
     with pytest.raises(ValueError, match='Different'):
         screen.screen(screen.reference(ref), first, tmp_path / 'new.tsv', pair=pair)
+
+
+def test_parallel_batch_slots_keep_serial_evidence_order_and_cleanup(monkeypatch, tmp_path):
+    from threading import Barrier
+    monkeypatch.setattr(screen, 'executable', lambda: Path(sys.executable))
+    monkeypatch.setattr(screen, 'BATCH_RECORDS', 2)
+    monkeypatch.setenv('GG_MEM_TOOL_GB', '4')
+    ref = tmp_path / 'r.fa'
+    ref.write_text('>r\n' + 'A' * 100 + '\n')
+    spec = screen.reference(ref)
+    slots, barrier = set(), Barrier(2, timeout=5)
+    records = [(f'query{i}', ('A' if i % 2 else 'T') * (101 + i)) for i in range(11)]
+
+    def search(command, path, refs, selected):
+        assert command[command.index('-query') + 1] == str(path)
+        path.write_text(selected[0][0])
+        slots.add(path)
+        if path.name != 'q.fa' and selected[0][0] in {'query0', 'query2'}:
+            barrier.wait()
+        assert path.read_text() == selected[0][0]
+        return {k: (k, 'r', screen.HOLD) for k, _, seq in selected if seq[0] == 'A'}
+
+    monkeypatch.setattr(screen, '_blast', search)
+    outputs = []
+    for cpus in (1, 4):
+        slots.clear()
+        report = tmp_path / f'hits{cpus}.tsv'
+        kept = io.StringIO()
+        pair = screen.ScreenPair()
+        positive = screen.screen(spec, iter(records), report, retained=kept, pair=pair, cpus=cpus)
+        outputs.append((list(positive.items()), report.read_bytes(), report.with_suffix('.json').read_bytes(),
+                        kept.getvalue(), pair.results))
+        assert len(slots) == min(cpus, 2)
+        assert not any(p.exists() for p in slots)
+    assert outputs[0] == outputs[1]
+    pair = screen.ScreenPair()
+
+    def fail(command, path, refs, selected):
+        slots.add(path)
+        raise OSError('failed batch')
+
+    monkeypatch.setattr(screen, '_blast', fail)
+    with pytest.raises(OSError, match='failed batch'):
+        screen.screen(spec, records, tmp_path / 'bad.tsv', pair=pair, cpus=2)
+    assert pair.results is None and not (tmp_path / 'bad.json').exists()
+    assert not any(p.parent.exists() for p in slots)

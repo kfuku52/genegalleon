@@ -6,9 +6,13 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import compress
 from pathlib import Path
 
@@ -236,8 +240,14 @@ def _blast(command, query, refs, selected):
     return hits
 
 
-def screen(spec, entries, report, *, retained=None, pair=None):
+def screen(spec, entries, report, *, retained=None, pair=None, cpus=1):
     """Batch queries, retaining only positive evidence unless pairing two passes."""
+    if type(cpus) is not int or cpus < 1:
+        raise ValueError('rRNA screen requires a positive CPU count')
+    # Each BLAST process also holds its own subject / word tables. Bound
+    # concurrency independently of the total number of input batches.
+    budget = os.environ.get('GG_MEM_TOOL_GB', '')
+    workers = min(cpus, 4, max(1, int(budget) // 2) if budget.isdecimal() else 4)
     program = verify(spec)
     previous = {}
     remember = None
@@ -251,7 +261,9 @@ def screen(spec, entries, report, *, retained=None, pair=None):
             previous = pair.results
     positive = {}
     count = 0
-    with tempfile.TemporaryDirectory() as scratch, Path(report).open('x', newline='', encoding='utf-8') as audit:
+    with (tempfile.TemporaryDirectory() as scratch,
+          Path(report).open('x', newline='', encoding='utf-8') as audit,
+          ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool):
         writer = csv.writer(audit, delimiter='\t', lineterminator='\n')
         writer.writerow(COLUMNS)
         subject, query = Path(scratch) / 'r.fa', Path(scratch) / 'q.fa'
@@ -275,10 +287,7 @@ def screen(spec, entries, report, *, retained=None, pair=None):
         for key in ('word_size', 'dust', 'strand', 'evalue'):
             command.extend(['-' + key, str(POLICY[key])])
 
-        def flush(rows, selected):
-            if previous:
-                selected = [r for r in selected if r[2] not in previous]
-            hits = _blast(command, query, refs, selected)
+        def emit(rows, hits):
             for key, title, seq in rows:
                 hit = hits.get(key) or previous.get(seq)
                 if hit:
@@ -290,6 +299,29 @@ def screen(spec, entries, report, *, retained=None, pair=None):
                         remember[seq] = hit
                 elif retained is not None:
                     retained.write(f'>{title}\n{seq}\n')
+
+        # A slot is reused only after its subprocess exits. The parent alone
+        # emits ordered results, updates ScreenPair, and writes retained records.
+        jobs = deque()
+        slots = deque(Path(scratch) / f'q{i}.fa' for i in range(workers))
+
+        def collect():
+            rows, slot, result = jobs.popleft()
+            emit(rows, result.result())
+            slots.append(slot)
+
+        def flush(rows, selected, *, last=False):
+            if previous:
+                selected = [r for r in selected if r[2] not in previous]
+            if pool is None or (last and not jobs):
+                emit(rows, _blast(command, query, refs, selected))
+                return
+            if not slots:
+                collect()
+            slot = slots.popleft()
+            argv = command.copy()
+            argv[argv.index('-query') + 1] = str(slot)
+            jobs.append((rows, slot, pool.submit(_blast, argv, slot, refs, selected)))
 
         table = None
         pending = []
@@ -322,7 +354,9 @@ def screen(spec, entries, report, *, retained=None, pair=None):
                     pending = []
                     size = 0
         if pending:
-            flush(pending, pending)
+            flush(pending, pending, last=True)
+        while jobs:
+            collect()
     verify(spec)
     with Path(report).with_suffix('.json').open('x') as f:
         json.dump(dict(reference=spec, checked=count, flagged=len(positive)), f, indent=2)

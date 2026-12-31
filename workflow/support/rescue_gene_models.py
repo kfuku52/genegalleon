@@ -1776,7 +1776,9 @@ def write_rescue_models(directory, models, genetic_code, *, compact, publication
                 rescue_diagnostics.update(counts, model)
             else:
                 quality_writer.writerow(rescue_diagnostics.quality_row(model))
-            yield candidate_audits.restore_model(model) if candidate_audits is not None else model
+            # Compact publication expands private audit dictionaries at the
+            # encoder, after the process boundary. Legacy output needs them here.
+            yield candidate_audits.restore_model(model) if not compact and candidate_audits is not None else model
 
     def revision_models():
         # Release the packed revision bodies after the main model stream.
@@ -1796,7 +1798,8 @@ def write_rescue_models(directory, models, genetic_code, *, compact, publication
         if compact:
             # The store consumes revisions after the main model stream.
             write_model_store(directory, enriched, revisions=revision_models(), publication_workers=publication_workers,
-                              packing_workers=packing_workers)
+                              packing_workers=packing_workers,
+                              _restore_audits=candidate_audits.restore_model if candidate_audits is not None else None)
         else:
             for _ in enriched:
                 pass
@@ -2085,7 +2088,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
 
             def unresolved_regions():
                 preview = [{**m, "problems": list(m["problems"])} for m in validated]
-                rescue_rrna.classify(request.get("rrna"), preview, tmp / "rrna_preview.tsv", pair=rrna_pair)
+                rescue_rrna.classify(request.get("rrna"), preview, tmp / "rrna_preview.tsv", pair=rrna_pair, cpus=cpus)
                 reassess_unanchored_models(preview, params["unanchored_min_species"], ownership=placement_ownership)
                 preview = consolidate(preview, existing, name, plan.get("nearest_references", {}).get(name, ()),
                                       retained_paths=retained_paths, params=params)
@@ -2274,7 +2277,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
             if validation_runs:
                 memo["parallel_validation"] = validation_runs
             atomic_json(tmp / "raw_validation_memo.json", memo)
-            rescue_rrna.classify(request.get("rrna"), validated, tmp / "rrna_candidates.tsv", pair=rrna_pair)
+            rescue_rrna.classify(request.get("rrna"), validated, tmp / "rrna_candidates.tsv", pair=rrna_pair, cpus=cpus)
             rrna_pair = None
             placement = reassess_unanchored_models(validated, params["unanchored_min_species"], ownership=placement_ownership)
             models = consolidate(validated, existing, name, plan.get("nearest_references", {}).get(name, ()),
@@ -2284,7 +2287,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
                 require_same_key(rescue_oriongeno_admission.contract(), request['oriongeno_without_donor'])
                 standalone = rescue_oriongeno_admission.admit(
                     request['oriongeno'], name, genome, source['genetic_code'], params, placement_ownership, models,
-                    short_audit=short_audit, rrna=request.get("rrna"), workdir=tmp)
+                    short_audit=short_audit, rrna=request.get("rrna"), workdir=tmp, cpus=cpus)
                 atomic_json(tmp / rescue_oriongeno_admission.AUDIT, standalone)
             if checkpoint is None:
                 targeted = search_model_repair_targets(tmp, repair_targets, existing, placement_ownership, proteins,
@@ -2293,7 +2296,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
             else:
                 targeted = json.loads((tmp / TARGETED_VALIDATED).read_text())
                 (tmp / TARGETED_VALIDATED).unlink()
-            rescue_rrna.classify(request.get("rrna"), targeted, tmp / "rrna_targeted.tsv")
+            rescue_rrna.classify(request.get("rrna"), targeted, tmp / "rrna_targeted.tsv", cpus=cpus)
             publish_projections(tmp, models, targeted, placement_ownership, name, genome, source,
                                 params, proteins, architecture_counts)
             verify_model_repair_targets(plan)
@@ -3405,7 +3408,7 @@ def finalize(root, plan, names=None, destination=Path("augmented"), hash_workers
             if screen := plan["request"].get("rrna"):
                 folder = tmp / "rrna" / name
                 folder.mkdir(parents=True)
-                rescue_rrna.final_check(screen, models, folder)
+                rescue_rrna.final_check(screen, models, folder, cpus=hash_workers)
                 for kind in ("input", "corrected", "anchors"):
                     for suffix in ("json", "tsv"):
                         filename = f"rrna_{kind}.{suffix}"

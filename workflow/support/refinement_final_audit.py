@@ -75,14 +75,14 @@ def junction_issues(path):
             expected = (expected - (b - a + 1)) % 3
 
 
-def audit(directory, name, spec, cds, protein, code, gff=None, untrimmed=None):
+def audit(directory, name, spec, cds, protein, code, gff=None, untrimmed=None, *, cpus=1):
     directory.mkdir(parents=True)
     hits, counts = {}, Counter()
     if spec:
         pair = rrna_screen.ScreenPair() if untrimmed else None
         if untrimmed:
-            rrna_screen.screen(spec, _records(untrimmed), directory / 'representatives.tsv', pair=pair)
-        hits = rrna_screen.screen(spec, _records(cds), directory / 'analysis.tsv', pair=pair)
+            rrna_screen.screen(spec, _records(untrimmed), directory / 'representatives.tsv', pair=pair, cpus=cpus)
+        hits = rrna_screen.screen(spec, _records(cds), directory / 'analysis.tsv', pair=pair, cpus=cpus)
         counts['rrna_like_cds'] = len(hits)
     with (directory / 'issues.tsv').open('x', newline='') as stream:
         writer = csv.writer(stream, delimiter='\t', lineterminator='\n')

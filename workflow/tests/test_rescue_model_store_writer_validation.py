@@ -133,3 +133,42 @@ def test_native_batch_reuses_only_identical_canonical_bodies():
     assert packed == expected
     assert packed[0][0] is packed[1][0]
     assert packed[0][1] != packed[2][1]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_private_audits_expand_at_encoder_without_changing_bytes(tmp_path, workers):
+    from workflow.support.rescue_gene_models import CandidateAuditStore
+    audits = CandidateAuditStore()
+    records = []
+    for i in range(520):
+        row = model(i, "accepted" if i % 42 == 0 else "unresolved")
+        row["boundary_revalidation"] = {"attempts": [{"cds": row["cds"], "score": i / 520}]}
+        row["terminal_completion"] = {"reasons": ["missing_stop", str(i)]}
+        if i % 19 == 0:
+            row["partial_evidence"] = {"partial": True}
+        if i % 23 == 0:
+            row["alternative_coding_paths"] = [{"terminal_completion": {"match": i}}]
+        records.append(row)
+    compact = copy.deepcopy(records)
+    for row in compact:
+        audits.compact(row)
+        for other in row.get('alternative_coding_paths', []):
+            audits.compact(other)
+    old, new = tmp_path / "expanded", tmp_path / "packed"
+    expected = store.write_model_store(old, records)
+    observed = store.write_model_store(new, compact, packing_workers=workers, _restore_audits=audits.restore_model)
+    assert expected == observed
+    receipt(new)
+    assert list(store.iter_models(new)) == records
+
+
+def test_late_invalid_packed_audit_prevents_publication(tmp_path):
+    from workflow.support.rescue_gene_models import CandidateAuditStore
+    audits = CandidateAuditStore()
+    records = [model(i) for i in range(600)]
+    records[-1]["terminal_completion"] = {"score": float("nan")}
+    target = tmp_path / "not-created"
+    with pytest.raises(ValueError, match="Out of range float values"):
+        store.write_model_store(target, map(audits.compact, records), packing_workers=4,
+                                _restore_audits=audits.restore_model)
+    assert_unpublished(target)

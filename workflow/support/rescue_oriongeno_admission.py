@@ -18,7 +18,7 @@ def contract():
     return {"schema": 1, "implementation_sha256": digest(Path(__file__))}
 
 
-def admit(frozen, species, genome, code, params, original, models, *, short_audit=None, rrna=None, workdir=None):
+def admit(frozen, species, genome, code, params, original, models, *, short_audit=None, rrna=None, workdir=None, cpus=1):
     """Fill uncovered loci after ordinary rescue and audit every native gene."""
     from rescue_gene_models import OwnershipIndex, consolidate, require_same_key, validate_model
 
@@ -78,7 +78,7 @@ def admit(frozen, species, genome, code, params, original, models, *, short_audi
         import rescue_rrna
 
         rescue_rrna.classify(rrna, (v for paths in candidates.values() for v in paths),
-                             workdir / "rrna_native.tsv")
+                             workdir / "rrna_native.tsv", cpus=cpus)
     for gene, paths in candidates.items():
         eligible = [p for p in paths if not p["problems"]]
         if len(eligible) < len(paths):
@@ -192,7 +192,7 @@ def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=N
                 original = rescue.OwnershipIndex(rescue.original_ownership(stream, rescue.attributes))
             with indexed_genome(source["genome"]) as genome:
                 audit = admit(plan["request"]["oriongeno"], species, genome, source["genetic_code"],
-                              params, original, accepted, short_audit=short_audit, rrna=plan["request"].get("rrna"), workdir=tmp)
+                              params, original, accepted, short_audit=short_audit, rrna=plan["request"].get("rrna"), workdir=tmp, cpus=cpus)
             rescue.atomic_json(tmp / AUDIT, audit)
         else:
             policy.record_decisions(decisions, accepted)
@@ -215,7 +215,7 @@ def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=N
                    "quality_flags.tsv", "quality_flags.tsv.gz"}
 
         if plan["request"].get("rrna"):
-            rescue.rescue_rrna.final_check(plan["request"]["rrna"], accepted, tmp)
+            rescue.rescue_rrna.final_check(plan["request"]["rrna"], accepted, tmp, cpus=cpus)
             mutable.update(p.name for p in tmp.glob("rrna_native.*"))
             mutable.update(("published.tsv", "published.json"))
 

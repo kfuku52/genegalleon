@@ -5074,7 +5074,7 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
                     final_path(base / ('analysis_cds' if genomic else 'species_cds') / (name + '.fa')),
                     final_path(base / 'species_protein' / (name + '.fa')), code,
                     final_path(base / 'analysis_gff' / (name + '.gff3')) if genomic else None,
-                    final_path(base / 'species_cds' / (name + '.fa')) if genomic else None)
+                    final_path(base / 'species_cds' / (name + '.fa')) if genomic else None, cpus=cpus)
             atomic_json(tmp / 'final_audit' / 'summary.json', audit)
         atomic_json(tmp / 'changes.json', changes)
         atomic_json(tmp / 'summary.json', {'species': len(rows), 'loci': len(changes),

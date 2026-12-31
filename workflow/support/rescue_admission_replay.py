@@ -592,7 +592,7 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
                     search=search, score_checkpoint=score_checkpoint, score_checkpoint_key=key)
                 extra.extend(additions)
                 models.extend(additions)
-            r.rescue_rrna.classify(plan['request'].get('rrna'), models, tmp / 'rrna_candidates.tsv')
+            r.rescue_rrna.classify(plan['request'].get('rrna'), models, tmp / 'rrna_candidates.tsv', cpus=cpus)
             placement = r.reassess_unanchored_models(models, params['unanchored_min_species'],
                                                      ownership=ownership)
             short_audit = []
@@ -611,7 +611,7 @@ def rescue(root, plan, name, cpus, *, dependencies, parser_proof=None):
             targeted = replay_repair_targets(r, old_worker, old_receipt['files'], tmp, targets, existing,
                                              ownership, proteins, genome, source['genetic_code'], params, cpus,
                                              counts=architecture_counts)
-            r.rescue_rrna.classify(plan['request'].get('rrna'), targeted, tmp / 'rrna_targeted.tsv')
+            r.rescue_rrna.classify(plan['request'].get('rrna'), targeted, tmp / 'rrna_targeted.tsv', cpus=cpus)
             r.publish_projections(tmp, models, targeted, ownership, name, genome, source, params,
                                   proteins, architecture_counts)
             r.verify_model_repair_targets(plan)

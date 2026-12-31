@@ -362,7 +362,7 @@ def _add_packed_overlay(db, ordinal, body, sha, encoded, level, codec, cache):
 
 def write_model_store(directory, models, *, partial_models=None, revisions=None,
                       shard_bytes=SHARD_BYTES, codec="auto", compression_level=1,
-                      publication_workers=1, packing_workers=1, archive_shards=True):
+                      publication_workers=1, packing_workers=1, archive_shards=True, _restore_audits=None):
     """Atomically publish into ``directory/model_store`` without replacing data.
 
     ``partial_models=None`` records references for ``partial_evidence.partial``.
@@ -371,6 +371,8 @@ def write_model_store(directory, models, *, partial_models=None, revisions=None,
     ``publication_workers`` bounds concurrent checksums and file syncs.
     Parallel packing requires stable, picklable input records and is used only
     when the main stream supplies its own partial references.
+    Internal producers can keep large audit dictionaries packed across IPC.
+    _restore_audits must leave the status and partial-reference fields intact.
     Shards are published in a stored ZIP by default. Existing loose shards remain readable.
     Publication is immutable; the enclosing stage subsequently hashes all files
     into its normal receipt. No receipt is fabricated by this writer.
@@ -394,7 +396,7 @@ def write_model_store(directory, models, *, partial_models=None, revisions=None,
         with scratch_build_directory(staging) as work:
             manifest = _build_model_store(work, models, partial_models, revisions, shard_bytes,
                                           codec, codec_version, compression_level, publication_workers, packing_workers,
-                                          archive_shards)
+                                          archive_shards, _restore_audits)
             if work != staging:
                 def copy_member(path):
                     target_path = staging / path.name
@@ -423,7 +425,10 @@ def _encode_model(record, ordinal, *, track_fingerprint=False, batch_bodies=None
     return body, envelope["body"], packed, fingerprint
 
 
-def _encode_model_batch(batch, first):
+def _encode_model_batch(batch, first, restore_audits=None):
+    if restore_audits is not None:
+        batch = [restore_audits(row) for row in batch]
+
     # Live native rescue already shares checked CDS lists across donor hits.
     # Input without such aliases uses the original canonical serializer.
     def is_native(record):
@@ -435,7 +440,7 @@ def _encode_model_batch(batch, first):
             for ordinal, record in enumerate(batch, first)]
 
 
-def _encoded_models(models, track_fingerprint, workers):
+def _encoded_models(models, track_fingerprint, workers, restore_audits=None):
     batch_size = 128
     minimum_records = 512
     models = iter(models)
@@ -447,6 +452,8 @@ def _encoded_models(models, track_fingerprint, workers):
         del first
     if workers == 1 or track_fingerprint:
         for ordinal, record in enumerate(models):
+            if restore_audits is not None:
+                record = restore_audits(record)
             yield record, _encode_model(record, ordinal, track_fingerprint=track_fingerprint)
         return
 
@@ -458,7 +465,7 @@ def _encoded_models(models, track_fingerprint, workers):
             yield from zip(batch, future.result(), strict=True)
 
         for batch in batched(models, batch_size):
-            pending.append((batch, pool.submit(_encode_model_batch, batch, ordinal)))
+            pending.append((batch, pool.submit(_encode_model_batch, batch, ordinal, restore_audits)))
             ordinal += len(batch)
             if len(pending) >= workers * 2:
                 yield from consume()
@@ -543,7 +550,7 @@ class _ModelShards:
 
 
 def _build_model_store(tmp, models, partial_models, revisions, shard_bytes, codec, codec_version, compression_level,
-                       hash_workers, packing_workers, archive_shards):
+                       hash_workers, packing_workers, archive_shards, restore_audits=None):
     dbs = []
     try:
         body_db = _database(tmp / "bodies.sqlite")
@@ -584,7 +591,7 @@ def _build_model_store(tmp, models, partial_models, revisions, shard_bytes, code
             if threaded:
                 shards.executor = resources.enter_context(ThreadPoolExecutor(max_workers=1))
             packers = packing_workers - int(threaded)
-            encoded = resources.enter_context(closing(_encoded_models(models, lookup_db is not None, packers)))
+            encoded = resources.enter_context(closing(_encoded_models(models, lookup_db is not None, packers, restore_audits)))
             bodies = {}
             body_bytes = 0
             for ordinal, (record, (body, sha, packed, fingerprint)) in enumerate(encoded):

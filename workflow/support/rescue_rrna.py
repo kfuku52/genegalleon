@@ -74,7 +74,7 @@ def anchors(spec, directory, supplied, normalised, proteins):
     return dict.fromkeys(blocked, rna.HOLD)
 
 
-def classify(spec, models, report, *, pair=None):
+def classify(spec, models, report, *, pair=None, cpus=1):
     """A CDS can have many alignments. Screen one copy and flag every matching path."""
     if spec is None:
         return
@@ -87,7 +87,7 @@ def classify(spec, models, report, *, pair=None):
             continue
         groups.setdefault(model['sequence'], []).append(model)
     ids = {hashlib.sha256(seq.encode()).hexdigest(): seq for seq in groups}
-    hits = rna.screen(spec, ids.items(), report, pair=pair)
+    hits = rna.screen(spec, ids.items(), report, pair=pair, cpus=cpus)
     with Path(report).with_suffix('.paths.tsv').open('x', newline='') as handle:
         writer = csv.writer(handle, delimiter='\t', lineterminator='\n')
         writer.writerow(('query_id', 'donor', 'donor_query', 'query', 'native_transcript_id', 'seqid', 'strand', 'cds'))
@@ -147,13 +147,13 @@ def donor_catalog(request, name, catalog, directory):
                               excluded_candidates=sum(len(g['candidates']) for g in excluded))
 
 
-def final_check(spec, accepted, folder):
+def final_check(spec, accepted, folder, *, cpus=1):
     """Publication must agree with the worker store and every alternate path."""
     def entries():
         for primary in accepted:
             for model in (primary, *primary.get('alternative_coding_paths', ())):
                 yield model['model_id'], model['sequence']
 
-    bad = rna.screen(spec, entries(), folder / 'published.tsv')
+    bad = rna.screen(spec, entries(), folder / 'published.tsv', cpus=cpus)
     if bad:
         raise ValueError('Rebuild rescue worker containing rRNA-like path ' + next(iter(bad)))
