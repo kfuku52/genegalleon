@@ -28,8 +28,6 @@ def configure(root, args):
         return None
     if getattr(args, 'gemoma_jar', None):
         raise ValueError('GeMoMa requires unscreened donor GFFs. Disable it for rRNA screening.')
-    if getattr(args, 'prediction_cache', None):
-        raise ValueError('Use new prediction stages with --rrna-reference. Resume within their frozen plan.')
     separate(root, [path])
     # No writes to a pre-existing, unrelated output tree.
     if root.exists() and not (root / 'plan.json').is_file() and any(

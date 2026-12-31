@@ -1,10 +1,13 @@
 """Predictor inputs remain reproducible without repeated permanent FASTAs."""
 import gzip
+import hashlib
+import json
 import zipfile
 from pathlib import Path
 
 import pytest
 
+from workflow.support import rescue_prediction_cache as cache
 from workflow.support import rescue_search_inputs as inputs
 
 
@@ -294,3 +297,126 @@ def test_review_export_cannot_add_unreceipted_files_to_frozen_rescue_output(tmp_
     assert not destination.exists()
     assert {str(p.relative_to(root)) for p in root.rglob("*")} == before_paths
     assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
+
+def screened_inputs(tmp_path, *, mutate_plan=None, command_cpus=4):
+    root, current = tmp_path / "previous", tmp_path / "current"
+    old = root / "miniprot_predictions" / "Self"
+    (old / "logs").mkdir(parents=True)
+    current.mkdir()
+    for path in (old, current):
+        fixture(path)
+    (current / "unresolved.unique.fa").write_text(">q1\nMK\n>q2\nML\n")
+    contract = cache.prediction_search_contract()
+    plan = {
+        "species": ["Self", "Relative"], "donors": {"Self": ["Relative"]},
+        "request": {
+            "rrna": {"digest": "1" * 64, "policy": {"word_size": 11}, "blastn": "blastn", "scanner": "old"},
+            "sources": {"Self": {"species": "Self", "genome": "/genome", "genetic_code": 1}},
+            "parameters": {"max_intron": 20000, "min_support": 1},
+            "files": {"/genome": "2" * 64},
+            "tools": {"miniprot": "test", "miniprot_sha256": "3" * 64, "prediction_search_contract": contract},
+        },
+    }
+    if mutate_plan is not None:
+        mutate_plan(plan["request"])
+    (root / "plan.json").write_text(json.dumps(plan))
+    (old / cache.SEARCH_CONTRACT_FILE).write_text(json.dumps(contract))
+    index, search = cache.genome_search_commands(old, 1, command_cpus, 20000)
+    (old / "logs/miniprot_index.command.json").write_text(json.dumps(index))
+    (old / "logs/miniprot_genome.command.json").write_text(json.dumps(search))
+    (old / "genome.unique.gff").write_text("##gff-version 3\n")
+    (old / "old_accepted.json").write_text("not used")
+    files = {str(p.relative_to(old)): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in old.rglob("*") if p.is_file()}
+    key = {"species": "Self", "plan": hashlib.sha256((root / "plan.json").read_bytes()).hexdigest()}
+    (old / "receipt.json").write_text(json.dumps({"key": key, "files": files}))
+    plan["request"]["screened_search_cache"] = cache.freeze_screened_search(root, ["Self", "Relative"], current)
+    return plan, old, current
+
+
+def test_screened_search_copies_only_exact_gff_and_fences_it_through_publication(tmp_path):
+    plan, old, current = screened_inputs(tmp_path)
+    plan["request"]["rrna"]["scanner"] = "new"
+    plan["request"]["parameters"]["min_support"] = 3
+    before = set(current.iterdir())
+    proof = cache.FreshDigestBatch()
+    assert cache.reuse_screened_search(plan, "Relative", current, 4, proof) == "no_checkpoint"
+    assert cache.reuse_screened_search(plan, "Self", current, 4, proof) == "reused"
+    result = current / "genome.unique.gff"
+    assert set(current.iterdir()) - before == {result}
+    assert result.read_bytes() == (old / result.name).read_bytes()
+    assert not result.samefile(old / result.name)
+    (old / result.name).write_text("changed")
+    with pytest.raises(OSError, match="changed"):
+        proof.check()
+
+
+@pytest.mark.parametrize("field", ["donors", "genome", "genetic_code", "max_intron", "miniprot_sha256",
+                                    "blastn", "digest", "policy", "command", "alias", "queries"])
+def test_screened_search_recomputes_when_keys_or_aliases_differ(tmp_path, field):
+    plan, _, current = screened_inputs(tmp_path, command_cpus=2 if field == "command" else 4)
+    request = plan["request"]
+    expected = "different_inputs"
+    if field == "donors":
+        plan["donors"]["Self"].append("Other")
+    elif field == "genome":
+        request["files"]["/genome"] = "4" * 64
+    elif field == "genetic_code":
+        request["sources"]["Self"][field] = 2
+    elif field == "max_intron":
+        request["species_profiles"] = {"Self": {field: 50000}}
+    elif field == "miniprot_sha256":
+        request["tools"][field] = "5" * 64
+    elif field == "command":
+        expected = "different_command"
+    elif field == "alias":
+        (current / "genome_prediction_query_mapping.tsv").write_text("candidate\trepresentative\nq2\tq1\n")
+        expected = "different_queries"
+    elif field == "queries":
+        with gzip.open(current / inputs.GENOME_RECORDS, "wt") as f:
+            f.write("{}\n")
+        expected = "different_queries"
+    else:
+        request["rrna"][field] = "different"
+    assert cache.reuse_screened_search(plan, "Self", current, 4, cache.FreshDigestBatch()) == expected
+    assert not (current / "genome.unique.gff").exists()
+
+
+@pytest.mark.parametrize("name", ["receipt.json", "genome.unique.gff", "genome_prediction_query_mapping.tsv",
+                                  inputs.GENOME_RECORDS, "logs/miniprot_index.command.json", "logs/miniprot_genome.command.json",
+                                  cache.SEARCH_CONTRACT_FILE, "plan.json"])
+def test_screened_search_rejects_replaced_members(tmp_path, name):
+    plan, old, current = screened_inputs(tmp_path)
+    path = old.parents[1] / name if name == "plan.json" else old / name
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="hash mismatch"):
+        cache.reuse_screened_search(plan, "Self", current, 4, cache.FreshDigestBatch())
+    assert not (current / "genome.unique.gff").exists()
+
+
+@pytest.mark.parametrize("replacement", [b">q1\nMK\n>q2\nMM\n", b">q1\nMK\n>q2\nML\n>x\nML\n"])
+def test_screened_search_requires_real_fasta_to_match_evidence(tmp_path, replacement):
+    plan, _, current = screened_inputs(tmp_path)
+    (current / "unresolved.unique.fa").write_bytes(replacement)
+    with pytest.raises(ValueError, match="Miniprot FASTA"):
+        cache.reuse_screened_search(plan, "Self", current, 4, cache.FreshDigestBatch())
+
+
+@pytest.mark.parametrize("change", [lambda r: r.pop("rrna"), lambda r: r.update(admission_cache={"root": "elsewhere"}),
+                                    lambda r: r.update(screened_search_cache={"root": "elsewhere"})])
+def test_screened_search_requires_direct_screened_generation(tmp_path, change):
+    with pytest.raises(ValueError, match="screened Miniprot|direct prediction"):
+        screened_inputs(tmp_path, mutate_plan=change)
+
+
+def test_screened_search_rejects_links_and_overlapping_output(tmp_path):
+    plan, old, current = screened_inputs(tmp_path)
+    with pytest.raises(ValueError, match="separate"):
+        cache.freeze_screened_search(old.parents[1], ["Self"], old / "another")
+    gff = old / "genome.unique.gff"
+    duplicate = tmp_path / "another.gff"
+    gff.rename(duplicate)
+    gff.symlink_to(duplicate)
+    with pytest.raises(ValueError, match="Unsafe"):
+        cache.reuse_screened_search(plan, "Self", current, 4, cache.FreshDigestBatch())

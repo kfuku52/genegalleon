@@ -5,10 +5,12 @@ query and result contents before a consumer may reuse predictions. JSON arrays
 are streamed so a gigabyte result does not require a gigabyte temporary string.
 """
 import csv
+import gzip
 import hashlib
 import json
 import math
 import os
+import shutil
 import stat
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -17,15 +19,19 @@ from pathlib import Path, PurePosixPath
 
 try:
     from fasta_sequence_store import fasta_records
+    from gene_model_species_profiles import parameters_for
     from input_generation_array_state import FreshDigestBatch
     from rescue_model_store import frozen_model_store_key, verified_legacy_shards
     from rescue_model_store import iter_models as iter_stored_models
+    from rescue_search_inputs import GENOME_RECORDS
     from rescue_source_verification import RescueSourceBatch
 except ImportError:
     from .fasta_sequence_store import fasta_records
+    from .gene_model_species_profiles import parameters_for
     from .input_generation_array_state import FreshDigestBatch
     from .rescue_model_store import frozen_model_store_key, verified_legacy_shards
     from .rescue_model_store import iter_models as iter_stored_models
+    from .rescue_search_inputs import GENOME_RECORDS
     from .rescue_source_verification import RescueSourceBatch
 
 
@@ -204,6 +210,150 @@ def _receipt(directory, data=None):
         if not isinstance(value, str) or len(value) != 64 or set(value) - set("0123456789abcdef"):
             raise ValueError("Invalid prediction receipt digest")
     return data
+
+
+_SEARCH_GFF = "genome.unique.gff"
+_SEARCH_MAPPING = "genome_prediction_query_mapping.tsv"
+_INDEX_ARGV = "logs/miniprot_index.command.json"
+_SEARCH_ARGV = "logs/miniprot_genome.command.json"
+
+
+def _regular(path):
+    if path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Unsafe screened search cache member: " + str(path))
+    return path
+
+
+def freeze_screened_search(root, targets, output):
+    """Bind only direct, completed Miniprot prediction stages. Never import a decision."""
+    root = Path(root).resolve(strict=True)
+    output = Path(output).resolve()
+    if output.is_relative_to(root) or root.is_relative_to(output):
+        raise ValueError("Use separate input and output roots for screened search reuse")
+    plan_file = _regular(root / "plan.json")
+    plan, plan_sha, identity = _json_snapshot(plan_file)
+    request = plan["request"]
+    if not request.get("rrna"):
+        raise ValueError("Use a screened Miniprot producer with --rrna-reference")
+    if any(request.get(k) for k in ("screened_search_cache", "admission_cache", "prediction_cache",
+                                    "native_genomewide_parent", "native_genomewide_worker_imports")):
+        raise ValueError("Screened search reuse requires a direct prediction producer")
+    workers = {}
+    for name in targets:
+        if not name or name.startswith(".") or Path(name).name != name or "\\" in name:
+            raise ValueError("Invalid screened search species")
+        directory = root / "miniprot_predictions" / name
+        path = directory / "receipt.json"
+        if name not in plan["species"] or not path.exists():
+            continue
+        raw, sha, _ = _json_snapshot(_regular(path))
+        receipt = _receipt(directory, raw)
+        if receipt["key"].get("plan") != plan_sha or receipt["key"].get("species") != name:
+            raise ValueError("Screened search receipt differs from the producer plan")
+        if _SEARCH_GFF in receipt["files"]:
+            workers[name] = sha
+    if _json_snapshot(plan_file)[1:] != (plan_sha, identity):
+        raise OSError("Screened search plan changed during planning")
+    return {"schema": 1, "root": str(root), "plan_sha256": plan_sha, "receipts": workers}
+
+
+def _search_identity(plan, name):
+    request = plan["request"]
+    source, rrna = request["sources"][name], request["rrna"]
+    return {
+        "species": source["species"], "genome": request["files"][source["genome"]],
+        "genetic_code": source["genetic_code"], "donors": plan["donors"][name],
+        "max_intron": parameters_for(request, name)["max_intron"],
+        "rrna": {k: rrna[k] for k in ("digest", "policy", "blastn")},
+        "miniprot": {k: request["tools"][k] for k in ("miniprot", "miniprot_sha256")},
+    }
+
+
+def genome_search_commands(directory, code, cpus, max_intron):
+    """One argv definition for fresh execution and for proofs of old searches."""
+    return (
+        ["miniprot", "-T", str(code), "-t", str(cpus), "-d", str(directory / "genome.mpi"), str(directory / "genome.fa")],
+        ["miniprot", "-u", "-t", str(cpus), "-G", str(max_intron), "-N", str(MINIPROT_MAX_SECONDARY),
+         f"--outs={MINIPROT_OUTPUT_SCORE_RATIO}", "--gff", str(directory / "genome.mpi"),
+         str(directory / "unresolved.unique.fa")],
+    )
+
+
+def _same_queries(source, tmp):
+    """Check every ordered row, and the actual query bytes fed to Miniprot."""
+    with (gzip.open(source / GENOME_RECORDS, "rb") as old,
+          gzip.open(tmp / GENOME_RECORDS, "rb") as new,
+          (tmp / "unresolved.unique.fa").open("rb") as fasta):
+        for line in new:
+            if line != old.readline():
+                return False
+            row = json.loads(line)
+            header, sequence = fasta.readline(), fasta.readline()
+            if (header != b">" + row["candidate"].encode() + b"\n"
+                    or not sequence.endswith(b"\n")
+                    or hashlib.sha256(sequence[:-1]).hexdigest() != row["protein_sha256"]):
+                raise ValueError("Fresh Miniprot FASTA differs from the recorded queries")
+        if fasta.read(1):
+            raise ValueError("Extra records in fresh Miniprot FASTA")
+        return not old.read(1)
+
+
+def reuse_screened_search(plan, name, tmp, cpus, proof):
+    """Recompute local placements and all queries before accepting an old raw GFF."""
+    frozen = plan["request"]["screened_search_cache"]
+    worker_sha = frozen["receipts"].get(name)
+    if not worker_sha:
+        return "no_checkpoint"
+    root = Path(frozen["root"])
+    source = root / "miniprot_predictions" / name
+    plan_file, receipt_file = _regular(root / "plan.json"), _regular(source / "receipt.json")
+    expected = {str(plan_file): frozen["plan_sha256"], str(receipt_file): worker_sha}
+    proof.read(expected, expected=expected)
+    previous = json.loads(plan_file.read_bytes())
+    receipt = _receipt(source)
+    if receipt["key"].get("plan") != frozen["plan_sha256"] or receipt["key"].get("species") != name:
+        raise ValueError("Unbound screened search receipt")
+    current = _search_identity(plan, name)
+    if current["species"] != name or not all(current["miniprot"].values()):
+        raise ValueError("Invalid screened search identity")
+    if current != _search_identity(previous, name):
+        return "different_inputs"
+    required = (SEARCH_CONTRACT_FILE, _SEARCH_ARGV, _INDEX_ARGV, _SEARCH_MAPPING, GENOME_RECORDS)
+    files = receipt["files"]
+    if _SEARCH_GFF not in files:
+        raise ValueError("Unbound screened search output")
+    if not set(required).issubset(files):
+        return "missing_search_proof"
+    expected = {str(_regular(source / k)): files[k] for k in required}
+    proof.read(expected, expected=expected)
+    contract = _validated_search_contract(json.loads((source / SEARCH_CONTRACT_FILE).read_bytes()))
+    if previous["request"]["tools"].get("prediction_search_contract") != contract:
+        raise ValueError("Search contract differs from producer plan")
+    if contract["genome"] != prediction_search_contract()["genome"]:
+        return "different_search_contract"
+    argv = json.loads((source / _INDEX_ARGV).read_bytes()), json.loads((source / _SEARCH_ARGV).read_bytes())
+    if not isinstance(argv[0], list) or not argv[0] or not isinstance(argv[0][-1], str):
+        raise ValueError("Malformed Miniprot index command")
+    folder = Path(argv[0][-1]).parent
+    if (not folder.is_absolute() or ".." in folder.parts
+            or argv != genome_search_commands(folder, current["genetic_code"], cpus, current["max_intron"])):
+        return "different_command"
+    # The TSV covers every alias, in order. The uncompressed JSONL is
+    # regenerated from the same ordered representatives as the new FASTA
+    # and binds each donor, query ID and exact protein sequence by SHA-256.
+    if (FreshDigestBatch().read([tmp / _SEARCH_MAPPING])[str(tmp / _SEARCH_MAPPING)] != files[_SEARCH_MAPPING]
+            or not _same_queries(source, tmp)):
+        return "different_queries"
+    original = _regular(source / _SEARCH_GFF)
+    proof.read([original], expected={str(original): files[_SEARCH_GFF]})
+    # Do not hardlink into an old result. Publish only an independently
+    # checked copy; the existing checkpoint stage owns its subsequent links.
+    target = tmp / _SEARCH_GFF
+    with original.open("rb") as src, target.open("xb") as dst:
+        shutil.copyfileobj(src, dst, 1024 * 1024)
+    FreshDigestBatch().read([target], expected={str(target): files[_SEARCH_GFF]})
+    proof.check()
+    return "reused"
 
 
 def frozen_prediction_cache_key(root, names=None):
@@ -581,10 +731,6 @@ def verify_prediction_cache(old_root, new_root, plan, name, regions, params, fro
     for tool in ("miniprot", "miniprot_sha256"):
         if not old_plan["request"]["tools"].get(tool) or old_plan["request"]["tools"][tool] != plan["request"]["tools"].get(tool):
             raise ValueError("Prediction cache miniprot identity changed")
-    try:
-        from gene_model_species_profiles import parameters_for
-    except ImportError:
-        from .gene_model_species_profiles import parameters_for
     old_params = parameters_for(old_plan["request"], name)
     # All search/nominated-region parameters must match. Acceptance/QC changes
     # are permitted because the caller recomputes them against the genome.

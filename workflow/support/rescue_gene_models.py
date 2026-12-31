@@ -79,8 +79,11 @@ try:
         MINIPROT_OUTPUT_SCORE_RATIO,
         RAW_FIELDS,
         SEARCH_CONTRACT_FILE,
+        freeze_screened_search,
         frozen_prediction_cache_key,
+        genome_search_commands,
         prediction_search_contract,
+        reuse_screened_search,
         verify_prediction_cache,
     )
     from rescue_prediction_cache import (
@@ -145,8 +148,11 @@ except ImportError:
         MINIPROT_OUTPUT_SCORE_RATIO,
         RAW_FIELDS,
         SEARCH_CONTRACT_FILE,
+        freeze_screened_search,
         frozen_prediction_cache_key,
+        genome_search_commands,
         prediction_search_contract,
+        reuse_screened_search,
         verify_prediction_cache,
     )
     from .rescue_prediction_cache import (
@@ -499,7 +505,9 @@ def build_plan(args):
                 raise ValueError("Model repair targets changed during planning")
             request["files"][str(repair_targets)] = before
         prediction_cache = getattr(args, "prediction_cache", None)
-        if prediction_cache:
+        if prediction_cache and screen:
+            request["screened_search_cache"] = freeze_screened_search(prediction_cache, targets, root)
+        elif prediction_cache:
             request["prediction_cache"] = frozen_prediction_cache_key(prediction_cache, targets)
             cache = request["prediction_cache"]
             raw = (Path(cache["root"]) / "plan.json").read_bytes()
@@ -1892,6 +1900,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
             raise ValueError(invalid_checkpoint) from exc
     key = current_key()
     source_proof = RescueSourceBatch(plan)
+    search_proof = FreshDigestBatch()
 
     def check_sources():
         verify_sources(plan, [name], ["genome", "fasta", "gff"], verification=source_proof)
@@ -2113,11 +2122,17 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
                 write_genome_records(tmp, unresolved, representatives, proteins)
                 write_tsv(tmp / "genome_prediction_query_mapping.tsv", ("candidate", "representative"), representatives.items())
                 searched_genome_ids.update(representatives)
-                (tmp / "genome.fa").symlink_to(os.fsdecode(genome.filename))
-                run(["miniprot", "-T", source["genetic_code"], "-t", cpus, "-d", tmp / "genome.mpi", tmp / "genome.fa"], tmp, "miniprot_index")
-                run(["miniprot", "-u", "-t", cpus, "-G", params["max_intron"],
-                     "-N", MINIPROT_MAX_SECONDARY, f"--outs={MINIPROT_OUTPUT_SCORE_RATIO}", "--gff",
-                     tmp / "genome.mpi", tmp / "unresolved.unique.fa"], tmp, "miniprot_genome", tmp / "genome.unique.gff")
+                reuse = None
+                if frozen_search := request.get("screened_search_cache"):
+                    reuse = reuse_screened_search(plan, name, tmp, cpus, search_proof)
+                    atomic_json(tmp / "miniprot_search_reuse.json", {
+                        "schema": 1, "status": reuse, "source_receipt_sha256": frozen_search["receipts"].get(name),
+                    })
+                if reuse != "reused":
+                    (tmp / "genome.fa").symlink_to(os.fsdecode(genome.filename))
+                    index_cmd, search_cmd = genome_search_commands(tmp, source["genetic_code"], cpus, params["max_intron"])
+                    run(index_cmd, tmp, "miniprot_index")
+                    run(search_cmd, tmp, "miniprot_genome", tmp / "genome.unique.gff")
             if phase == "predict":
                 targeted = search_model_repair_targets(tmp, repair_targets, existing, placement_ownership, proteins,
                                                         genome, source["genetic_code"], params, cpus,
@@ -2389,6 +2404,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
         check_dependencies()
         require_same_key(key, current_key())
         check_sources()
+        search_proof.check()
         verify_model_repair_targets(plan)
         if checkpoint is not None:
             require_same_key(checkpoint_sha256, digest(checkpoint_receipt_path))
@@ -2406,6 +2422,7 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, prote
     def publication_guard():
         check_dependencies()
         source_proof.check()
+        search_proof.check()
         if checkpoint is not None:
             require_same_key(checkpoint_sha256, digest(checkpoint_receipt_path))
 
@@ -3783,7 +3800,7 @@ def parser():
     plan.add_argument("--model-repair-targets", type=Path,
                       help="Targeted donor search TSV: species,gene_id,donor,query")
     plan.add_argument("--genome-fallback", type=int, choices=(0, 1), default=1)
-    plan.add_argument("--prediction-cache", type=Path, help="Frozen, checksum-verified previous rescue output; raw predictions are revalidated")
+    plan.add_argument("--prediction-cache", type=Path, help="Previous rescue output. With rRNA screening, reuse only identical, verified whole-genome Miniprot searches")
     plan.add_argument("--oriongeno-inputs", type=Path, help="Native OrionGeno candidate and UTR TSV: species,gff,receipt")
     plan.add_argument('--oriongeno-genomewide', action='store_true',
                       help='Also evaluate every native coding path outside the original CDS annotation against all selected external donor proteins')

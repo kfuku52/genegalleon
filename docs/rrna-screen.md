@@ -88,8 +88,11 @@ named `RESCUE_ROOT.guide_tree` so a new run starts with an empty root.
 
 The reference, BLASTN executable and screening code are bound to the plan.
 Use a fresh panel and target roots to enable screening or change the
-reference. Resume within those plans. Do not import a prediction cache,
-extend a completed native genomewide run or use GeMoMa with the screen.
+reference. Resume within those plans. A new screened rescue plan can
+[reuse an exact whole-genome Miniprot search](gene-model-rescue.md#reuse-whole-genome-searches-with-rrna-screening)
+from a direct screened producer. Screening, validation and adoption run
+again. Do not extend a completed native genomewide run or use GeMoMa
+with the screen.
 Plan `--oriongeno-genomewide` directly if needed. Downstream refinement
 of screened rescue requires a fixed panel. Ordinary unscreened runs
 do not require BLASTN or a reference.

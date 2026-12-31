@@ -29,6 +29,21 @@ replay and extension plans inherit the producer settings, using 93 and no
 exceptions for older plans without this policy. Direct import of a completed
 worker requires matching scientific settings and policy code.
 
+### Reuse whole-genome searches with rRNA screening
+
+For a new screened plan, optionally pass `--prediction-cache PREVIOUS_RESCUE`
+alongside `--rrna-reference`. Choose a separate output directory. The source
+must be a direct screened run with its original plan. Local nomination,
+screening, query generation and all admission decisions run again. Only a
+verified `miniprot_predictions/SPECIES/genome.unique.gff` can be copied.
+The genome, genetic code, donors, rRNA reference and policy, BLAST and
+Miniprot identities, search bounds, command arguments (including CPUs),
+ordered query sequences and all aliases must match. A missing checkpoint
+or incompatible search triggers a fresh search. A broken checksum stops
+publication. See `miniprot_search_reuse.json` in the worker output for the
+decision when a whole-genome search was requested. The new run does not
+write into the previous generation. No old acceptance or QC is imported.
+
 ## Admit OrionGeno models at uncovered loci
 
 The input-generation entrypoint enables this route when OrionGeno inputs
