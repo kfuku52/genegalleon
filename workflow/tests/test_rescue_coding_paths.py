@@ -114,6 +114,36 @@ def test_rank_counts_species_once_and_never_borrows_another_alignment_quality():
     assert paths.path_rank(a, ['Relative']) == (1, 1, 1.0, 1.0)
 
 
+@pytest.mark.parametrize("hold_primary", [True, False])
+def test_decision_filter_keeps_eligible_sibling_and_all_duplicate_support(tmp_path, hold_primary):
+    policy = import_module('protein_evidence')
+    models = [model('a', [[0, 150, 0]]), model('b', [[6, 150, 0]]),
+              model('a2', [[0, 150, 0]], ('D2',)), model('b2', [[6, 150, 0]], ('D2',))]
+    rescue.consolidate(models, [], 'Target')
+    assert [r['status'] for r in models] == [
+        'accepted', 'accepted_alternative_path', 'duplicate_support', 'duplicate_support']
+    held, kept = (0, 1) if hold_primary else (1, 0)
+
+    class Decision:
+        contract = {}
+
+        @staticmethod
+        def rescue_decisions(admitted, code):
+            assert admitted == [models[0]]
+            return [dict(model_id=models[i]['model_id'], reason=policy.TE_REASON if i == held else 'retain',
+                         withhold=i == held) for i in (0, 1)]
+
+    policy.filter_models(Decision(), models, 1, 'Target', (), {}, [], tmp_path)
+    assert models[kept]['status'] == 'accepted'
+    assert models[kept + 2]['status'] == 'duplicate_support'
+    assert len(models[kept]['support']) == 2
+    assert not models[kept].get('alternative_coding_paths')
+    for i in (held, held + 2):
+        assert models[i]['status'] == 'unresolved' and policy.TE_REASON in models[i]['problems']
+    records = json.loads((tmp_path / 'protein_evidence.json').read_text())['paths']
+    assert records[kept]['admitted'] and not records[held]['admitted']
+
+
 def test_one_external_donor_admits_compatible_paths_but_missing_provenance_does_not():
     a, b = model('a', [[0, 60, 0]]), model('b', [[6, 60, 0]])
     paths.resolve_coding_paths([a, b], nearest=['Relative'])

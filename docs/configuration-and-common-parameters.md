@@ -103,7 +103,7 @@ or `bash ./dev config-schema markdown` to render a current reference table.
 
 Missing-model rescue additional exploration uses
 `GG_INPUT_GENE_MODEL_RESCUE_MAX_GENOME_QUERIES` (default `20000`) and
-`GG_INPUT_GENE_MODEL_RESCUE_UNANCHORED_MIN_SPECIES` (default `2`).
+`GG_INPUT_GENE_MODEL_RESCUE_UNANCHORED_MIN_SPECIES` (default `1`).
 Terminal completion is bounded by
 `GG_INPUT_GENE_MODEL_RESCUE_TERMINAL_MAX_EXTENSION` (default `300` bp) and
 `GG_INPUT_GENE_MODEL_RESCUE_TERMINAL_MAX_UNALIGNED_C_OVERHANG` (default `2`
@@ -340,6 +340,31 @@ Read paths from `inputs.tsv` and publication receipts. Existing publications
 keep their original filenames and hashes on reuse. Manifests and merge
 metadata remain plain text. Exact source CDS copies and the separate
 per-run quantification archive setting retain their existing formats.
+
+## Gene model rescue and refinement defaults
+
+`run_gene_model_rescue` and `run_gene_model_refinement` default to 0.
+Enable the requested stages explicitly. The entrypoint supplies the
+following defaults when planning a new analysis.
+
+| Setting | Default | Override |
+| --- | --- | --- |
+| `gene_model_rescue_oriongeno_genomewide` | 1 with native inputs | 0 limits the search to the other enabled routes |
+| `gene_model_rescue_rrna_reference` | `auto` inherits the screened panel or downloads [Rfam seeds](rrna-screen.md) | Local FASTA or `off` for new unscreened plans |
+| `gene_model_protein_evidence` | `auto` uses [decision-only searches](protein-evidence.md) for genomic models | Pinned JSON or `off` |
+| `gene_model_final_audit` | 1 records final CDS, translation and junction issues | 0 skips this audit only for unscreened plans |
+
+A fixed donor panel is a project input. Set `gene_model_rescue_donor_plan`
+to use one. For a fully fixed 12-species panel, set
+`gene_model_rescue_common_references=12`, `gene_model_rescue_nearest_references=0`
+and give `gene_model_rescue_tree` a tree containing the panel and the targets.
+Existing OrionGeno predictions are discovered automatically.
+Genomewide search does not launch a new prediction. The independent
+`gene_model_rescue_oriongeno_without_donor` control remains enabled.
+The protein policy requires MMseqs2 and OMAmer. The ARM64 image lacks OMAmer.
+Use the complete x86-64 runtime for matching decisions, or explicitly
+disable this policy. Run separate output directories for changed policies.
+A frozen screened plan retains its required audit.
 
 ## Short predicted coding sequences
 

@@ -1,11 +1,26 @@
-# Combined Swiss-Prot and OMAmer pilot
+# Swiss-Prot and OMAmer decision evidence
 
-This opt-in policy has two independent entry points. Rescue filters the accepted
-paths of a completed compact publication. Refinement compares the fused and
-separate protein sequences during conservative finalization. Omitting the
-options keeps the ordinary decisions and stage keys. The existing
-[advisory Swiss-Prot audit](gene-model-evidence.md) stays independent.
-The pilot adds no donors, RNA evidence, OMArk pass or gene-loss calls.
+For genomic rescue and refinement in `gg_input_generation`,
+`gene_model_protein_evidence=auto` resolves Swiss-Prot and the configured
+OMAmer database on first use. Both stages use a common immutable configuration
+at `WORKSPACE/.gg_cache/gene_model_protein_evidence/decision.json`. Shared
+sequence caches include negative results. To use the same resources across
+workspaces, supply the same pinned JSON and mount its absolute paths.
+Use a fresh configuration, cache and plans for database changes.
+
+In decision scope, rescue checks admitted coding paths for strong TE-only
+Swiss-Prot support before publishing models. OMAmer cannot change this
+decision, so rescue skips that search. Check `rescued/SPECIES/protein_evidence.json`
+for final admission after this filter. Refinement compares fused and separate
+products when protein evidence can affect adoption. The [advisory Swiss-Prot
+audit](gene-model-evidence.md) and OMArk QC have separate controls. This policy
+adds no donor species or RNA requirements.
+
+Direct CLI users can pass `--protein-evidence CONFIG.json` at each genomic
+`plan` step. Workers, finalization and QC inherit the policy. Original CLI
+plans without this option retain their existing behavior. The following
+procedure also supports re-evaluating a completed, previously unfiltered
+compact rescue in a separate directory.
 
 ## Three fixed-panel targets
 

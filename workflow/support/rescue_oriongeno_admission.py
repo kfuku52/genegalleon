@@ -120,6 +120,7 @@ def admit(frozen, species, genome, code, params, original, models, *, short_audi
 
 def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=None):
     """Patch admitted paths for native extension or protein filtering without replaying donors."""
+    import protein_evidence as policy
     import rescue_admission_replay as replay
     import rescue_diagnostics as diagnostics
     import rescue_gene_models as rescue
@@ -181,18 +182,8 @@ def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=N
                 raise ValueError("Frozen rescue group lacks matching candidate records")
             if diagnostics.SUMMARY in receipt["files"]:
                 before = diagnostics.summarize(changes.values())
-            retained = {rescue.coding_shape(row): row["retained_coding_path"] for row in changes.values()
-                        if row.get("retained_coding_path")}
-            for row in changes.values():
-                identifier = row["model_id"]
-                placement = row.get("placement_evidence")
-                replay.reset_admission(row)
-                if protein_evidence is not None and placement is not None:
-                    row["placement_evidence"] = placement
-                if identifier in withheld:
-                    row["problems"].append(withheld[identifier])
-            rescue.consolidate(list(changes.values()), [], species, plan.get("nearest_references", {}).get(species, ()),
-                               retained_paths=retained, params=params, short_audit=short_audit)
+            policy.reassess(list(changes.values()), withheld if protein_evidence is not None else None, species,
+                            plan.get("nearest_references", {}).get(species, ()), params, short_audit)
             accepted = [row for row in accepted if row["model_id"] not in affected]
             accepted.extend(row for row in changes.values() if row["status"] == "accepted")
         initial = len(accepted)
@@ -204,14 +195,7 @@ def extend_worker(root, plan, species, cpus, dependencies, *, protein_evidence=N
                               params, original, accepted, short_audit=short_audit, rrna=plan["request"].get("rrna"), workdir=tmp)
             rescue.atomic_json(tmp / AUDIT, audit)
         else:
-            final = {path["model_id"] for primary in accepted
-                     for path in (primary, *primary.get("alternative_coding_paths", ()))}
-            if not final <= {row["model_id"] for row in decisions if not row["withhold"]}:
-                raise ValueError("Protein reclassification cannot add or restore withheld paths")
-            for row in decisions:
-                row["admitted"] = row["model_id"] in final
-                if not row["admitted"] and not row["withhold"]:
-                    row["reason"] = "withheld_on_path_reassessment"
+            policy.record_decisions(decisions, accepted)
             rescue.atomic_json(tmp / "protein_evidence.json", {
                 "species": species, "source_worker": str(producer), "receipt_sha256": receipt_sha,
                 "plan_sha256": cached["plan_sha256"], "policy": protein_evidence.contract, "paths": decisions})

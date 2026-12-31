@@ -1,4 +1,4 @@
-"""Opt-in, sequence-keyed Swiss-Prot and OMAmer evidence for genomic model decisions."""
+"""Sequence-keyed Swiss-Prot and OMAmer evidence for genomic model decisions."""
 import argparse
 import csv
 import hashlib
@@ -347,6 +347,77 @@ def boundary_decision(record, audit, votes, groups):
                 minimum_groups=2, inside_species=[])
 
 
+def freeze(config, root):
+    """Bind the configuration and both databases before scheduling any worker."""
+    path = Path(config).resolve(strict=True)
+    evidence = ProteinEvidence(path, roots=[root])
+    return dict(file=str(path), digest=evidence.proof.read([path])[str(path)], policy=evidence.contract)
+
+
+def from_plan(spec, root, cpus, evidence=None):
+    if spec is None:
+        return evidence
+    evidence = evidence or ProteinEvidence(spec['file'], cpus, roots=[root])
+    if (evidence.contract != spec['policy'] or
+            evidence.proof.read([spec['file']])[spec['file']] != spec['digest']):
+        raise ValueError('Protein evidence changed since planning. Prepare a fresh plan.')
+    evidence.check()
+    return evidence
+
+
+def reassess(rows, withheld, species, nearest, params, short_audit):
+    """Re-evaluate only affected groups, including duplicate support for each path."""
+    if __package__:
+        from . import rescue_admission_replay as replay
+        from . import rescue_gene_models as rescue
+    else:
+        import rescue_admission_replay as replay
+        import rescue_gene_models as rescue
+    retained = {rescue.coding_shape(row): row["retained_coding_path"] for row in rows
+                if row.get("retained_coding_path")}
+    for row in rows:
+        identifier = row["model_id"]
+        placement = row.get("placement_evidence")
+        replay.reset_admission(row)
+        if withheld is not None and placement is not None:
+            row["placement_evidence"] = placement
+        if withheld and identifier in withheld:
+            row["problems"].append(withheld[identifier])
+    rescue.consolidate(rows, [], species, nearest, retained_paths=retained, params=params, short_audit=short_audit)
+
+
+def record_decisions(decisions, accepted):
+    final = {path["model_id"] for primary in accepted
+             for path in (primary, *primary.get("alternative_coding_paths", ()))}
+    if not final <= {row["model_id"] for row in decisions if not row["withhold"]}:
+        raise ValueError("Protein reclassification cannot add or restore withheld paths")
+    for row in decisions:
+        row["admitted"] = row["model_id"] in final
+        if not row["admitted"] and not row["withhold"]:
+            row["reason"] = "withheld_on_path_reassessment"
+
+
+def filter_models(evidence, models, code, species, nearest, params, short_audit, directory):
+    """Same decisions as compact replay, before the first store/QC publication."""
+    admitted = [m for m in models if m["status"] == "accepted"]
+    decisions = evidence.rescue_decisions(admitted, code)
+    withheld = {row["model_id"]: row["reason"] for row in decisions if row["withhold"]}
+    if withheld:
+        affected = set()
+        for primary in admitted:
+            group = {p['model_id'] for p in (primary, *primary.get('alternative_coding_paths', ()))}
+            if not group.isdisjoint(withheld):
+                affected.update(group)
+        rows = [m for m in models if m.get("model_id") in affected and
+                m["status"] in {"accepted", "duplicate_support", "accepted_alternative_path"}]
+        if {r["model_id"] for r in rows} != affected:
+            raise ValueError("Missing admitted candidate during protein reassessment")
+        reassess(rows, withheld, species, nearest, params, short_audit)
+        admitted = (m for m in models if m["status"] == "accepted")
+    record_decisions(decisions, admitted)
+    atomic_json(directory / 'protein_evidence.json', dict(species=species, policy=evidence.contract, paths=decisions))
+
+
 def replay_rescue(previous, output, evidence):
     """Filter the verified accepted stream and republish the ordinary augmented view."""
     import rescue_admission_replay as replay
@@ -376,6 +447,7 @@ def main():
     pin = commands.add_parser('pin', help='Print the database pins for a trusted local release')
     for field in ('swissprot-prefix', 'swissprot-metadata', 'omamer-db', 'cache'):
         pin.add_argument('--' + field, type=Path, required=True)
+    pin.add_argument('--output', type=Path, help='Write an immutable configuration and print its path')
     pin.add_argument('--memory-gb', type=int, default=8)
     pin.add_argument('--search-scope', choices=SEARCH_SCOPES, default='decision',
                      help='Search for adoption decisions only (default) or include full audit comparisons')
@@ -386,10 +458,20 @@ def main():
     replay.add_argument('--cpus', type=int, default=1)
     args = parser.parse_args()
     if args.command == 'pin':
-        config = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items() if k != 'command'}
+        config = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in {'command', 'output'}}
+        if args.output and args.output.exists():
+            existing = json.loads(args.output.read_bytes())
+            if any(existing.get(k) != v for k, v in config.items()):
+                raise ValueError('Different database paths or settings. Use a new protein evidence configuration.')
+            print(args.output.resolve())
+            return
         config.update(database_pins(args.swissprot_prefix.resolve(), args.swissprot_metadata.resolve(),
                                     args.omamer_db.resolve(), FreshDigestBatch()))
-        print(json.dumps(config, sort_keys=True, indent=2))
+        if args.output:
+            atomic_json(args.output, config, immutable=True)
+            print(args.output.resolve())
+        else:
+            print(json.dumps(config, sort_keys=True, indent=2))
     else:
         evidence = ProteinEvidence(args.protein_evidence, args.cpus, roots=(args.previous_output, args.output))
         augmented = replay_rescue(args.previous_output, args.output, evidence)

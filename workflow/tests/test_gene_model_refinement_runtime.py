@@ -1450,6 +1450,63 @@ def test_real_miniprot_repairs_source_cds_mismatch_without_changing_coordinates(
     assert len(matching) == 1
 
 
+def test_nonfixed_screen_and_pinned_decisions_survive_resume(tmp_path, monkeypatch):
+    import os
+    fixture = import_module('test_rescue_gene_models_runtime')
+    data = fixture.hidden_models.__wrapped__(tmp_path)
+    _, names, cds = data
+    reference = tmp_path / 'rrna.fa'
+    reference.write_text('>test\n' + cds[1] + '\n')
+    # Real BLASTN, MMseqs2 and miniprot. No architecture search is required.
+    # Provide a failing OMAmer sentinel even in the ARM validation image.
+    marker = tmp_path / 'unexpected_omamer'
+    tool = tmp_path / 'omamer'
+    tool.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 99\n')
+    tool.chmod(0o755)
+    dist = tmp_path / 'omamer-0.dist-info'
+    dist.mkdir()
+    (dist / 'METADATA').write_text('Name: omamer\nVersion: 0\n')
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    db = tmp_path / 'oma.h5'
+    db.write_text('unused')
+    prefix = tmp_path / 'fixture'
+    meta = tmp_path / 'metadata.tsv'
+    meta.write_text('accession\tkeywords\tgo_terms\nT\tTransposable element\t\n')
+    pep = prefix.with_suffix('.pep')
+    pep.write_text('>T Transposase\n' + str(Seq(cds[8]).translate(to_stop=True)) + '\n')
+    subprocess.run(['mmseqs', 'createdb', pep, prefix.with_suffix('.mmseqs')], check=True)
+    config = tmp_path / 'decision.json'
+    pin = [sys.executable, SUPPORT / 'protein_evidence.py', 'pin', '--swissprot-prefix', prefix,
+           '--swissprot-metadata', meta, '--omamer-db', db, '--cache', tmp_path / 'cache', '--output', config]
+    for _ in range(2):
+        assert subprocess.check_output(pin, text=True).strip() == str(config)
+    args = ('--rrna-reference', reference, '--protein-evidence', config)
+    anchor, _, _ = fixture.make_plan(data, model_storage='compact', extra_args=args)
+    fixture.cli('run', '--output', anchor, '--cpus', 2)
+    worker = anchor / 'rescued' / names[0]
+    decisions = json.loads((worker / 'protein_evidence.json').read_text())
+    assert decisions['policy']['search_scope'] == 'decision'
+    assert any(row['withhold'] and not row['admitted'] for row in decisions['paths'])
+    root = tmp_path / 'refinement'
+    cli('plan', '--output', root, '--rescue-output', anchor, '--final-audit', *args)
+    cli('run', '--output', root, '--cpus', 2)
+    cli('qc', '--output', root)
+    metadata = json.loads((root / 'catalog' / names[0] / 'catalog_metadata.json').read_text())
+    assert metadata['rrna_excluded_edges']
+    summary = json.loads((root / 'effective/final_audit/summary.json').read_text())
+    assert summary[names[0]]['rrna_like_cds'] == 1
+    receipt = root / 'effective/receipt.json'
+    before = receipt.stat().st_mtime_ns
+    cli('finalize', '--output', root)
+    assert receipt.stat().st_mtime_ns == before
+    assert not marker.exists()
+    db.write_text('replaced')
+    with pytest.raises(ValueError, match='database SHA256 mismatch'):
+        refinement.inspect_stages(root, refinement.load(root))
+
+
 def test_screened_donors_keep_clean_isoforms_and_reject_both_sequence_sources(tmp_path):
     rrna = refinement.rescue.rescue_rrna
     reference = tmp_path / 'rna.fa'

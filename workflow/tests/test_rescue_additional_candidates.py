@@ -655,7 +655,7 @@ def test_cache_unsafe_receipt_path_is_rejected(tmp_path):
 def test_rescue_config_overrides_are_exported_and_forwarded_to_plan(tmp_path, native_inputs, enable):
     from workflow.support.entrypoint_config_schema import parse_entrypoint
     root = Path(__file__).resolve().parents[2]
-    new_parameters = {"rrna_reference": ("", "/local references/rrna.fa.gz"),
+    new_parameters = {"rrna_reference": ("auto", "/local references/rrna.fa.gz"),
                       "prediction_cache": ("", "old verified predictions"), "max_genome_queries": ("20000", "17"),
                       "unanchored_min_species": ("1", "3"), "terminal_max_extension": ("300", "180"),
                       "terminal_max_unaligned_c_overhang": ("2", "1")}
@@ -668,6 +668,7 @@ def test_rescue_config_overrides_are_exported_and_forwarded_to_plan(tmp_path, na
         assert metadata[name].default == default
         assert metadata[name].environment == "GG_INPUT_" + name.upper()
         overrides[metadata[name].environment] = value
+    overrides["GG_INPUT_GENE_MODEL_PROTEIN_EVIDENCE"] = "off"
     overrides[admission.environment] = enable
     overrides["GG_INPUT_GENE_MODEL_ORIONGENO_INPUTS"] = native_inputs
     core = (root / "workflow/core/gg_input_generation_core.sh").read_text()
@@ -696,6 +697,8 @@ def test_rescue_config_overrides_are_exported_and_forwarded_to_plan(tmp_path, na
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     arguments = capture.read_text().splitlines()
+    assert "--protein-evidence" not in arguments
+    assert ("--oriongeno-genomewide" in arguments) is bool(native_inputs)
     assert ("--oriongeno-without-donor" in arguments) is bool(native_inputs and enable == "1")
     if native_inputs:
         assert arguments[arguments.index("--oriongeno-inputs") + 1] == native_inputs

@@ -755,8 +755,10 @@ genetic_code=1
         index = 2
     else:
         docs = (WORKFLOW.parent / "docs/optional-backends.md").read_text()
-        block = docs.split("`" * 3 + "bash\n")[example + 1].split("`" * 3)[0]
-        command = shlex.split(block.replace("\\\n", ""))
+        blocks = (section.split("`" * 3, 1)[0] for section in docs.split("`" * 3 + "bash\n")[1:])
+        mintx_blocks = [block for block in blocks if "GG_TRANSCRIPTOME_ASSEMBLY_METHOD=mintx" in block.split()]
+        assert len(mintx_blocks) == 2
+        command = shlex.split(mintx_blocks[example].replace("\\\n", ""))
         assert command[-2:] == ["bash", "workflow/gg_transcriptome_generation_entrypoint.sh"]
         env.update(item.split("=", 1) for item in command[:-2])
         index = 1

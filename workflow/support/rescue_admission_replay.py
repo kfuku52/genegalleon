@@ -230,6 +230,8 @@ def build_plan(previous_output, producer_source, output, *, native_extension=Fal
     if root == previous or previous in root.parents or root in previous.parents or root.exists():
         raise ValueError('Admission replay requires a new, disjoint output directory')
     prior = r.load(previous, inspect_only=True)
+    if prior['request'].get('protein_decision'):
+        raise ValueError('Rescue already includes protein decisions. Resume the original frozen plan.')
     if prior['request'].get('rrna') and (completed_output or native_extension):
         raise ValueError('Plan genomewide rRNA rescue directly with the frozen panel and --oriongeno-genomewide')
     if prior['request'].get('admission_cache', {}).get('contract', {}).get('scope') == 'protein_evidence':

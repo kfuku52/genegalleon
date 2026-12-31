@@ -1,6 +1,8 @@
 # Synteny-guided gene-model refinement
 
-For the opt-in [combined Swiss-Prot and OMAmer pilot](protein-evidence.md), use the direct stage commands.
+The input-generation entrypoint enables [decision evidence](protein-evidence.md)
+and [rRNA screening](rrna-screen.md) when the stage is requested.
+See [stage defaults and overrides](configuration-and-common-parameters.md#gene-model-rescue-and-refinement-defaults).
 
 GeneGalleon can preserve all annotated coding isoforms, select corresponding
 isoforms across species, revise incomplete existing models, and add supported

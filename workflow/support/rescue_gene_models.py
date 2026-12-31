@@ -40,6 +40,7 @@ from Bio.Seq import Seq
 
 try:
     import busco_reference_quality as busco_reference_implementation
+    import protein_evidence as protein_policy
     import rescue_rrna
     import short_cds_policy as short_cds
     from busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
@@ -105,6 +106,7 @@ try:
     from stage_output_hashes import hash_outputs, hash_paths
 except ImportError:
     from . import busco_reference_quality as busco_reference_implementation
+    from . import protein_evidence as protein_policy
     from . import rescue_rrna
     from . import short_cds_policy as short_cds
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
@@ -550,6 +552,10 @@ def build_plan(args):
             request["files"][request["gemoma_java"]] = digest(request["gemoma_java"])
             request["gemoma_java_version"] = subprocess.check_output(
                 [request["gemoma_java"], "-version"], stderr=subprocess.STDOUT, text=True).strip()
+        if getattr(args, 'protein_evidence', None):
+            spec = protein_policy.freeze(args.protein_evidence, root)
+            request['protein_decision'] = spec
+            request['files'][spec['file']] = spec['digest']
         if screen:
             request["rrna"] = screen
             request["files"][screen["file"]] = screen["digest"]
@@ -1813,12 +1819,12 @@ def rescue(root, plan, name, cpus, interval_workers=None, *, phase="all", protei
             require_same_key(contract['policy'], protein_evidence.contract)
             return rescue_oriongeno_admission.extend_worker(root, plan, name, cpus, dependencies,
                                                             protein_evidence=protein_evidence)
-        if protein_evidence is not None:
-            raise ValueError('Protein evidence requires a dedicated replay plan')
-        return _rescue(root, plan, name, cpus, interval_workers, phase, dependencies)
+        if protein_evidence is not None and not plan['request'].get('protein_decision'):
+            raise ValueError('Protein evidence requires a dedicated replay plan or a pinned rescue plan')
+        return _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, protein_evidence)
 
 
-def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
+def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies, protein_evidence=None):
     if name not in plan["species"]:
         raise ValueError("Unknown rescue species")
     if phase not in {"all", "predict", "postprocess"}:
@@ -1858,6 +1864,8 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             admission or request.get('gemoma_jar')):
         _rescue(root, plan, name, cpus, interval_workers, "predict", dependencies)
         phase = "postprocess"
+    decision = (protein_policy.from_plan(request.get('protein_decision'), root, cpus, protein_evidence)
+                if phase != 'predict' else None)
     storage = output_storage(plan)
     diagnostics = storage.get("diagnostics", "legacy")
     donors = [name, *plan["donors"][name]]
@@ -2293,6 +2301,9 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
         check_sources()
         if genomewide_audit is not None:
             atomic_json(tmp / 'oriongeno_genomewide.json', rescue_native_genomewide.finish_audit(genomewide_audit, models))
+        if decision is not None:
+            protein_policy.filter_models(decision, models, source['genetic_code'], name,
+                                         plan.get('nearest_references', {}).get(name, ()), params, short_audit, tmp)
         atomic_json(tmp / "placement_audit.json", placement)
         atomic_json(tmp / "search_inputs.json", {
             "schema": 1, "plan_sha256": plan_digest(root, plan),
@@ -2370,6 +2381,8 @@ def _rescue(root, plan, name, cpus, interval_workers, phase, dependencies):
             raise ValueError("Stage dependencies changed during execution; retry after they are complete") from exc
 
     def guard():
+        if decision is not None:
+            decision.check()
         check_dependencies()
         require_same_key(key, current_key())
         check_sources()
@@ -3734,6 +3747,7 @@ def parser():
     plan = sub.add_parser("plan", help="Freeze sources, five common references, nearest donors and self jobs")
     for name in ("cds-dir", "gff-dir", "genome-dir", "busco-dir", "tree", "output"):
         plan.add_argument("--" + name, type=Path, required=True)
+    plan.add_argument("--protein-evidence", type=Path, help="Pinned Swiss-Prot and OMAmer decision configuration")
     plan.add_argument("--rrna-reference", type=Path, help="Local rRNA FASTA to screen donor CDS and new rescue paths")
     plan.add_argument("--common-references", type=int, default=5)
     plan.add_argument("--donor-plan", type=Path,
@@ -3953,12 +3967,18 @@ def main():
     with proof as dependencies:
         if args.command in {"rescue", "run", "predict", "postprocess"}:
             indices = [args.task_index] if getattr(args, "task_index", None) else range(1, len(plan["species"]) + 1)
+            # One verification boundary per command. Recheck the inventory
+            # and file identities for every species and before publication.
+            phase = args.command if args.command in {"predict", "postprocess"} else "all"
+            decision = None
             for index in indices:
                 if not 1 <= index <= len(plan["species"]):
                     p.error("rescue task index outside frozen plan")
                 name = plan["species"][index - 1]
-                phase = args.command if args.command in {"predict", "postprocess"} else "all"
-                rescue(root, plan, name, args.cpus, getattr(args, "interval_workers", None), phase=phase)
+                if phase != "predict" and decision is None and plan["request"].get("protein_decision"):
+                    decision = protein_policy.from_plan(plan["request"]["protein_decision"], root, args.cpus)
+                rescue(root, plan, name, args.cpus, getattr(args, "interval_workers", None),
+                       phase=phase, protein_evidence=decision)
                 if phase != "predict":
                     finalize(root, plan, [name], Path("effective") / name, hash_workers=args.cpus,
                          dependencies=dependencies)

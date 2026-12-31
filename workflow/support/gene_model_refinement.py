@@ -357,6 +357,7 @@ def freeze_native_split_panel(oriongeno, sources, anchor_root, anchor_sha, rescu
 
 def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_profiles=None, annevo_inputs=None, oriongeno_inputs=None, *, split_model_merges=None, model_repairs=None, transcriptome_inputs=None, rna_bam_dir=None, transcriptome_assembly_dir=None,
          assembly_genetic_codes=None, assembly_cpus=1, donor_plan=None, target=None, species_tree=None, accession_rna=None,
+         rrna_reference=None, final_audit=False, protein_evidence=None,
          cpus=1, min_cds_nt=short_cds.DEFAULT_MIN_CDS_NT, short_cds_exceptions=None, **parameters):
     if type(cpus) is not int or cpus < 1:
         raise ValueError('--cpus must be positive')
@@ -385,8 +386,10 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             files = [str(anchor_root / 'plan.json')]
             augmented = anchor_root / 'augmented'
             pool = anchors['request'].get('fixed_donor_pool')
-            if anchors['request'].get('rrna') and not pool:
-                raise ValueError('Use fixed-panel rescue before refinement with an rRNA screen')
+            if not pool:
+                rrna = anchors['request'].get('rrna')
+                if rrna:
+                    files.append(rrna['file'])
             if donor_plan and (not pool or Path(donor_plan).resolve() != Path(pool['root'])):
                 raise ValueError('Refinement donor plan must match the rescue donor plan')
             if pool:
@@ -528,6 +531,19 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
                     files.extend([str(receipt), *rrna_reports[name]])
         elif target:
             raise ValueError('--target requires a fixed donor plan')
+        if rrna_reference:
+            path = Path(rrna_reference).resolve(strict=True)
+            if rrna:
+                if str(path) != rrna['file']:
+                    raise ValueError('Refinement must use the frozen rRNA reference')
+            elif pool:
+                raise ValueError('Rebuild the unscreened donor panel before enabling rRNA screening')
+            else:
+                scanner = rescue.rescue_rrna.rna
+                rrna = {**scanner.reference(path), 'integration': scanner.checksum(rescue.rescue_rrna.__file__)}
+                files.append(rrna['file'])
+        if rrna:
+            rescue.rescue_rrna.separate(root, [rrna['file']])
         if sources.keys() & transcriptome_sources.keys():
             raise ValueError('A species may occur in only one of the genomic and transcriptome inputs')
         if not sources and not transcriptome_sources:
@@ -729,9 +745,17 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             request['target_species'] = targets
             request['fixed_donors'] = fixed_donors
             request['donor_plan_path'] = donor_plan_path
-            if rrna:
-                request.update(rrna=rrna, rrna_reports=rrna_reports)
-                rescue.rescue_rrna.validate(request)
+        if rrna:
+            request.update(rrna=rrna, rrna_reports=rrna_reports)
+            rescue.rescue_rrna.validate(request)
+        if final_audit:
+            request['final_audit'] = True
+        if protein_evidence and prediction_sources:
+            spec = protein_policy.freeze(protein_evidence, root)
+            if anchor_root and (prior := anchors['request'].get('protein_decision')):
+                rescue.require_same_key(prior['policy']['databases'], spec['policy']['databases'])
+            request['protein_decision'] = spec
+            request['files'][spec['file']] = spec['digest']
         if not edges and transcriptome_sources and len(sources) + len(transcriptome_sources) > 1:
             diamond = shutil.which('diamond')
             if not diamond:
@@ -944,10 +968,21 @@ def catalog_species(root, value, name):
                             donor_catalog_key(request, name), build_donor, guard, publication_guard=guard,
                             shared_cache=True, **options)
 
+    def publish(catalog, tmp):
+        if request.get('rrna') and not request.get('fixed_donors'):
+            # In a cohort each target can also be a donor. Do not delete input
+            # models. A gene-level edge cannot disambiguate its source isoform.
+            entries = ((c['candidate_id'], c['cds']) for gene in catalog['loci']
+                       for c in gene['candidates'] if c['cds'])
+            hits = rescue.rescue_rrna.rna.screen(request['rrna'], entries, tmp / 'rrna_isoforms.tsv')
+            catalog['rrna_excluded_edges'] = [gene['gene_id'] for gene in catalog['loci']
+                                               if any(c['candidate_id'] in hits for c in gene['candidates'])]
+        write_catalog(catalog, tmp)
+
     def build(tmp):
         transcriptome_source = value['request'].get('transcriptome_sources', {}).get(name)
         if transcriptome_source:
-            write_catalog(transcriptome.build_catalog(name, transcriptome_source), tmp)
+            publish(transcriptome.build_catalog(name, transcriptome_source), tmp)
             return
         source = value['request']['sources'][name]
         catalog = build_catalog(name, source['fasta'], source['gff'], source['genome'], source['genetic_code'])
@@ -974,7 +1009,7 @@ def catalog_species(root, value, name):
                     paths = candidate.get('support', {}).get('rna_paths', [])
                     status = 'accepted' if candidate['quality'].get('valid_orf') else 'proposal'
                     set_representative_admission({'candidate': candidate, 'rna_paths': paths, 'status': status}, True, params)
-        write_catalog(catalog, tmp)
+        publish(catalog, tmp)
     return stage(root, Path('catalog') / name, {}, build, [name])
 
 
@@ -1340,9 +1375,16 @@ def _correspondence(root, value, db, cpus, comparison_cache, anchor_plan=None, p
                     edges.extend(refinement_transcriptome_edges.infer_edges(
                         db, value['species'], request['transcriptome_sources'], executable,
                         request['parameters'], scratch, cpus))
+        blocked = set()
+        if request.get('rrna') and not request.get('fixed_donors'):
+            for species in value['species']:
+                metadata = json.loads((catalog_directory(root, value, species) / 'catalog_metadata.json').read_text())
+                blocked.update((species, gene) for gene in metadata['rrna_excluded_edges'])
         unique = {}
         for e in edges:
             key = tuple(sorted(((e['species_a'], e['gene_a']), (e['species_b'], e['gene_b']))))
+            if blocked and not blocked.isdisjoint(key):
+                continue
             old = unique.get(key)
             if old is None or old['ambiguous'] and not e['ambiguous']:
                 unique[key] = e
@@ -4720,7 +4762,7 @@ def native_fission_blocks(root, request, selection, selection_sha, proof, used_r
 
 def effective_policy_key(request, mode, evidence, split_busco=None):
     key = refinement_protein_boundaries.mode_key(mode)
-    audit = {'final_audit': digest(Path(refinement_final_audit.__file__))} if request.get('rrna') else {}
+    audit = {'final_audit': digest(Path(refinement_final_audit.__file__))} if request.get('rrna') or request.get('final_audit') else {}
     if evidence is None:
         if split_busco is not None:
             raise ValueError('--split-busco requires --protein-evidence')
@@ -4732,7 +4774,10 @@ def effective_policy_key(request, mode, evidence, split_busco=None):
         path = Path(request['rescue_output']) / 'plan.json'
         raw = path.read_bytes()
         rescue.require_same_key(request['files'][str(path)], hashlib.sha256(raw).hexdigest())
-        cache = json.loads(raw)['request'].get('admission_cache') or {}
+        upstream = json.loads(raw)['request']
+        if prior := upstream.get('protein_decision'):
+            rescue.require_same_key(prior['policy']['databases'], evidence.contract['databases'])
+        cache = upstream.get('admission_cache') or {}
         contract = cache.get('contract', {})
         if contract.get('scope') == 'protein_evidence':
             rescue.require_same_key(contract['policy']['databases'], evidence.contract['databases'])
@@ -4751,6 +4796,7 @@ def effective_policy_key(request, mode, evidence, split_busco=None):
 
 
 def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_evidence=None, split_busco=None):
+    protein_evidence = protein_policy.from_plan(value['request'].get('protein_decision'), root, cpus, protein_evidence)
     pilot_key = effective_policy_key(value['request'], protein_boundary_mode, protein_evidence, split_busco)
     if split_busco is not None:
         split_busco.check(output=root)
@@ -5015,14 +5061,14 @@ def finalize(root, value, *, cpus=1, protein_boundary_mode='default', protein_ev
             rescue.write_tsv(tmp / 'inputs.tsv', fields, [[r[k] for k in fields] for r in rows])
         sequence_summary = (write_sequence_view(tmp, db, request, selected_by_species, retired_by_species, coding_audit)
                             if request.get('transcriptome_sources') else {})
-        if request.get('rrna'):
+        if request.get('rrna') or request.get('final_audit'):
             audit = {}
             for name in sorted(targets):
                 genomic = name in request['sources']
                 base = tmp if genomic else tmp / 'sequence'
                 code = request['sources' if genomic else 'transcriptome_sources'][name]['genetic_code']
                 audit[name] = refinement_final_audit.audit(
-                    tmp / 'final_audit' / name, name, request['rrna'],
+                    tmp / 'final_audit' / name, name, request.get('rrna'),
                     final_path(base / ('analysis_cds' if genomic else 'species_cds') / (name + '.fa')),
                     final_path(base / 'species_protein' / (name + '.fa')), code,
                     final_path(base / 'analysis_gff' / (name + '.gff3')) if genomic else None,
@@ -5268,6 +5314,7 @@ def inspect_stages(root, value, cpus=1, *, effective_verification=None, protein_
     current upstream stages. Reconstruct those keys from the frozen plan and
     the current dependency receipts without building or repairing anything.
     """
+    protein_evidence = protein_policy.from_plan(value['request'].get('protein_decision'), root, cpus, protein_evidence)
     plan_hash = digest(root / 'plan.json')
     verify = _receipt_verifier(cpus)
     verified_view = None
@@ -5394,6 +5441,9 @@ def parser():
     prep.add_argument('--cpus', type=int, default=1)
     prep.add_argument('--transcriptome-inputs', type=Path, help='Assembly species TSV: species,cds,transcript_gene_map[,genetic_code]')
     prep.add_argument('--rescue-output', type=Path)
+    prep.add_argument('--rrna-reference', type=Path, help='Inherit screened plans or specify a reference for final QC')
+    prep.add_argument('--final-audit', action='store_true', help='Audit final sequences and junctions even without an rRNA screen')
+    prep.add_argument('--protein-evidence', type=Path, help='Freeze a protein evidence configuration for finalization and QC')
     prep.add_argument('--donor-plan', type=Path, help='Frozen rescue donor plan for one transcriptome target; genomic targets inherit it from rescue')
     prep.add_argument('--target', help='Species to discover in a shared transcriptome assembly directory')
     prep.add_argument('--edges', type=Path)
@@ -5478,18 +5528,19 @@ def _main(args):
              transcriptome_assembly_dir=args.transcriptome_assembly_dir,
              assembly_genetic_codes=args.assembly_genetic_codes, assembly_cpus=args.assembly_cpus, donor_plan=args.donor_plan, target=args.target,
              species_tree=args.species_tree, accession_rna=args.accession_rna, cpus=args.cpus,
+             rrna_reference=args.rrna_reference, final_audit=args.final_audit, protein_evidence=args.protein_evidence,
              short_cds_exceptions=args.short_cds_exceptions,
              **{k: getattr(args, k) for k in DEFAULTS})
         return
     if args.cpus < 1:
         raise ValueError('--cpus must be positive')
     root = args.output.resolve()
+    value = load(root)
     split_busco = None
     if getattr(args, 'split_busco', None):
-        if not args.protein_evidence:
+        if not args.protein_evidence and not value['request'].get('protein_decision'):
             raise ValueError('--split-busco requires --protein-evidence')
         split_busco = refinement_split_busco.SplitBusco(args.split_busco)
-    value = load(root)
     evidence = None
     if getattr(args, 'protein_evidence', None):
         roots = [root]

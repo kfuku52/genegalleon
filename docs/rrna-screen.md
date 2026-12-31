@@ -31,7 +31,20 @@ carry over to another worker or replace the publication check.
 
 ## Screen donors and new rescue paths
 
-This is opt-in. Add `--rrna-reference /project/rrna.fa.gz` to
+The input-generation entrypoint defaults to `auto`. A screened fixed panel
+provides the reference. An unscreened panel requires a rebuild or an explicit
+`off`. With no panel, a screened rescue passes its reference to refinement.
+Otherwise the first use downloads the [Rfam Stockholm seed alignments](https://docs.rfam.org/en/latest/api.html#stockholm-format-alignment)
+for RF00001, RF00002, RF01960 and RF02543 (5S, 5.8S, eukaryotic small and
+large subunit rRNA). This general reference has no project-specific entries
+added. Supply a curated FASTA to tailor coverage. The workflow verifies the
+source checksums, strips alignment gaps, converts U to T, deduplicates exact
+sequences and caches the FASTA and manifest under `downloads/gene_model_rrna`.
+If the server changes a seed, verify the release before updating the hashes.
+To populate the cache before compute jobs, run
+`python workflow/support/rrna_reference.py --cache /workspace/downloads/gene_model_rrna`.
+
+For direct CLI runs, add `--rrna-reference /project/rrna.fa.gz` to
 `rescue_gene_models.py plan` when building the
 [fixed donor panel](gene-model-rescue.md#fixed-donor-panel) and when planning
 each genomic target. Run `prepare` for the panel before planning targets.
@@ -56,6 +69,9 @@ named `RESCUE_ROOT.guide_tree` so a new run starts with an empty root.
 - `augmented/rrna/SPECIES/` contains the input and anchor audits plus a
   final check of every new primary and alternative CDS. A remaining hit
   stops publication. JSON companions give counts and reference provenance.
+- In a cohort without a fixed panel, refinement preserves target models and
+  masks correspondence edges incident on a locus with a matching isoform.
+  See `rrna_excluded_edges` in the catalog metadata.
 - [Fixed-panel refinement](gene-model-refinement.md#use-the-same-fixed-donors-for-rescue-and-refinement)
   inherits the screen for both genome and transcriptome targets. The donor
   catalog checks reconstructed CDS separately in `rrna_isoforms.tsv` and

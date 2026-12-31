@@ -52,7 +52,10 @@ gene_model_rescue_guide_minimum_shared="${gene_model_rescue_guide_minimum_shared
 gene_model_rescue_guide_dir="${gene_model_rescue_guide_dir:-}"
 gene_model_rescue_guide_cache="${gene_model_rescue_guide_cache:-}"
 gene_model_rescue_dir="${gene_model_rescue_dir:-}"
-gene_model_rescue_rrna_reference="${gene_model_rescue_rrna_reference:-}"
+gene_model_rescue_rrna_reference="${gene_model_rescue_rrna_reference-auto}"
+gene_model_rescue_oriongeno_genomewide="${gene_model_rescue_oriongeno_genomewide:-1}"
+gene_model_protein_evidence="${gene_model_protein_evidence-auto}"
+gene_model_final_audit="${gene_model_final_audit:-1}"
 gene_model_rescue_prediction_cache="${gene_model_rescue_prediction_cache:-}"
 gene_model_rescue_model_storage="${gene_model_rescue_model_storage:-compact}"
 gene_model_rescue_diagnostics="${gene_model_rescue_diagnostics:-}"
@@ -235,6 +238,8 @@ for binary_flag_name in \
   run_gene_model_rescue \
   run_gene_model_rescue_swissprot \
   gene_model_rescue_genome_fallback \
+  gene_model_rescue_oriongeno_genomewide \
+  gene_model_final_audit \
   gene_model_rescue_retain_search_inputs \
   run_multispecies_summary \
   run_generate_species_trait \
@@ -311,6 +316,7 @@ case "${gene_model_refinement_dir}" in /*) ;; *) gene_model_refinement_dir="${PW
 gene_model_rescue_dir="${gene_model_rescue_dir:-${input_generation_root}/gene_model_rescue}"
 case "${gene_model_rescue_dir}" in /*) ;; *) gene_model_rescue_dir="${PWD}/${gene_model_rescue_dir}" ;; esac
 case "${gene_model_rescue_swissprot_dir}" in ""|/*) ;; *) gene_model_rescue_swissprot_dir="${PWD}/${gene_model_rescue_swissprot_dir}" ;; esac
+[[ "${gene_model_rescue_rrna_reference}" != off ]] || gene_model_rescue_rrna_reference=""
 if [[ -n "${gene_model_rescue_rrna_reference}" && -z "${gene_model_rescue_guide_dir}" ]]; then
   gene_model_rescue_guide_dir="${gene_model_rescue_dir%/}.guide_tree"
 fi
@@ -319,7 +325,8 @@ gene_model_rescue_guide_cache="${gene_model_rescue_guide_cache:-$(dirname "${gen
 case "${gene_model_rescue_guide_dir}" in /*) ;; *) gene_model_rescue_guide_dir="${PWD}/${gene_model_rescue_guide_dir}" ;; esac
 case "${gene_model_rescue_guide_cache}" in /*) ;; *) gene_model_rescue_guide_cache="${PWD}/${gene_model_rescue_guide_cache}" ;; esac
 case "${gene_model_rescue_donor_plan:-}" in ""|/*) ;; *) gene_model_rescue_donor_plan="${PWD}/${gene_model_rescue_donor_plan}" ;; esac
-case "${gene_model_rescue_rrna_reference}" in ""|/*) ;; *) gene_model_rescue_rrna_reference="${PWD}/${gene_model_rescue_rrna_reference}" ;; esac
+case "${gene_model_protein_evidence}" in ""|auto|off|/*) ;; *) gene_model_protein_evidence="${PWD}/${gene_model_protein_evidence}" ;; esac
+case "${gene_model_rescue_rrna_reference}" in ""|auto|/*) ;; *) gene_model_rescue_rrna_reference="${PWD}/${gene_model_rescue_rrna_reference}" ;; esac
 case "${gene_model_rescue_tree}" in auto|/*) ;; *) gene_model_rescue_tree="${PWD}/${gene_model_rescue_tree}" ;; esac
 case "${gene_model_rescue_gemoma_jar}" in ""|/*) ;; *) gene_model_rescue_gemoma_jar="${PWD}/${gene_model_rescue_gemoma_jar}" ;; esac
 input_generation_tmp_root="${input_generation_root}/tmp"
@@ -2712,6 +2719,45 @@ refinement_has_genomes() {
   return 1
 }
 
+resolve_gene_model_rrna_reference() {
+  local root
+  local -a args=()
+  case "${gene_model_rescue_rrna_reference}" in
+    ""|off) gene_model_rescue_rrna_reference=""; return 0 ;;
+    auto)
+      root=$(workspace_downloads_root "${gg_workspace_dir}") || return $?
+      if [[ -n "${gene_model_rescue_donor_plan:-}" ]]; then
+        args+=(--donor-plan "${gene_model_rescue_donor_plan}")
+      elif [[ -n "${1:-}" ]]; then
+        args+=(--rescue-plan "$1")
+      fi
+      gene_model_rescue_rrna_reference=$(python "${gg_support_dir}/rrna_reference.py" \
+        --cache "${root}/gene_model_rrna" "${args[@]}") || return $?
+      ;;
+  esac
+}
+
+resolve_gene_model_protein_evidence() {
+  local prefix metadata database root
+  case "${gene_model_protein_evidence}" in
+    ""|off) gene_model_protein_evidence=""; return 0 ;;
+    auto)
+      if ! command -v mmseqs >/dev/null || ! command -v omamer >/dev/null; then
+        echo "Decision evidence requires MMseqs2 and OMAmer. Use a complete runtime or set gene_model_protein_evidence=off." >&2
+        return 1
+      fi
+      prefix=$(ensure_uniprot_sprot_mmseqs_db "${gg_workspace_dir}") || return $?
+      metadata=$(ensure_uniprot_sprot_metadata_tsv "${gg_workspace_dir}" "${prefix}") || return $?
+      database=$(ensure_omark_database "${gg_workspace_dir}" "${omark_db_path}") || return $?
+      root="${gg_workspace_dir}/.gg_cache/gene_model_protein_evidence"
+      mkdir -p "${root}" || return $?
+      gene_model_protein_evidence=$(python "${gg_support_dir}/protein_evidence.py" pin \
+        --swissprot-prefix "${prefix}" --swissprot-metadata "${metadata}" --omamer-db "${database}" \
+        --cache "${root}/cache" --search-scope decision --output "${root}/decision.json") || return $?
+      ;;
+  esac
+}
+
 prepare_gene_model_rescue() {
   local rescue_tree="${gene_model_rescue_tree}"
   local -a rescue_args=() guide_assembly_args=()
@@ -2759,11 +2805,15 @@ prepare_gene_model_rescue() {
   [[ -z "${gene_model_short_cds_exceptions}" ]] || rescue_args+=(--short-cds-exceptions "${gene_model_short_cds_exceptions}")
   [[ -z "${assembly_dir}" ]] || rescue_args+=(--transcriptome-assembly-dir "${assembly_dir}")
   [[ -z "${gene_model_rescue_model_repair_targets}" ]] || rescue_args+=(--model-repair-targets "${gene_model_rescue_model_repair_targets}")
+  resolve_gene_model_rrna_reference || return $?
+  resolve_gene_model_protein_evidence || return $?
+  [[ -z "${gene_model_protein_evidence}" ]] || rescue_args+=(--protein-evidence "${gene_model_protein_evidence}")
   [[ -z "${gene_model_rescue_rrna_reference}" ]] || rescue_args+=(--rrna-reference "${gene_model_rescue_rrna_reference}")
   [[ -z "${gene_model_rescue_prediction_cache}" ]] || rescue_args+=(--prediction-cache "${gene_model_rescue_prediction_cache}")
   local oriongeno_inputs
   oriongeno_inputs=$(resolve_oriongeno_candidate_inputs) || return $?
   [[ -z "${oriongeno_inputs}" ]] || rescue_args+=(--oriongeno-inputs "${oriongeno_inputs}")
+  [[ -z "${oriongeno_inputs}" || ${gene_model_rescue_oriongeno_genomewide} -eq 0 ]] || rescue_args+=(--oriongeno-genomewide)
   case "${gene_model_rescue_oriongeno_without_donor}" in
     0) ;;
     1) [[ -z "${oriongeno_inputs}" ]] || rescue_args+=(--oriongeno-without-donor) ;;
@@ -2905,6 +2955,13 @@ prepare_gene_model_refinement() {
   fi
   [[ -z "${gene_model_annevo_inputs:-}" ]] || refinement_args+=(--annevo-inputs "${gene_model_annevo_inputs}")
   [[ -z "${gene_model_species_profiles}" ]] || refinement_args+=(--species-profiles "${gene_model_species_profiles}")
+  resolve_gene_model_rrna_reference "${anchor_dir:-}" || return $?
+  [[ -z "${gene_model_rescue_rrna_reference}" ]] || refinement_args+=(--rrna-reference "${gene_model_rescue_rrna_reference}")
+  [[ "${gene_model_final_audit}" != 1 ]] || refinement_args+=(--final-audit)
+  if [[ ${genomic_inputs} -eq 1 ]]; then
+    resolve_gene_model_protein_evidence || return $?
+    [[ -z "${gene_model_protein_evidence}" ]] || refinement_args+=(--protein-evidence "${gene_model_protein_evidence}")
+  fi
   python "${gg_support_dir}/gene_model_refinement.py" "${refinement_args[@]}"
 }
 

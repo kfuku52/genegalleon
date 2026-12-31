@@ -1,6 +1,8 @@
 # Synteny-guided gene-model rescue
 
-For the opt-in [combined Swiss-Prot and OMAmer pilot](protein-evidence.md), use the direct stage commands.
+The input-generation entrypoint enables [decision evidence](protein-evidence.md)
+and [rRNA screening](rrna-screen.md) when the stage is requested.
+See [stage defaults and overrides](configuration-and-common-parameters.md#gene-model-rescue-and-refinement-defaults).
 
 ## Complete CDS length at admission
 
@@ -52,6 +54,9 @@ not repeat Miniprot, DIAMOND or OrionGeno. Use a separate output directory.
 
 ## Evaluate native predictions outside nominated regions
 
+With OrionGeno inputs, the input-generation entrypoint enables genomewide
+search independently of the donor-free admission setting. Set
+`GG_INPUT_GENE_MODEL_RESCUE_ORIONGENO_GENOMEWIDE=0` to disable the search.
 The independent CLI's opt-in `plan --oriongeno-genomewide --oriongeno-inputs
 native.tsv` evaluates each native coding isoform without same-strand CDS overlap
 with the original annotation. The ordinary bounded route remains enabled for

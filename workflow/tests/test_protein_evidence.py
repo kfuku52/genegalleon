@@ -510,6 +510,28 @@ def test_warm_policy_does_not_reread_database_bytes(databases, monkeypatch):
         assert reads[name] == 1
 
 
+def test_pinned_session_reuse_checks_identity_for_each_species(databases, monkeypatch):
+    config, _ = databases
+    root = config.parent / 'rescue'
+    spec = pe.freeze(config, root)
+    module = import_module(pe.FreshDigestBatch.__module__)
+    reads = Counter()
+    original = module.digest
+
+    def count(path):
+        reads[Path(path).name] += 1
+        return original(path)
+
+    monkeypatch.setattr(module, 'digest', count)
+    session = None
+    for _ in range(6):
+        session = pe.from_plan(spec, root, 2, session)
+    assert reads['oma.h5'] == reads['sp.mmseqs'] == 1
+    (config.parent / 'oma.h5').write_text('replacement')
+    with pytest.raises(OSError, match='File changed'):
+        pe.from_plan(spec, root, 2, session)
+
+
 def test_ordinary_advisory_search_remains_independent(databases):
     config, calls = databases
     session = pe.ProteinEvidence(config, 2)
