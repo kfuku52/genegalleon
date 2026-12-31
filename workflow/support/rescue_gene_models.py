@@ -3964,7 +3964,11 @@ def main():
     # receipts. Retain their full first verification for this command.
     proof = (ReceiptSnapshot(lambda directory, key: verified(directory, key, hash_workers=args.cpus))
              if args.command == "run" else contextlib.nullcontext())
-    with proof as dependencies:
+    index_context = contextlib.nullcontext()
+    if args.command in {"run", "predict", "postprocess", "rescue", "finalize"} and len(plan["species"]) == 1:
+        from gene_model_catalog import target_genome_index
+        index_context = target_genome_index(plan["request"]["sources"][plan["species"][0]]["genome"])
+    with proof as dependencies, index_context:
         if args.command in {"rescue", "run", "predict", "postprocess"}:
             indices = [args.task_index] if getattr(args, "task_index", None) else range(1, len(plan["species"]) + 1)
             # One verification boundary per command. Recheck the inventory

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from pathlib import Path
 
 from Bio.Data import CodonTable
@@ -68,6 +69,58 @@ def _formatted_id(species, source_id):
     return value if value.startswith(species + "_") else sanitize_identifier(species + "_" + value)
 
 
+_INDEX_SCOPE = ContextVar("target_genome_index", default=None)
+
+
+@contextlib.contextmanager
+def target_genome_index(path):
+    """Keep one private, uncompressed reference for this command's single target.
+
+    Open a separate htslib handle at each use. Never share donor scratch,
+    child-process state, or the caller's explicit persistent cache here.
+    """
+    if not path or os.environ.get("GG_GENOME_INDEX_CACHE"):
+        yield
+        return
+    requested = Path(path)
+    source = requested.resolve()
+    if not source.name.lower().endswith(".gz"):
+        yield
+        return
+    owner = os.getpid()
+    staged = None
+    with contextlib.ExitStack() as stack:
+        def check():
+            if (requested.resolve() != source or _stat_identity(source) != identity
+                    or any(p.is_symlink() or _stat_identity(p) != sig for p, sig in members)):
+                raise OSError("Genome or scratch index changed during use: " + str(source))
+
+        def lookup(candidate):
+            nonlocal staged, identity, members
+            if candidate != source or owner != os.getpid():
+                return None
+            if staged is None:
+                identity = _stat_identity(source)
+                work = stack.enter_context(tempfile.TemporaryDirectory(prefix="gg-target-genome-"))
+                temp = Path(work) / "genome.fa"
+                create_index(source, temp)
+                members = [(p, _stat_identity(p)) for p in (temp, temp.with_suffix(".fa.fai"))]
+                check()
+                staged = temp
+            else:
+                check()
+            return staged, check
+
+        identity = members = None
+        token = _INDEX_SCOPE.set(lookup)
+        try:
+            yield
+            if staged is not None:
+                check()
+        finally:
+            _INDEX_SCOPE.reset(token)
+
+
 @contextlib.contextmanager
 def indexed_genome(path):
     """Index a scratch link/copy, keeping genome FASTA and its directory intact."""
@@ -103,6 +156,14 @@ def indexed_genome(path):
         check()
         if not verified(staged.parent, key):
             raise OSError("Indexed genome cache changed during use")
+        return
+    lookup = _INDEX_SCOPE.get()
+    shared = lookup(path) if lookup is not None else None
+    if shared is not None:
+        staged, check = shared
+        with contextlib.closing(pysam.FastaFile(str(staged))) as genome:
+            yield genome
+        check()
         return
     with tempfile.TemporaryDirectory(prefix="gg-isoform-genome-") as scratch:
         staged = Path(scratch) / "genome.fa"

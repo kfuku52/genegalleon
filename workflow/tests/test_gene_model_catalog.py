@@ -707,3 +707,57 @@ def test_reconstruct_sequence_retains_other_genome_reference_protocol(monkeypatc
         MODULE.reconstruct_sequence([[0, 3, 0]], "absent", "+", genome)
     if without_pysam:
         assert "pysam" not in sys.modules
+
+
+def test_target_index_is_lazy_local_and_separates_handles(tmp_path, monkeypatch):
+    monkeypatch.delenv("GG_GENOME_INDEX_CACHE", raising=False)
+    target = tmp_path / "target.fa.gz"
+    donor = tmp_path / "other.fa.gz"
+    target.write_bytes(gzip.compress(b">a\nACGT\n"))
+    donor.write_bytes(gzip.compress(b">a\nCCTT\n"))
+    built = []
+    original = MODULE.create_index
+
+    def count(source, staged):
+        built.append(staged)
+        original(source, staged)
+
+    monkeypatch.setattr(MODULE, "create_index", count)
+    with MODULE.target_genome_index(target):
+        assert not built
+        with MODULE.indexed_genome(target) as genome, MODULE.indexed_genome(target) as other:
+            assert genome is not other and genome.fetch("a") == other.fetch("a") == "ACGT"
+        with MODULE.indexed_genome(donor) as genome:
+            assert genome.fetch("a") == "CCTT"
+        assert not built[1].exists()
+        with MODULE.indexed_genome(target) as genome:
+            assert genome.fetch("a") == "ACGT"
+        assert len(built) == 2
+    assert not built[0].exists()
+    with MODULE.indexed_genome(target) as genome:
+        assert genome.fetch("a") == "ACGT"
+    assert len(built) == 3 and not built[2].exists()
+    assert set(tmp_path.iterdir()) == {target, donor}
+
+
+@pytest.mark.parametrize("change", ["source", "fasta", "index", "raise"])
+def test_target_index_invalidated_and_cleaned_up(tmp_path, monkeypatch, change):
+    monkeypatch.delenv("GG_GENOME_INDEX_CACHE", raising=False)
+    path = tmp_path / "source.fa.gz"
+    path.write_bytes(gzip.compress(b">a\nACGT\n"))
+    with pytest.raises(OSError, match="changed during use|abort"), MODULE.target_genome_index(path):
+        with MODULE.indexed_genome(path) as genome:
+            staged = Path(MODULE.os.fsdecode(genome.filename))
+        if change == "raise":
+            raise OSError("abort")
+        if change == "source":
+            path.write_bytes(gzip.compress(b">a\nCCGG\n"))
+        elif change == "fasta":
+            staged.write_bytes(b">a\nGGAA\n")
+        else:
+            staged.with_suffix(".fa.fai").write_bytes(b"")
+        with MODULE.indexed_genome(path):
+            pytest.fail("stale index was opened")
+    assert not staged.parent.exists()
+    with MODULE.target_genome_index(path), MODULE.indexed_genome(path) as genome:
+        assert genome.fetch("a") == ("CCGG" if change == "source" else "ACGT")

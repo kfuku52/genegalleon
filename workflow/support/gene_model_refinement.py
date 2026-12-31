@@ -69,6 +69,7 @@ try:
         build_catalog,
         collapse_coge_export_copies,
         indexed_genome,
+        target_genome_index,
         validate_candidate,
         write_catalog,
     )
@@ -117,6 +118,7 @@ except ImportError:
         build_catalog,
         collapse_coge_export_copies,
         indexed_genome,
+        target_genome_index,
         validate_candidate,
         write_catalog,
     )
@@ -5553,19 +5555,24 @@ def _main(args):
         if not 1 <= args.task_index <= len(names):
             raise ValueError('Invalid task index')
         names = [names[args.task_index - 1]]
-    if args.command == 'catalog':
-        _build_catalogs(root, value, names, args.cpus)
-    if args.command in {'correspondence', 'run'}:
-        correspondence(root, value, args.cpus, args.comparison_cache)
-    if args.command in {'select', 'run'}:
-        select(root, value, cpus=args.cpus)
-    if args.command in {'predict', 'run'}:
-        for name in names:
-            predict_species(root, value, name, args.cpus)
-    if args.command in {'finalize', 'run'}:
-        finalize(root, value, cpus=args.cpus, protein_evidence=evidence, split_busco=split_busco)
-        if evidence is not None:
-            print(json.dumps({'protein_evidence_searches': evidence.counts}))
+    # Retain a single target across catalog construction, prediction and
+    # publication. A panel must never pin all of its donor genomes in scratch.
+    targets = target_species(value)
+    target = value['request'].get('sources', {}).get(targets[0]) if len(targets) == 1 else None
+    with target_genome_index(target.get('genome') if target else None):
+        if args.command == 'catalog':
+            _build_catalogs(root, value, names, args.cpus)
+        if args.command in {'correspondence', 'run'}:
+            correspondence(root, value, args.cpus, args.comparison_cache)
+        if args.command in {'select', 'run'}:
+            select(root, value, cpus=args.cpus)
+        if args.command in {'predict', 'run'}:
+            for name in names:
+                predict_species(root, value, name, args.cpus)
+        if args.command in {'finalize', 'run'}:
+            finalize(root, value, cpus=args.cpus, protein_evidence=evidence, split_busco=split_busco)
+            if evidence is not None:
+                print(json.dumps({'protein_evidence_searches': evidence.counts}))
     if args.command in {'status', 'qc'}:
         effective_verification = (FreshDigestBatch()
                                   if args.command == 'qc' and set(target_species(value)) & value['request']['sources'].keys()
