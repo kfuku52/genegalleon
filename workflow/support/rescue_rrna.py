@@ -7,8 +7,10 @@ from pathlib import Path
 
 if __package__:
     from . import rrna_screen as rna
+    from .shared_namespace_lock import parent_exclusive_owner
 else:
     import rrna_screen as rna
+    from shared_namespace_lock import parent_exclusive_owner
 
 
 def separate(root, paths):
@@ -29,10 +31,16 @@ def configure(root, args):
     if getattr(args, 'gemoma_jar', None):
         raise ValueError('GeMoMa requires unscreened donor GFFs. Disable it for rRNA screening.')
     separate(root, [path])
-    # No writes to a pre-existing, unrelated output tree.
-    if root.exists() and not (root / 'plan.json').is_file() and any(
-            p.name != '.plan.lock' or not p.is_file() for p in root.iterdir()):
-        raise ValueError('Choose an empty output directory for rRNA screening')
+    # The entrypoint locks a fresh directory before planning. Ignore only
+    # the launcher's own empty lock file and its active namespace.
+    if root.exists() and not (root / 'plan.json').is_file():
+        allowed = set()
+        lock = root / '.array-phase.lock'
+        if (not lock.is_symlink() and lock.is_file() and lock.stat().st_size == 0
+                and parent_exclusive_owner(lock)):
+            allowed.update((lock, lock.with_name(lock.name + '.namespace-v1')))
+        if any(p not in allowed and (p.name != '.plan.lock' or not p.is_file()) for p in root.iterdir()):
+            raise ValueError('Choose an empty output directory for rRNA screening')
     return {**rna.reference(path), 'integration': rna.checksum(__file__)}
 
 

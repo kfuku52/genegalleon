@@ -349,10 +349,26 @@ following defaults when planning a new analysis.
 
 | Setting | Default | Override |
 | --- | --- | --- |
+| `gene_model_keep_intermediates` | 0 retires private work after successful completion | 1 keeps checkpoints for replay |
 | `gene_model_rescue_oriongeno_genomewide` | 1 with native inputs | 0 limits the search to the other enabled routes |
 | `gene_model_rescue_rrna_reference` | `auto` inherits the screened panel or downloads [Rfam seeds](rrna-screen.md) | Local FASTA or `off` for new unscreened plans |
 | `gene_model_protein_evidence` | `auto` uses [decision-only searches](protein-evidence.md) for genomic models | Pinned JSON or `off` |
 | `gene_model_final_audit` | 1 records final CDS, translation and junction issues | 0 skips this audit only for unscreened plans |
+
+For a new entrypoint run, the last successful finalizer verifies the
+published outputs before removing registered Miniprot checkpoints, model
+stores, prepared comparisons, catalogs, indexes and selection work. Combined
+arrays wait for refinement. Keep the rescue `augmented/`, refinement
+`effective/`, worker exports, plans, receipts, audit and QC reports together.
+Downstream quantification uses the published `effective/inputs.tsv`.
+`.gg-products.json.gz` records retired work. After retirement use fresh
+output directories to recompute models.
+
+Set `GG_INPUT_GENE_MODEL_KEEP_INTERMEDIATES=1` **before planning** and keep
+it consistent across all phases for replay, fresh OMArk baseline computation, debugging or later refinement
+of a separate rescue run. Explicit search-input retention also keeps the work.
+Failed phases, pre-existing plans, direct low-level commands and shared caches
+are outside automatic cleanup.
 
 A fixed donor panel is a project input. Set `gene_model_rescue_donor_plan`
 to use one. For a fully fixed 12-species panel, set

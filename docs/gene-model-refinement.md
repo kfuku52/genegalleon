@@ -4,6 +4,10 @@ The input-generation entrypoint enables [decision evidence](protein-evidence.md)
 and [rRNA screening](rrna-screen.md) when the stage is requested.
 See [stage defaults and overrides](configuration-and-common-parameters.md#gene-model-rescue-and-refinement-defaults).
 
+For replay after a successful entrypoint run, set
+`GG_INPUT_GENE_MODEL_KEEP_INTERMEDIATES=1` before planning. Otherwise the
+finalizer retires private catalog, selection and prediction work after QC.
+
 GeneGalleon can preserve all annotated coding isoforms, select corresponding
 isoforms across species, revise incomplete existing models, and add supported
 coding paths. This is opt-in. Ordinary input generation and longest-CDS behavior

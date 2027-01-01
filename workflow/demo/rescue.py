@@ -1,5 +1,6 @@
 """Recover a deliberately hidden marker and quantify the refined transcripts."""
 
+import random
 import shutil
 
 from workflow.demo import checks, dataset, runner
@@ -24,6 +25,9 @@ def prepare(src, ws):
     dataset.write(
         ws / "panel.nwk", "(Amborella_trichopoda:100,(Arabidopsis_thaliana:49,Cephalotus_follicularis:49)n3:51)n0;\n"
     )
+    # A deterministic negative control exercises screening without downloading Rfam.
+    control = "".join(random.Random(812).choices("ACGT", k=600))
+    dataset.write(ws / "decoy.fa", f">synthetic_negative_control\n{control}\n")
     (ws / "assets").mkdir()
     for species in sorted(PANEL):
         for original in (src / "assets").glob(species + ".*"):
@@ -51,6 +55,8 @@ def prepare(src, ws):
         run_gene_model_rescue=1,
         run_gene_model_refinement=1,
         run_gene_model_rescue_swissprot=1,
+        gene_model_rescue_rrna_reference="/workspace/decoy.fa",
+        gene_model_protein_evidence="off",  # No OMA database in this offline fixture. Keep Swiss-Prot QC.
         gene_model_rescue_tree="/workspace/panel.nwk",
         gene_model_rescue_common_references=2,
         gene_model_rescue_nearest_references=1,
@@ -65,6 +71,11 @@ def rescued_gene(ws):
 
 def check(ws, _):
     base = ws / "output/input_generation"
+    for stage in ("gene_model_rescue", "gene_model_refinement"):
+        root = base / stage
+        require((root / ".gg-products.json.gz").is_file(), f"Missing cleanup record for {stage}")
+        for name in ("genome.unique.gff", "intervals.zip", "loci.sqlite3", "catalog.json", "genes.pep"):
+            require(not any(root.rglob(name)), f"Intermediate retained in {stage}: {name}")
     panel = checks.indexed(base / "gene_model_rescue/augmented/inputs.tsv", "species")
     require(
         panel.keys() == PANEL

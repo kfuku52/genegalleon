@@ -21,6 +21,7 @@ source "${gg_support_dir}/gg_busco.sh"
 
 config_file="${config_file:-gg_input_generation_entrypoint.sh}"
 input_generation_mode="${input_generation_mode:-single}"
+gene_model_keep_intermediates="${gene_model_keep_intermediates-0}"
 run_gene_model_refinement="${run_gene_model_refinement:-0}"
 gene_model_refinement_dir="${gene_model_refinement_dir:-}"
 gene_model_refinement_policy="${gene_model_refinement_policy:-conserved}"
@@ -234,6 +235,7 @@ for binary_flag_name in \
   run_validate_inputs \
   run_cds_fx2tab \
   run_species_busco \
+  gene_model_keep_intermediates \
   run_gene_model_refinement \
   run_gene_model_rescue \
   run_gene_model_rescue_swissprot \
@@ -906,6 +908,7 @@ write_gg_input_generation_summary_on_exit() {
 array_lock_paths=()
 array_lock_tokens=()
 array_lock_modes=()
+gene_model_cleanup_armed=0
 
 input_generation_lock() {
   local path=$1 mode=$2 token
@@ -924,11 +927,31 @@ input_generation_lock() {
   array_lock_modes+=("${mode}")
 }
 
+cleanup_gene_model_outputs() {
+  local i
+  for ((i=0; i<${#array_lock_paths[@]}; i++)); do
+    [[ ${array_lock_modes[i]} == exclusive ]] || continue
+    case "${array_lock_paths[i]}" in
+      "${gene_model_rescue_dir}/.array-phase.lock") export GG_PRUNE_TOKEN_RESCUE="${array_lock_tokens[i]}" ;;
+      "${gene_model_refinement_dir}/.array-phase.lock") export GG_PRUNE_TOKEN_REFINEMENT="${array_lock_tokens[i]}" ;;
+    esac
+  done
+  python "${gg_support_dir}/gene_model_output_cleanup.py" --protect \
+    "${input_dir:-}" "${download_dir:-}" "${gene_model_rescue_donor_plan:-}" \
+    "${gg_workspace_input_dir:-}" "${gg_workspace_downloads_dir:-}" "${omark_db_path:-}" \
+    "${gene_model_rescue_prediction_cache:-}" "${gene_model_rescue_comparison_cache:-}" \
+    "${gene_model_rescue_guide_cache:-}" "${gene_model_genome_index_cache:-}" "${omark_cache_dir:-}" \
+    "${gene_model_rescue_swissprot_dir:-}"
+}
+
 input_generation_on_exit() {
   local status=$? index interrupted=0
   trap - EXIT
   (( status < 128 )) || interrupted=1
   write_gg_input_generation_summary_on_exit "${status}" || status=1
+  if [[ ${status} == 0 && ${gene_model_cleanup_armed} == 1 ]]; then
+    cleanup_gene_model_outputs || status=$?
+  fi
   if [[ ${interrupted} -eq 1 ]]; then
     echo "Interrupted input generation: retaining namespace locks until the job and its children are reconciled." >&2
     exit "${status}"
@@ -3021,6 +3044,19 @@ finish_gene_model_refinement() {
   echo "Refinement review and paired BUSCO comparison: ${refinement_review_dir}"
 }
 
+# Only the final consumer may retire fresh work. The array plan and every
+# worker see the same pair of roots, but a worker never performs cleanup.
+unset GG_PRUNE_RESCUE GG_PRUNE_REFINEMENT GG_PRUNE_TOKEN_RESCUE GG_PRUNE_TOKEN_REFINEMENT
+if [[ ${gene_model_keep_intermediates} == 0 && ${gene_model_rescue_retain_search_inputs} == 0 &&
+      ${dry_run} == 0 && ${download_only} == 0 ]]; then
+  if [[ ${run_gene_model_rescue} == 1 ]]; then
+    export GG_PRUNE_RESCUE="${gene_model_rescue_dir}"
+  fi
+  if [[ ${run_gene_model_refinement} == 1 ]]; then
+    export GG_PRUNE_REFINEMENT="${gene_model_refinement_dir}"
+  fi
+fi
+
 ensure_dir "${input_generation_root}"
 export GG_PERFORMANCE_DIR="${input_generation_root}/tmp/performance/$$"
 array_lock_mode=exclusive
@@ -3242,4 +3278,9 @@ if [[ ${cleanup_input_generation_tmp} -eq 1 && -d "${download_tmp_root}" ]]; the
   rm -rf -- "${download_tmp_root}"
 fi
 
+if [[ -n "${GG_PRUNE_REFINEMENT:-}" ]]; then
+  case "${input_generation_mode}" in single|refinement_finalize) gene_model_cleanup_armed=1 ;; esac
+elif [[ -n "${GG_PRUNE_RESCUE:-}" ]]; then
+  case "${input_generation_mode}" in single|rescue_finalize) gene_model_cleanup_armed=1 ;; esac
+fi
 echo "$(date): Exiting Singularity environment"

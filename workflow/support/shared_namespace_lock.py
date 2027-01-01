@@ -207,6 +207,16 @@ def namespace_lock(path: Path, *, exclusive: bool, nonblocking: bool = False,
             release(path, token, exclusive=exclusive)
 
 
+def parent_exclusive_owner(path: Path) -> dict | None:
+    """Recognize the live input-generation launcher, not an unrelated gate."""
+    state = inspect_lock(path)
+    owner = state["exclusive"]
+    if (not state["shared"] and isinstance(owner, dict) and owner.get("pid") == os.getppid()
+            and owner.get("host") == socket.gethostname() and owner.get("token")):
+        return owner
+    return None
+
+
 def inspect_lock(path: Path) -> dict:
     """Read owner evidence for explicit recovery; never steal or remove locks."""
     root = Path(str(path) + ".namespace-v1")

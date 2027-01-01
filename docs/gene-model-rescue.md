@@ -882,7 +882,8 @@ aggregation reuses verified worker QC even if `overwrite=1`. Array retries
 check the full dependency chain, including comparisons repaired successfully
 before the retry, instead of trusting a worker receipt alone.
 
-Completed comparisons additionally use a shared content cache, defaulting to
+The entrypoint keeps comparisons local until the last successful stage by default.
+With retained intermediates or the standalone CLI, the shared cache defaults to
 `OUTPUT_PARENT/gene_model_rescue_comparison_cache`. Override it with
 `--comparison-cache DIR` or `GG_INPUT_GENE_MODEL_RESCUE_COMPARISON_CACHE`.
 Cache keys bind both BED/protein files, species/direction, pair/self mode,

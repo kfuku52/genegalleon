@@ -98,6 +98,7 @@ gg_entrypoint_name="gg_input_generation_entrypoint.sh"
 ### Start: Modify this block to tailor your analysis ###
 
 # Workflow flags
+gene_model_keep_intermediates=0 # Set to 1 before planning to keep rescue/refinement work for replay.
 run_gene_model_refinement=0 # Opt-in all-isoform selection, existing-model revision and isoform addition.
 gene_model_refinement_dir="" # Blank uses output/input_generation/gene_model_refinement.
 gene_model_refinement_policy="conserved" # longest|conserved; representative ranking policy.
@@ -140,7 +141,7 @@ gene_model_rescue_guide_minimum_shared=50 # Minimum usable markers shared by eve
 gene_model_rescue_guide_dir="" # Blank uses rescue output/guide_tree or a sibling .guide_tree with rRNA screening.
 gene_model_rescue_guide_cache="" # Blank uses the rescue output's parent/busco_guide_sketch_cache.
 gene_model_rescue_dir="" # Rescue outputs; blank uses output/input_generation/gene_model_rescue.
-gene_model_rescue_comparison_cache="" # Shared hashed comparison cache; blank uses the rescue output's parent.
+gene_model_rescue_comparison_cache="" # Optional shared cache. Blank keeps comparisons local until retirement.
 gene_model_rescue_prediction_cache="" # Optional completed rescue output with frozen, verified predictions; every model is checked anew.
 gene_model_rescue_model_storage="compact" # Shared, compressed models; legacy explicitly retains JSON-array outputs.
 gene_model_rescue_diagnostics="" # Auto uses summaries with compact storage. Override with summary, full or legacy.
@@ -269,6 +270,10 @@ if [[ -n "${GG_INPUT_GBIF_MAX_DISTANCE_FROM_CENTROID_M:-}" || -n "${gbif_max_dis
 fi
 # Apply documented GG_INPUT_* overrides, then forward canonical config variables.
 gg_apply_registered_env_overrides "${gg_entrypoint_name}"
+case "${gene_model_keep_intermediates}" in
+  0|1) ;;
+  *) echo "gene_model_keep_intermediates must be 0 or 1" >&2; exit 1 ;;
+esac
 forward_config_vars_to_container_env "${gg_entrypoint_name}"
 
 # Keep per-provider input downloads modest by default; callers can override these

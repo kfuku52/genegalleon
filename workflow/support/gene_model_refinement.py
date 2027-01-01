@@ -365,6 +365,7 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
     if type(cpus) is not int or cpus < 1:
         raise ValueError('--cpus must be positive')
     root = Path(output).resolve()
+    rescue.gene_model_output_cleanup.check_writable(root)
     root.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(root / '.plan.lock'), ReceiptSnapshot(_receipt_verifier(cpus)) as rescue_proof:
         transcriptome_sources = {}
@@ -778,6 +779,7 @@ def plan(output, inputs=None, rescue_output=None, edges=None, rna=None, species_
             return previous
         value = {'request': request, 'species': sorted(sources.keys() | transcriptome_sources.keys())}
         atomic_json(path, value, immutable=True)
+        rescue.gene_model_output_cleanup.begin(root, 'refinement')
         return value
 
 

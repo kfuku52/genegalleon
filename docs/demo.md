@@ -167,7 +167,10 @@ The offline controls include the following.
   remain complete. The simulated diploid library must yield an AB peak
   and a successful diploid GenomeScope fit.
 - In a private three-species panel, Marker08 is hidden in the CDS and GFF.
-  The genome is unchanged. The recovered CDS and per-library read counts
+  The genome is unchanged. This offline case supplies a synthetic negative
+  rRNA control and tests Swiss-Prot QC with the bundled proteins. It omits
+  the external OMAmer and Swiss-Prot decision databases. Private work must
+  be retired before quantification. The recovered CDS and per-library read counts
   must match the original simulation. The separate localization fixture
   trains a tiny cdskit model with arbitrary labels.
 - JCVI must find 36 paired anchors on two synthetic chromosomes.

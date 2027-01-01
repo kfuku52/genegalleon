@@ -713,6 +713,7 @@ EOF
 run_species_omark
 omark_db_path
 omark_cache_dir
+gene_model_keep_intermediates
 run_gene_model_refinement
 gene_model_refinement_dir
 gene_model_refinement_policy

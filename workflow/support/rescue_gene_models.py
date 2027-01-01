@@ -40,6 +40,7 @@ from Bio.Seq import Seq
 
 try:
     import busco_reference_quality as busco_reference_implementation
+    import gene_model_output_cleanup
     import protein_evidence as protein_policy
     import rescue_rrna
     import short_cds_policy as short_cds
@@ -109,8 +110,8 @@ try:
     from stage_output_hashes import hash_outputs, hash_paths
 except ImportError:
     from . import busco_reference_quality as busco_reference_implementation
+    from . import gene_model_output_cleanup, rescue_rrna
     from . import protein_evidence as protein_policy
-    from . import rescue_rrna
     from . import short_cds_policy as short_cds
     from .busco_reference_quality import COMPARABLE_QUALITY, busco_quality, patristic_distances
     from .cds_model_normalisation import CdsModelNormaliser, phase_conventions
@@ -344,6 +345,7 @@ def guide_evidence(path, tree_path, expected_inputs=None, nearest_references=Non
 
 def build_plan(args):
     root = args.output.resolve()
+    gene_model_output_cleanup.check_writable(root)
     screen = rescue_rrna.configure(root, args)
     root.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(root / ".plan.lock"):
@@ -628,6 +630,7 @@ def build_plan(args):
             for file in ("selection.nwk", "quality.tsv", "references.nwk", "references.tsv"):
                 shutil.copyfile(tmp / file, root / file)
             atomic_json(path, plan, immutable=True)
+            gene_model_output_cleanup.begin(root, "rescue")
         return plan
 
 
@@ -755,6 +758,8 @@ def recover_publication(dest, journal, token):
 def stage(root, relative, key, builder, guard=None, hash_workers=1, publication_guard=None, reuse=None, verify=None,
           *, shared_cache=False):
     """Publish only complete jobs; retain their diagnostics after failed attempts."""
+    if not shared_cache:
+        gene_model_output_cleanup.check_writable(root)
     dest = root / relative
     dest.parent.mkdir(parents=True, exist_ok=True)
     lock = root / ".locks" / (str(relative).replace("/", "__") + ".lock")
@@ -799,6 +804,8 @@ def stage(root, relative, key, builder, guard=None, hash_workers=1, publication_
             if backup is not None:
                 shutil.rmtree(backup)
                 journal.unlink()
+            if not shared_cache:
+                gene_model_output_cleanup.record(root, relative, files)
         except BaseException:
             failed = dest.parent / (dest.name + ".failed")
             if tmp.exists():
@@ -1014,6 +1021,12 @@ def synteny(root, plan, index, cpus, comparison_cache=None, prepared_snapshot=No
         require_same_key(cache_key, comparison_cache_key(root, plan, job, prepared_snapshot))
     def build(tmp):
         publication = {'publication_guard': lambda: prepared_snapshot.check_job(job)} if prepared_snapshot else {}
+        if not comparison_cache and gene_model_output_cleanup.roots().get("rescue") == root and (
+                root / gene_model_output_cleanup.WORK / "owner.json").is_file():
+            # The registered job itself is the restart checkpoint until finalization.
+            build_comparison(tmp, job, dirs, params, cpus)
+            atomic_json(tmp / "job.json", job)
+            return
         cached = stage(cache_root, Path("comparisons") / cache_id, cache_key,
                        lambda output: build_comparison(output, job, dirs, params, cpus), guard,
                        shared_cache=True, **publication)
