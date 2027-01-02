@@ -62,6 +62,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   gg_amalgkit_getfastq_options required_options
   require_amalgkit_supported_options getfastq "${required_options[@]}"
   gg_amalgkit_require_quant_options
+  require_amalgkit_supported_options merge --gzip-matrices
   for program in kallisto oarfish fastp; do
     command -v "${program}" >/dev/null || { echo "Quantification runtime is missing ${program}." >&2; exit 1; }
   done

@@ -156,7 +156,7 @@ amalgkit_rrna_filter_jobs=1 amalgkit_rrna_filter_chunk_spots=5000000 amalgkit_rr
 amalgkit_ncbi_metadata_max_concurrency=20 amalgkit_ncbi_download_max_concurrency=20
 amalgkit_aws_download_max_concurrency=20 amalgkit_gcp_download_max_concurrency=20
 amalgkit_contam_filter=no contamination_removal_rank_for_amalgkit=domain amalgkit_read_source_format=auto
-run_amalgkit_quant=$quantification_only run_amalgkit_getfastq=1
+run_amalgkit_quant=$quantification_only run_amalgkit_getfastq=1 run_amalgkit_merge=0
 gg_artifact_prepare_stage() { getfastq_needs_update=$run_amalgkit_getfastq; }
 gg_artifact_record() { python probe.py record "$@"; }
 getfastq_cache_is_reusable() { [[ -f verified ]]; }

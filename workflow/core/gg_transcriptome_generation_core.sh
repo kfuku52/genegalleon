@@ -1006,6 +1006,21 @@ amalgkit_matrix_path() {
   fi
 }
 
+# Check before each stage that needs work, reusing the cached merge help.
+prepare_amalgkit_merge_options() {
+  merge_root="./merge"
+  merge_suffix=""
+  merge_options=()
+  # Resumed workspaces can contain a mix of existing plain and gzip matrices.
+  if [[ ${run_amalgkit_merge} -eq 1 && "${file_amalgkit_merge_efflen}" == *.gz &&
+        "${file_amalgkit_merge_count}" == *.gz && "${file_amalgkit_merge_tpm}" == *.gz ]]; then
+    merge_root="./merge_gzip_matrices"
+    merge_suffix=".gz"
+    merge_options+=(--gzip-matrices)
+    require_amalgkit_supported_options merge "${merge_options[@]}"
+  fi
+}
+
 publish_amalgkit_matrix() {
   local src=$1 dest=$2 staged
   [[ -s "${src}" ]] || { echo "Missing or empty merge matrix: ${src}" >&2; return 1; }
@@ -4481,6 +4496,7 @@ then
 fi
 if [[ ${run_amalgkit_getfastq} -eq 1 && ${getfastq_needs_update} -eq 1 ]]; then
   gg_step_start "${task}"
+  prepare_amalgkit_merge_options || exit $?
   # A getfastq run for quantification must also have a compatible downstream
   # executable before staging completed reads or starting remote transfers.
   if [[ ${quantification_only:-0} == 1 && ${run_amalgkit_quant} -eq 1 ]]; then
@@ -5746,6 +5762,7 @@ fi
 quant_merge_scratch_ready=0
 if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then
   gg_step_start "${task}"
+  prepare_amalgkit_merge_options || exit $?
   if [[ -z "${quant_fastq_proof:-}" ]]; then
     quant_fastq_proof=$(mktemp -- "${dir_tmp}/quant_fastq_proof.XXXXXX") || exit $?
   fi
@@ -5897,6 +5914,7 @@ fi
 gg_artifact_prepare_stage merge_needs_update run_amalgkit_merge "${merge_provenance_args[@]}" || exit $?
 if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
   gg_step_start "${task}"
+  prepare_amalgkit_merge_options || exit $?
   if ! ensure_ete_taxonomy_db "${gg_workspace_dir}"; then
     echo "Failed to prepare ETE taxonomy DB for merge metadata alias validation. Exiting."
     exit 1
@@ -5924,15 +5942,6 @@ if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then
     "${gg_support_dir}" \
     "${GG_TAXONOMY_DBFILE}"
 
-  # Resumed workspaces can contain a mix of existing plain and gzip matrices.
-  merge_root="./merge"
-  merge_suffix=""
-  merge_options=()
-  if [[ "${file_amalgkit_merge_efflen}" == *.gz && "${file_amalgkit_merge_count}" == *.gz && "${file_amalgkit_merge_tpm}" == *.gz ]]; then
-    merge_root="./merge_gzip_matrices"
-    merge_suffix=".gz"
-    merge_options+=(--gzip-matrices)
-  fi
   amalgkit merge "${merge_options[@]}" \
     --out_dir "./" \
     --threads "${GG_TASK_CPUS}" \

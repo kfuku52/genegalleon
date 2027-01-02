@@ -1,5 +1,6 @@
 # ruff: noqa: E501
 
+import os
 import re
 import subprocess
 
@@ -298,6 +299,116 @@ def test_transcriptome_core_delegates_ncbi_parallelism_to_amalgkit():
     assert '--aws_download_max_concurrency "${amalgkit_aws_download_max_concurrency}"' in getfastq_body
     assert '--gcp_download_max_concurrency "${amalgkit_gcp_download_max_concurrency}"' in getfastq_body
     assert '--gsa_download_max_concurrency "${amalgkit_gsa_download_max_concurrency}"' in getfastq_body
+
+
+def test_transcriptome_checks_merge_before_work_but_not_on_completed_reuse():
+    core = _read_text(CORE_DIR / "gg_transcriptome_generation_core.sh")
+    check = "prepare_amalgkit_merge_options || exit $?"
+    assert core.count(check) == 3
+    for guard in (
+        'if [[ ${run_amalgkit_getfastq} -eq 1 && ${getfastq_needs_update} -eq 1 ]]; then',
+        'if [[ ${quant_needs_update} -eq 1 && ${run_amalgkit_quant} -eq 1 ]]; then',
+        'if [[ ${merge_needs_update} -eq 1 && ${run_amalgkit_merge} -eq 1 ]]; then',
+    ):
+        assert f'{guard}\n  gg_step_start "${{task}}"\n  {check}' in core
+    assert 'amalgkit merge "${merge_options[@]}"' in core
+
+
+@pytest.fixture
+def stubbed_amalgkit_runtime(tmp_path, monkeypatch):
+    version = subprocess.check_output(["bash", "-c", 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"'], text=True)
+    if tuple(map(int, version.split())) < (4, 3):
+        pytest.skip("The amalgkit runtime probe requires Bash 4.3+ for namerefs")
+
+    stub = tmp_path / "amalgkit"
+    stub.write_text("""#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "getfastq --help")
+    echo '--download_lock_dir --ncbi_metadata_max_concurrency --ncbi_download_max_concurrency'
+    echo '--aws_download_max_concurrency --gcp_download_max_concurrency --gsa_download_max_concurrency --ena'
+    echo '--rrna_filter_jobs --rrna_filter_chunk_spots --rrna_filter_memory_limit'
+    echo '--read_source_format --allow_read_format_fallback auto|yes|no --read_stage --prefetch_dir' ;;
+  "quant --help") echo '--quant_backend --oarfish_seq_tech --verified_fastq_proof --oarfish_options' ;;
+  "merge --help") echo "$MERGE_HELP"; exit "$MERGE_STATUS" ;;
+  *) exit 2 ;;
+esac
+""")
+    stub.chmod(0o700)
+    for program in ("kallisto", "oarfish", "fastp"):
+        binary = tmp_path / program
+        binary.write_text("#!/bin/sh\nexit 2\n")
+        binary.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("MERGE_STATUS", "0")
+    return WORKFLOW_DIR / "support" / "gg_amalgkit_runtime.sh"
+
+
+@pytest.mark.parametrize(("help_text", "status", "error"), [
+    ("usage: amalgkit merge [--gzip-matrices]", 0, ""),
+    ("", 0, "does not support --gzip-matrices"),
+    ("--gzip-matrices-old --no-gzip-matrices", 0, "does not support --gzip-matrices"),
+    ("--gzip-matrices", 2, "Could not read installed amalgkit merge help"),
+])
+def test_quantification_runtime_requires_gzip_merge(
+    stubbed_amalgkit_runtime, tmp_path, monkeypatch, help_text, status, error,
+):
+    monkeypatch.setenv("MERGE_HELP", help_text)
+    monkeypatch.setenv("MERGE_STATUS", str(status))
+    result = subprocess.run(
+        ["bash", stubbed_amalgkit_runtime, "quantification"], cwd=tmp_path, check=False, text=True, capture_output=True,
+    )
+    assert (tmp_path / "calls").read_text().splitlines() == ["getfastq --help", "quant --help", "merge --help"]
+    assert result.returncode == (1 if error else 0), result.stderr
+    if error:
+        assert error in result.stderr
+    assert ("quantification runtime verified" in result.stdout) == (not error)
+
+
+@pytest.mark.parametrize(("gzip_default", "existing", "enabled", "help_text", "expected"), [
+    (1, (), 1, "--gzip-matrices", "gzip"),
+    (1, (), 1, "--out_dir --metadata", "fail"),
+    (0, ("eff.gz", "count.gz", "tpm.gz"), 1, "--gzip-matrices-old", "fail"),
+    (0, (), 1, "", "plain"),
+    (1, ("eff",), 1, "", "plain"),
+    (1, ("count",), 1, "", "plain"),
+    (1, ("tpm",), 1, "", "plain"),
+    (1, (), 0, "", "plain"),
+])
+def test_transcriptome_merge_uses_resolved_paths(
+    stubbed_amalgkit_runtime, tmp_path, monkeypatch, gzip_default, existing, enabled, help_text, expected,
+):
+    core = _read_text(CORE_DIR / "gg_transcriptome_generation_core.sh")
+    for name in existing:
+        (tmp_path / name).write_bytes(b"existing")
+    monkeypatch.setenv("MERGE_HELP", help_text)
+    script = _function_body(core, "amalgkit_matrix_path") + _function_body(core, "prepare_amalgkit_merge_options") + """
+set -euo pipefail
+source "$1"
+gzip_final_outputs=$2
+run_amalgkit_merge=$3
+file_amalgkit_merge_efflen=$(amalgkit_matrix_path eff)
+file_amalgkit_merge_count=$(amalgkit_matrix_path count)
+file_amalgkit_merge_tpm=$(amalgkit_matrix_path tpm)
+prepare_amalgkit_merge_options || exit $?
+prepare_amalgkit_merge_options || exit $?
+echo "$merge_root:$merge_suffix:${merge_options[*]}"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "merge", stubbed_amalgkit_runtime, str(gzip_default), str(enabled)],
+        cwd=tmp_path, check=False, text=True, capture_output=True,
+    )
+    calls = tmp_path / "calls"
+    if expected == "plain":
+        assert not calls.exists()
+    else:
+        assert calls.read_text().splitlines() == ["merge --help"]
+    if expected == "fail":
+        assert result.returncode == 1
+        assert "does not support --gzip-matrices" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == ("./merge_gzip_matrices:.gz:--gzip-matrices" if expected == "gzip" else "./merge::")
 
 
 def test_transcriptome_core_applies_artifact_policy_to_mismatched_query_tables():
